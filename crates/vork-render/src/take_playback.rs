@@ -401,7 +401,7 @@ impl Takes {
                         Some(cause) => o.invalid_take(&name, sample.time, "non-finite values", cause),
                         None => error,
                     })?;
-                result.push((target.name.clone(),crate::sparse_volume::Channel{name,words:grid.words.to_vec(),range:grid.range}));
+                result.push((target.name.clone(),crate::sparse_volume::Channel{live_scalar_dims:None,emission_ranges:Default::default(),name,words:grid.words.to_vec(),range:grid.range}));
             }
             Ok(())
         })?;
@@ -413,10 +413,6 @@ impl Takes {
     }
 
     pub fn has_destination(&self, name: &str) -> bool { self.names.contains(name) }
-
-    pub fn has_instance_destination(&self, name: &str) -> bool {
-        self.outputs.iter().any(|output| output.instances && output.columns.values().any(|target| target.name == name))
-    }
 
     pub fn varies(&self, names: &BTreeSet<String>) -> bool {
         !self.names.is_disjoint(names)
@@ -447,6 +443,16 @@ impl Takes {
         }
         Ok(())
     }
+    /// Requests sharing a held sample can still differ in playback fidelity.
+    pub fn warn_unfaithful_holds(&self, requests: &[Request]) -> Result<()> {
+        for group in requests.chunk_by(|a, b| a == b) {
+            self.visit(&group[0], |output, at| {
+                output.warn_unfaithful_hold(&output.reader.lock().unwrap(), at)
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn append_key(&self, time: &Request, key: &mut Vec<u8>) -> Result<()> {
         self.visit(time, |o, at| {
             key.extend_from_slice(&(o.node as u64).to_le_bytes());

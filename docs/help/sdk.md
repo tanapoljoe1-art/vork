@@ -11,7 +11,8 @@ TypeScript: install @voyager-so/vork with npm. Use Node 22.18+ or an older
 type-stripping Node with --experimental-strip-types.
 Bundled SDKs: python/ and sdk/ under ~/.local/lib/vork on Linux/macOS or
 %LOCALAPPDATA%\Programs\vork on Windows. For a custom install use its python/
-and sdk/. See the starter README for platform-specific venv commands.
+and sdk/. For platform-specific venv commands, create a Python starter in a new
+directory with `vork init my-python-shot --language python` and open my-python-shot/README.md.
 
 Builders, scene writers, Session examples and schema: vork help sdk --all.
 <!-- all -->

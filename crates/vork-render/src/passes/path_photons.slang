@@ -1,4 +1,5 @@
 import photon_tickets;
+import photon_strata;
 // Included in the private Surface, admission, reset and finish variants.
 bool photon_pass() { return (path_settings.sampling.z & PATH_PHOTON_PASS)!=0u; }
 static const uint photon_ids=REG_PHOTON_IDS, photon_buckets=REG_PHOTON_BUCKETS;
@@ -6,13 +7,6 @@ static const uint photon_receiver_chain=1u<<24u, photon_glass_chain=1u<<25u;
 
 // Each pass jitters a shared set of wavelength strata. A camera path that has
 // sampled a wavelength can merge with photons at exactly the same wavelength.
-static const uint photon_wavelength_strata=16u;
-uint photon_slot_stratum(uint slot,uint pass_index,uint seed) {
-    // Rotate the partial group as a unit so every stratum gets its share over
-    // many passes, even if this tile launches fewer photons than strata.
-    let offset=screen_sample_hash(pass_index,seed ^ 0x2bd14ce7u)%photon_wavelength_strata;
-    return (slot+offset)%photon_wavelength_strata;
-}
 float photon_wavelength(uint stratum) {
     uint rng=pixel_hash(exposure_seed() ^ 0x5c5fe783u ^
         pixel_hash(uint(frame.temporal.x)) ^ pixel_hash(stratum));
@@ -43,7 +37,11 @@ float photon_grid_depth(float3 relative) {
 }
 int photon_level(float depth) {
     if(frame.flags.x>.5) return 0;
-    return int(floor(log2(max(depth,max(1e-8,frame.params.x)))));
+    return int(floor(log2(min(REG_FP32_MAX,max(depth,max(1e-8,frame.params.x))))));
+}
+int3 photon_cell(float3 relative,float width) {
+    // Largest and smallest fp32 values convertible to signed cell indices.
+    return int3(clamp(floor(relative/width),-2147483648.,2147483520.));
 }
 uint photon_bucket(int3 cell,int level) {
     uint3 u=asuint(cell);
@@ -68,7 +66,7 @@ void photon_deposit(uint id,uint object,float3 position,float3 flux,float3 incom
     path_blockers[at+REG_PHOTON_SPECTRAL_FLUX]=asuint(spectral_flux);
     let relative=position-frame.eye.xyz;
     let level=photon_level(photon_grid_depth(relative));
-    let cell=int3(floor(relative/(exp2(float(level)+1.)*photon_radius_scale())));
+    let cell=photon_cell(relative,exp2(float(level)+1.)*photon_radius_scale());
     uint previous;
     InterlockedExchange(path_blockers[photon_base()+photon_bucket(cell,level)],id+1u,previous);
     path_blockers[at+REG_PHOTON_NEXT]=previous;
@@ -118,15 +116,27 @@ float3 photon_gather(uint slot,uint object,float3 position,float3 normal,Closure
     let relative=position-frame.eye.xyz;
     let grid_depth=photon_grid_depth(relative);
     let depth_span=frame.flags.x>.5 ? 0. : radius;
-    for(int level=photon_level(grid_depth-depth_span);level<=photon_level(grid_depth+depth_span);level++) {
+    let first_level=photon_level(grid_depth-depth_span);
+    let last_level=photon_level(grid_depth+depth_span);
+    // The perspective radius is at most a quarter of the near-clamped eye
+    // distance. The radial interval spans less than a factor of two, hence
+    // at most two adjacent octaves. Orthographic photons all occupy level 0.
+    let levels=uint(clamp(last_level-first_level+1,0,2));
+    for(uint l=0u;l<levels;l++) {
+        let level=first_level+int(l);
         let width=exp2(float(level)+1.)*scale;
-        let lo=int3(floor((relative-radius)/width));
-        let hi=int3(floor((relative+radius)/width));
-        let span=hi-lo;
-        for(int z=0;z<=span.z;z++) for(int y=0;y<=span.y;y++) for(int x=0;x<=span.x;x++) {
+        let lo=photon_cell(relative-radius,width);
+        let hi=photon_cell(relative+radius,width);
+        // The disk diameter is under three cell widths. At distant origins
+        // fp32 endpoint arithmetic can also round across coarse grid indices.
+        // In the signed cell range each rounding costs at most 128 cells
+        // (half an ulp at 2^31), at each of two operations on each endpoint.
+        let cells=min(asuint(hi)-asuint(lo),uint3(515u))+1u;
+        for(uint z=0u;z<cells.z;z++) for(uint y=0u;y<cells.y;y++) for(uint x=0u;x<cells.x;x++) {
             let cell=lo+int3(x,y,z);
             uint link=path_blockers[base+photon_bucket(cell,level)];
-            while(link!=0u) {
+            for(uint steps=0u;steps<photon_count();steps++) {
+                if(link==0u || link>photon_count()) break;
                 let at=base+photon_buckets+REG_PHOTON_RECORD_WORDS*(link-1u);
                 link=path_blockers[at+REG_PHOTON_NEXT];
                 if(path_blockers[at+REG_PHOTON_OBJECT]!=object) continue;
@@ -134,7 +144,7 @@ float3 photon_gather(uint slot,uint object,float3 position,float3 normal,Closure
                 let delta=point-position;
                 if(dot(delta,delta)>radius*radius) continue;
                 let relative_point=point-frame.eye.xyz;
-                if(photon_level(photon_grid_depth(relative_point))!=level || any(int3(floor(relative_point/width))!=cell)) continue;
+                if(photon_level(photon_grid_depth(relative_point))!=level || any(photon_cell(relative_point,width)!=cell)) continue;
                 let incoming=photon_read3(at+REG_PHOTON_INCOMING);
                 if(dot(normal,incoming)<=0.) continue;
                 let counts=path_blockers[at+REG_PHOTON_COUNTS];
@@ -192,8 +202,8 @@ struct PathPhotonSourceWeights : IPhotonSourceWeights {
 }
 // The reset dispatch owns the source prefix immediately before the hash heads.
 void photon_build_sources() {
-    let lamps=uint(frame_light_count(frame));
-    photon_build_prefix<PathPhotonSourceWeights>(path_blockers,photon_base()-(lamps+1u),lamps);
+    let count=uint(frame_light_count(frame))+1u;
+    photon_build_prefix<PathPhotonSourceWeights>(path_blockers,photon_base()-count,count);
 }
 bool photon_source(uint id,out float3 origin,out float3 direction,out float3 power) {
     origin=0.;direction=float3(0.,1.,0.);power=0.;

@@ -26,6 +26,9 @@ import reflection_receiver;
 import reflection_reconstruction;
 import decoupled_slots;
 import reflection_bsdf;
+import bsdf;
+import dielectric_interface;
+import material;
 import ray_coverage;
 import surface_lighting;
 import subsurface_transport;
@@ -73,13 +76,23 @@ export TraceHit native_geometric_trace(float3 origin,float3 direction,float mini
 // Sample the physical emitter and its visibility together at reflection hits.
 uint secondary_sample_count() {return uint(frame.temporal.y)*max(frame.sampling.w,1u);}
 #include "secondary_hit_lighting.slang"
+bool reflection_coverage_priority(uint object) {
+    let record=material_records[objects[object].material_index];
+    return record.tag.x!=0u || record.extra.y>0.;
+}
+
+// Both traversals call this only for candidates at the same ray distance.
+bool reflection_tie_precedes(RayIntersection candidate,bool coverage,DielectricHit closest,bool closest_coverage) {
+    if(coverage!=closest_coverage) return coverage;
+    if(candidate.instance_custom_data!=closest.object) return candidate.instance_custom_data<closest.object;
+    return candidate.primitive_index<closest.primitive;
+}
 #if defined(VORK_METAL) || defined(VORK_NATIVE_CURVES)
 DielectricHit scan_reflection_candidates<V:IVariant,P:IProgram>(DielectricHit closest,RayDesc desc,
         uint flags,float2 footprint,uint2 cell,uint index) {
     var closest_coverage=false;
     if(closest.t>=0.) {
-        let record=material_records[objects[closest.object].material_index];
-        closest_coverage=record.tag.x!=0u || record.extra.y>0.;
+        closest_coverage=reflection_coverage_priority(closest.object);
         desc.TMax=min(desc.TMax,asfloat(asuint(closest.t)+1u));
     }
     {
@@ -103,13 +116,8 @@ DielectricHit scan_reflection_candidates<V:IVariant,P:IProgram>(DielectricHit cl
             candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
 #endif
             if(closest.t>=0. && t>closest.t) continue;
-            let record=material_records[objects[candidate.instance_custom_data].material_index];
-            let coverage=record.tag.x!=0u || record.extra.y>0.;
-            if(t==closest.t) {
-                if(closest_coverage && !coverage) {continue;}
-                if(closest_coverage==coverage && (candidate.instance_custom_data>closest.object
-                    || (candidate.instance_custom_data==closest.object && candidate.primitive_index>=closest.primitive))) {continue;}
-            }
+            let coverage=reflection_coverage_priority(candidate.instance_custom_data);
+            if(t==closest.t && !reflection_tie_precedes(candidate,coverage,closest,closest_coverage)) continue;
             let inverse=query.CandidateWorldToObject3x4();
             DielectricHit h={};
             h.t=t;h.instance=candidate.instance_index;h.object=candidate.instance_custom_data;
@@ -143,18 +151,8 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
         let probability=mesh_probability<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,hit.instance_index,hit.primitive_index,reflection_emitter_weights,true,from);
         return probability*emitter_mesh_pdf<ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),base,hit.instance_index,geometry.area,from,geometry.point,geometry.face);
     }
-    // A separate source connection competes only with emitted radiance. Reflected
-    // surface lighting has no source proposal and retains its ordinary weight.
-    static float3 direction(ReflectionSite site,uint2 cell,uint index,float3 incident,float3 ray,float pdf,bool connection,EmitterTriangle selected) {
-        let size=vork_dimensions(receivers);let footprint=connection ? float2(0.) : float2(1.)/float2(size);let receiver=site.receiver;
-        let n=site.normal;
-        let position=site.position;
-        let geometric=site.geometric;
-        let error=site.error;
-        let origin=ray_origin(position,geometric,ray,error);
-        RayDesc desc;
-        desc.Origin=origin;desc.Direction=ray;
-        desc.TMin=0.;desc.TMax=REG_FP32_MAX;
+    static DielectricHit nearest(RayDesc desc,float2 footprint,uint2 cell,uint index) {
+        let ray=desc.Direction;
         DielectricHit closest={};closest.t=-1.;
 #ifdef VORK_METAL
         // Apple HW-RT can change the first hit when a second query runs in this
@@ -177,17 +175,14 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
             RayQuery<RAY_FLAG_NONE> query;
             query.TraceRayInline(ray_scene,ties ? RAY_FLAG_FORCE_NON_OPAQUE : RAY_FLAG_CULL_BACK_FACING_TRIANGLES,REG_RAY_SPECULAR,interval);
             for(uint trips=0u;query.Proceed();trips++) {
-                if(loop_exhausted(trips,ray_query_candidate_allowance(),REG_LOOP_SITE_REFLECTION_TRIANGLE)) return float3(0.);
+                if(loop_exhausted(trips,ray_query_candidate_allowance(),REG_LOOP_SITE_REFLECTION_TRIANGLE)) return closest;
                 if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
                 let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
                 bool coverage=false;
                 if(ties) {
                     if(query.CandidateTriangleRayT()!=closest.t) continue;
-                    let record=material_records[objects[candidate.instance_custom_data].material_index];
-                    coverage=record.tag.x!=0u || record.extra.y>0.;
-                    if(closest_coverage && !coverage) continue;
-                    if(closest_coverage==coverage && (candidate.instance_custom_data>closest.object
-                        || (candidate.instance_custom_data==closest.object && candidate.primitive_index>=closest.primitive))) continue;
+                    coverage=reflection_coverage_priority(candidate.instance_custom_data);
+                    if(!reflection_tie_precedes(candidate,coverage,closest,closest_coverage)) continue;
                 }
                 let inverse=query.CandidateWorldToObject3x4();
                 if(!reflection_candidate_accepts<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),ray_alpha,candidate,query.CandidateTriangleFrontFace(),inverse,ray,footprint,cell,index,SecondaryShadows<V,P>.sample_count())) continue;
@@ -199,43 +194,70 @@ struct SurfaceHits<V:IVariant,P:IProgram> : IReflectionTrace {
             if(!ties && query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
                 closest.t=query.CommittedRayT();closest.instance=query.CommittedInstanceIndex();closest.object=query.CommittedInstanceID();
                 closest.primitive=query.CommittedPrimitiveIndex();closest.barycentrics=query.CommittedTriangleBarycentrics();closest.world_to_object=query.CommittedWorldToObject3x4();
-                let record=material_records[objects[closest.object].material_index];
-                closest_coverage=record.tag.x!=0u || record.extra.y>0.;
+                closest_coverage=reflection_coverage_priority(closest.object);
             }
         }
 #ifdef VORK_NATIVE_CURVES
         closest=scan_reflection_candidates<V,P>(closest,desc,RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_SKIP_TRIANGLES,footprint,cell,index);
 #endif
 #endif
-        closest=merge_field_hits<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),closest,ray_fields(ray_alpha),origin,ray,desc.TMax,REG_RAY_SPECULAR);
-        sampled_endpoint=closest.t<0. ? 0u : closest.object+1u;
+        closest=merge_field_hits<P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),closest,ray_fields(ray_alpha),desc.Origin,ray,desc.TMax,REG_RAY_SPECULAR);
+        return closest;
+    }
+    // A separate source connection competes only with emitted radiance. Reflected
+    // surface lighting has no source proposal and retains its ordinary weight.
+    static float3 direction(ReflectionSite site,uint2 cell,uint index,float3 incident,float3 ray,float pdf,bool connection,EmitterTriangle selected) {
+        let size=vork_dimensions(receivers);let footprint=connection ? float2(0.) : float2(1.)/float2(size);let receiver=site.receiver;
+        let n=site.normal;
+        let position=site.position;
+        let geometric=site.geometric;
+        let error=site.error;
+        let origin=ray_origin(position,geometric,ray,error);
+        RayDesc desc;
+        desc.Origin=origin;desc.Direction=ray;
+        desc.TMin=0.;desc.TMax=REG_FP32_MAX;
         var transmission=float3(1.);var source=float3(0.);
         let world_specular=site.world_specular;
-        if (closest.t<0.) {
-            // An escaped hardware ray sees the World rather than a local probe.
-            return connection ? float3(0.) : (source+transmission*select(world_specular,directional_radiance(position,n,-incident,ray,0.,true,frame,env_specular,env_sampler),float3(0.)))*receiver.reflected*frame.radiance.w;
+        for(uint crossing=0u;;crossing++) {
+            if(loop_exhausted(crossing,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_REFLECTION_CROSSING)) break;
+            let closest=nearest(desc,footprint,cell,index);
+            sampled_endpoint=closest.t<0. ? 0u : closest.object+1u;
+            if (closest.t<0.) {
+                // An escaped hardware ray sees the World rather than a local probe.
+                return connection ? float3(0.) : (source+transmission*select(world_specular,directional_radiance(position,n,-incident,ray,0.,true,frame,env_specular,env_sampler),float3(0.)))*receiver.reflected*frame.radiance.w;
+            }
+            let hit=RayIntersection(closest.instance,closest.object,closest.primitive,closest.barycentrics);
+            let target=connection && !closest.field && hit.instance_index==selected.instance && hit.primitive_index==selected.primitive;
+            if (ray_alpha[hit.instance_index*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {return source*receiver.reflected*frame.radiance.w;}
+            let inverse=closest.world_to_object;
+            let u=select(P.lobes,float(screen_ray_hash(cell,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE,0.);
+            var h=dielectric_surface<V,P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),closest,ray,footprint,Lobe(select(P.lobes,LOBE_PICK,0u),u));
+            if(connection && (h.s.discarded || !material_covers_side<V>(h.v,h.entering))) return float3(0.);
+            let emitted=h.s.discarded ? float3(0.) : emitter_mesh_radiance<V,P>(h);
+            if(target) return transmission*emitted*receiver.reflected*frame.radiance.w;
+            if(!connection) {
+                // Non-source instances have no competing proposal. Builtin black
+                // emission also needs no MIS geometry; retain conservative program support.
+                let builtin=material_records[objects[h.v.object].material_index].tag.x==0u;
+                let light_pdf=(V.has_mesh_emitters && !closest.field && closest.barycentrics.x>=0. && (!builtin || any(h.s.closure.emission_color*h.s.closure.emission_luminance!=float3(0.)))) ? emitter_pdf(hit,inverse,position) : 0.;
+                // The hit's diffuse World arrives only along directions that escape
+                // the scene, exactly as at GI hits; its glossy World only if the
+                // mirror direction escapes.
+                let world=SecondaryHitWorld<P>(
+                    sample_2d_installed(sampling,frame.sampling.x,cell,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT),footprint);
+                let radiance=light_hit_radiance<V,SecondaryShadows<V,P>,P,SecondaryHitWorld<P>>(h,cell,index,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,emitted,false,false,float2(-1.,1.),world);
+                let mis=pdf/(pdf+light_pdf);
+                source+=transmission*(radiance-emitted+emitted*mis);
+            }
+            if(!V.has_null_connection || h.s.discarded || h.s.is_hair) break;
+            let material=objects[h.v.object].material_index;
+            if((material_records[material].tag.z&REG_FLAG_NULL_CONNECTION)==0u) break;
+            let air=DielectricSegment(float3(1.),0.,1.,1.,~0u);
+            transmission*=transport_null_transmittance<V>(h.s.closure,-ray,air,h.s.geometric,h.face,material)*h.s.weight;
+            if(!any(transmission>float3(0.))) break;
+            desc.Origin=surface_ray_origin(h.v.world,surface_position_error(closest.object,h.v.world),h.face,ray);
         }
-        let hit=RayIntersection(closest.instance,closest.object,closest.primitive,closest.barycentrics);
-        if(connection && (closest.field || hit.instance_index!=selected.instance || hit.primitive_index!=selected.primitive)) {return float3(0.);}
-        if (ray_alpha[hit.instance_index*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {return source*receiver.reflected*frame.radiance.w;}
-        let inverse=closest.world_to_object;
-        let u=select(P.lobes,float(screen_ray_hash(cell,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE,0.);
-        var h=dielectric_surface<V,P,ReflectionGeometry>(ReflectionGeometry(ray_alpha,ray_hit_buffers),closest,ray,footprint,Lobe(select(P.lobes,LOBE_PICK,0u),u));
-        if(connection && (h.s.discarded || !material_covers_side<V>(h.v,h.entering))) return float3(0.);
-        let emitted=h.s.discarded ? float3(0.) : emitter_mesh_radiance<V,P>(h);
-        if(connection) return transmission*emitted*receiver.reflected*frame.radiance.w;
-        // Non-source instances have no competing proposal. Builtin black
-        // emission also needs no MIS geometry; retain conservative program support.
-        let builtin=material_records[objects[h.v.object].material_index].tag.x==0u;
-        let light_pdf=(V.has_mesh_emitters && !closest.field && closest.barycentrics.x>=0. && (!builtin || any(h.s.closure.emission_color*h.s.closure.emission_luminance!=float3(0.)))) ? emitter_pdf(hit,inverse,position) : 0.;
-        // The hit's diffuse World arrives only along directions that escape
-        // the scene, exactly as at GI hits; its glossy World only if the
-        // mirror direction escapes.
-        let world=SecondaryHitWorld<P>(
-            sample_2d_installed(sampling,frame.sampling.x,cell,index,sampling[frame.sampling.x],REG_SAMPLING_STREAM_MEDIUM_ENVIRONMENT),footprint);
-        let radiance=light_hit_radiance<V,SecondaryShadows<V,P>,P,SecondaryHitWorld<P>>(h,cell,index,REG_RAY_DIFFUSE|REG_RAY_SPECULAR,emitted,false,false,float2(-1.,1.),world);
-        let mis=pdf/(pdf+light_pdf);
-        return (source+transmission*(radiance-emitted+emitted*mis))*receiver.reflected*frame.radiance.w;
+        return source*receiver.reflected*frame.radiance.w;
     }
     static bool sample_emitter(inout ReflectionSite site,uint2 cell,uint index,float3 incident,out EmitterTriangle selected,out float3 axis,out float mixture_pdf) {
         selected={};axis=float3(0.);mixture_pdf=0.;

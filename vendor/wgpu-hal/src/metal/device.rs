@@ -666,7 +666,7 @@ impl super::Device {
                 }
                 Err(_) => {
                     static WARNING: std::sync::Once = std::sync::Once::new();
-                    WARNING.call_once(|| eprintln!("warning: could not load a packaged Metal shader library, recompiling from source"));
+                    WARNING.call_once(|| diagnostic!("warning: could not load a packaged Metal shader library, recompiling from source"));
                 }
             }
         }
@@ -2544,7 +2544,7 @@ impl crate::Device for super::Device {
                     unsafe { table.setFunction_atIndex(Some(handle), slot) };
                 }
                 if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
-                    eprintln!("Metal material table {} slots, {} distinct functions, {built} newly compiled, compile {:?}, link and table {:?}", slots.len(), functions.len(), compiled, start.elapsed() - compiled);
+                    diagnostic!("Metal material table {} slots, {} distinct functions, {built} newly compiled, compile {:?}, link and table {:?}", slots.len(), functions.len(), compiled, start.elapsed() - compiled);
                 }
                 // Publish only after every fallible link and table operation succeeds.
                 // Each slot keeps its function available to other installations.

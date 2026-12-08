@@ -5,9 +5,21 @@
 # Keep the call in a final compound command so a partial download cannot run it with missing arguments.
 install_vork() {
 set -eu
+# npm delivers the archive tree and executable in separate exact-version packages.
+if [ "${1:-}" = --npm-engine ]; then
+    [ "$#" = 3 ] && [ -f "$2" ] && [ -d "$3" ] || exit 2
+    [ -f "$3/vork" ] && return
+    if ln "$2" "$3/vork" 2>/dev/null; then return; fi
+    [ -f "$3/vork" ] && return
+    scratch=$(mktemp -d "$3/.engine-XXXXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+    cp -p "$2" "$scratch/vork"
+    mv -f "$scratch/vork" "$3/vork"
+    return
+fi
 repo=${VORK_REPO:-voyager-so/vork}
 # Default version is generated from Cargo.toml by scripts/sync-version.
-version=${VERSION:-0.9.0}
+version=${VERSION:-0.9.1}
 default_prefix=$HOME/.local
 prefix=${PREFIX:-"$default_prefix"}
 # POSIX shell literals for copy/paste, including embedded quotes and $/backticks.

@@ -12,6 +12,6 @@ export function stdCommand(name: string, argument: unknown, library = 'std', fla
     const message = reply.stderr.trim() || `process ended with ${reply.signal ?? reply.status}`;
     throw new Error(`vork ${library} ${name}: ${message}`);
   }
-  if (library === 'sim' && reply.stderr) process.stderr.write(reply.stderr);
+  if (reply.stderr) process.stderr.write(reply.stderr);
   return JSON.parse(reply.stdout);
 }

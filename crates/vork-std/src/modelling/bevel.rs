@@ -5,6 +5,128 @@ use vork_limits::host::{Array, Budget, Entry, Growth, Phase, Reservation};
 pub(super) mod outline;
 pub(super) mod overlay;
 
+type SplitPoint = (f64, DVec3, Option<usize>);
+
+struct OutlineCut<'a> {
+    edge: (usize, usize),
+    plan: usize,
+    splits: Array<'a, SplitPoint>,
+    inset_length: f64,
+    shared: bool,
+}
+
+/// Give both half-edges the same cuts, even for non-transitive chains.
+fn share_outline_cuts<'a>(
+    cuts: &mut [OutlineCut<'a>],
+    tolerance: impl Fn(usize) -> f64,
+    budget: &'a Budget,
+) -> Result<()> {
+    for i in 0..cuts.len() {
+        let own = &cuts[i];
+        let (a, b) = own.edge;
+        if a >= b || !own.shared {
+            continue;
+        }
+        let Ok(j) = cuts.binary_search_by_key(&(b, a), |cut| cut.edge) else {
+            continue;
+        };
+        let other = &cuts[j];
+        let eps = tolerance(own.plan).max(tolerance(other.plan));
+        let merged = merge_splits(
+            &own.splits,
+            &other.splits,
+            own.plan < other.plan,
+            own.inset_length,
+            eps,
+            budget,
+        )?;
+        cuts[j].splits = budget.array("bevel opposite splits", merged.len(), |k| {
+            let (t, point, source) = merged[merged.len() - 1 - k];
+            (1. - t, point, source)
+        })?;
+        cuts[i].splits = merged;
+    }
+    Ok(())
+}
+
+fn merge_splits<'a>(
+    own: &[SplitPoint],
+    opposing: &[SplitPoint],
+    prefer_own: bool,
+    length: f64,
+    eps: f64,
+    budget: &'a Budget,
+) -> Result<Array<'a, SplitPoint>> {
+    let count = own
+        .len()
+        .checked_add(opposing.len())
+        .context("too many shared splits")?;
+    let mut merged = budget.buffer::<SplitPoint>("bevel merged outline splits", count)?;
+    let mut forward = own.iter().copied().peekable();
+    let mut backward = opposing
+        .iter()
+        .rev()
+        .map(|&(t, p, g)| (1. - t, p, g))
+        .peekable();
+    let mut last_preferred = false;
+    while forward.peek().is_some() || backward.peek().is_some() {
+        let take_own = forward
+            .peek()
+            .is_some_and(|a| backward.peek().is_none_or(|b| a.0 <= b.0));
+        let split = if take_own {
+            forward.next()
+        } else {
+            backward.next()
+        }
+        .unwrap();
+        let preferred = take_own == prefer_own;
+        if let Some(last) = merged.last_mut()
+            && (split.0 - last.0) * length <= eps
+        {
+            if preferred && !last_preferred {
+                *last = split;
+                last_preferred = true;
+            }
+        } else {
+            merged.push(split);
+            last_preferred = preferred;
+        }
+    }
+    Ok(merged)
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    #[test]
+    fn unequal_faces_share_close_cuts_along_the_inset_segment() {
+        let budget = Budget::new(usize::MAX);
+        let half_edge = |edge, plan, positions: &[f64]| OutlineCut {
+            edge,
+            plan,
+            inset_length: 0.25,
+            shared: true,
+            splits: budget
+                .array("test splits", positions.len(), |i| {
+                    let x = positions[i];
+                    let t = if plan == 0 { x } else { 1. - x };
+                    (t, DVec3::X * (0.25 * x), Some(i))
+                })
+                .unwrap(),
+        };
+        let mut cuts = [
+            half_edge((0, 1), 0, &[0.25, 0.375, 0.5]),
+            half_edge((1, 0), 1, &[0.75]),
+        ];
+        // The first three cuts form a chain at the larger face tolerance.
+        share_outline_cuts(&mut cuts, |p| [0.001, 0.04][p], &budget).unwrap();
+        let positions = |i: usize| cuts[i].splits.iter().map(|p| p.1.x).collect::<Vec<_>>();
+        assert_eq!(positions(0), [0.0625, 0.125, 0.1875]);
+        assert_eq!(positions(1), [0.1875, 0.125, 0.0625]);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Corner {
     p: DVec3,
@@ -189,6 +311,30 @@ fn mend(
         faces[s] = [v, x, w];
     }
     Ok(())
+}
+
+fn triangulate_cell<'a>(
+    rings: &[Vec<[f64; 2]>],
+    budget: &'a Budget,
+    location: impl FnOnce() -> String,
+) -> Result<Array<'a, [i32; 3]>> {
+    vork_manifold::triangulate(rings, budget).map_err(|e| {
+        if e.is::<vork_limits::host::Error>() {
+            return e;
+        }
+        anyhow::anyhow!(
+            "bevel could not triangulate a cell of the face at {}: {e}; report the input",
+            location()
+        )
+    })
+}
+
+#[test]
+fn triangulating_a_cell_preserves_host_budget_errors() {
+    let rings = [vec![[0., 0.], [1., 0.], [0., 1.]]];
+    let budget = Budget::new(0);
+    let error = triangulate_cell(&rings, &budget, || "origin".into()).unwrap_err();
+    assert!(error.is::<vork_limits::host::Error>(), "{error:#}");
 }
 
 /// A length in millimetres for a refusal, to three significant digits.
@@ -572,8 +718,7 @@ fn emit<'a>(
         normal.dot(p - anchor) > error
     };
     let mut support = budget.empty();
-    let mut plane_supports = budget.array("bevel supporting faces", region_count, |_| None)?;
-    let mut shells = None;
+    let mut terminating = budget.array("bevel terminating vertices", points.len(), |_| false)?;
     for corners in edges.chunk_by(|a, b| a.0.0 == b.0.0) {
         let v = corners[0].0.0;
         let first = corners.iter().map(|edge| edge.1).min().unwrap();
@@ -599,11 +744,23 @@ fn emit<'a>(
         })?;
         // A lone selected edge tapers to its input vertex. The uncut fan
         // remains connected there, and all rows share this strip end.
-        if cut.iter().filter(|&&c| c).count() < 2 {
+        let mut cuts = (0..m).filter(|&i| cut[i]);
+        let Some(first_cut) = cuts.next() else { continue };
+        if cuts.next().is_none() {
+            let (f, k) = fan[first_cut];
+            let other = tris[f][(k + 1) % 3];
+            ensure!(
+                !terminating[other],
+                "selected edge from {} to {} terminates at both ends; lower the angle to continue its bevel",
+                at(other),
+                at(v)
+            );
+            terminating[v] = true;
             continue;
         }
         let anchor = points[v];
         support.clear();
+        let mut support_checked = false;
         let start = (0..m).find(|&i| cut[(i + m - 1) % m]).unwrap();
         let mut i = start;
         loop {
@@ -634,37 +791,19 @@ fn emit<'a>(
                 );
                 (pa + pb) / 2.
             };
-            // Skew offset lines can put their midpoint outside a supporting
-            // plane through this vertex. Keep a single point for the sector,
-            // but choose the closest point in the intersection of those planes'
-            // inward half-spaces. A support plane bounds the entire shell
-            // containing the vertex. Concave cuts and other shells do not
-            // constrain this corner.
-            if support.is_empty()
-                && fan
-                    .iter()
-                    .any(|&(f, _)| outside(normals[f], anchor, point))
-            {
-                if shells.is_none() {
-                    shells = Some(connectivity::ShellVertices::new(budget, points.len(), &tris)?);
-                }
-                let shells = shells.as_ref().unwrap();
-                let mut is_support = |f: usize| {
-                    *plane_supports[face[f]].get_or_insert_with(|| {
-                        !shells.of(v).any(|p| outside(normals[f], anchor, points[p]))
-                    })
-                };
-                if fan
-                    .iter()
-                    .any(|&(f, _)| outside(normals[f], anchor, point) && is_support(f))
-                {
-                    for &(f, _) in &fan {
-                        let normal = normals[f];
-                        if !support.contains(&normal) && is_support(f) {
-                            support.try_push("bevel corner support planes", normal)?;
-                        }
+            // Skew offset lines can put their midpoint outside the local solid.
+            // An incident plane supports the corner if every ray of its fan
+            // lies in the inward half-space. Each outgoing edge occurs once.
+            if !support_checked && fan.iter().any(|&(f, _)| outside(normals[f], anchor, point)) {
+                for &(f, _) in &fan {
+                    let normal = normals[f];
+                    if !support.contains(&normal) && fan.iter().all(|&(g, k)| {
+                        !outside(normal, anchor, points[tris[g][(k + 1) % 3]])
+                    }) {
+                        support.try_push("bevel corner support planes", normal)?;
                     }
                 }
+                support_checked = true;
             }
             if support.iter().any(|&normal| outside(normal, anchor, point)) {
                 point = anchor + inside_support(point - anchor, &support);
@@ -685,7 +824,7 @@ fn emit<'a>(
             }
         }
     }
-    drop((support, plane_supports, shells));
+    drop((support, terminating));
     let mut output_charge = Phase::default().reserve(budget, "bevel output")?;
     let defaults = [("NORMAL", 3), ("TEXCOORD_0", 2), ("TANGENT", 4)];
     let descriptors = || {
@@ -1292,63 +1431,23 @@ fn emit<'a>(
                             overlay::Split::Crossing => (t, from.lerp(to, t), None),
                         }
                     })?;
-                cuts.push(((a, b), p, split));
+                cuts.push(OutlineCut {
+                    edge: (a, b),
+                    plan: p,
+                    splits: split,
+                    inset_length: from.distance(to),
+                    shared: !bevelled(f, opposite(a, b).0),
+                });
             }
         }
     }
-    cuts.sort_unstable_by_key(|cut| cut.0);
+    cuts.sort_unstable_by_key(|cut| cut.edge);
+    share_outline_cuts(&mut cuts, |p| plans[p].eps, budget)?;
     let cut = |a, b| {
-        cuts.binary_search_by_key(&(a, b), |cut| cut.0)
+        cuts.binary_search_by_key(&(a, b), |cut| cut.edge)
             .ok()
             .map(|i| &cuts[i])
     };
-    // An outline edge that is not bevelled is shared with the face across
-    // it, which inset the same edge: each takes the other's splits too.
-    // Splits closer than eps are one, the lower face's.
-    type SplitPoint = (f64, DVec3, Option<usize>);
-    let shared_splits =
-        |plan: &Plan, a: usize, b: usize, across: bool| -> Result<Array<'_, SplitPoint>> {
-            let (_, mine, own) = cut(a, b).expect("planned face has an outline");
-            let other = across.then(|| cut(b, a)).flatten();
-            let count = own
-                .len()
-                .checked_add(other.map_or(0, |c| c.2.len()))
-                .context("too many shared splits")?;
-            let mut kept = budget
-                .buffer::<(f64, DVec3, Option<usize>, usize)>("bevel shared splits", count)?;
-            let (mut i, mut j) = (0, 0);
-            let length = (points[b] - points[a]).length().max(f64::MIN_POSITIVE);
-            while i < own.len() || other.is_some_and(|c| j < c.2.len()) {
-                let opposing = other.and_then(|(_, id, s)| {
-                    s.len().checked_sub(j + 1).map(|k| {
-                        let (t, p, g) = s[k];
-                        (1. - t, p, g, *id)
-                    })
-                });
-                let x = if i < own.len() && opposing.is_none_or(|o| own[i].0 <= o.0) {
-                    let (t, p, g) = own[i];
-                    i += 1;
-                    (t, p, g, *mine)
-                } else {
-                    j += 1;
-                    opposing.unwrap()
-                };
-                match kept.last_mut() {
-                    Some(last) if other.is_some() && (x.0 - last.0) * length <= plan.eps => {
-                        if x.3 < last.3 {
-                            *last = x;
-                        }
-                    }
-                    _ => kept.push(x),
-                }
-            }
-            Ok(
-                budget.array("bevel merged outline splits", kept.len(), |i| {
-                    let (t, p, g, _) = kept[i];
-                    (t, p, g)
-                })?,
-            )
-        };
     // The cells of every moved face, triangulated: for each face, its cell
     // corners and triangles over them, with the source triangle of each.
     let mut remeshed = budget.array("bevel remeshed regions", region_count, |_| false)?;
@@ -1378,8 +1477,8 @@ fn emit<'a>(
                     },
                 )?;
                 ring3.try_push("bevel split source corners", (p, mesh.faces[f][k] as usize))?;
-                let splits = shared_splits(plan, a, b, !bevelled(f, opposite(a, b).0))?;
-                for &(_, q, g) in &splits {
+                let boundary = cut(a, b).expect("planned face has an outline");
+                for &(_, q, g) in &boundary.splits {
                     ring2.try_push(
                         "bevel split ring corners",
                         overlay::RingVertex {
@@ -1427,12 +1526,7 @@ fn emit<'a>(
                 }
                 flat_rings.push(flat_ring.retain(&mut flat_owner));
             }
-            let mut faces = vork_manifold::triangulate(&flat_rings, budget).map_err(|e| {
-                anyhow::anyhow!(
-                    "bevel could not triangulate a cell of the face at {}: {e}; report the input",
-                    at(plan.local[0])
-                )
-            })?;
+            let mut faces = triangulate_cell(&flat_rings, budget, || at(plan.local[0]))?;
             mend(
                 &mut faces,
                 |i| corners[first + i as usize].0.as_vec3().as_dvec3(),
@@ -1498,7 +1592,7 @@ fn emit<'a>(
         // setback points on its face, end 0 to end 1.
         let row = |x, y, from: DVec3, to: DVec3| -> Result<Array<'_, (f64, DVec3)>> {
             let line = to - from;
-            let split = cut(x, y).map_or(&[][..], |c| &c.2[..]);
+            let split = cut(x, y).map_or(&[][..], |c| &c.splits[..]);
             let mut row = budget.array("bevel strip row", split.len(), |i| {
                 let p = split[i].1;
                 (
@@ -1534,10 +1628,11 @@ fn emit<'a>(
         middle.extend(rows.iter().flatten().map(|&(t, _)| t));
         middle.sort_unstable_by(f64::total_cmp);
         middle.dedup_by(|x, y| *x - *y <= close);
+        // A local width reduction can also collapse a strip end to a point.
         let tip = [0, 1].map(|j| moved[f][(k + j) % 3] == moved[g][(l + 1 - j) % 3]);
         ensure!(
             tip != [true; 2],
-            "selected edge from {} to {} terminates at both ends; lower the angle to continue its bevel",
+            "selected edge from {} to {} has no remaining bevel span at either end; reduce the width",
             at(a),
             at(b)
         );

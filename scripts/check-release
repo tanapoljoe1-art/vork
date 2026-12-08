@@ -11,6 +11,7 @@ import struct
 import subprocess
 import tempfile
 
+from render_png import check_composed_usd_frame
 from release_platforms import archive_name
 from package_native import verify_native_executables
 
@@ -65,6 +66,7 @@ def check_take_export(binary, root, env):
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('archive', type=Path)
+p.add_argument('--starter-only', action='store_true', help='install and render one small starter frame')
 p.add_argument('--skip-setup', action='store_true',
                help='install with VORK_SKIP_SETUP=1')
 p.add_argument('--skip-render', action='store_true', help='GPU-free hosted check: verify installed assets/tools, without rendering')
@@ -156,6 +158,17 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
         subprocess.run(['sh', str(installer / 'install.sh')], env=env, check=True)
         package = root / 'installed/lib/vork'
         binary = root / 'installed/bin/vork'
+    if a.starter_only:
+        if host.system() == 'Darwin':
+            subprocess.run(['codesign', '--verify', '--strict', '--check-notarization',
+                            package / 'vork'], check=True)
+        frame = root / 'starter.png'
+        subprocess.run([binary, 'render', repo / 'crates/vork-scene/src/starter.json',
+                        '--at', '0', '--profile', 'std/final', '--set', 'resolution=[128,96]',
+                        '--out', frame], env=env, check=True)
+        if not frame.is_file() or not frame.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'):
+            p.error('installed renderer produced no PNG')
+        raise SystemExit(0)
     if a.converter:
         try:
             check_installed_converter(binary, version, cwd=root, env=env)
@@ -201,8 +214,10 @@ def Mesh "Asset" (
             subprocess.run([str(binary), 'render', str(scene), '--profile', 'std/final', '--at', '0',
                             '--out', str(frames)], cwd=root, env=env, check=True)
             frame = frames / '000000.png'
-            if not frame.is_file() or frame.stat().st_size == 0:
-                p.error('composed USD render produced no PNG')
+            try:
+                check_composed_usd_frame(frame)
+            except (OSError, ValueError) as error:
+                p.error(str(error))
             if a.usd_output:
                 shutil.copytree(frames, a.usd_output)
             print('release check: installed USD reader checked and rendered the composed stage')

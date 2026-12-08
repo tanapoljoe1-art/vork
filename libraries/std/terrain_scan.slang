@@ -96,9 +96,10 @@ float rock_geometry_weight(float cutoff) {
 }
 
 public float3 rock_scan_displace(DisplacementContext ctx, RockScan scan, float exposure, float mesh_edge) {
+    if (!(scan.width > 0.) || scan.depth <= 0. || exposure <= 0.) return float3(0.);
     float cutoff = 2.*mesh_edge/scan.width;
     float geometry_weight = rock_geometry_weight(cutoff);
-    if (exposure <= 0. || scan.depth <= 0. || geometry_weight <= 0.) return float3(0.);
+    if (geometry_weight <= 0.) return float3(0.);
     ShadingContext sampling = {};
     float3 w = rock_weights(ctx.NORMAL);
     float h = 0.;
@@ -134,6 +135,7 @@ public struct RockSurface {
 public RockSurface rock_scan_surface(ShadingContext ctx, RockScan scan, float3 p, float3 n,
                                      float3 dx, float3 dy, float mesh_edge) {
     RockSurface result = {};
+    if (!(scan.width > 0.)) return result;
     float3 w = rock_weights(n);
     for (int axis=0; axis<3; ++axis) {
         if (w[axis] == 0.) continue;

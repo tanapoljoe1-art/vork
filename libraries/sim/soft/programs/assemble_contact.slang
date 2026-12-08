@@ -15,7 +15,10 @@ void compute(ComputeContext ctx, Inputs inputs) {
     }
     if(count>0) {
         uint node=contact_node_load(i);
-        p_store(node,p_load(node)+shift/count);
-        split_shift_store(node,split_shift_load(node)+split/count);
+        float3 position=p_load(node), oldSplit=split_shift_load(node);
+        float3 corrected=position+shift/count, correctedSplit=oldSplit+split/count;
+        if (any(corrected != position) || any(correctedSplit != oldSplit)) moving_atomic_max(0,1);
+        p_store(node,corrected);
+        split_shift_store(node,correctedSplit);
     }
 }

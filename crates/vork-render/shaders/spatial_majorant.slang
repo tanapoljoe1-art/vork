@@ -116,6 +116,13 @@ float spatial_span(PathMediumInterval medium,float3 origin,float3 direction,floa
 float next_medium_proposal(inout PathMediumInterval medium,float3 origin,float3 direction,float cursor,
     float limit,bool collision,out float rate,inout uint rng VORK_WORK_PARAMETER) {
     rate=medium.majorant;
+    // One representable distance per proposal guarantees progress but can
+    // still spend millions of coefficient evaluations inside a single span.
+    if(medium.tracking_proposals>=256u) {
+        path_boundary_error(REG_PATH_MEDIUM_WORK,0u);
+        return limit;
+    }
+    medium.tracking_proposals++;
 #ifdef VORK_SPATIAL_MAJORANTS
     // Below one expected arrival even an empty table saves less than one
     // coefficient query. The original process is exact over that tail.

@@ -7,6 +7,8 @@ use serde_json::json;
 use std::{cmp::Reverse, collections::BinaryHeap};
 use vork_scene::{libraries::terrain::{Erode, Noise, Strata, TerrainOptions}, v2::BufferType};
 
+const MAX_EROSION_STEPS: usize = 4096;
+
 fn noise(x: f64, z: f64, n: &Noise) -> f64 {
     // Skew into a triangular lattice, then sum radially faded gradients
     // in world axes. There is no axis-aligned interpolation or flat cell rim.
@@ -565,8 +567,21 @@ impl Terrain {
         }
         if let Some(storm) = &options.erode {
             ensure!(
+                storm.steps <= MAX_EROSION_STEPS,
+                "erode.steps must be at most {MAX_EROSION_STEPS}"
+            );
+            ensure!(
                 storm.rain >= 0. && storm.repose > 0. && storm.repose < std::f64::consts::FRAC_PI_2,
                 "use nonnegative rain and repose in (0, pi/2)"
+            );
+        }
+        for [low, high] in [options.height_mask, options.slope_mask].into_iter().flatten() {
+            ensure!(low != high, "mask endpoints must differ");
+        }
+        if let Some(angles) = options.slope_mask {
+            ensure!(
+                angles.iter().all(|v| (0. ..=std::f64::consts::FRAC_PI_2).contains(v)),
+                "slope_mask angles must lie in [0, pi/2]"
             );
         }
         cliffs::validate(options.cliffs.as_ref())?;
@@ -957,15 +972,7 @@ impl Ground {
             ("_SLOPE_MASK", self.masks[1]),
         ] {
             if let Some([low, high]) = range {
-                ensure!(low != high, "mask endpoints must differ");
                 let slope = name == "_SLOPE_MASK";
-                ensure!(
-                    !slope
-                        || [low, high]
-                            .iter()
-                            .all(|v| (0. ..=std::f64::consts::FRAC_PI_2).contains(v)),
-                    "slope_mask angles must lie in [0, pi/2]"
-                );
                 let mask = (0..n).map(|i| {
                     let value = if slope {
                         normals[i].y.clamp(-1., 1.).acos()
@@ -1090,6 +1097,36 @@ impl MeshColumns for PackedMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terrain_validates_erosion_steps_before_baking() {
+        let terrain = |steps: usize| Terrain::parse(&json!({
+            "name": "h", "spacing": 1, "height": [[0, 1], [1, 2]],
+            "erode": {"steps": steps, "rain": 1}
+        }).to_string());
+        assert!(terrain(0).is_ok());
+        assert!(terrain(MAX_EROSION_STEPS).is_ok());
+        let error = terrain(MAX_EROSION_STEPS + 1).err().expect("excessive steps accepted");
+        assert!(error.to_string().contains("erode.steps"));
+    }
+
+    #[test]
+    fn terrain_definition_validates_mask_ranges_before_baking() {
+        for (field, range, valid) in [
+            ("height_mask", [1., 1.], false),
+            ("slope_mask", [0.5, 0.5], false),
+            ("slope_mask", [0., 5.], false),
+            ("slope_mask", [-0.1, 1.], false),
+            ("height_mask", [2., -1.], true),
+            ("slope_mask", [std::f64::consts::FRAC_PI_2, 0.], true),
+        ] {
+            let mut options = serde_json::json!({
+                "name": "ground", "spacing": 1, "height": [[0, 0], [0, 0]]
+            });
+            options[field] = serde_json::json!(range);
+            assert_eq!(Terrain::parse(&options.to_string()).is_ok(), valid, "{options}");
+        }
+    }
 
     #[test]
     fn packed_mesh_runs_the_supplied_erosion_before_writing_columns() -> Result<()> {

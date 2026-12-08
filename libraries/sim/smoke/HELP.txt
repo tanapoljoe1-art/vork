@@ -110,9 +110,8 @@ Each tick runs these passes in order (names in simulation.steps, prefixed by nam
     with time), scaled by turbulence and by how much smoke is in the cell. It is
     not noise. A force callback replaces all of it.
   divergence (less expansion·flame), then pressure/pressure_black pairs:
-    red-black SOR (relaxation 1.5), 24 pairs, from zero pressure each tick; too
-    few pairs leave fast flow slightly compressible. More pairs: simulation.repeats
-    {start,end,iterations} over one pair (vork help field simulation.repeats).
+    The solver runs a fixed 24 red-black SOR pairs (relaxation 1.5) per tick,
+    starting from zero pressure. Fast flow can remain slightly compressible.
     project: subtract the pressure gradient from the face velocities.
   centre_velocity: cell-centred velocity for the renderer (motion blur).
 No vorticity confinement; add it in two parts. Simulation programs after the solver's

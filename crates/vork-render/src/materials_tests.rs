@@ -1,6 +1,35 @@
     use super::*;
 
     #[test]
+    fn camera_shadow_caster_program_selection() {
+        use ClosestCoverage::{Empty, Filtered, Full};
+        // (tag, coverage, transmission, hair, screen caster, ray caster)
+        for (tag, coverage, transmission, hair, screen, ray) in [
+            (0, Filtered, true, true, false, false),
+            (1, Full, false, false, false, false),
+            (1, Full, true, false, true, true),
+            (1, Full, false, true, false, true),
+            (1, Filtered, false, false, true, true),
+            (1, Empty, true, false, false, true),
+        ] {
+            let mut pending = PendingMaterial::program(tag, false);
+            if coverage != Full {
+                pending.integrate_opacity(None, transmission, false);
+            }
+            pending.program_coverage = Some(coverage);
+            pending.transmissive = transmission;
+            pending.hair = hair;
+            if coverage == Empty {
+                pending.install_program_zero_coverage();
+                assert_eq!(pending.record.get("geometry_opacity"), &[0.]);
+            }
+            let material = pending.finish();
+            assert_eq!(material.camera_shadow_caster_program(false), screen, "screen {tag} {coverage:?}");
+            assert_eq!(material.camera_shadow_caster_program(true), ray, "ray {tag} {coverage:?}");
+        }
+    }
+
+    #[test]
     fn product_binding_keeps_its_image_attribute_and_factor_in_one_tap() -> Result<()> {
         let scene = vork_scene::v2::from_test_value(serde_json::json!({
             "version":2, "nodes":[{"type":"camera"}],
@@ -204,6 +233,29 @@
         assert!(resident.contains_key(&(key, true, true)));
         assert_eq!(resident.len(), 2);
         r.errors.check()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang"]
+    fn imported_vertex_color_follows_source_material_semantics() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        let render_images = Default::default();
+        let mut textures = TextureInstaller::new(&renderer, &render_images);
+        let doc = gltf::Gltf::from_slice(br#"{
+            "asset":{"version":"2.0"},"materials":[{"alphaMode":"BLEND"}]
+        }"#)?.document;
+        let images = ImportedImages { indices: import::ImageIndices::All(0), entries: vec![] };
+        for material in [None, doc.materials().next()] {
+            for is_fbx in [false, true] {
+                let fbx = is_fbx.then_some((std::path::Path::new("paint.fbx"), &[][..]));
+                let (surface, _) = install_gltf_surface(&mut textures, &doc, material.as_ref(),
+                    &images, false, fbx, false)?;
+                assert_eq!(surface.record.tag[2] & constants::FLAG_VERTEX_COLOR != 0, !is_fbx);
+                assert_eq!(surface.record.tag[2] & constants::FLAG_VERTEX_ALPHA != 0,
+                    !is_fbx && material.is_some());
+            }
+        }
         Ok(())
     }
 
@@ -559,7 +611,7 @@
     }
 
     #[test]
-    fn coated_glass_return_tracks_path_specular_aa_broadening() {
+    fn coated_glass_return_requires_a_rough_solid_film() {
         let material = |transmission: bool, thin: bool, film: f32, thickness: f32, roughness: f32, metalness: f32, program: bool, animated: bool, mapped: Option<&str>| {
             let mut pending = PendingMaterial::program(u32::from(program), false);
             let mut builder = RecordBuilder::openpbr();
@@ -574,13 +626,6 @@
             if let Some(field) = mapped { pending.record.inputs[param(field).0] |= 1; }
             pending.finish().coated_glass_return
         };
-        // Smooth solid coated glass relies on path specular antialiasing to broaden roughness.
-        let smooth = material(true, false, 1., 0.42, 0., 0., false, false, None);
-        assert_eq!(smooth, CoatedGlassReturn::Broadened);
-        assert!(smooth.active(true));
-        assert!(!smooth.active(false));
-
-        // Direct roughness sources need the coated atlas regardless of path specular AA.
         for direct in [
             material(true, false, 1., 0.42, 0.001, 0., false, false, None),
             material(true, false, 1., 0.42, 0., 0., false, false, Some("specular_roughness")),
@@ -588,26 +633,20 @@
             material(true, false, 1., 0.42, 0., 0., false, true, None),
             material(true, false, 0., 0., 0., 1., true, false, None),
         ] {
-            assert_eq!(direct, CoatedGlassReturn::Direct);
-            assert!(direct.active(true));
-            assert!(direct.active(false));
+            assert!(direct);
         }
 
-        // Bound thickness or metalness on smooth solid coated glass still reaches the broadened path.
-        assert_eq!(material(true, false, 1., 0., 0., 0., false, false, Some("thin_film_thickness")), CoatedGlassReturn::Broadened);
-        assert_eq!(material(true, false, 1., 0.42, 0., 1., false, false, Some("base_metalness")), CoatedGlassReturn::Broadened);
-
-        // Constant exclusions stay None even when path specular AA is enabled.
         for none in [
+            material(true, false, 1., 0.42, 0., 0., false, false, None),
+            material(true, false, 1., 0., 0., 0., false, false, Some("thin_film_thickness")),
+            material(true, false, 1., 0.42, 0., 1., false, false, Some("base_metalness")),
             material(false, false, 1., 0.42, 0.2, 0., false, false, None),
             material(true, true, 1., 0.42, 0., 0., false, false, None),
             material(true, false, 0., 0.42, 0., 0., false, false, None),
             material(true, false, 1., 0., 0., 0., false, false, None),
             material(true, false, 1., 0.42, 0., 1., false, false, None),
         ] {
-            assert_eq!(none, CoatedGlassReturn::None);
-            assert!(!none.active(true));
-            assert!(!none.active(false));
+            assert!(!none);
         }
     }
 
@@ -822,9 +861,6 @@
                     // Even default-white glTF colour must retain its multiply:
                     // interpolated barycentric weights need not sum to exactly one.
                     assert_eq!(material.record.tag[2] & constants::FLAG_VERTEX_COLOR != 0,imported);
-                    if imported && transmissive {
-                        assert!(material.record.screen_exit_needs_color(true));
-                    }
                 }
             }
         }

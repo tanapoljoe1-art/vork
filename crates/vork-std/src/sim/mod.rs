@@ -64,13 +64,7 @@ pub fn evaluate(builder: &str, request: &str) -> Result<Value> {
             "sim/{builder}: request.scene must be a JSON object. Put the scene JSON in this field and pass the request file as the command argument"
         ))?
         .take();
-    build(builder, scene, &options, &name).map_err(|error| {
-        if builder == "rigid" {
-            anyhow::anyhow!("{error:#}")
-        } else {
-            anyhow::anyhow!("{name}: {error:#}")
-        }
-    })
+    build(builder, scene, &options, &name).map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
 }
 
 fn check_keys(
@@ -414,6 +408,14 @@ fn build(builder: &str, mut scene: Value, options: &Value, name: &str) -> Result
     let library = format!("sim/{builder}");
     let record = recorded(&library).is_some();
     let map = options.as_object().with_context(|| format!("supply {builder} options"))?;
+    if builder == "soft" {
+        for solver in scene["simulation"]["solvers"].as_array().into_iter().flatten() {
+            let existing = &solver["options"]["name"];
+            if solver["library"] == library && existing != name {
+                bail!("soft-to-soft contact is unsupported: solver {existing} already exists; simulate one soft body per scene");
+            }
+        }
+    }
     // Build against the complete scene: a solver being replaced is still in
     // it, with everything that refers to it, such as tracks on its callback
     // controls. Its resources then leave and the new ones take their places.
@@ -633,12 +635,17 @@ fn insert(scene: &mut Value, part: Part, slot: &Slot) -> Result<()> {
     );
     clock["dt"] = part.dt;
     clock["seed"] = part.seed;
-    let mut offset = 0;
-    let added = part.steps.len() as u64;
-    for (key, entries) in [("state", part.state), ("init", part.init), ("steps", part.steps)] {
+    for key in ["state", "init", "steps"] {
         if clock.get(key).is_none() {
             clock[key] = json!([]);
         }
+    }
+    let schedule: vork_scene::v2::Simulation =
+        serde::Deserialize::deserialize(&*clock).context("simulation")?;
+    ensure!(schedule.t0.as_f32().is_finite(), "simulation.t0: give finite seconds");
+    let mut offset = 0;
+    let added = part.steps.len() as u64;
+    for (key, entries) in [("state", part.state), ("init", part.init), ("steps", part.steps)] {
         let list = clock[key]
             .as_array_mut()
             .context("give simulation ordered state, init and steps lists")?;
@@ -883,7 +890,7 @@ mod tests {
     }
 
     #[test]
-    fn rigid_reports_incomplete_and_invalid_scene_simulation_together() {
+    fn rigid_completes_and_checks_the_schedule_with_or_without_mesh_colliders() {
         let mut request = json!({
             "scene":{"version":2,"geometry":{"box":{"std":"box"}},
                 "nodes":[{"type":"mesh","name":"floor","geometry":{"std":"box"}}],
@@ -891,38 +898,23 @@ mod tests {
             "options":{"name":"run","body":[{"geometry":"box","shape":{"type":"box","size":[1,1,1]}}],
                 "collider":[{"node":"floor","shape":{"type":"triangle_mesh"}}]}
         });
-        let error = evaluate("rigid", &request.to_string()).unwrap_err().to_string();
-        for expected in [
-            "simulation.dt: missing; expected number|rational string",
-            "simulation.seed: missing; expected u32",
-            "simulation.state: missing; expected buffer-name[]",
-            "simulation.init: missing; expected program-name[]",
-            "simulation.steps: missing; expected program-name[]",
-        ] {
-            assert!(error.contains(expected), "{error}");
+        let mut malformed = request.clone();
+        malformed["scene"]["nodes"][0]["geometrry"] = json!("box");
+        let error = evaluate("rigid", &malformed.to_string()).unwrap_err().to_string();
+        assert!(error.starts_with("run:") && error.contains("nodes[0]")
+            && error.contains("geometrry") && error.contains("did you mean"), "{error}");
+
+        for collider in [request["options"]["collider"].clone(), json!([])] {
+            request["options"]["collider"] = collider;
+            request["scene"]["simulation"] = json!({"t0":3});
+            let response = evaluate("rigid", &request.to_string()).unwrap();
+            assert_eq!(response["scene"]["simulation"]["t0"], 3);
+            assert_eq!(response["scene"]["simulation"]["dt"], "1/240");
+
+            request["scene"]["simulation"]["unexpected"] = json!(1);
+            let error = evaluate("rigid", &request.to_string()).unwrap_err().to_string();
+            assert!(error.starts_with("run:") && error.contains("unexpected"), "{error}");
         }
-        assert!(!error.contains("run:"), "{error}");
-
-        request["scene"]["simulation"] = json!({"t0":"late","dt":0,"seed":-1,"state":[7],"repeats":false});
-        let error = evaluate("rigid", &request.to_string()).unwrap_err().to_string();
-        for expected in [
-            "simulation.t0: expected number|rational string", "simulation.dt: expected number|rational string",
-            "simulation.seed: expected u32", "simulation.state[0]: expected",
-            "simulation.init: missing", "simulation.steps: missing", "simulation.repeats: expected",
-        ] {
-            assert!(error.contains(expected), "{error}");
-        }
-
-        request["scene"]["simulation"]["repeats"] = json!([{"start":-1,"end":2,"iterations":1}]);
-        let error = evaluate("rigid", &request.to_string()).unwrap_err().to_string();
-        assert!(error.contains("simulation.repeats:"), "{error}");
-        assert!(error.contains("simulation.steps: missing"), "{error}");
-
-        request["scene"]["simulation"] = json!({"t0":3});
-        request["options"]["collider"] = json!([]);
-        let response = evaluate("rigid", &request.to_string()).unwrap();
-        assert_eq!(response["scene"]["simulation"]["t0"], 3);
-        assert_eq!(response["scene"]["simulation"]["dt"], "1/240");
     }
 
     #[test]
@@ -1006,6 +998,15 @@ mod tests {
             let owned = part("rigid", Source::Names(&Value::Null), options, "rig").unwrap();
             assert_eq!(names(&owned), names(&built), "{options:?}");
         }
+    }
+
+    #[test]
+    fn adding_a_second_soft_solver_is_refused_before_body_lookup() {
+        let scene = json!({"version":2, "nodes":[], "simulation":{"solvers":[
+            {"library":"sim/soft", "options":{"name":"fabric","body":"patch"}}
+        ]}});
+        let error = build("soft", scene, &json!({"body":"other_patch"}), "second").unwrap_err();
+        assert!(error.to_string().contains("simulate one soft body per scene"), "{error}");
     }
 
     #[test]

@@ -98,6 +98,22 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn canvas_ask_keeps_audio_and_picture_answers_in_batch_order() {
+    let canvas = Fixture::new(json!({
+        "version":2, "composition":{"space":"2d"},
+        "nodes":[{"name":"bar","type":"path","d":"M10 10H60V200H10Z","fill":"white"}]
+    }));
+    let audio = json!({"audio":"bar","window":[0,0.01],"read":"loudness"});
+    let bounds = json!({"node":"bar","read":"bounds"});
+    let level = canvas.ask(json!([audio]));
+    assert_eq!(level[0]["peak"], 0.0);
+    assert_eq!(
+        canvas.ask(json!([bounds, audio])),
+        json!([[[10.0,10.0],[60.0,200.0]], level[0]])
+    );
+}
+
+#[test]
 fn canvas_effects_refuse_spatial_questions_as_usage_errors() {
     let canvas = Fixture::new(json!({
         "version":2, "composition":{"space":"2d"}, "render":{"resolution":[640,360]},
@@ -834,6 +850,17 @@ fn typed_buffer_ranges_counts_and_file_offsets() {
         result,
         json!([[0,4294967295_u64],[-2147483648_i64,7],[[4.,5.,6.]],[],{"count":2,"capacity":2},[2.5,-3.]])
     );
+}
+
+#[test]
+fn empty_instanced_group_checks_bounds_selector() {
+    let fixture = Fixture::new(json!({"version":2,"nodes":[{"type":"node","name":"group",
+        "instances":{"attributes":{"TRANSLATION":{"type":"vec3","data":[[0,0,0]]}}}}]}));
+    let bounds = |instance| json!([{"node":"group","read":"bounds","instance":instance}]);
+    assert_eq!(fixture.ask(bounds(0)), json!([null]));
+    let invalid = fixture.run(&bounds(999), true);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("outside the live count"));
 }
 
 #[test]

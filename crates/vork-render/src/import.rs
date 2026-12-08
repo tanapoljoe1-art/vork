@@ -283,21 +283,38 @@ fn source_document(reader: &mut (impl std::io::Read+std::io::Seek),length: u64) 
     Ok((from_slice(&json_glb)?,chunks.get(1).map(|&(size,_)|size)))
 }
 
+fn validate_local_asset_path(_path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = _path.components().next() {
+        use std::path::Prefix;
+        ensure!(matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+            "glTF asset must name a local path: {}", _path.display());
+    }
+    Ok(())
+}
+
 pub(crate) fn external(uri: &str, base: &Path) -> Result<Option<std::path::PathBuf>> {
     if uri.starts_with("data:") { return Ok(None); }
     if let Some(path) = uri.strip_prefix("file:") {
         // Keep the existing working-directory-relative file: spelling.
-        if !path.starts_with('/') && !Path::new(path).is_absolute() {
-            return Ok(Some(urlencoding::decode(path).context("correct the percent-encoded file URI")?.as_ref().into()));
-        }
-        let url = url::Url::parse(uri).context("invalid glTF file URI")?;
-        let path = url.to_file_path().map_err(|()| anyhow::anyhow!(
-            "glTF file URI must name a local path: {uri}"
-        ))?;
+        let path = if !path.starts_with('/') && !Path::new(path).is_absolute() {
+            urlencoding::decode(path).context("correct the percent-encoded file URI")?.as_ref().into()
+        } else {
+            let url = url::Url::parse(uri).context("invalid glTF file URI")?;
+            ensure!(url.host_str().is_none_or(|host| host.eq_ignore_ascii_case("localhost")),
+                "glTF file URI must name a local path: {uri}");
+            url.to_file_path().map_err(|()| anyhow::anyhow!(
+                "glTF file URI must name a local path: {uri}"
+            ))?
+        };
+        validate_local_asset_path(&path)?;
         return Ok(Some(path));
     }
     ensure!(!uri.contains(':'), "unsupported glTF URI scheme: {uri}; use a local file or data URI");
-    Ok(Some(base.join(urlencoding::decode(uri).context("correct the percent-encoded URI")?.as_ref())))
+    let decoded = urlencoding::decode(uri).context("correct the percent-encoded URI")?;
+    let path = Path::new(decoded.as_ref());
+    validate_local_asset_path(path)?;
+    Ok(Some(base.join(path)))
 }
 
 pub(crate) fn file_uri(path: &Path) -> Result<String> {
@@ -317,7 +334,8 @@ pub(crate) fn external_data(
     // Report a malformed URI even when this import has no filesystem base.
     // A valid URI still needs a base before it can reach the filesystem.
     base.ok_or(gltf::Error::ExternalReferenceInSliceImport)?;
-    let mut bytes = read(&path).map_err(gltf::Error::Io)?;
+    let mut bytes = read(&path).map_err(gltf::Error::Io)
+        .with_context(|| format!("read external asset resource {}", path.display()))?;
     bytes.resize(bytes.len().next_multiple_of(4), 0);
     Ok(gltf::buffer::Data(bytes))
 }
@@ -503,10 +521,15 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
         Ok(json) => json,
         Err(_) => return Err(original.into()),
     };
+    // gltf-json 1.4 decodes volume through its typed feature but omits it
+    // from ENABLED_EXTENSIONS. Vork also handles several OpenPBR extensions itself.
+    fn handled_by_vork(name: &str) -> bool {
+        name == "KHR_materials_volume" || crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(&name)
+    }
     if let Some(required) = json.get("extensionsRequired").and_then(serde_json::Value::as_array) {
         let unsupported = required.iter().filter_map(serde_json::Value::as_str)
             .filter(|name| !gltf::json::extensions::ENABLED_EXTENSIONS.contains(name)
-                && !crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(name)).collect::<std::collections::BTreeSet<_>>();
+                && !handled_by_vork(name)).collect::<std::collections::BTreeSet<_>>();
         if !unsupported.is_empty() {
             bail!("glTF requires unsupported extension(s): {}. Re-export the asset without these extensions, with core glTF geometry, PNG/JPEG textures and node animation.",
                 unsupported.into_iter().collect::<Vec<_>>().join(", "));
@@ -551,24 +574,24 @@ pub(crate) fn from_slice(bytes: &[u8]) -> Result<gltf::Gltf> {
         }
         changed
     }
-    // gltf-json only accepts its own required-extension list; drop the material
-    // extensions vork maps onto OpenPBR (materials.rs) and keep them in use.
-    let mut implemented = false;
-    if let Some(required) = json
-        .get_mut("extensionsRequired")
-        .and_then(|v| v.as_array_mut())
+    // Validate the rest of the document with the dependency's own checks,
+    // then restore the declaration so snapshot export retains it.
+    let mut original_required = None;
+    if let Some(required) = json.get_mut("extensionsRequired").and_then(|v| v.as_array_mut())
+        && required.iter().any(|e| e.as_str().is_some_and(handled_by_vork))
     {
-        let before = required.len();
-        required.retain(|e| {
-            !e.as_str()
-                .is_some_and(|e| crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(&e))
-        });
-        implemented = required.len() != before;
+        original_required = Some(serde_json::from_value::<Vec<String>>(required.clone().into())?);
+        required.retain(|e| !e.as_str().is_some_and(handled_by_vork));
     }
-    if !(absent_uv(&mut json) | implemented | removed_pointer) {
+    if !(absent_uv(&mut json) | original_required.is_some() | removed_pointer) {
         return Err(original.into());
     }
     let mut gltf = gltf::Gltf::from_slice(&serde_json::to_vec(&json)?)?;
+    if let Some(required) = original_required {
+        let mut root = gltf.document.into_json();
+        root.extensions_required = required;
+        gltf.document = gltf::Document::from_json_without_validation(root);
+    }
     gltf.blob = blob.map(std::borrow::Cow::into_owned);
     check_document(gltf)
 }

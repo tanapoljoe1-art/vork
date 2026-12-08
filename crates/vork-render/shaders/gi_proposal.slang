@@ -2,16 +2,16 @@
 import vork_constants;
 import vork_ray_sampling;
 public struct GiProposal {
-    public float3 axis[10];
-    public float weight[10];
+    public float3 axis[9];
+    public float weight[9];
     public float total;
     public float cap_height;
-    public bool spread;
 };
-// The spread-light lattice draws one cosine ray in each group.
-public static const uint GI_SPREAD_GROUP_SIZE = 4u;
+// A cap with hemisphere-sized support provides little directional information.
 public float gi_guide_mix(GiProposal guide) {
-    return guide.spread ? 1. - 1. / float(GI_SPREAD_GROUP_SIZE) : REG_GI_GUIDE_MIX;
+    // A measured cap occupying less than half the hemisphere gets three
+    // cap strata per cosine stratum. Broader support splits them evenly.
+    return guide.cap_height<.5 ? .75 : REG_GI_GUIDE_MIX;
 }
 float gi_cap_height(GiProposal guide) {
     return max(guide.cap_height,1.-REG_GI_GUIDE_COSINE);
@@ -23,7 +23,7 @@ public float gi_proposal_pdf(GiProposal guide,float3 normal,float3 direction,uin
     if(guide.total<=0.) return cosine;
     let height=gi_cap_height(guide);
     var density=0.;
-    for(uint i=0u;i<10u;i++) {
+    for(uint i=0u;i<9u;i++) {
         if(i==sampled_cap || dot(guide.axis[i],direction)>=1.-height)
             density+=guide.weight[i]/guide.total/(REG_TAU*height);
     }
@@ -37,7 +37,7 @@ public float3 gi_proposal_direction(GiProposal guide,float3 normal,float2 u,floa
         return mul(float3(disk,sqrt(max(1.-dot(disk,disk),0.))),ray_basis(normal));
     }
     var target=strategy.y*guide.total;var selected=0u;
-    for(uint i=0u;i<10u;i++) {
+    for(uint i=0u;i<9u;i++) {
         if(guide.weight[i]<=0.) continue;
         selected=i;target-=guide.weight[i];if(target<0.) break;
     }

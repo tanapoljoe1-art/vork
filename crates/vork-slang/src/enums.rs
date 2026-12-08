@@ -9,47 +9,6 @@ pub struct InputEnum {
     pub cases: Vec<String>,
 }
 
-/// The integers an int input may take, named by the program's enum. A fluid
-/// module's FluidStage (fluid/entry.slang) lists the stages a wrapper written
-/// for 0.4.0 to 0.8.0 selects from its `stage` input; any other number would
-/// run no pass, so the instance is refused before anything is dispatched.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct InputCases {
-    pub ty: String,
-    pub cases: Vec<(String, i64)>,
-    /// The program's initializer when it is a literal (absent reads as zero).
-    pub default: Option<i64>,
-}
-
-impl InputCases {
-    /// `value` is the supplied input; without one the initializer must be a case.
-    pub fn admit(&self, input: &str, value: Option<&Value>) -> Result<()> {
-        let number = match value {
-            Some(value) => value.as_i64().or_else(|| value.as_f64().filter(|v| v.fract() == 0.).map(|v| v as i64)),
-            None => self.default,
-        };
-        if number.is_some_and(|number| self.cases.iter().any(|(_, case)| *case == number)) {
-            return Ok(());
-        }
-        let expected = self.cases.iter().map(|(name, case)| format!("{case} ({name})")).collect::<Vec<_>>().join(", ");
-        match (value, self.default) {
-            (Some(value), _) => bail!("input {input}: {} is not a {}; expected one of {expected}",
-                number.map_or_else(|| value.to_string(), |number| number.to_string()), self.ty),
-            (None, Some(default)) => bail!("input {input}: the program's default {default} is not a {}; supply one of {expected}", self.ty),
-            (None, None) => bail!("input {input}: selects a {}; supply one of {expected}", self.ty),
-        }
-    }
-}
-
-const FLUID_ENTRY: &str = "fluid/entry.slang";
-
-/// The fluid module vork writes into the compiler workspace, named by the file
-/// the compiler resolved. An authored file of the same relative name elsewhere
-/// (`myfluid/entry.slang`, `vendor/fluid/entry.slang`) is not the module.
-fn is_fluid_entry(directory: &Path, file: Option<&str>) -> bool {
-    file.is_some_and(|file| Path::new(file) == directory.join(FLUID_ENTRY))
-}
-
 /// The dumps the compiler wrote into the workspace, by name. Each consumer
 /// reads and parses one at a time, so only one dump's text is resident and an
 /// early answer leaves the rest unread.
@@ -74,62 +33,6 @@ fn named<'s, 'a>(ast: &'s Ast<'a>, kind: &'s str, name: &'s str) -> Result<Vec<&
         }
     }
     Ok(found)
-}
-
-fn is_module(ast: &Ast<'_>, record: &Record<'_>) -> Result<bool> {
-    Ok(match record.parent()? {
-        Some(parent) => ast.get(parent)?.kind == "ModuleDecl",
-        None => false,
-    })
-}
-
-/// A program that defines compute beside a fluid module, which defines compute
-/// itself: the wrapper an unreleased vork.fluid.build wrote (#4195 to #4350,
-/// Dec 4 2026). The compiler's parse lists the definitions, so text in a comment
-/// or an inactive block never counts.
-pub(super) fn compute_beside_fluid_module(directory: &Path) -> Result<Option<String>> {
-    for path in dump_paths(directory)? {
-        let text = read_compiler_text(&path)?;
-        let ast = Ast::parse(&text, &path)?;
-        let mut definitions = Vec::new();
-        for record in named(&ast, "FuncDecl", "compute")? {
-            if is_module(&ast, record)? {
-                let loc = record.loc()?;
-                definitions.push((loc.file, loc.line));
-            }
-        }
-        if !definitions.iter().any(|(file, _)| is_fluid_entry(directory, *file)) { continue; }
-        if let Some((_, line)) = definitions.iter().find(|(file, _)| !is_fluid_entry(directory, *file)) {
-            let line = line.map_or_else(String::new, |line| line.to_string());
-            return Ok(Some(vork_scene::migration::message("fluid.compute_after_include", &[("line", &line), ("module", FLUID_ENTRY)])));
-        }
-    }
-    Ok(None)
-}
-
-/// FluidStage's cases and values, when the program selects a fluid pass by stage:
-/// the declaration the workspace's fluid/entry.slang makes, found by the file
-/// the compiler resolved. An authored enum of the same name elsewhere restricts
-/// nothing.
-fn fluid_stages(ast: &Ast<'_>, directory: &Path) -> Result<Option<Vec<(String, i64)>>> {
-    let mut stages = None;
-    for record in named(ast, "EnumDecl", "FluidStage")? {
-        if is_fluid_entry(directory, record.loc()?.file) {
-            stages = Some(record);
-        }
-    }
-    let Some(stages) = stages else { return Ok(None) };
-    let mut cases = Vec::new();
-    for case in ast.members(stages)? {
-        if case.kind != "EnumCaseDecl" { continue; }
-        let value = ast.reference(case, "tagExpr")?
-            .filter(|literal| literal.kind == "IntegerLiteralExpr")
-            .map(|literal| literal.line("value")).transpose()?
-            .and_then(|value| value.parse().ok())
-            .with_context(|| format!("Slang AST FluidStage {} value missing", case.name().unwrap_or_default()))?;
-        cases.push((case.name()?.to_owned(), value));
-    }
-    Ok(Some(cases))
 }
 
 impl Compiler {
@@ -334,7 +237,6 @@ pub(super) fn reflect(directory: &Path, inputs: &mut InputLayout) -> Result<()> 
     }
     let mut enums = BTreeMap::<String, Vec<String>>::new();
     let mut fields = Vec::new();
-    let mut stages = None;
     for path in dump_paths(directory)? {
         let text = read_compiler_text(&path)?;
         let ast = Ast::parse(&text, &path)?;
@@ -344,19 +246,6 @@ pub(super) fn reflect(directory: &Path, inputs: &mut InputLayout) -> Result<()> 
             continue;
         };
         let members = ast.members(input)?;
-        if let Some(cases) = fluid_stages(&ast, directory)? {
-            let mut default = Some(0);
-            for stage in &members {
-                if stage.kind == "VarDecl" && stage.name()? == "stage" {
-                    default = match ast.reference(stage, "initExpr")? {
-                        None => Some(0),
-                        Some(literal) if literal.kind == "IntegerLiteralExpr" => literal.line("value")?.parse().ok(),
-                        Some(_) => None,
-                    };
-                }
-            }
-            stages = Some(InputCases { ty: "FluidStage".into(), cases, default });
-        }
         let source_path = directory.join(format!("{}.slang", module.name()?));
         let source_path = if source_path.exists() {
             source_path
@@ -382,10 +271,6 @@ pub(super) fn reflect(directory: &Path, inputs: &mut InputLayout) -> Result<()> 
                 .collect();
             fields.push((record.name()?.to_owned(), ty));
         }
-    }
-    if let Some(stages) = stages
-        && let Some(field) = inputs.fields.iter_mut().find(|field| field.name == "stage" && matches!(field.ty, Type::Int | Type::Uint)) {
-        field.cases = Some(stages);
     }
     for (name, ty) in fields {
         if let Some(cases) = enums.get(&ty) {
@@ -509,7 +394,7 @@ VarExpr:6 {{
     declRef : 
 }}
 ", at("Finish {"), at("Inputs"), at("Matte"), at("Glossy"), at("finish;"), at("Finish finish"), ty = ty))?;
-        let mut layout = InputLayout { fields: vec![InputField { enumeration: None, cases: None, range: None, name: "finish".into(), ty: Type::Int, offset: 0 }], words: 1 };
+        let mut layout = InputLayout { fields: vec![InputField { enumeration: None, range: None, name: "finish".into(), ty: Type::Int, offset: 0 }], words: 1 };
         reflect(work, &mut layout)?;
         Ok(layout)
     }
@@ -562,46 +447,13 @@ VarExpr:6 {{
     }
 
     #[test]
-    fn a_found_refusal_reads_no_later_dump() -> Result<()> {
-        let work = Workspace::new()?;
-        let entry = work.0.join("fluid/entry.slang");
-        let program = work.0.join("program.slang");
-        let (entry, program) = (entry.display(), program.display());
-        fs::write(work.0.join("a.slang-ast"), format!("ModuleDecl:0 {{
-    loc : SourceLoc(1000) program.slang:1
-    parentDecl : null
-    nameAndLoc : NameLoc{{\"program\", SourceLoc(0) }}
-    _directMemberDecls :  {{ 
-        FuncDecl:1,
-        FuncDecl:2}}
-}}
-FuncDecl:1 {{
-    loc : SourceLoc(1010) {entry}:5
-    parentDecl : ModuleDecl:0
-    nameAndLoc : NameLoc{{\"compute\", SourceLoc(1010) {entry}:5 }}
-}}
-FuncDecl:2 {{
-    loc : SourceLoc(1100) {program}:9
-    parentDecl : ModuleDecl:0
-    nameAndLoc : NameLoc{{\"compute\", SourceLoc(1100) {program}:9 }}
-}}
-"))?;
-        // A later dump that cannot be read: reading every dump before
-        // examining one fails here instead of answering from the first.
-        fs::create_dir(work.0.join("b.slang-ast"))?;
-        let refusal = compute_beside_fluid_module(&work.0)?.context("the retired wrapper's refusal")?;
-        assert!(refusal.starts_with("line 9") && refusal.contains("(fluid/entry.slang)"), "{refusal}");
-        Ok(())
-    }
-
-    #[test]
     fn empty_layout_never_reads_the_ast() -> Result<()> {
         let work = Workspace::new()?;
         // An AST path that cannot be read: any read fails the recovery.
         fs::create_dir(work.0.join("program.slang-ast"))?;
         let mut empty = InputLayout { fields: Vec::new(), words: 0 };
         reflect(&work.0, &mut empty)?;
-        let mut one = InputLayout { fields: vec![InputField { enumeration: None, cases: None, range: None, name: "mode".into(), ty: Type::Uint, offset: 1 }], words: 2 };
+        let mut one = InputLayout { fields: vec![InputField { enumeration: None, range: None, name: "mode".into(), ty: Type::Uint, offset: 1 }], words: 2 };
         assert!(reflect(&work.0, &mut one).is_err());
         Ok(())
     }

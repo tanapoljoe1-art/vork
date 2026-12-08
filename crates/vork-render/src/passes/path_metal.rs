@@ -3,8 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use std::fmt::Write;
 
+use crate::binding_abi::{PATH_MATERIAL_FIRST, PATH_MATERIAL_TEXTURES, PATH_MATERIAL_SAMPLERS, PATH_RAY_HITS};
+
 const RESOURCES: &[(u32,&str)] = &[(0,"constant"),(1,"device"),(7,"device"),
-    (12,"device"),(15,"device"),(17,"device"),(22,"device"),(23,"constant"),(24,"constant"),(25,"device"),(26,"device"),(27,"constant")];
+    (12,"device"),(15,"device"),(17,"device"),(PATH_MATERIAL_FIRST,"device"),(PATH_MATERIAL_TEXTURES,"constant"),(PATH_MATERIAL_SAMPLERS,"constant"),(PATH_MATERIAL_FIRST+3,"device"),(PATH_MATERIAL_FIRST+4,"device"),(PATH_RAY_HITS,"constant")];
 
 fn bindings() -> String {
     let mut text=String::from("struct VorkBindings {\n");
@@ -335,7 +337,7 @@ fn pipeline_with_table(r:&crate::Renderer, layout:&wgpu::PipelineLayout,mode:u32
         if specialize && super::specializes_stage(mode, code.len().saturating_sub(1), 64) && source.contains("vork_metal_call(") {
             let code = code.to_vec();
             let layout = layout.clone();
-            return Ok(crate::pipelines::Drawn::after_first_submit(pipeline, compiler, mode, move |worker, _permit| {
+            return Ok(crate::pipelines::Drawn::after_first_submit(pipeline, compiler, mode, vork_limits::compiler::PATH_DRIVER_WORKING_SET, move |worker, _permit| {
                 let source = specialized(&code)?;
                 worker.background_path_stage(&layout, &source, super::GROUP_WIDTH)
             }));
@@ -493,10 +495,10 @@ struct Payload { uint value; };
         // Supply the native slots used by the callable ABI in order. The
         // fixture needs only the image input and the output. An empty TLAS and
         // buffer fill the other resource arguments passed to the visible function.
-        let slots: Vec<_> = (0..=27)
+        let slots: Vec<_> = (0..=super::PATH_RAY_HITS)
             .map(|slot| {
                 let ty = match slot {
-                    0 | 23 | 24 | 27 => BufferBindingType::Uniform,
+                    0 | super::PATH_MATERIAL_TEXTURES | super::PATH_MATERIAL_SAMPLERS | super::PATH_RAY_HITS => BufferBindingType::Uniform,
                     _ => BufferBindingType::Storage {
                         read_only: slot != 1,
                     },

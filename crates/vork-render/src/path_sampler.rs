@@ -294,27 +294,23 @@ import path_sampler;
 #[test]
 #[ignore = "requires supported GPU and pinned Slang"]
 fn photon_slots_cover_all_wavelength_strata() -> Result<()> {
-    // Compile the launcher's stratum assignment without the transport queues.
-    let (_, spectral) = include_str!("passes/path_photons.slang")
-        .split_once("static const uint photon_wavelength_strata").unwrap();
-    let (assignment, _) = spectral.split_once("float photon_wavelength(").unwrap();
-    let source = format!(r#"
+    let source = r#"
 import vork_sampling;
-static const uint photon_wavelength_strata{assignment}
+import photon_strata;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
-[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let seed = pixel_hash(id.x / 2048u + 17u);
     let pass_index = id.x % 2048u;
-    for (uint group = 0; group < 5; ++group) {{
+    for (uint group = 0; group < 5; ++group) {
         let slot = group * 4u;
         output[id.x * 5u + group] = float4(
             photon_slot_stratum(slot, pass_index, seed),
             photon_slot_stratum(slot + 1u, pass_index, seed),
             photon_slot_stratum(slot + 2u, pass_index, seed),
             photon_slot_stratum(slot + 3u, pass_index, seed));
-    }}
-}}"#);
-    let values = sample_shader(&source, 128, 5)?;
+    }
+}"#;
+    let values = sample_shader(source, 128, 5)?;
     let passes = values.len() / 5;
     let mut balanced = true;
     for slots in [8, 16, 17] {
@@ -369,7 +365,7 @@ import path_sampler;
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn pilot_sample_counts_follow_relative_luminance_error() -> Result<()> {
+fn pilot_sample_counts_follow_relative_error() -> Result<()> {
     let source = r#"
 import path_moment;
 [[vk::binding(0,0)]] RWStructuredBuffer<float4> output;
@@ -528,8 +524,8 @@ fn localized_pilot_features_match_fixed_exposures() -> Result<()> {
     use serde_json::json;
     let r = test_renderer()?;
     // Each 16-pixel cell contains one feature. Four columns and eight rows
-    // cover the monitor lattice. Three bands hold luminous features. The fourth samples a black silhouette.
-    let (width, height) = (64usize, 512usize);
+    // cover the monitor lattice. Bands exercise intensity, coverage and isoluminant color.
+    let (width, height) = (64usize, 640usize);
     let camera = r#"
 struct Inputs {};
 CameraRay camera(CameraContext c, Inputs i) {
@@ -537,7 +533,7 @@ CameraRay camera(CameraContext c, Inputs i) {
     let cell = pixel / 16u;
     let local = int2(pixel % 16u) - int2(4u + cell.x, 4u + cell.y % 8u);
     let shape = cell.y / 8u;
-    let feature = all(local >= 0) && local.x < (shape == 0u ? 1 : 2)
+    let feature = all(local >= 0) && local.x < (shape == 0u || shape == 4u ? 1 : 2)
                                   && local.y < (shape == 2u ? 2 : 1);
     // Fine aperture stripes keep the light well supported but noisy under a
     // stratified prefix. Every ray hits the same opaque emissive surface.
@@ -546,6 +542,9 @@ CameraRay camera(CameraContext c, Inputs i) {
     ray.origin = c.origin; ray.direction = c.forward;
     ray.t_min = .01; ray.t_max = 10.;
     ray.weight = float3(feature ? (bright ? 1.32 : .68) : 1.);
+    // The isolated pixel changes color at constant Rec.709 luminance.
+    if (shape == 4u && feature)
+        ray.weight = bright ? float3(.5/.2126, 0., 0.) : float3(0., .5/.7152, 0.);
     if (shape == 3u) {
         ray.origin.x = feature && bright ? 3. : 5.;
         ray.weight = float3(1.);
@@ -578,21 +577,24 @@ CameraRay camera(CameraContext c, Inputs i) {
         } else { Vec::new() };
         Ok((image, counts))
     };
-    let mut squared = [0.; 4];
-    let mut counts = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut squared = [0.; 5];
+    let mut counts: [Vec<u32>; 5] = Default::default();
     for seed in [17u32, 31, 53, 79] {
         let (fixed, _) = render(seed, false)?;
         let (adaptive, admitted) = render(seed, true)?;
-        for row in 0..32 {
+        for row in 0..40 {
             let shape = row / 8;
             for col in 0..4 {
                 for dy in 0..(1 + usize::from(shape == 2)) {
-                    for dx in 0..(1 + usize::from(shape > 0)) {
+                    for dx in 0..(1 + usize::from((1..=3).contains(&shape))) {
                         let x = col * 16 + 4 + col + dx;
                         let y = row * 16 + 4 + row % 8 + dy;
                         if x % 4 == (y / 4) % 2 && y % 4 == 1 { continue; }
                         let i = y * width + x;
                         counts[shape].push(admitted[i]);
+                        if shape == 4 {
+                            ensure!(admitted[i] == 64, "isoluminant feature received {} of 64 samples", admitted[i]);
+                        }
                         let channel = if shape == 3 {
                             ensure!(fixed[i][0] == 0. && fixed[i][3] > 0. && fixed[i][3] < 1.,
                                 "expected black silhouette with fractional coverage");
@@ -604,15 +606,15 @@ CameraRay camera(CameraContext c, Inputs i) {
             }
         }
     }
-    let mut rms = [0.; 4];
-    for shape in 0..4 {
+    let mut rms = [0.; 5];
+    for shape in 0..5 {
         counts[shape].sort_unstable();
         let n = counts[shape].len();
         rms[shape] = (squared[shape] / n as f64).sqrt();
         eprintln!("shape {shape} nonmonitor samples min/median/max {}/{}/{}, linear RMS {}",
             counts[shape][0], counts[shape][n/2], counts[shape][n-1], rms[shape]);
     }
-    for shape in 0..4 {
+    for shape in 0..5 {
         ensure!(counts[shape][0] > 16 && rms[shape] <= 0.016,
             "localized feature {shape} retired early or exceeded linear RMS tolerance");
     }

@@ -1,5 +1,5 @@
 //! Component identities for independently delivered picture and sound.
-use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
+use std::{collections::BTreeSet, path::{Path, PathBuf}};
 use anyhow::{Context, Result, ensure};
 use vork_scene::Scene;
 use crate::{identity::digest, programs::{self, session_inputs}};
@@ -11,23 +11,22 @@ pub(super) fn resolve_programs(scene: &Scene, base: &Path, inputs: &session_inpu
     let compiler = vork_slang::Compiler::discover();
     let abi = programs::abi();
     for (name, program) in &scene.programs {
-        let mut headers = BTreeMap::new();
+        let mut headers = BTreeSet::new();
         for material in scene.materials.values().filter(|m| &m.program == name) {
-            let (header, accessors) = if program.is_compute() {
+            let header = if program.is_compute() {
                 crate::compute::stage_declarations(scene, material)?
             } else {
-                (programs::SurfaceSource::material(material).buffer_header(scene)?, Default::default())
+                programs::SurfaceSource::material(material).buffer_header(scene)?
             };
-            headers.insert(header, accessors);
+            headers.insert(header);
         }
-        if headers.is_empty() { headers.insert(String::new(), Default::default()); }
+        if headers.is_empty() { headers.insert(String::new()); }
         let (source, origin) = if program.is_compute() {
             programs::program_source(base, name, program)?
         } else {
             programs::material_source(scene, base, name)?
         };
-        for (header, accessors) in headers {
-            let compiler = compiler.clone().with_compute_bindings(accessors);
+        for header in headers {
             let receipt = programs::bound_program_identity(&store, &compiler, &abi, &source, &origin, &header)
                 .with_context(|| format!("resolve inputs for program {name:?}"))?;
             inputs.lock().unwrap().record(&receipt)?;
@@ -414,11 +413,11 @@ mod tests {
             }
         }
         let scene: Scene = vork_scene::v2::from_test_value(authored)?;
-        let opened = crate::footage::Opened::default();
-        let (mut admitted, files) = crate::admit_scene(scene.into(), &base.join("scene.json"),
+        let ordinary = std::sync::Arc::new(scene);
+        let mut opened = crate::footage::Opened::default();
+        opened.files.export = Some(Default::default());
+        let (admitted, files) = crate::admit_scene(ordinary.clone(), &base.join("scene.json"),
             None::<crate::shot::SceneEdit>, crate::InputIdentity::Export, &opened, crate::validate)?;
-        let ordinary = admitted.clone();
-        crate::capture_export_inputs(&mut admitted, base, &Default::default(), &Default::default())?;
         let profile = vork_scene::Profile::load("std/path")?;
         let files = files.context("complete export closure")?;
         let inputs = Default::default();
@@ -512,10 +511,10 @@ mod tests {
         let expanded = serde_json::to_vec(&vork_std::sim::evaluate("rigid", &request)?["scene"])?;
         let scene_path = base.join("scene.json");
         let scene = crate::decode_scene_document(&expanded, &scene_path)?;
-        let opened = crate::footage::Opened::default();
-        let (mut admitted, _files) = crate::admit_scene(scene.into(), &scene_path,
+        let mut opened = crate::footage::Opened::default();
+        opened.files.export = Some(Default::default());
+        let (admitted, _files) = crate::admit_scene(scene.into(), &scene_path,
             None::<crate::shot::SceneEdit>, crate::InputIdentity::Export, &opened, crate::validate)?;
-        crate::capture_export_inputs(&mut admitted, base, &Default::default(), &Default::default())?;
         let captured = crate::buffers::AttributeData::decode_for_scene(&admitted, "floor_position", base)?.words;
         // Raise the floor in place of the admitted file.
         let replacement = base.join("next.glb");

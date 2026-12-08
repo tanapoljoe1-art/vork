@@ -87,27 +87,6 @@ float3 world_radiance(float3 direction) {
     }
     return radiance;
 }
-// The prefiltered World assumes an open hemisphere. At an unseen hit, one
-// cosine direction from the shading closure tests whether the World is
-// actually reached. Its radiance replaces the open-hemisphere diffuse baseline.
-// Probe kernels keep their captured irradiance, which is already occluded.
-float4 hit_visible_world<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface h,float2 u,float2 footprint) {
-#ifndef VORK_PROBES
-    if((frame.environment_links.x&REG_RAY_DIFFUSE)!=0u &&
-       light_receives(frame.environment_links.x,frame.environment_links.y,objects[h.v.object].metadata.x) &&
-       (frame.environment.x>0. || any(frame.radiance.xyz!=float3(0.))) && !h.s.is_hair) {
-        let disk=ray_concentric_disk(u);
-        let direction=mul(float3(disk,sqrt(max(0.,1.-dot(disk,disk)))),ray_basis(h.s.closure.geometry_normal));
-        RayDesc ray;
-        ray.Origin=ray_origin(h.v.world,h.face,direction,surface_position_error(h.v.object,h.v.world));
-        ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
-        if(dot(h.face,direction)<=0. || diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_DIFFUSE,footprint))
-            return float4(0.,0.,0.,1.);
-        return float4(world_radiance(direction),1.);
-    }
-#endif
-    return float4(0.);
-}
 float hit_glossy_visibility<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,float3 world,float3 face,float3 error,float3 direction,float2 footprint) {
     RayDesc ray;
     ray.Origin=ray_origin(world,face,direction,error);
@@ -122,31 +101,65 @@ struct BaselineHitWorld : IHitWorld {
     float2 glossy_footprint() {return float2(-1.);}
     float3 color(HitSurface hit,Response response,float exposure) {return response.color;}
 };
+// The prefiltered World assumes an open hemisphere. At an unseen hit, one
+// cosine direction tests whether diffuse World is reached (replacing the
+// open-hemisphere diffuse baseline) and mirror directions test glossy base and
+// coat World visibility. Share one loop and one occlusion query across all
+// three rays so Metal does not inline three separate intersection_query loops
+// into secondary hit kernels, which hangs Apple M2/M2 Pro AGX compilation.
+// Probe kernels keep their captured irradiance, which is already occluded.
 float3 traced_hit_world_color<P:IProgram,G:IHitGeometry>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface hit,Response response,float exposure,float2 sample,float2 footprint) {
-    let visible=hit_visible_world<P,G>(geometry,scene,words,hit,sample,footprint);
     var result=response.color;
-    if(visible.w>0.) result+=response.diffuse*visible.xyz*exposure-response.baseline.diffuse;
+    if(hit.s.is_hair) {return result;}
     // A diffuse continuation can still evaluate glossy World in its pre-hook response.
     // Locally captured glossy radiance already accounts for visibility.
-    if(!hit.s.is_hair) {
-        let base=response.baseline.glossy_world_base;
-        let coat=response.baseline.glossy_world_coat;
-        let has_base=any(base!=float3(0.));
-        let has_coat=any(coat!=float3(0.));
-        let base_mirror=reflect(-hit.s.view,hit.s.closure.geometry_normal);
-        let coat_mirror=reflect(-hit.s.view,hit.s.closure.geometry_coat_normal);
-        float base_visibility=1.;
-        if(has_base) {
-            base_visibility=hit_glossy_visibility<P,G>(geometry,scene,words,hit.v.world,hit.face,surface_position_error(hit.v.object,hit.v.world),base_mirror,footprint);
+#ifndef VORK_PROBES
+    let trace_diffuse=(frame.environment_links.x&REG_RAY_DIFFUSE)!=0u &&
+        light_receives(frame.environment_links.x,frame.environment_links.y,objects[hit.v.object].metadata.x) &&
+        (frame.environment.x>0. || any(frame.radiance.xyz!=float3(0.)));
+#else
+    let trace_diffuse=false;
+#endif
+    let base=response.baseline.glossy_world_base;
+    let coat=response.baseline.glossy_world_coat;
+    let has_base=any(base!=float3(0.));
+    let has_coat=any(coat!=float3(0.));
+    let base_mirror=reflect(-hit.s.view,hit.s.closure.geometry_normal);
+    let coat_mirror=reflect(-hit.s.view,hit.s.closure.geometry_coat_normal);
+    let trace_coat=has_coat && (!has_base || any(base_mirror!=coat_mirror));
+    if(!trace_diffuse && !has_base && !has_coat) {return result;}
+    let error=surface_position_error(hit.v.object,hit.v.world);
+    var base_visibility=1.;
+    var coat_visibility=1.;
+    [loop] for(uint pass=0u;pass<3u;pass++) {
+        let active=pass==0u ? trace_diffuse : (pass==1u ? has_base : trace_coat);
+        if(!active) {continue;}
+        var direction=pass==1u ? base_mirror : coat_mirror;
+        if(pass==0u) {
+            let disk=ray_concentric_disk(sample);
+            direction=mul(float3(disk,sqrt(max(0.,1.-dot(disk,disk)))),ray_basis(hit.s.closure.geometry_normal));
+        }
+        let mask=pass==0u ? REG_RAY_DIFFUSE : REG_RAY_SPECULAR;
+        var occluded=!(dot(hit.face,direction)>0.);
+        if(!occluded) {
+            RayDesc ray;
+            ray.Origin=ray_origin(hit.v.world,hit.face,direction,error);
+            ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
+            occluded=diffuse_ray_occluded<P,G>(geometry,scene,words,ray,mask,footprint);
+        }
+        if(pass==0u) {
+            let radiance=occluded ? float3(0.) : world_radiance(direction);
+            result+=response.diffuse*radiance*exposure-response.baseline.diffuse;
+        } else if(pass==1u) {
+            base_visibility=occluded ? 0. : 1.;
             result-=base*(1.-base_visibility);
+        } else {
+            coat_visibility=occluded ? 0. : 1.;
         }
-        if(has_coat) {
-            var coat_visibility=base_visibility;
-            if(!has_base || any(base_mirror!=coat_mirror)) {
-                coat_visibility=hit_glossy_visibility<P,G>(geometry,scene,words,hit.v.world,hit.face,surface_position_error(hit.v.object,hit.v.world),coat_mirror,footprint);
-            }
-            result-=coat*(1.-coat_visibility);
-        }
+    }
+    if(has_coat) {
+        if(!trace_coat) {coat_visibility=base_visibility;}
+        result-=coat*(1.-coat_visibility);
     }
     return result;
 }

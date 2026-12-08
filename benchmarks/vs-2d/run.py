@@ -122,11 +122,26 @@ def export(command, cwd, log_path, samples_path, timeout):
     return seconds, code, load_samples(samples_path, backend)
 
 
-def command_output(command):
+def command_output(command, timeout=3):
     try:
-        return subprocess.check_output(command, stderr=subprocess.DEVNULL, text=True, timeout=3).strip()
+        return subprocess.check_output(command, stderr=subprocess.DEVNULL, text=True, timeout=timeout).strip()
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
+
+
+def cpu_model():
+    if platform.system() == "Darwin":
+        return command_output(["sysctl", "-n", "machdep.cpu.brand_string"])
+    if platform.system() == "Linux":
+        try:
+            lines = Path("/proc/cpuinfo").read_text().splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            key, _, value = line.partition(":")
+            if key.strip() == "model name" and value.strip():
+                return value.strip()
+    return platform.processor()
 
 
 def machine():
@@ -137,10 +152,7 @@ def machine():
         if "HYPERFRAMES_BROWSER_PATH" in os.environ else None,
         "architecture": platform.machine(),
         "logical_cpus": os.cpu_count(),
-        "cpu": command_output(["sysctl", "-n", "machdep.cpu.brand_string"])
-        if platform.system() == "Darwin" else platform.processor() or next(
-            (line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-             if line.startswith("model name")), None),
+        "cpu": cpu_model(),
         "gpu_driver": command_output([
             "nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"]),
         "ffmpeg": (command_output(["ffmpeg", "-version"]) or "").splitlines()[:1],
@@ -251,14 +263,31 @@ def binary_identity(engine, executable, workspace, pin):
             identity["sha256"] = hashlib.file_digest(binary, "sha256").hexdigest()
     except OSError as error:
         return identity, f"cannot hash {path}: {error}"
-    version = command_output([str(path), "--version"])
+    version = command_output([str(path), "--version"], timeout=30)
     identity["version"] = version
-    pattern = (r"vork \S+ \(commit ([0-9a-f]{40}); API v\d+\)" if engine == "vork"
-               else r"vork-suite \(fframes commit ([0-9a-f]{40})\)")
-    match = re.fullmatch(pattern, version or "")
+    if engine == "vork":
+        match = re.match(r"vork\s+[^\n]*?\bcommit ([0-9a-f]{12,40})(?=[;)\s]|$)", version or "")
+    else:
+        match = re.fullmatch(r"vork-suite \(fframes commit ([0-9a-f]{40})\)", version or "")
     if match:
         identity["commit"] = match[1]
-    if match is None or match[1] != pin:
+    manifest_path = path.with_name("manifest.json")
+    if engine == "vork" and manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text())
+            inputs = manifest.get("inputs", {})
+            if "commit" in inputs:
+                entry = manifest["files"]["vork"]
+                built = inputs.get("built_commit", inputs["commit"])
+                if (len(entry) != 3 or entry[0] != "file" or entry[2] != identity["sha256"]
+                        or not re.fullmatch(r"[0-9a-f]{40}", built)
+                        or (match and not built.startswith(match[1]))):
+                    return identity, f"build manifest does not match {path}"
+                identity["commit"] = built
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            return identity, f"invalid build manifest at {manifest_path}: {error}"
+    commit = identity["commit"]
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}", pin) or not pin.startswith(commit):
         return identity, f"expected commit {pin}, got {version or 'no version'} from {path}"
     return identity, None
 
@@ -369,6 +398,7 @@ def main():
     parser.add_argument("--sweep", action="store_true",
                         help="screen documented settings and repeat the fastest")
     parser.add_argument("--timeout", type=int, default=600, help="seconds per export")
+    parser.add_argument("--vork-commit", help="expected full vork commit for this replay")
     args = parser.parse_args()
     workspace, out = args.workspace.resolve(), args.out.resolve()
     suite = json.loads((workspace / "suite.json").read_text())
@@ -376,6 +406,10 @@ def main():
     if not scenes or (args.scene and set(args.scene) != {row["id"] for row in scenes}):
         parser.error("unknown scene")
     versions = suite["versions"]
+    if args.vork_commit is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", args.vork_commit):
+            parser.error("--vork-commit requires a full lowercase Git commit")
+        versions["vork"] = args.vork_commit
     if args.engine and set(args.engine) - versions.keys():
         parser.error("unknown engine")
     schedule = []

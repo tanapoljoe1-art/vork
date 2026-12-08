@@ -106,7 +106,7 @@
     "sources": {
       "schedule": "simulation",
       "dispatch": 8,
-      "program": "sim/smoke_sources"
+      "program": "sim/smoke_combustion"
     },
     "forces": {
       "schedule": "simulation",

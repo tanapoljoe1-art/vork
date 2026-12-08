@@ -6178,6 +6178,24 @@ mod canvas_regressions {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires real GPU and pinned Slang"]
+    fn world_dither_keeps_black_in_range_on_a_float_canvas() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let scene = root.path().join("scene.json");
+        let document = json!({"version": 2, "composition": {"space": "2d"},
+            "render": {"resolution": [32, 32], "background": "white"},
+            "nodes": [{"name": "world", "composition": {"space": "3d", "background": [0, 0, 0]},
+                "children": [{"name": "cam", "type": "camera"}]}]});
+        std::fs::write(&scene, serde_json::to_vec(&document)?)?;
+        let out = root.path().join("%06d.exr");
+        crate::shot::Shot { scene, out: vec![out.into()], at: Some("0".parse()?), ..Default::default() }.render()?;
+        let image = image::open(root.path().join("000000.exr"))?.to_rgba32f();
+        assert!(image.pixels().any(|p| p[0] < 0.01 && p[3] == 1.));
+        assert!(image.pixels().all(|p| p.0[..3].iter().all(|&v| v >= 0.)));
+        Ok(())
+    }
+
     /// A canvas blends in the encoding its composition names. Its colours, its images and a world's picture are
     /// sRGB code values, converted before they are filtered or blended; its image graph works in that encoding;
     /// its view returns the picture to the display; an EXR stores what a reader takes, in the working space by

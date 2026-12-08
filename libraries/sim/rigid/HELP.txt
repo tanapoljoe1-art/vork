@@ -45,8 +45,7 @@ Body fields
 Collider fields
   node       Name of a mesh node. It can use named or inline geometry, including std shapes.
   shape      A triangle_mesh reads the triangles of a fixed node. Box, sphere and convex_hull
-             colliders follow the bound node's rigid transform and may share a render geometry.
-             Give each triangle_mesh collider node its own geometry entry.
+             colliders follow the bound node's rigid transform. Collider nodes may share geometry.
   friction, bounciness   Contact friction and restitution, with the same ranges and defaults as bodies.
   A contact uses the geometric mean of the two frictions, sqrt(a*b), and the larger bounciness.
   translation, rotation, velocity, angular_velocity   Initial rows use the body defaults and units.

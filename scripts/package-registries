@@ -32,6 +32,7 @@ REPOSITORY = {'type': 'git', 'url': 'git+https://github.com/voyager-so/vork.git'
 HOMEPAGE = 'https://vork.world'
 SOURCE = 'https://github.com/voyager-so/vork'
 PITCH = '3D, VFX and motion graphics engine for AI agents'
+WHEEL_INSTALLERS = ('install.sh', 'install.ps1')
 KEYWORDS = ['3d', 'rendering', 'vfx', 'motion-graphics', 'animation', 'video', 'gpu', 'ray-tracing', 'ai-agents']
 
 
@@ -48,9 +49,12 @@ def update_advice(policy):
 
 def sdk_wheel_members():
     package = ROOT / 'packages/python/vork'
-    return {f'vork/{path.relative_to(package).as_posix()}': path
+    files = {f'vork/{path.relative_to(package).as_posix()}': path
             for path in package.rglob('*')
             if path.is_file() and '__pycache__' not in path.parts}
+    for installer in WHEEL_INSTALLERS:
+        files[f'vork/{installer}'] = ROOT / installer
+    return files
 
 
 def wheel(output, name, version, tag, files):
@@ -60,6 +64,8 @@ def wheel(output, name, version, tag, files):
     files[f'{info}/METADATA'] = (f'Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nSummary: {PITCH}: {"the Python SDK" if name == "vork" else "the native renderer"}\nKeywords: {",".join(KEYWORDS)}\nProject-URL: Homepage, {HOMEPAGE}\nProject-URL: Repository, {SOURCE}\nRequires-Python: >=3.11\nLicense-Expression: LicenseRef-vork-Preview\nLicense-File: LICENSE\nDescription-Content-Type: text/markdown\n' + '\n' + ((ROOT / 'packages/python/README.md').read_text() if name == 'vork' else 'Native vork engine for internal qualification.\n')).encode()
     files[f'{info}/licenses/LICENSE'] = (ROOT / 'LICENSE').read_bytes()
     files[f'{info}/WHEEL'] = f'Wheel-Version: 1.0\nGenerator: vork\nRoot-Is-Purelib: {str(tag == "any").lower()}\nTag: py3-none-{tag}\n'.encode()
+    if name == 'vork':
+        files[f'{info}/entry_points.txt'] = b'[console_scripts]\nvork = vork._cli:main\n'
     records = []
     path = output / f'{normalized}-{version}-py3-none-{tag}.whl'
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
@@ -84,7 +90,14 @@ def main():
     p.add_argument('--tree', type=Path, required=True, help='extracted complete platform runtime')
     p.add_argument('--platform', choices=TARGETS, required=True)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--native-npm-only', action='store_true')
+    p.add_argument('--qualification-wheel', action='store_true')
     a = p.parse_args()
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--',
+                                'packages/ts', 'packages/python', 'packages/create-vork', 'Cargo.toml', 'LICENSE', *WHEEL_INSTALLERS,
+                                'scripts/package-registries', 'scripts/npm_platform.py', 'scripts/npm-runtime.cjs', 'scripts/registry-cli.cjs', 'scripts/release_inventory.py',
+                                'scripts/release_platforms.py', 'scripts/example_inventory.py', 'scripts/runtime_platform.py', 'scripts/package_native.py', 'dist/release.json', 'dist/archive-inputs.json', 'dist/example-payload.txt'], cwd=ROOT, text=True).strip():
+        p.error('registry packaging requires committed SDK and packaging sources')
     version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
     if '-' in version:
         p.error('registry candidate must use a final numeric version; private registries isolate rehearsals')
@@ -112,11 +125,6 @@ def main():
         p.error(f'cannot verify native runtime source identity: {error}')
     if native_commit != commit:
         p.error(f'native source {native_commit} does not match SDK source {commit}')
-    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--',
-                                'packages/ts', 'packages/python', 'packages/create-vork', 'Cargo.toml',
-                                'scripts/package-registries', 'scripts/npm_platform.py', 'scripts/npm-runtime.cjs', 'scripts/registry-cli.cjs', 'scripts/release_inventory.py',
-                                'scripts/release_platforms.py', 'scripts/example_inventory.py', 'dist/archive-inputs.json', 'dist/example-payload.txt'], cwd=ROOT, text=True).strip():
-        p.error('registry packaging requires committed SDK and packaging sources')
     header = (tree / binary).read_bytes()
     if a.platform == 'linux-x64' and not (header[:5] == b'\x7fELF\x02' and struct.unpack_from('<H', header, 18)[0] == 62):
         p.error('expected an x86-64 ELF engine')
@@ -149,6 +157,8 @@ def main():
         if a.platform == 'linux-x64':
             native_meta['libc'] = ['glibc']
         pack_platform(native, native_meta, a.output)
+        if a.native_npm_only:
+            return
         main = stage / 'main'
         for name, source in sdk.items():
             dest = main / name
@@ -170,8 +180,9 @@ def main():
         shutil.copy2(ROOT / 'LICENSE', creator / 'LICENSE')
         (creator / 'package.json').write_text(json.dumps(dict(name='create-vork', version=version, description='Create an offline vork rendering project', bin={'create-vork': 'cli.cjs'}, engines={'node': '>=22.18'}, license='SEE LICENSE IN LICENSE', dependencies={'@voyager-so/vork': version}, repository=REPOSITORY, homepage=HOMEPAGE, keywords=KEYWORDS), indent=2) + '\n')
         subprocess.run([shutil.which('npm'), 'pack', '--ignore-scripts', '--pack-destination', str(a.output.resolve())], cwd=creator, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    module = 'vork_native_' + a.platform.replace('-', '_')
-    wheel(a.output, 'vork-native-' + a.platform, version, tag,
+    if a.qualification_wheel:
+        module = 'vork_native_' + a.platform.replace('-', '_')
+        wheel(a.output, 'vork-native-' + a.platform, version, tag,
           {f'{module}/__init__.py': b''} | {f'{module}/runtime/{n}': f for n, f in runtime.items()})
     wheel(a.output, 'vork', version, 'any', sdk_wheel_members())
 

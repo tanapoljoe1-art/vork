@@ -65,7 +65,7 @@ fn material_source_for(scene: &v2::Scene, base: &Path, name: &str, selected: &[(
             instances().find(|m| m.buffer_inputs().map(|(k,v)| (k.as_str(),v.as_str())).eq(selected.iter().copied()))
                 .or_else(|| instances().next())
         }) {
-            let (declarations, _) = crate::compute::stage_declarations(scene, material)?;
+            let declarations = crate::compute::stage_declarations(scene, material)?;
             Ok((format!("{declarations}\n#line 1\n{source}"),origin))
         } else {Ok((source,origin))}
     }
@@ -550,10 +550,18 @@ fn pack_inputs_with_buffers(
         let buffer = scene.buffers.get(buffer_name).with_context(|| format!("unknown grid buffer {buffer_name}"))?;
         ensure!(buffer.element_type == expected, "grid input {name}: voxel type mismatch");
         if let Some(dims) = buffer.dims {
-            let data = crate::buffers::AttributeData::decode_for_scene(scene, buffer_name, base)?;
             let offset = u32::try_from(layout.words + grids.len())?;
+            let published = crate::sparse_volume::published(scene, buffer_name);
+            if published && buffer.data.is_none() && buffer.file.is_none()
+                && !scene.generated_buffer_words.contains_key(buffer_name)
+            {
+                // The implicit zero cells give an empty sparse payload and a known zero range.
+                grids.extend([0, 0f32.to_bits(), 0f32.to_bits()]);
+                return Ok(offset);
+            }
+            let data = crate::buffers::AttributeData::decode_for_scene(scene, buffer_name, base)?;
             let (lo,hi) = data.words.iter().map(|&w| f32::from_bits(w)).fold((0f32,0f32), |(lo,hi),v| (lo.min(v),hi.max(v)));
-            if crate::sparse_volume::published(scene, buffer_name) {
+            if published {
                 // A sparse-published grid is read through the frame table's
                 // sparse region; cells here would be dead bytes, once per
                 // reading material. Until a sample points the descriptor at
@@ -2109,7 +2117,7 @@ fn native_subset<'a>(
         writeln!(cases, "    case {}u: vork_surface_{tag}(a,base,r); return true;", i + 1)?;
         }
         if p.aov.is_some() {writeln!(aov_cases,"case {}u: vork_aov_{tag}(a,base,r); return;",i+1)?;}
-        if p.capabilities.displacement {writeln!(displacement_cases, "case {}u: return vork_displace_{tag}(position,normal,time,base);",i+1)?;}
+        if p.capabilities.displacement {writeln!(displacement_cases, "case {}u: return asuint(vork_displace_{tag}(position,normal,time,base));",i+1)?;}
         if p.capabilities.lit_reads_direction {
             lit_reads_direction = true;
             writeln!(lit_cases, "    case {}u: {{float4 lit_input[3]={{light[0],light[1],float4(direction,0.)}}; vork_lit_{tag}(a,base,lit_input,r); return true;}}", i + 1)?;
@@ -2129,7 +2137,7 @@ fn native_subset<'a>(
         ),
     ));
     if !displacement_cases.is_empty() {
-        modules.push(("displacement_dispatch".into(), format!("{imports}\npublic float3 displacement_dispatch(uint program,float3 position,float3 normal,float time,uint base) {{switch(program) {{{displacement_cases} default:return float3(0.);}}}}")));
+        modules.push(("displacement_dispatch".into(), format!("{imports}\npublic uint3 displacement_dispatch(uint program,float3 position,float3 normal,float time,uint base) {{switch(program) {{{displacement_cases} default:return uint3(0u);}}}}")));
     }
     let lobes = !lobe_cases.is_empty();
     if lobes {
@@ -2260,7 +2268,7 @@ mod help_tests {
                 name: "volume".into(),
                 ty: vork_slang::Type::FloatGrid,
                 offset: 1,
-                enumeration: None, cases: None,
+                enumeration: None,
                 range: None,
             }],
             words: 2,
@@ -2296,17 +2304,36 @@ mod help_tests {
         let published = scene.geometry.values().find_map(|g| g.tile_grid.as_ref().and(g.attributes.get("density"))).context("smoke density")?;
         let layout = vork_slang::InputLayout {
             fields: vec![vork_slang::InputField { name: "volume".into(), ty: vork_slang::Type::FloatGrid, offset: 1,
-                enumeration: None, cases: None, range: None }],
+                enumeration: None, range: None }],
             words: 2,
         };
-        let words = |grid: &str| pack_inputs(&layout, &[("volume".into(), serde_json::json!({"grid": grid}))].into(),
-            &scene, dir.path(), |_, _| anyhow::bail!("unexpected resource"));
-        // An empty sparse payload and the initial cells' range, which the
-        // range certificate reads as for any sparse descriptor.
-        let initial = crate::buffers::AttributeData::decode_for_scene(&scene, published, dir.path())?.words;
-        let (lo, hi) = initial.iter().map(|&w| f32::from_bits(w)).fold((0f32, 0f32), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        assert_eq!(words(published)?[2..], [0, lo.to_bits(), hi.to_bits()], "empty sparse descriptor");
-        assert_eq!(words("plain")?.len(), 2 + 6 + 512, "header and cells");
+        let words = |scene: &v2::Scene, grid: &str| pack_inputs(&layout, &[("volume".into(), serde_json::json!({"grid": grid}))].into(),
+            scene, dir.path(), |_, _| anyhow::bail!("unexpected resource"));
+        assert_eq!(words(&scene, "plain")?.len(), 2 + 6 + 512, "header and cells");
+
+        let published = published.clone();
+        let mut scene = scene;
+        let buffer = scene.buffers.get_mut(&published).unwrap();
+        buffer.data = None;
+        buffer.dims = Some([64, 64, 64]);
+        let (packed, peak) = crate::test_heap::peak(|| words(&scene, &published));
+        assert_eq!(packed?[2..], [0, 0, 0]);
+        assert!(peak < 16 * 1024, "packing allocated {peak} bytes for an implicit zero grid");
+
+        let buffer = scene.buffers.get_mut(&published).unwrap();
+        buffer.dims = Some([2, 1, 1]);
+        buffer.data = Some(vec![(-4).into(), 1.into()]);
+        assert_eq!(words(&scene, &published)?[2..], [0, (-4f32).to_bits(), 1f32.to_bits()]);
+
+        std::fs::write(dir.path().join("density.bin"), [2f32.to_le_bytes(), 5f32.to_le_bytes()].concat())?;
+        let buffer = scene.buffers.get_mut(&published).unwrap();
+        buffer.data = None;
+        buffer.file = Some("density.bin".into());
+        assert_eq!(words(&scene, &published)?[2..], [0, 0, 5f32.to_bits()]);
+
+        scene.buffers.get_mut(&published).unwrap().file = None;
+        scene.generated_buffer_words.insert(published.clone(), vec![(-2f32).to_bits(), 3f32.to_bits()].into());
+        assert_eq!(words(&scene, &published)?[2..], [0, (-2f32).to_bits(), 3f32.to_bits()]);
         Ok(())
     }
 
@@ -2670,8 +2697,6 @@ pub(crate) fn bind_input_tracks(
     for (name, input) in tracks {
         let (index, field) = layout.fields.iter().enumerate().find(|(_, f)| f.name == input)
             .with_context(|| format!("track materials.{name}.inputs.{input}: unknown program input"))?;
-        ensure!(field.cases.is_none(), "track materials.{name}.inputs.{input}: {input} selects a {}; it is a structural program input",
-            field.cases.as_ref().map_or("", |cases| cases.ty.as_str()));
         ensure!((discrete || field.enumeration.is_none()) && (matches!(field.ty, vork_slang::Type::Float | vork_slang::Type::Vector(_) | vork_slang::Type::Int | vork_slang::Type::Uint) || (discrete && field.ty == vork_slang::Type::Bool)),
             "track materials.{name}.inputs.{input}: resource handles, booleans and enums are structural program inputs");
         let value: Vec<f32> = words[field.offset..field.offset + field.ty.words()].iter().map(|&w| match field.ty {

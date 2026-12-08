@@ -255,6 +255,8 @@ const CATCHER_DISPATCH: u32 = FIXED_HEADER_WORDS - DISPATCH_WORDS;
 const GAUSSIAN_SOURCE_PLANES: u32 = 2;
 const GUIDE_ALBEDO_PLANES: u32 = 4;
 const GUIDE_NORMAL_PLANES: u32 = 3;
+const BUILTIN_SURFACE_WIDTH: u32 = 512;
+const _: () = assert!(BUILTIN_SURFACE_WIDTH.is_power_of_two());
 const FLAT_LAMP_CAPACITY: u32 = 16;
 
 const CAMERA_CROSSING: &[&str] = &[
@@ -317,18 +319,6 @@ const FIBRE: &[(&str, u32)] = &[
     ("TangentSign", 1),
 ];
 
-const WORK_OUTPUT: &[(&str, u32)] = &[
-    ("Kind", 1),
-    ("Instance", 1),
-    ("Primitive", 1),
-    ("Position", 3),
-    ("PixelX", 1),
-    ("PixelY", 1),
-    ("Sample", 1),
-    ("Stream", 1),
-    ("SampleCount", 1),
-];
-
 const FIELD_HIT: &[(&str, u32)] = &[("Local", 3), ("Normal", 3), ("ShadingNormal", 3)];
 
 const FIELD_SOURCE: &[(&str, u32)] = &[
@@ -379,6 +369,7 @@ fn constants(mut emit: impl FnMut(&str, u32)) {
         ("DISPATCH_WORDS", DISPATCH_WORDS),
         ("FIXED_HEADER_WORDS", FIXED_HEADER_WORDS),
         ("CATCHER_DISPATCH", CATCHER_DISPATCH),
+        ("BUILTIN_SURFACE_WIDTH", BUILTIN_SURFACE_WIDTH),
         ("FLAT_LAMP_CAPACITY", FLAT_LAMP_CAPACITY),
         ("FLAT_LAMP_SEARCH_STEP", FLAT_LAMP_CAPACITY / 2),
         ("BASE_ROUND_WORDS", round_offset(ROUND_MEDIUM[0])),
@@ -408,7 +399,6 @@ fn constants(mut emit: impl FnMut(&str, u32)) {
         ("FIELD_HIT_WORDS", width(FIELD_HIT)),
         ("FIELD_SOURCE_WORDS", width(FIELD_SOURCE)),
         ("FIBRE_WORDS", width(FIBRE)),
-        ("WORK_OUTPUT_WORDS", width(WORK_OUTPUT)),
         ("PANE_WORDS", 18),
         ("FLIGHT_PLANES", plane_count(FLIGHT_PLANES, "HitPointZ")),
         (
@@ -446,7 +436,7 @@ fn fields(source: &mut String, name: &str, fields: &[(&str, u32)]) {
     let mut offset = 0;
     for &(name, width) in fields {
         writeln!(source, "    static const uint {name} = {offset}u;").unwrap();
-        if width > 1 && name != "Barycentrics" && name != "Position" {
+        if width > 1 {
             writeln!(source, "    static const uint {name}Width = {width}u;").unwrap();
         }
         offset += width;
@@ -497,7 +487,6 @@ pub fn slang() -> String {
         ("WALK", WALK),
         ("SAMPLED_SOURCE", SAMPLED_SOURCE),
         ("FIBRE", FIBRE),
-        ("WORK_OUTPUT", WORK_OUTPUT),
     ] {
         let mut offset = 0;
         for &(field, width) in fields {
@@ -511,7 +500,7 @@ pub fn slang() -> String {
                 }
                 name.push(ch.to_ascii_uppercase());
             }
-            if offset == 0 && record != "CONNECTION" && record != "WORK_OUTPUT" {
+            if offset == 0 && record != "CONNECTION" {
                 writeln!(source, "#define {name}(base) base").unwrap();
             } else {
                 writeln!(source, "#define {name} {offset}u").unwrap();
@@ -651,8 +640,6 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("LIT_TERMS", 18, true),
     ("PANE_RECORDS", 19, false),
     ("PHOTON_PASS", 24, false),
-    ("WORK_ENDPOINTS", 25, false),
-    ("WORK_ADDRESSES", 26, false),
     ("CAMERA_EXTERIOR", 31, false),
     ("OUTPUT_DEPTH", 0, false),
     ("OUTPUT_IDS", 1, false),
@@ -718,5 +705,20 @@ fn camera_environment_modes(mut emit: impl FnMut(&str, u32)) {
         ("CAMERA_ENVIRONMENT_PROPAGATED", 5), // RGB evaluated at the propagation escape.
     ] {
         emit(name, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiword_columns_expose_their_declared_width() {
+        let mut source = String::new();
+        let columns = [("Barycentrics", 2), ("Position", 3)];
+        fields(&mut source, "Column", &columns);
+        for (name, width) in columns {
+            assert!(source.contains(&format!("uint {name}Width = {width}u;")));
+        }
     }
 }

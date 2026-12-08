@@ -26,6 +26,8 @@ pub(crate) const SWEEP_CAP: u8 = 255;
 
 /// Threads available to solve one colour in the resident workgroup.
 const RESIDENT_SOLVE_LANES: usize = 64;
+// Medium scenes retain the resident solver's continued convergence passes.
+const RESIDENT_BODY_LIMIT: usize = 2048;
 const DENSE_ROWS: usize = 512;
 const DENSE_COLOURS: usize = 32;
 
@@ -64,7 +66,10 @@ impl Schedule<'_, '_> {
                 unit = world;
             }
         }
-        self.assembly.add("programs",local,json!({"program":unit,"schedule":"simulation","dispatch":lanes}))?;
+        let mut program = self.recipe["programs"][operation].clone();
+        program["program"] = json!(unit);
+        program["dispatch"] = json!(lanes);
+        self.assembly.add("programs",local,program)?;
         self.assembly.add(
             "materials",
             local,
@@ -92,7 +97,8 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
         if matches!(assembly.source, crate::sim::Source::Document(..))
             && let Some((input, cooked)) = simplification
         {
-            eprintln!("notice: {path}.shape: cooked {input} input points to a {cooked}-vertex collision hull");
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "notice: {path}.shape: cooked {input} input points to a {cooked}-vertex collision hull");
         }
     };
     if check_options && let Some(force) = options.get("force").and_then(Value::as_object) {
@@ -158,10 +164,6 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
             collider_rows.push((collider, base, 1));
         }
     }
-    if let crate::sim::Source::Document(scene, _) = assembly.source {
-        // Fixed mesh lookup decodes the existing scene before inserting the new solver's schedule.
-        vork_scene::v2::diagnostics::check_simulation(&scene["simulation"], !mesh_colliders.is_empty())?;
-    }
     let global_count = columns.len(column!("position"));
     let sphere_count = columns.floats(column!("sphere_radius")).iter()
         .filter(|radius| **radius > 0.).count();
@@ -216,13 +218,7 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
         })
         .context("pair address overflow")?
         .clamp(1, u32::MAX as usize / 4);
-    // Only components with more than DENSE_ROWS contact rows enter the
-    // device-wide solve. Omit those stages if no possible pair set can fit one.
-    // A colour has disjoint writable bodies and every pair writes at least
-    // one dynamic body. Its width therefore cannot exceed the active count.
-    // A complete colour that fits the resident group gains no parallel lanes
-    // from a separate device-wide dispatch.
-    let can_have_dense_island = pairs > DENSE_ROWS && active > RESIDENT_SOLVE_LANES;
+    let can_have_dense_island = active > RESIDENT_BODY_LIMIT;
     // This bound limits indices only. The first physical allocation holds
     // one pair. Worker lanes stride over the measured swept pairs.
     let pair_lanes = pairs.min(2 * active);
@@ -536,7 +532,10 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
         .map(|total| total.next_multiple_of(64) / lanes)
         .context("pair lane overflow");
     let pass = |op: &str, same_pose: u32| -> Result<(usize, Value)> {
-        let mut inputs = json!({"pair_capacity":pairs,"pair_lanes":pair_lanes,"contact_distance":contact_distance});
+        let mut inputs = json!({"pair_capacity":pairs,"pair_lanes":pair_lanes});
+        if matches!(op, "convex_axes" | "face_contact") {
+            inputs["contact_distance"] = contact_distance.into();
+        }
         if same_pose != 0 { inputs["same_pose"] = json!(same_pose); }
         if op == "sphere_contact" {
             inputs["mesh_body_start"] = global_count.into();
@@ -597,7 +596,7 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
     plan.step("color_pairs", "partition_pairs", 64, colour_inputs(0))?;
     plan.step("color_pairs", "color_pairs", 64 * active, colour_inputs(if can_have_dense_island { DENSE_ROWS } else { 1 }))?;
     if can_have_dense_island { dense_colouring(&mut plan, active, pair_lanes, pairs)?; }
-    plan.step("support_load", "support_load", 64 * active, json!({"lanes":64,"body_count":count,"pair_capacity":pairs,"gravity":gravity,"interval":interval}))?;
+    plan.step("support_load", "support_load", 64 * active, json!({"lanes":64,"pair_capacity":pairs,"gravity":gravity,"interval":interval}))?;
     // At least 12 passes; more, up to 24, while a pass still changes some
     // velocity by over 1% of one tick's gravity kick (0.01 mm/s without
     // gravity), so only islands that have not converged pay for them. A
@@ -605,8 +604,19 @@ pub(crate) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
     // 200-body pile about 15% and holds the Jenga push at 1/480; 48 holds it
     // at 1/240 too but costs the pile 35-50%.
     let g = gravity.iter().map(|c| c * c).sum::<f32>().sqrt();
+    // Keep the rounded tolerance recorded in existing solver assemblies. A
+    // finite gravity component can overflow when squared even if the final
+    // velocity tolerance fits comfortably in a shader float.
+    let tolerance = 0.01 * g * interval;
+    let tolerance = if tolerance.is_finite() {
+        tolerance
+    } else {
+        let magnitude = gravity.map(f64::from).iter().map(|c| c * c).sum::<f64>().sqrt();
+        (0.01 * magnitude * f64::from(interval)) as f32
+    };
+    ensure!(tolerance.is_finite(), "contact velocity tolerance exceeds the float range; reduce gravity or dt");
     let mut solve_inputs = json!({"pair_capacity":pairs,"iterations":12,"iteration_limit":24,
-                                  "tolerance":(0.01 * g * interval).max(1e-5)});
+                                  "tolerance":tolerance.max(1e-5)});
     if can_have_dense_island { solve_inputs["max_rows"] = DENSE_ROWS.into(); }
     plan.step("solve_contacts", "solve_contacts", RESIDENT_SOLVE_LANES * active, solve_inputs)?;
     if can_have_dense_island {

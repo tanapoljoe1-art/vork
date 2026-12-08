@@ -47,6 +47,85 @@ def fetch(name, spec, cache):
     return archive
 
 
+def apply_unified_patch(tree, patch_file):
+    """Apply a git-style unified diff strictly in pure Python (no external patch/git needed)."""
+    lines = patch_file.read_text(encoding='utf-8').splitlines(keepends=True)
+    i = 0
+    applied_files = 0
+    hunk_re = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+    while i < len(lines):
+        if not lines[i].startswith('--- '):
+            i += 1
+            continue
+        old_header = lines[i][4:].split('\t', 1)[0].strip()
+        if i + 1 >= len(lines) or not lines[i + 1].startswith('+++ '):
+            raise RuntimeError(f'{patch_file}: malformed diff header at line {i + 1}')
+        new_header = lines[i + 1][4:].split('\t', 1)[0].strip()
+        rel = new_header[2:] if new_header.startswith('b/') else new_header
+        if old_header == '/dev/null' or rel == '/dev/null':
+            raise RuntimeError(f'{patch_file}: file creation/deletion not supported ({old_header} -> {new_header})')
+        target = tree / rel
+        original = target.read_text(encoding='utf-8').splitlines(keepends=True)
+        i += 2
+        result = []
+        cursor = 0
+        while i < len(lines) and lines[i].startswith('@@ '):
+            match = hunk_re.match(lines[i])
+            if not match:
+                raise RuntimeError(f'{patch_file}: malformed hunk header at line {i + 1}: {lines[i]!r}')
+            old_start = int(match.group(1)) - 1
+            old_count = int(match.group(2)) if match.group(2) is not None else 1
+            if old_start < cursor or old_start + old_count > len(original):
+                raise RuntimeError(f'{patch_file}: hunk out of range for {rel} at line {i + 1}')
+            result.extend(original[cursor:old_start])
+            cursor = old_start
+            i += 1
+            consumed = 0
+            while i < len(lines) and not lines[i].startswith(('@@ ', 'diff --git ', '--- ')):
+                line = lines[i]
+                if line.startswith('\\ '):
+                    i += 1
+                    continue
+                tag, body = line[0], line[1:]
+                if tag == ' ':
+                    if cursor >= len(original) or original[cursor] != body:
+                        raise RuntimeError(f'{patch_file}: context mismatch in {rel} at line {cursor + 1}')
+                    result.append(original[cursor])
+                    cursor += 1
+                    consumed += 1
+                elif tag == '-':
+                    if cursor >= len(original) or original[cursor] != body:
+                        raise RuntimeError(f'{patch_file}: removal mismatch in {rel} at line {cursor + 1}')
+                    cursor += 1
+                    consumed += 1
+                elif tag == '+':
+                    result.append(body)
+                else:
+                    raise RuntimeError(f'{patch_file}: unexpected diff line in {rel}: {line!r}')
+                i += 1
+            if consumed != old_count:
+                raise RuntimeError(f'{patch_file}: hunk count mismatch in {rel} ({consumed} != {old_count})')
+        result.extend(original[cursor:])
+        with target.open('w', encoding='utf-8', newline='') as out:
+            out.writelines(result)
+        applied_files += 1
+    if applied_files == 0:
+        raise RuntimeError(f'{patch_file}: no files patched')
+
+
+def openvdb_patches():
+    patches_dir = DIST / 'patches'
+    return sorted(patches_dir.glob('*.patch')) if patches_dir.is_dir() else []
+
+
+def patch_series_digest(patches):
+    digest = hashlib.sha256()
+    for path in patches:
+        digest.update(path.name.encode('utf-8') + b'\0')
+        digest.update(path.read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
 def build(args, target):
     work = args.work.resolve()
     cache = work / 'downloads'
@@ -85,12 +164,18 @@ def build(args, target):
         run(args.cmake, '--build', binary, '--config', 'Release', '--parallel', str(args.jobs), *target_args)
         run(args.cmake, '--install', binary, '--config', 'Release')
 
+    patches = openvdb_patches()
+    patches_digest = patch_series_digest(patches)
     trees = {}
     for name, spec in SOURCES.items():
         if name == 'alembic' and args.take_io_output is None:
             continue
         archive = fetch(name, spec, cache)
         tree = source / spec['directory']
+        stamp = tree / '.vork-patches.sha256'
+        if name == 'openvdb' and tree.is_dir():
+            if not stamp.is_file() or stamp.read_text(encoding='utf-8').strip() != patches_digest:
+                shutil.rmtree(extended_windows_path(tree))
         if not tree.is_dir():
             source.mkdir(exist_ok=True)
             # Source archives can contain paths beyond MAX_PATH even when the
@@ -98,6 +183,10 @@ def build(args, target):
             with tempfile.TemporaryDirectory(dir=extended_windows_path(source)) as temporary, tarfile.open(archive) as tar:
                 tar.extractall(temporary, filter='data')
                 staged = Path(temporary) / tree.name
+                if name == 'openvdb':
+                    for patch_file in patches:
+                        apply_unified_patch(staged, patch_file)
+                    (staged / '.vork-patches.sha256').write_text(patches_digest + '\n', encoding='utf-8')
                 # Windows scanners can briefly hold the freshly extracted directory.
                 deadline = time.monotonic() + 5
                 while True:

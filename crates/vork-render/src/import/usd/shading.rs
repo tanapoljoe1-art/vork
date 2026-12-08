@@ -266,6 +266,12 @@ impl Shading {
     fn image(&mut self, scene: &Scene, id: usize, file: &Path) -> Option<usize> {
         use vork_usd::Texture;
         let source = scene.texture(id)?;
+        if let Texture::Unresolved(path) = source {
+            loss(file, &scene.paths[id], "inputs:file", &format!(
+                "Showing the texture fallback: could not resolve {path:?} in its authoring layer. Restore the image or correct inputs:file."
+            ));
+            return None;
+        }
         if let Texture::Packaged(path) = source {
             let key = PathBuf::from(&path);
             if let Some(&image) = self.image_ids.get(&key) {

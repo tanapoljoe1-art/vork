@@ -427,62 +427,66 @@ pub(crate) struct AuthoredNormalRow {
 }
 
 #[derive(Default)]
-struct AuthoredNodePaths {
-    nodes: Vec<(Option<usize>, usize)>,
-}
-
-impl AuthoredNodePaths {
-    fn new(count: usize, parent: impl Fn(usize) -> Option<usize>) -> Self {
-        let mut next_sibling = vec![0; count + 1];
-        let nodes = (0..count).map(|index| {
-            let parent = parent(index);
-            let next = &mut next_sibling[parent.unwrap_or(count)];
-            let sibling = *next;
-            *next += 1;
-            (parent, sibling)
-        }).collect();
-        Self { nodes }
-    }
-
-    fn path(&self, index: usize) -> String {
-        use std::fmt::Write as _;
-
-        let mut children = Vec::new();
-        let mut index = index;
-        while let (Some(parent), sibling) = self.nodes[index] {
-            children.push(sibling);
-            index = parent;
-        }
-        let mut path = crate::raster_admission::node_address("", self.nodes[index].1);
-        for sibling in children.into_iter().rev() {
-            write!(path, ".children[{sibling}]").unwrap();
-        }
-        path
-    }
-}
-
-/// The rows are in final GPU order. Slots share their source identity and
-/// build an unnamed node's address only when the GPU marks one of its rows.
-pub(crate) struct AuthoredNormalWarnings {
-    rows: Vec<AuthoredNormalRow>,
+pub(crate) struct AuthoredNodeLabels {
     names: std::collections::HashMap<usize, String>,
-    paths: AuthoredNodePaths,
+    // Only unnamed warning sources and their ancestors need sibling indices.
+    paths: std::collections::HashMap<usize, (Option<usize>, usize)>,
+}
+
+impl AuthoredNodeLabels {
+    pub(crate) fn new<'a>(
+        sources: impl Iterator<Item = usize>,
+        node: impl Fn(usize) -> (Option<usize>, &'a str),
+    ) -> Self {
+        let mut labels = Self::default();
+        for source in sources {
+            labels.names.entry(source).or_insert_with(|| node(source).1.to_owned());
+        }
+        for (&source, name) in &labels.names {
+            if !name.is_empty() { continue; }
+            let mut ancestor = Some(source);
+            while let Some(index) = ancestor {
+                let std::collections::hash_map::Entry::Vacant(entry) = labels.paths.entry(index) else { break; };
+                ancestor = node(index).0;
+                entry.insert((ancestor, 0));
+            }
+        }
+        if let Some(&last) = labels.paths.keys().max() {
+            let mut siblings = std::collections::HashMap::new();
+            for index in 0..=last {
+                let next = siblings.entry(node(index).0).or_insert(0);
+                if let Some((_, sibling)) = labels.paths.get_mut(&index) { *sibling = *next; }
+                *next += 1;
+            }
+        }
+        labels
+    }
+
+    fn label(&self, index: usize) -> std::borrow::Cow<'_, str> {
+        let name = &self.names[&index];
+        if !name.is_empty() { return name.as_str().into(); }
+        let mut indices = Vec::new();
+        let mut ancestor = Some(index);
+        while let Some(index) = ancestor {
+            let (parent, sibling) = self.paths[&index];
+            indices.push(sibling);
+            ancestor = parent;
+        }
+        let mut path = String::new();
+        for sibling in indices.into_iter().rev() {
+            crate::raster_admission::append_node_address(&mut path, sibling);
+        }
+        path.into()
+    }
+}
+
+/// The rows are in final GPU order.
+pub(crate) struct AuthoredNormalWarnings {
+    pub(crate) rows: Vec<AuthoredNormalRow>,
+    pub(crate) labels: std::sync::Arc<AuthoredNodeLabels>,
 }
 
 impl AuthoredNormalWarnings {
-    pub(crate) fn new(rows: Vec<AuthoredNormalRow>, nodes: &[install::EvalNode]) -> Self {
-        let mut names = std::collections::HashMap::new();
-        for row in &rows {
-            names.entry(row.node).or_insert_with(|| nodes[row.node].node.name.clone());
-        }
-        let paths = if names.values().any(String::is_empty) {
-            AuthoredNodePaths::new(nodes.len(), |index| nodes[index].parent)
-        } else {
-            AuthoredNodePaths::default()
-        };
-        Self { rows, names, paths }
-    }
-
     fn report(&self, words: &[u32]) {
         for (index, &word) in words.iter().enumerate() {
             let mut marked = word;
@@ -491,14 +495,7 @@ impl AuthoredNormalWarnings {
                 marked &= marked - 1;
                 let Ok(index) = self.rows.binary_search_by_key(&row, |source| source.row) else { continue; };
                 let source = &self.rows[index];
-                let name = &self.names[&source.node];
-                let path;
-                let object = if name.is_empty() {
-                    path = self.paths.path(source.node);
-                    &path
-                } else {
-                    name
-                };
+                let object = self.labels.label(source.node);
                 let AuthoredNormalMaterial { name: material, program } = source.material.as_ref();
                 crate::warnings::dropped(
                     "authored_normal_nonfinite",
@@ -539,6 +536,9 @@ pub struct FrameSlot {
     slot_overflow: Option<wgpu::Buffer>,
     pub(crate) compute: Option<compute::Slot>,
     pub(crate) simulation_checkpoint: Option<compute::Checkpoint>,
+    /// True when a later exposure on this installation may revisit this frame's
+    /// shutter-open solver state (multi-frame clip, still pass, or kept session).
+    pub(crate) retain_simulation_checkpoint: bool,
     pub(crate) compute_commands: Option<wgpu::Buffer>,
     pub(crate) view: ViewState,
     /// Native-resolution view for control outputs under temporal upsampling,
@@ -1232,6 +1232,7 @@ impl FrameSlot {
             publication_sequence: None,
             publication_checks: (s.has_media || s.compute.is_some() || s.displacement.is_some() || s.implicit_fields.iter().any(|f|!f.statuses.is_empty()) || !image_targets.is_empty()).then(||s.transients.publication_checks.clone()),
             simulation_checkpoint: None,
+            retain_simulation_checkpoint: true,
             slot_overflow: s.plan.decoupled.then(|| buffer(
                 "visibility slot overflow readback", (4 + 4 * crate::passes::decoupled::FRAGMENT_NODES as u64) * (1 + s.graph.views.images.len() * if s.plan.effects.image_feedback {2} else {1}) as u64,
                 wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -1585,6 +1586,9 @@ impl FrameSlot {
         let exposure = ExposureSamples::new(s, &self.nominal_request, time, shutter, exposure_cut,
             if color_enabled { exposure_samples as usize } else { 1 }, self.sample_window, outputs)?;
         exposure.validate_medium(s)?;
+        if let Some(takes) = s.compute.as_ref().and_then(|compute| compute.takes.as_ref()) {
+            takes.warn_unfaithful_holds(&exposure.requests[exposure.first..])?;
+        }
         let ExposureSamples { first, count, sequence_count, clock, nominal_controls,
             requests: sample_requests, times: sample_times } = exposure;
         let span = clock.span;
@@ -1739,7 +1743,7 @@ impl FrameSlot {
             let frames = self.geometry_chain.computed_frames();
             if !(span > 0. && (count > 1 || !upper_requests.is_empty()) && crate::computed_geometry::prepare_exposure(
                 r, s, frames, compute, producer_requests, &previous, request_at(0, 1)?, self.compute.is_some(),
-                &mut self.simulation_checkpoint,
+                self.retain_simulation_checkpoint, &mut self.simulation_checkpoint,
             )?) {
                 {
                     let mut cursor = compute.cursor.lock().expect("compute cursor poisoned");
@@ -2904,7 +2908,7 @@ impl FrameSlot {
         let word = |i: u32| words.get(i as usize).copied().unwrap_or(0);
         let code = word(0);
         let detail = word(1);
-        if code == crate::passes::coverage::ID_POOL_EXHAUSTED && word(LOOP_SITE_WORD)==0 {
+        if code == COVERAGE_ID_POOL_EXHAUSTED && word(LOOP_SITE_WORD)==0 {
             let nodes=self.views().filter_map(|v|v.decoupled.as_ref()?.coverage.as_ref())
                 .map(|c|c.overflow_nodes).max().unwrap_or(0);
             if let Some(grown)=nodes.checked_mul(2).filter(|n|*n>0) {
@@ -2937,7 +2941,7 @@ impl FrameSlot {
                     }
                     crate::gpu_memory::device_limit(format_args!("dielectric interior spill arena; active glass examples: {names}"), format_args!("more than the allocated {bytes} bytes ({failed_insertions} failed interior insertions)"), format_args!("device memory={} bytes, max_storage_buffer_binding_size={} bytes, max_buffer_size={} bytes",r.device_memory,limits.max_storage_buffer_binding_size,limits.max_buffer_size), "reduce overlapping glass geometry or resolution").into()
                 }
-                crate::passes::coverage::ID_POOL_EXHAUSTED => anyhow::anyhow!("ranked object coverage overflowed its distinct-ID pool; request a declared selection mask or reduce camera samples"),
+                COVERAGE_ID_POOL_EXHAUSTED => anyhow::anyhow!("ranked object coverage overflowed its distinct-ID pool; request a declared selection mask or reduce camera samples"),
                 CAMERA_COVERAGE_INVALID => anyhow::anyhow!("cached opaque slot coverage exceeds the camera sample budget; frame refused"),
                 GEOMETRY_NONFINITE => scene(anyhow::anyhow!("geometry prefix on object {detail} produced nonfinite geometry; make displacement positions and shading frames finite")),
                 IMPLICIT_INVALID => scene(anyhow::anyhow!("implicit grid has a nonfinite sample, constant-zero cell or singular zero gradient (object {detail})")),
@@ -2945,7 +2949,7 @@ impl FrameSlot {
                 PATH_MEDIUM_DISTANCE => scene(anyhow::anyhow!("world fog optical depth cannot be certified over this ray distance; use a finite fog carrier or rescale scene distances and coefficients; frame refused")),
                 PATH_MEDIUM_INVALID => scene(anyhow::anyhow!("medium program {detail} returned invalid physical coefficients: absorption, scattering and emission must be finite and nonnegative with anisotropy strictly between -1 and 1 and diameter either zero or strictly between 5 and 50 micrometres; frame refused")),
                 PATH_MEDIUM_WORK if detail >> 24 == 255 => scene(anyhow::anyhow!("stage 1 fog does not support custom light callbacks; use std/openpbr surfaces or render the fog externally; frame refused without an image")),
-                PATH_MEDIUM_WORK => scene(anyhow::anyhow!("fog path exceeded the work limit; simplify the scene or render fog separately; frame refused")),
+                PATH_MEDIUM_WORK => scene(anyhow::anyhow!("fog path exceeded the work limit during medium tracking; reduce extinction, tighten the extinction bound, or shorten the carrier; frame refused")),
                 ENVIRONMENT_INVALID => environment_refusal(),
                 VIEW_DESTINATION => scene(anyhow::anyhow!(crate::display_program::OTHER_DISPLAY)),
                 CAMERA_RAY_INVALID => scene(anyhow::anyhow!("camera program returned a non-finite ray, zero direction or invalid t_min/t_max interval")),
@@ -3650,6 +3654,32 @@ mod profiling_tests {
         let error = collect_with(&mut frame, vork_slang::registry::CAMERA_RAY_INVALID)?;
         assert!(!error.is::<FrameRedo>(), "{error:#}");
         assert!(frame.publication_error.get().is_some());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Metal and pinned Slang"]
+    fn metal_single_band_shade_uses_both_evaluation_timestamps() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+        assert_eq!(renderer.adapter_info.backend, wgpu::Backend::Metal);
+        let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/closed-glass-slab.json"
+        ))?;
+        doc["render"]["resolution"] = serde_json::json!([32, 32]);
+        doc["render"]["settings"] = serde_json::json!({"integrator":"raster","samples":1,"fast_gi":null});
+        doc["materials"]["glass"]["inputs"]["transmission_weight"] = 0.into();
+        doc["render"]["aovs"] = serde_json::json!([{"name":"unwritten","type":"value"}]);
+        let root = Path::new(".");
+        let installed = renderer.install(crate::test_scene(doc, root)?, root)?;
+        let mut frame = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+        frame.profile = true;
+        frame.submit(&installed, &renderer, 0.)?;
+        renderer.wait(frame.submission.clone())?;
+        let spans = frame.sample_segments.raster_feedback.as_mut().context("missing camera timings")?
+            .measured_spans(&frame.queries);
+        assert!(matches!(spans.get(&(0, "shade")), Some(Some((Some(begin), end))) if end > begin),
+            "single-band shade needs the first and last material dispatch timestamps");
+        frame.collect(&renderer)?;
         Ok(())
     }
 
@@ -4528,6 +4558,7 @@ mod path_chunk_plane_tests {
         eprintln!("open launches {:?}, refused launches {:?}, published {:?}", open.rays, refused.rays, refused.published);
         ensure!(refused.rays.len() > open.rays.len() && refused.rays.iter().all(|&rays| rays <= leaf),
             "the budget must refuse a larger plane block: open {:?}, refused {:?}", open.rays, refused.rays);
+        assert!(open.skipped_rounds > 0 && refused.skipped_rounds > 0, "a ray leaving the isolated triangle must drain its launch before the bounce limit");
         assert_eq!(open.published, open.rays, "a launch published camera slots it did not initialize");
         assert_eq!(refused.published, refused.rays, "a launch published camera slots it did not initialize");
         crate::test_linear::assert_linear_eq(&split, &whole);
@@ -4617,6 +4648,41 @@ fn nested_glass_scene(settings: serde_json::Value) -> Result<vork_scene::v2::Sce
         input["nodes"].as_array_mut().unwrap().push(serde_json::json!({"type":"mesh","name":format!("interior{i}"),"geometry":"shape_box","materials":["glass"],"scale":[size,size,size]}));
     }
     Ok(vork_scene::v2::from_test_value(input)?)
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn animated_ancestor_glass_overlap_follows_instance_time() -> Result<()> {
+    use serde_json::json;
+    let renderer = crate::test_renderer()?;
+    let base = std::path::Path::new(".");
+    let mut input = json!({
+        "version":2,
+        "render":{"resolution":[8,8],"duration":2,"settings":{"integrator":"path","samples":1}},
+        "buffers":{
+            "origin":{"type":"vec3","data":[[0,0,0]]},
+            "positions":{"type":"vec3","data":[[0,0,0],[-4,0,0],[8,0,0]]},
+            "phases":{"type":"f32","data":[0,1,-0.0]}
+        },
+        "materials":{"glass":{"inputs":{"transmission_weight":1}}},
+        "nodes":[{"type":"camera","translation":[0,0,8]},
+            {"type":"node","name":"rig","children":[
+                {"type":"mesh","geometry":{"std":"box"},"materials":["glass"],
+                 "instances":{"attributes":{"TRANSLATION":"positions","time_offset":"phases"}}}]}],
+        "animation":[{"tracks":[{"path":["nodes","rig","translation"],
+            "keys":[[0,[0,0,0]],[1,[4,0,0]]]}]}]
+    });
+    for subtree in [false, true] {
+        if subtree {
+            input["nodes"][1]["instances"] = json!({"attributes":{"TRANSLATION":"origin"}});
+        }
+        let scene = renderer.install(crate::test_scene(input.clone(), base)?, base)?;
+        // At time zero the shifted rig cancels the second box's placement.
+        // The third stays eight units from the first throughout their shared motion.
+        assert_eq!((scene.path_interior_row, scene.path_interior_bound), (2, 2), "subtree={subtree}");
+    }
+    Ok(())
 }
 
 /// The camera inside `shells` nested glass boxes at `resolution`, one sample.
@@ -4907,57 +4973,13 @@ fn shader_verdict<E>(code: u32, loop_site: u32, growth: Option<Reservations>, fa
 /// authored address only when the GPU reports an exhausted continuation.
 #[derive(Default)]
 pub(crate) struct TransmissionNodes {
-    owners: std::collections::HashMap<u32, usize>,
-    labels: std::collections::HashMap<usize, String>,
+    pub(crate) owners: std::collections::HashMap<u32, usize>,
+    pub(crate) labels: std::sync::Arc<AuthoredNodeLabels>,
 }
 
 impl TransmissionNodes {
-    pub(crate) fn new<'a>(
-        owners: impl Iterator<Item = (u32, usize)>,
-        node: impl Fn(usize) -> (Option<usize>, &'a str),
-    ) -> Self {
-        let owners: std::collections::HashMap<_, _> = owners.collect();
-        let mut labels = std::collections::HashMap::new();
-        let mut unnamed_paths = std::collections::HashMap::new();
-        for &owner in owners.values() {
-            if labels.contains_key(&owner) { continue; }
-            let (_, name) = node(owner);
-            labels.insert(owner, name.to_owned());
-            if name.is_empty() {
-                let mut ancestor = Some(owner);
-                while let Some(index) = ancestor {
-                    if unnamed_paths.insert(index, 0).is_some() { break; }
-                    ancestor = node(index).0;
-                }
-            }
-        }
-        if let Some(last) = unnamed_paths.keys().max().copied() {
-            let mut siblings = std::collections::HashMap::new();
-            for index in 0..=last {
-                let next = siblings.entry(node(index).0).or_insert(0);
-                if let Some(sibling) = unnamed_paths.get_mut(&index) { *sibling = *next; }
-                *next += 1;
-            }
-            for (&owner, label) in labels.iter_mut().filter(|(_, label)| label.is_empty()) {
-                let mut path = Vec::new();
-                let mut ancestor = Some(owner);
-                while let Some(index) = ancestor {
-                    path.push(unnamed_paths[&index]);
-                    ancestor = node(index).0;
-                }
-                *label = path.into_iter().rev().fold(String::new(), |address, index|
-                    crate::raster_admission::node_address(&address, index));
-            }
-        }
-        Self { owners, labels }
-    }
-
-    fn label(&self, object: u32) -> Option<&str> {
-        self.labels.get(self.owners.get(&object)?).map(String::as_str)
-    }
-
     fn report(&self, object: u32, frame: u32) {
-        let node = self.label(object);
+        let node = self.owners.get(&object).map(|&index| self.labels.label(index));
         let (requested, example) = match node {
             Some(node) => (serde_json::json!({"node": node, "frame": frame}), format!("node {node:?}")),
             None => (serde_json::json!({"node": null, "frame": frame, "object_row": object}), format!("unresolved object row {object}")),
@@ -4972,24 +4994,45 @@ mod shader_verdict_tests {
     use super::{ShaderVerdict, shader_verdict};
     use vork_slang::registry::{LOOP_EXHAUSTED, LOOP_SITE_GI_CANDIDATES, PATH_BOUNDARY_OVERFLOW};
     #[test]
-    fn unnamed_normal_warning_paths_index_siblings_once() {
+    fn warning_labels_resolve_wide_unnamed_sibling_groups() {
         let siblings = 1024;
-        let parents: Vec<_> = [None, None]
-            .into_iter()
-            .chain(std::iter::repeat_n(Some(1), siblings))
-            .chain([None])
-            .collect();
-        let visits = std::cell::Cell::new(0);
-        let paths = super::AuthoredNodePaths::new(parents.len(), |i| {
-            visits.set(visits.get() + 1);
-            parents[i]
+        let labels = super::AuthoredNodeLabels::new(2..siblings + 2, |i| {
+            ((i >= 2).then_some(1), "")
         });
         for i in 0..siblings {
-            assert_eq!(paths.path(i + 2), format!("nodes[1].children[{i}]"));
+            assert_eq!(labels.label(i + 2), format!("nodes[1].children[{i}]"));
         }
-        assert_eq!(paths.path(parents.len() - 1), "nodes[2]");
-        assert_eq!(paths.path(2), "nodes[1].children[0]");
-        assert_eq!(visits.get(), parents.len());
+    }
+
+    #[test]
+    fn warning_labels_count_unreported_siblings_at_each_depth() {
+        let tree = [(None, ""), (None, "assembly"), (Some(1), ""), (Some(1), "part"),
+            (Some(3), "prior"), (Some(3), ""), (None, "")];
+        let labels = super::AuthoredNodeLabels::new([3, 5, 6, 5].into_iter(), |i| tree[i]);
+        assert_eq!(labels.label(3), "part");
+        assert_eq!(labels.label(5), "nodes[1].children[1].children[1]");
+        assert_eq!(labels.label(6), "nodes[2]");
+    }
+
+    #[test]
+    fn both_gpu_warnings_identify_the_same_unnamed_node() {
+        let tree = [(None, "parent"), (Some(0), "other"), (Some(0), "")];
+        let labels = std::sync::Arc::new(super::AuthoredNodeLabels::new([2].into_iter(), |i| tree[i]));
+        let transmission = super::TransmissionNodes { owners: [(19, 2)].into(), labels: labels.clone() };
+        let normals = super::AuthoredNormalWarnings {
+            rows: vec![super::AuthoredNormalRow {
+                row: 36, node: 2,
+                material: super::AuthoredNormalMaterial { name: "wood".into(), program: "grain".into() }.into(),
+            }],
+            labels,
+        };
+        let collector = crate::warnings::Collector::quiet();
+        let _scope = collector.enter();
+        transmission.report(19, 0);
+        normals.report(&[0, 1 << 4]);
+        let warnings = collector.snapshot();
+        assert_eq!(warnings[0].requested["node"], "nodes[0].children[1]");
+        assert_eq!(warnings[1].requested["object"], warnings[0].requested["node"]);
     }
 
     #[test]
@@ -4998,9 +5041,8 @@ mod shader_verdict_tests {
         let _scope = collector.enter();
         let owners = [(55,0), (56,0), (60,1), (61,3), (62,3)];
         let tree = [(None, "Cabinet glass"), (None, "Watch crystal"), (Some(0), ""), (Some(0), "")];
-        let nodes = super::TransmissionNodes::new(owners.into_iter(), |i| tree[i]);
-        assert_eq!(nodes.owners.len(), 5);
-        assert_eq!(nodes.labels.len(), 3);
+        let labels = super::AuthoredNodeLabels::new(owners.iter().map(|&(_, node)| node), |i| tree[i]);
+        let nodes = super::TransmissionNodes { owners: owners.into_iter().collect(), labels: labels.into() };
         for object in [55, 56, 60] { nodes.report(object, 3); }
         nodes.report(55, 4);
         nodes.report(61, 4);

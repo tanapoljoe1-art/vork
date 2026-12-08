@@ -2,6 +2,7 @@
 import ctypes as c
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import zipfile
@@ -401,3 +402,209 @@ try:
     assert abs(local[16] - 0.5 ** 0.5) < 1e-6 and abs(local[17] - 0.5 ** 0.5) < 1e-6 and local[28:31] == [0, 1, 0], local[16:]
 finally:
     close(stage)
+
+
+def build_usdc(nodes, specs):
+    """Build an uncompressed Crate v0.3.0 layer for spec/children validation tests.
+
+    nodes: nested tuple (path_index, elem_token, is_prop, [child_nodes...]) rooted at '/'.
+    specs: list of (path_index, spec_type, [(field_name, kind, value), ...]).
+    """
+    tokens = [""]
+    token_id = {"": 0}
+
+    def intern(tok):
+        if tok not in token_id:
+            token_id[tok] = len(tokens)
+            tokens.append(tok)
+        return token_id[tok]
+
+    def walk_tokens(node):
+        _, elem, _, children = node
+        if elem is not None:
+            intern(elem)
+        for child in children:
+            walk_tokens(child)
+
+    walk_tokens(nodes)
+
+    body = bytearray(88)
+    fields = []
+    fieldsets = []
+    spec_rows = []
+    for path_idx, spec_type, spec_fields in specs:
+        fs_start = len(fieldsets)
+        for name, kind, value in spec_fields:
+            key_idx = intern(name)
+            if kind == "token_vec":
+                offset = len(body)
+                idxs = [intern(v) for v in value]
+                body += struct.pack("<Q", len(idxs))
+                for idx in idxs:
+                    body += struct.pack("<I", idx)
+                rep = (41 << 48) | offset
+            elif kind == "specifier":
+                rep = (1 << 62) | (42 << 48) | value
+            elif kind == "variability":
+                rep = (1 << 62) | (44 << 48) | value
+            elif kind == "bool":
+                rep = (1 << 62) | (1 << 48) | int(bool(value))
+            elif kind == "token":
+                rep = (1 << 62) | (11 << 48) | intern(value)
+            else:
+                raise ValueError(kind)
+            fieldsets.append(len(fields))
+            fields.append((key_idx, rep))
+        fieldsets.append(0xFFFFFFFF)
+        spec_rows.append((path_idx, fs_start, spec_type))
+
+    sections = []
+
+    def add_section(name, payload):
+        start = len(body)
+        body.extend(payload)
+        sections.append((name, start, len(payload)))
+
+    blob = b"".join(t.encode() + b"\x00" for t in tokens)
+    add_section("TOKENS", struct.pack("<QQ", len(tokens), len(blob)) + blob)
+    add_section("STRINGS", struct.pack("<Q", 0))
+    add_section("FIELDS", struct.pack("<Q", len(fields)) +
+                b"".join(struct.pack("<IIQ", 0, k, rep) for k, rep in fields))
+    add_section("FIELDSETS", struct.pack("<Q", len(fieldsets)) +
+                b"".join(struct.pack("<I", fi) for fi in fieldsets))
+
+    num_paths = max(pi for pi, _, _ in specs) + 1
+    paths_start = len(body)
+    body += struct.pack("<Q", num_paths)
+
+    def emit_paths(siblings):
+        for i, (pi, elem, is_prop, children) in enumerate(siblings):
+            has_child = bool(children)
+            has_sibling = i + 1 < len(siblings)
+            bits = (1 if has_child else 0) | (2 if has_sibling else 0) | (4 if is_prop else 0)
+            body.extend(struct.pack("<IIB3x", pi, 0 if elem is None else intern(elem), bits))
+            sib_pos = None
+            if has_child and has_sibling:
+                sib_pos = len(body)
+                body.extend(struct.pack("<q", 0))
+            if has_child:
+                emit_paths(children)
+            if sib_pos is not None:
+                struct.pack_into("<q", body, sib_pos, len(body))
+
+    emit_paths([nodes])
+    sections.append(("PATHS", paths_start, len(body) - paths_start))
+    add_section("SPECS", struct.pack("<Q", len(spec_rows)) +
+                b"".join(struct.pack("<III", pi, fsi, st) for pi, fsi, st in spec_rows))
+
+    toc_offset = len(body)
+    body += struct.pack("<Q", len(sections))
+    for name, start, length in sections:
+        body += name.encode().ljust(16, b"\x00") + struct.pack("<qq", start, length)
+    body[0:24] = b"PXR-USDC" + bytes([0, 3, 0, 0, 0, 0, 0, 0]) + struct.pack("<q", toc_offset)
+    return bytes(body)
+
+
+SPEC_ATTR, SPEC_PRIM, SPEC_PSEUDO, SPEC_VAR, SPEC_VSET = 1, 6, 7, 10, 11
+BASE_TREE = (0, None, False, [
+    (1, "Root", False, [
+        (2, "Child", False, []),
+        (3, "x", True, []),
+        (4, "{mode=}", False, []),
+        (5, "{mode=a}", False, [
+            (6, "Inside", False, []),
+            (7, "y", True, []),
+        ]),
+        (8, "{mode=1-b}", False, []),
+    ]),
+])
+
+
+def base_specs():
+    return [
+        (0, SPEC_PSEUDO, [("primChildren", "token_vec", ["Root"])]),
+        (1, SPEC_PRIM, [
+            ("specifier", "specifier", 0),
+            ("primChildren", "token_vec", ["Child"]),
+            ("properties", "token_vec", ["x"]),
+            ("variantSetChildren", "token_vec", ["mode"]),
+        ]),
+        (2, SPEC_PRIM, [("specifier", "specifier", 0)]),
+        (3, SPEC_ATTR, [
+            ("typeName", "token", "float"),
+            ("variability", "variability", 0),
+            ("custom", "bool", False),
+        ]),
+        (4, SPEC_VSET, [("variantChildren", "token_vec", ["a", "1-b"])]),
+        (5, SPEC_VAR, [
+            ("specifier", "specifier", 1),
+            ("primChildren", "token_vec", ["Inside"]),
+            ("properties", "token_vec", ["y"]),
+        ]),
+        (6, SPEC_PRIM, [("specifier", "specifier", 0)]),
+        (7, SPEC_ATTR, [
+            ("typeName", "token", "float"),
+            ("variability", "variability", 0),
+            ("custom", "bool", False),
+        ]),
+        (8, SPEC_VAR, [("specifier", "specifier", 1)]),
+    ]
+
+
+def replace_field(specs, path_idx, field_name, new_value):
+    out = []
+    for pi, st, fields in specs:
+        if pi == path_idx:
+            fields = [(k, kind, new_value if k == field_name else v) for k, kind, v in fields]
+        out.append((pi, st, fields))
+    return out
+
+
+def replace_spec_type(specs, path_idx, new_type):
+    return [(pi, new_type if pi == path_idx else st, fields) for pi, st, fields in specs]
+
+
+with tempfile.TemporaryDirectory() as temporary:
+    tmp = Path(temporary)
+    localize = bind("localize_layer", c.c_int, string, ptr, ptr, ptr, size)
+    resolve = c.CFUNCTYPE(size, ptr, string, ptr, size)(lambda *args: 0)
+    error = c.create_string_buffer(1024)
+
+    # Valid .usdc with prims, properties, variant sets, variants, and nested variant prims.
+    valid = tmp / "valid.usdc"
+    valid.write_bytes(build_usdc(BASE_TREE, base_specs()))
+    assert localize(os.fsencode(valid), resolve, None, error, len(error)), error.value
+    stage = open_stage(os.fsencode(valid), c.byref(Budget(100, 10000)), error, len(error))
+    assert stage, error.value
+    close(stage)
+
+    # Corrupt children lists and spec types must be refused cleanly, never aborting.
+    corrupt_cases = {
+        "pseudoroot-empty-prim": replace_field(base_specs(), 0, "primChildren", ["Root", ""]),
+        "pseudoroot-missing-prim": replace_field(base_specs(), 0, "primChildren", ["Root", "Ghost"]),
+        "pseudoroot-dup-prim": replace_field(base_specs(), 0, "primChildren", ["Root", "Root"]),
+        "pseudoroot-wrong-child-type": replace_spec_type(base_specs(), 1, SPEC_ATTR),
+        "prim-wrong-child-type": replace_spec_type(base_specs(), 2, SPEC_ATTR),
+        "variant-empty-prim": replace_field(base_specs(), 5, "primChildren", [""]),
+        "variant-missing-prim": replace_field(base_specs(), 5, "primChildren", ["Ghost"]),
+        "prim-empty-vset": replace_field(base_specs(), 1, "variantSetChildren", [""]),
+        "prim-missing-vset": replace_field(base_specs(), 1, "variantSetChildren", ["ghost"]),
+        "vset-empty-variant": replace_field(base_specs(), 4, "variantChildren", [""]),
+        "vset-missing-variant": replace_field(base_specs(), 4, "variantChildren", ["ghost"]),
+        "prim-empty-prop": replace_field(base_specs(), 1, "properties", [""]),
+        "prim-missing-prop": replace_field(base_specs(), 1, "properties", ["ghost"]),
+        "root-wrong-spec-type": replace_spec_type(base_specs(), 0, SPEC_PRIM),
+        "prop-wrong-spec-type": replace_spec_type(base_specs(), 3, SPEC_PRIM),
+    }
+    for name, mutated in corrupt_cases.items():
+        path = tmp / f"{name}.usdc"
+        path.write_bytes(build_usdc(BASE_TREE, mutated))
+        assert localize(os.fsencode(path), resolve, None, error, len(error)) == 0, name
+        assert error.value, (name, "missing diagnostic")
+        assert not open_stage(os.fsencode(path), c.byref(Budget(100, 10000)), error, len(error)), name
+
+    # A corrupt .usdc inside a .usdz package must also be refused cleanly.
+    bad_pkg = tmp / "corrupt.usdz"
+    write_usdz(bad_pkg, [("root.usdc", build_usdc(BASE_TREE, corrupt_cases["pseudoroot-empty-prim"]))])
+    assert localize(os.fsencode(bad_pkg), resolve, None, error, len(error)) == 0
+    assert error.value

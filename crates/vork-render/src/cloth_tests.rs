@@ -262,25 +262,12 @@ fn cloth_reports_the_device_row_limit_before_fill() -> Result<()> {
 
 // Keep the numeric contracts on the actual shipped predicates, including their
 // zero-scale branches, instead of maintaining a second solver in Rust.
-fn cloth_declaration(library: &str, name: &str) -> String {
-    let start = library.find(&format!(" {name}(")).or_else(|| library.find(&format!(" {name} {{"))).unwrap();
-    let start = library[..start].rfind('\n').map_or(0, |i| i + 1);
-    let open = start + library[start..].find('{').unwrap();
-    let mut depth = 0;
-    for (i, c) in library[open..].char_indices() {
-        match c { '{' => depth += 1, '}' => depth -= 1, _ => {} }
-        if depth == 0 {
-            let end = open + i + 1;
-            let terminator = usize::from(library[end..].starts_with(';'));
-            return library[start..end + terminator].to_owned();
-        }
-    }
-    panic!("unterminated cloth function {name}");
-}
-fn cloth_numeric_contract(functions: &[(&str, &str)], setup: &str, checks: &str) -> Result<()> {
+fn cloth_numeric_contract(modules: &[&str], setup: &str, checks: &str) -> Result<()> {
     let r = crate::test_renderer()?;
     let mut source = setup.to_owned();
-    for &(library, name) in functions { source.push_str(&cloth_declaration(library, name)); }
+    for module in modules {
+        writeln!(source, "\n#include \"sim/soft/{module}.slang\"")?;
+    }
     source.push_str(&format!(r#"
         struct Inputs {{}};
         void compute(ComputeContext ctx, Inputs inputs) {{
@@ -302,18 +289,12 @@ fn cloth_numeric_contract(functions: &[(&str, &str)], setup: &str, checks: &str)
     assert_eq!(read_words(&r, &attrs.storage[span.page as usize], u64::from(span.offset)*4, 6)?, [1;6], "cloth numeric contract failed");
     Ok(())
 }
-const CLOTH_SOLVER: &str = include_str!("../../../libraries/sim/soft/solver.slang");
-const CLOTH_HINGE: &str = include_str!("../../../libraries/sim/soft/hinge.slang");
-const CLOTH_CLOSEST: &str = include_str!("../../../libraries/sim/soft/closest.slang");
-const CLOTH_SELF: &str = include_str!("../../../libraries/sim/soft/self.slang");
-const CLOTH_BODY: &str = include_str!("../../../libraries/sim/soft/body.slang");
-
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_membership_visits_each_node_once_for_collinear_boxes() -> Result<()> {
     // Every box overlaps the ray in YZ. Conservative node bounds deliberately
     // admit every leaf so that the visit count is the worst case.
-    cloth_numeric_contract(&[(CLOTH_BODY, "cloth_body_memberships")], r#"
+    cloth_numeric_contract(&["body_memberships"], r#"
         #define CLOTH_COMPONENT_WORDS 2
         groupshared uint BODY_LEAVES, BODY_TRIANGLES, visits;
         float3 body_lo_load(uint node){visits++;return float3(-1);}
@@ -346,7 +327,7 @@ fn cloth_membership_visits_each_node_once_for_collinear_boxes() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_unit_handles_lengths_areas_and_zero() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_unit")], "", r#"
+    cloth_numeric_contract(&["closest"], "", r#"
         float3 direction=normalize(float3(1,2,-3));
         ok=ok&&length(cloth_unit(scale*direction)-direction)<1e-6;
         ok=ok&&length(cloth_unit(scale*scale*direction)-direction)<1e-6;
@@ -358,7 +339,7 @@ fn cloth_unit_handles_lengths_areas_and_zero() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_closest_preserves_regions_and_collapsed_triangles_across_units() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_closest")], "", r#"
+    cloth_numeric_contract(&["closest"], "", r#"
         float3 a=0,b=float3(1,0,0)*scale,c=float3(0,1,0)*scale,w;
         float3 q=cloth_closest(float3(.2,.3,1)*scale,a,b,c,w);
         ok=ok&&length(q/scale-float3(.2,.3,0))<1e-5&&length(w-float3(.5,.2,.3))<1e-5;
@@ -372,7 +353,7 @@ fn cloth_closest_preserves_regions_and_collapsed_triangles_across_units() -> Res
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_body_cross_preserves_intersection_parallel_and_zero_across_units() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_BODY,"cloth_body_cross")], "", r#"
+    cloth_numeric_contract(&["closest","body_contact_geometry"], "", r#"
         float3 a=0,b=float3(1,0,0)*scale,c=float3(0,1,0)*scale,w;float t;
         bool hit=cloth_body_cross(float3(.2,.3,-1)*scale,float3(.2,.3,1)*scale,a,b,c,t,w);
         ok=ok&&hit&&abs(t-.5)<1e-5&&length(w-float3(.5,.2,.3))<1e-5;
@@ -398,55 +379,70 @@ fn cloth_proximity_normal_is_radial_and_never_flips_across_units() -> Result<()>
     // free on every side: every separation gets its radial normal, including
     // the tangent and the far side of an open rim. A separation that reversed
     // during the tick (d_old at its start) keeps the side it came from.
-    cloth_numeric_contract(&[(CLOTH_BODY,"cloth_proximity_normal")], "", r#"
+    cloth_numeric_contract(&["closest","body_contact_geometry"], "", r#"
         float t=scale;float3 n,up=float3(0,1,0),right=float3(1,0,0),down=float3(0,-1,0);
         float3 over_top=float3(-1.5,1,0)*t,beyond=float3(.6,.8,0)*t,tangent=float3(.5,0,0)*t,tiny=float3(1e-7,0,0)*t;
-        ok=ok&&cloth_proximity_normal(over_top,over_top,up,up,true,true,t,n)&&length(n-normalize(float3(-1.5,1,0)))<1e-5;
-        ok=ok&&!cloth_proximity_normal(over_top,over_top,right,right,true,false,t,n);
-        ok=ok&&cloth_proximity_normal(beyond,beyond,up,up,true,false,t,n)&&length(n-float3(.6,.8,0))<1e-5;
-        ok=ok&&cloth_proximity_normal(beyond,beyond,right,right,true,false,t,n)&&length(n-float3(.6,.8,0))<1e-5;
-        ok=ok&&!cloth_proximity_normal(-beyond,-beyond,up,up,true,true,t,n);
-        ok=ok&&cloth_proximity_normal(tiny,tiny,up,up,true,true,t,n)&&all(n==up);
-        ok=ok&&cloth_proximity_normal(over_top,over_top,right,right,false,false,t,n)&&length(n-normalize(float3(-1.5,1,0)))<1e-5;
-        ok=ok&&cloth_proximity_normal(-beyond,-beyond,up,up,false,true,t,n)&&length(n+float3(.6,.8,0))<1e-5;
-        ok=ok&&cloth_proximity_normal(tangent,tangent,up,up,false,false,t,n)&&length(n-right)<1e-5;
-        ok=ok&&cloth_proximity_normal(tiny,tiny,up,up,false,true,t,n)&&all(n==up);
+        ok=ok&&cloth_proximity_normal(over_top,over_top,up,true,true,t,n)&&length(n-normalize(float3(-1.5,1,0)))<1e-5;
+        ok=ok&&!cloth_proximity_normal(over_top,over_top,right,true,false,t,n);
+        ok=ok&&cloth_proximity_normal(beyond,beyond,up,true,false,t,n)&&length(n-float3(.6,.8,0))<1e-5;
+        ok=ok&&cloth_proximity_normal(beyond,beyond,right,true,false,t,n)&&length(n-float3(.6,.8,0))<1e-5;
+        ok=ok&&!cloth_proximity_normal(-beyond,-beyond,up,true,true,t,n);
+        ok=ok&&cloth_proximity_normal(tiny,tiny,up,true,true,t,n)&&all(n==up);
+        ok=ok&&cloth_proximity_normal(over_top,over_top,right,false,false,t,n)&&length(n-normalize(float3(-1.5,1,0)))<1e-5;
+        ok=ok&&cloth_proximity_normal(-beyond,-beyond,up,false,true,t,n)&&length(n+float3(.6,.8,0))<1e-5;
+        ok=ok&&cloth_proximity_normal(tangent,tangent,up,false,false,t,n)&&length(n-right)<1e-5;
+        ok=ok&&cloth_proximity_normal(tiny,tiny,up,false,true,t,n)&&all(n==up);
         // Pure tangential travel above the margin stays radial (outside thickness, no contact).
         float3 above=float3(0,.5,0)*t;
         float3 pass1=float3(1.3,1.1,0)*t,pass2=float3(1.4,1.2,0)*t;
-        ok=ok&&cloth_proximity_normal(pass1,float3(-1.3,1.1,0)*t,up,up,false,true,t,n)&&length(n-normalize(pass1))<1e-5&&dot(pass1,n)>=t;
-        ok=ok&&cloth_proximity_normal(pass2,float3(-1.5,1.05,0)*t,up,up,false,true,t,n)&&length(n-normalize(pass2))<1e-5&&dot(pass2,n)>=t;
+        ok=ok&&cloth_proximity_normal(pass1,float3(-1.3,1.1,0)*t,up,false,true,t,n)&&length(n-normalize(pass1))<1e-5&&dot(pass1,n)>=t;
+        ok=ok&&cloth_proximity_normal(pass2,float3(-1.5,1.05,0)*t,up,false,true,t,n)&&length(n-normalize(pass2))<1e-5&&dot(pass2,n)>=t;
         // Passed through during the tick: from above to below, or (on a solid) from inside out.
-        ok=ok&&cloth_proximity_normal(-above,above,up,up,false,true,t,n)&&length(n-up)<1e-5;
-        ok=ok&&cloth_proximity_normal(-above,above,up,up,true,true,t,n)&&length(n-up)<1e-5;
-        ok=ok&&!cloth_proximity_normal(above,-above,up,up,true,true,t,n);
-        ok=ok&&cloth_proximity_normal(tiny,above,right,right,false,false,t,n)&&length(n-up)<1e-5;
+        ok=ok&&cloth_proximity_normal(-above,above,up,false,true,t,n)&&length(n-up)<1e-5;
+        ok=ok&&cloth_proximity_normal(-above,above,up,true,true,t,n)&&length(n-up)<1e-5;
+        ok=ok&&!cloth_proximity_normal(above,-above,up,true,true,t,n);
+        ok=ok&&cloth_proximity_normal(tiny,above,right,false,false,t,n)&&length(n-up)<1e-5;
         // Oblique and sliding crossings through the face or its rounded rim keep the entry side on the margin capsule.
         float3 cap_pos=float3(.5,sqrt(.75),0),cap_neg=float3(-.5,sqrt(.75),0);
-        ok=ok&&cloth_proximity_normal(float3(.5,-.5,0)*t,float3(3,.5,0)*t,up,up,false,true,t,n)&&length(n-cap_pos)<1e-5&&dot(float3(.5,-.5,0)*t,n)<t;
-        ok=ok&&cloth_proximity_normal(float3(.5,-.5,0)*t,float3(3,.5,0)*t,up,up,true,true,t,n)&&length(n-cap_pos)<1e-5;
-        ok=ok&&!cloth_proximity_normal(float3(.5,-.1,0)*t,float3(3,.9,0)*t,down,down,true,true,t,n);
-        ok=ok&&cloth_proximity_normal(float3(0,-.5,0)*t,float3(5,.5,0)*t,up,up,false,true,t,n)&&length(n-up)<1e-5;
-        ok=ok&&cloth_proximity_normal(float3(-.5,-1.5,0)*t,float3(5,1.5,0)*t,up,up,false,true,t,n)&&length(n-cap_neg)<1e-5&&dot(float3(-.5,-1.5,0)*t,n)<t;
-        ok=ok&&cloth_proximity_normal(tiny,float3(5,.5,0)*t,up,up,false,true,t,n)&&length(n-up)<1e-5;
-        ok=ok&&!cloth_proximity_normal(tiny,float3(5,-.5,0)*t,up,up,true,true,t,n);
+        ok=ok&&cloth_proximity_normal(float3(.5,-.5,0)*t,float3(3,.5,0)*t,up,false,true,t,n)&&length(n-cap_pos)<1e-5&&dot(float3(.5,-.5,0)*t,n)<t;
+        ok=ok&&cloth_proximity_normal(float3(.5,-.5,0)*t,float3(3,.5,0)*t,up,true,true,t,n)&&length(n-cap_pos)<1e-5;
+        ok=ok&&!cloth_proximity_normal(float3(.5,-.1,0)*t,float3(3,.9,0)*t,down,true,true,t,n);
+        ok=ok&&cloth_proximity_normal(float3(0,-.5,0)*t,float3(5,.5,0)*t,up,false,true,t,n)&&length(n-up)<1e-5;
+        ok=ok&&cloth_proximity_normal(float3(-.5,-1.5,0)*t,float3(5,1.5,0)*t,up,false,true,t,n)&&length(n-cap_neg)<1e-5&&dot(float3(-.5,-1.5,0)*t,n)<t;
+        ok=ok&&cloth_proximity_normal(tiny,float3(5,.5,0)*t,up,false,true,t,n)&&length(n-up)<1e-5;
+        ok=ok&&!cloth_proximity_normal(tiny,float3(5,-.5,0)*t,up,true,true,t,n);
         // Crossings beyond the rounded rim (e.g. convex ridge neighbour or approaching an open rim from outside) keep radial separation instead of flipping or dropping.
         float3 ridge=float3(.363,.893,0)*t,rim_low=float3(.5,-.5,0)*t;
-        ok=ok&&cloth_proximity_normal(ridge,float3(2.23,-.134,0)*t,up,up,false,false,t,n)&&length(n-normalize(ridge))<1e-5;
-        ok=ok&&cloth_proximity_normal(rim_low,float3(3,.5,0)*t,up,up,false,false,t,n)&&length(n-normalize(rim_low))<1e-5;
-        ok=ok&&!cloth_proximity_normal(rim_low,float3(3,.5,0)*t,up,up,true,false,t,n);
+        ok=ok&&cloth_proximity_normal(ridge,float3(2.23,-.134,0)*t,up,false,false,t,n)&&length(n-normalize(ridge))<1e-5;
+        ok=ok&&cloth_proximity_normal(rim_low,float3(3,.5,0)*t,up,false,false,t,n)&&length(n-normalize(rim_low))<1e-5;
+        ok=ok&&!cloth_proximity_normal(rim_low,float3(3,.5,0)*t,up,true,false,t,n);
         // Crossing outside the margin cylinder does not extend an edge into a shelf.
-        ok=ok&&!cloth_proximity_normal(float3(1.5,-.1,0)*t,float3(1.5,.1,0)*t,up,up,false,true,t,n);
-        ok=ok&&!cloth_proximity_normal(float3(1.,-.1,0)*t,float3(1.,.1,0)*t,up,up,true,true,t,n);
+        ok=ok&&!cloth_proximity_normal(float3(1.5,-.1,0)*t,float3(1.5,.1,0)*t,up,false,true,t,n);
+        ok=ok&&!cloth_proximity_normal(float3(1.,-.1,0)*t,float3(1.,.1,0)*t,up,true,true,t,n);
         float3 shelf=float3(1.5,-.1,0)*t;
-        ok=ok&&cloth_proximity_normal(shelf,float3(1.5,.1,0)*t,up,up,false,false,t,n)&&dot(shelf,n)>=t;
-        // Co-rotating a solid face and nearby cloth past 90 degrees keeps the outward contact.
-        float3 rot_f=float3(-sqrt(.75),-.5,0);
-        ok=ok&&cloth_proximity_normal(.5*t*rot_f,above,rot_f,up,true,false,t,n)&&length(n-rot_f)<1e-5;
-        ok=ok&&cloth_proximity_normal(-.5*t*rot_f,above,rot_f,up,true,true,t,n)&&length(n-rot_f)<1e-5;
-        ok=ok&&cloth_proximity_normal(.5*t*rot_f,above,rot_f,up,false,false,t,n)&&length(n-rot_f)<1e-5;
-        // Purely in-plane crossing of an open rim keeps its entry side.
-        ok=ok&&cloth_proximity_normal(float3(-.5,0,0)*t,float3(.5,0,0)*t,up,up,false,true,t,n)&&length(n-right)<1e-5;
+        ok=ok&&cloth_proximity_normal(shelf,float3(1.5,.1,0)*t,up,false,false,t,n)&&dot(shelf,n)>=t;
+        // Co-rotating a solid face and nearby cloth past 90 degrees (both out-of-plane and in-plane) keeps the outward contact.
+        float c120=-.5,s120=sqrt(.75);
+        float3 rot_f=float3(-s120,c120,0);
+        float3 rot_old=cloth_rotate_old_separation(above,float3(0),float3(0,0,t),up,float3(0),float3(0,0,t),rot_f);
+        ok=ok&&cloth_proximity_normal(.5*t*rot_f,rot_old,rot_f,true,false,t,n)&&length(n-rot_f)<1e-5;
+        ok=ok&&cloth_proximity_normal(-.5*t*rot_f,rot_old,rot_f,true,true,t,n)&&length(n-rot_f)<1e-5;
+        ok=ok&&cloth_proximity_normal(.5*t*rot_f,rot_old,rot_f,false,false,t,n)&&length(n-rot_f)<1e-5;
+        float3 front=float3(0,0,1);
+        float3 d_ip=float3(-s120*.5,c120*.5,.05)*t,d_ip_old=float3(0,.5,.05)*t;
+        float3 rot_ip=cloth_rotate_old_separation(d_ip_old,float3(0),float3(t,0,0),front,float3(0),float3(c120,s120,0)*t,front);
+        ok=ok&&cloth_proximity_normal(d_ip,rot_ip,front,true,false,t,n)&&length(n-normalize(d_ip))<1e-5;
+        // Head-on in-plane reversals keep the entry side (including asymmetric travel); grazing same-side passes use the swept closest-approach normal without backward drag.
+        ok=ok&&cloth_proximity_normal(float3(-.5,0,0)*t,float3(.5,0,0)*t,up,false,true,t,n)&&length(n-right)<1e-5;
+        ok=ok&&cloth_proximity_normal(float3(-7,0,0)*t,float3(3,0,0)*t,up,false,true,t,n)&&length(n-right)<1e-5;
+        ok=ok&&cloth_proximity_normal(float3(0,-.16,.0007)*t,float3(0,.84,.0007)*t,front,true,false,t,n)&&length(n-front)<1e-5;
+        ok=ok&&cloth_proximity_normal(float3(0,-.5,.05)*t,float3(0,.5,.05)*t,front,true,false,t,n)&&length(n-front)<1e-5;
+        float3 graze=float3(5,.5,0)*t;
+        ok=ok&&cloth_proximity_normal(graze,float3(-5,.5,0)*t,up,false,false,t,n)&&length(n-up)<1e-5&&abs(dot(graze,n)-.5*t)<1e-4*t;
+        float3 short_graze=float3(.4,.95,0)*t;
+        ok=ok&&cloth_proximity_normal(short_graze,float3(-.4,.95,0)*t,up,false,false,t,n)&&length(n-up)<1e-5&&abs(dot(short_graze,n)-.95*t)<1e-4*t;
+        float3 graze_clear=float3(5,1.1,0)*t;
+        ok=ok&&cloth_proximity_normal(graze_clear,float3(-5,1.1,0)*t,up,false,false,t,n)&&dot(graze_clear,n)>=t;
     "#)
 }
 #[test]
@@ -507,22 +503,7 @@ fn cloth_body_generate_recovers_tip_rotation_and_rim_contacts() -> Result<()> {
             }
         }
     "#;
-    let functions = [
-        (CLOTH_CLOSEST, "cloth_unit"),
-        (CLOTH_CLOSEST, "cloth_closest"),
-        (CLOTH_CLOSEST, "sim_face_crossing"),
-        (CLOTH_SELF, "cloth_segments"),
-        (CLOTH_BODY, "cloth_body_cross"),
-        (CLOTH_BODY, "cloth_box_distance"),
-        (CLOTH_BODY, "cloth_body_indices"),
-        (CLOTH_BODY, "cloth_body_component"),
-        (CLOTH_BODY, "cloth_crossed_face_margin"),
-        (CLOTH_BODY, "cloth_proximity_normal"),
-        (CLOTH_BODY, "cloth_body_memberships"),
-        (CLOTH_BODY, "cloth_first_body_crossing"),
-        (CLOTH_BODY, "cloth_body_generate"),
-    ];
-    cloth_numeric_contract(&functions, setup, r#"
+    cloth_numeric_contract(&["closest","self_geometry","body_contacts"], setup, r#"
         THICKNESS=scale; SELF_MARGIN=.5*scale;
         float t=THICKNESS;
         // Single cloth triangle (0,1,2): vertices 0,1,2 with full 1-ring connectivity.
@@ -632,6 +613,48 @@ fn cloth_body_generate_recovers_tip_rotation_and_rim_contacts() -> Result<()> {
         bool rot_rim_final_side=false;
         for(uint k=0;k<rec_count;k++) { if(rec_kind[k]==2) rot_rim_final_side=(rec_plane[k].x>.999); }
         ok=ok&&rot_rim_final_side;
+
+        // 4. Grazing pass over a stationary sheet vertex at height 0.5T:
+        //    closest cloth material point slides from (-5, 0.5, 0)T to (+5, 0.5, 0)T.
+        //    The kind-3 reciprocal contact must point upward (+y) along the swept
+        //    closest approach instead of pulling backward (-x) against the slide.
+        col_o[0]=float3(0,0,0)*t; col_o[1]=float3(-20,0,-20)*t; col_o[2]=float3(-20,0,20)*t;
+        for(uint k=0;k<3;k++) col_p[k]=col_o[k];
+        col_tri[0]=float4(0,1,2,0); // sheet (component 0), normal +y
+        build_bvh();
+        cloth_o[0]=float3(-5,.5,0)*t; cloth_o[1]=float3(-3,.5,-2)*t; cloth_o[2]=float3(-3,.5,2)*t;
+        cloth_p[0]=float3(5,.5,0)*t;  cloth_p[1]=float3(7,.5,-2)*t;  cloth_p[2]=float3(7,.5,2)*t;
+        rec_count=0;
+        cloth_body_generate(0);
+        bool got_graze=false, bad_graze=false;
+        for(uint k=0;k<rec_count;k++) {
+            if(rec_kind[k]==3) {
+                if(length(rec_plane[k].xyz-float3(0,1,0))<1e-4 && abs(rec_plane[k].w-t)<1e-4*t) got_graze=true;
+                else bad_graze=true;
+            }
+        }
+        ok=ok&&got_graze&&!bad_graze;
+        // 4b. Short grazing pass with positive endpoint dot product: (-0.4, 0.95, 0)T -> (+0.4, 0.95, 0)T.
+        //     Both endpoints are 1.031T from the vertex, but the interior closest approach is 0.95T.
+        //     Must still emit an upward kind-3 row with offset T.
+        cloth_o[0]=float3(-.4,.95,0)*t; cloth_o[1]=float3(1.6,.95,-2)*t; cloth_o[2]=float3(1.6,.95,2)*t;
+        cloth_p[0]=float3(.4,.95,0)*t;  cloth_p[1]=float3(2.4,.95,-2)*t; cloth_p[2]=float3(2.4,.95,2)*t;
+        rec_count=0;
+        cloth_body_generate(0);
+        bool got_short_graze=false, bad_short_graze=false;
+        for(uint k=0;k<rec_count;k++) {
+            if(rec_kind[k]==3) {
+                if(length(rec_plane[k].xyz-float3(0,1,0))<1e-4 && abs(rec_plane[k].w-t)<1e-4*t) got_short_graze=true;
+                else bad_short_graze=true;
+            }
+        }
+        ok=ok&&got_short_graze&&!bad_short_graze;
+        // Same grazing pass above the margin (height 1.1T) emits no kind-3 row.
+        cloth_o[0]=float3(-5,1.1,0)*t; cloth_o[1]=float3(-3,1.1,-2)*t; cloth_o[2]=float3(-3,1.1,2)*t;
+        cloth_p[0]=float3(5,1.1,0)*t;  cloth_p[1]=float3(7,1.1,-2)*t;  cloth_p[2]=float3(7,1.1,2)*t;
+        rec_count=0;
+        cloth_body_generate(0);
+        for(uint k=0;k<rec_count;k++) { if(rec_kind[k]==3) ok=false; }
     "#)
 }
 #[test]
@@ -640,7 +663,7 @@ fn sim_face_crossing_finds_either_side_and_moving_faces_across_units() -> Result
     // Triangle in y=0 wound toward +y. A path through it from the front is a
     // crossing for a solid and a sheet; from the back only for a sheet. A
     // face sweeping a resting point crosses it from the face's front.
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"sim_face_crossing")], "", r#"
+    cloth_numeric_contract(&["closest"], "", r#"
         float u=scale;float time,side;float3 w,n;
         float3 a=0,b=float3(0,0,1)*u,c=float3(1,0,0)*u,lift=float3(0,.5,0)*u;
         float3 top=float3(.2,.5,.2)*u,bottom=float3(.2,-.5,.2)*u;
@@ -664,7 +687,8 @@ fn sim_face_crossing_finds_either_side_and_moving_faces_across_units() -> Result
             float travel=16777216.*(j+1);
             P=float3(-travel,.25,1);Q=float3(2*travel,.25,-2);
             float3 shift=float3(0,0,3);
-            ok=ok&&sim_face_crossing(P,Q,A,narrow,skew,A,narrow,skew,true,time,w,n,side)&&abs(time-1./3)<1e-6;
+            ok=ok&&sim_face_crossing(P,Q,A,narrow,skew,A,narrow,skew,true,time,w,n,side)&&abs(time-1./3)<1e-6
+                 &&length(w-float3(.25,.5,.25))<1e-6;
             if(j==0) ok=ok&&!sim_face_crossing(P+4*B,Q+4*B,A,narrow,skew,A,narrow,skew,true,time,w,n,side);
             ok=ok&&sim_face_crossing(P,Q+shift,A,narrow,skew,shift,narrow+shift,skew+shift,true,time,w,n,side)&&abs(time-1./3)<1e-6;
         }
@@ -689,6 +713,26 @@ fn sim_face_crossing_finds_either_side_and_moving_faces_across_units() -> Result
         // The complementary sweep crosses just outside BC.
         P=float3(3*eps,.25,1);Q=float3(-eps,.25,-1);
         ok=ok&&!sim_face_crossing(P,Q,-B,A,C,-B,A,C,true,time,w,n,side);
+        // Changing y must not hide the edge-relative x motion. At half
+        // time x is +eps, just outside the triangle's x <= 0 edge.
+        Q.y=.5;
+        ok=ok&&!sim_face_crossing(P,Q,-B,A,C,-B,A,C,true,time,w,n,side);
+        // The plane-height difference is subnormal, while the swept volume
+        // and the small weight at B are both representable.
+        // Read the zero-initialized word so the driver executes the subnormal case.
+        float L=exp2(20.),height=asfloat(result_load(i)+1u);
+        float3 wideB=L*C,wideC=L*(B+C);
+        P=float3(.5*L,.5*L+.125,height);
+        Q=float3(.5*L+.25,.5*L+.375,-height);
+        ok=ok&&sim_face_crossing(P,Q,A,wideB,wideC,A,wideB,wideC,true,time,w,n,side)
+             &&all(isfinite(w))&&abs(w.y-exp2(-23.))<exp2(-26.);
+        // Tilting the plane gives the same small weight with normal inputs.
+        float rise=exp2(-110.);
+        wideB.z=rise;wideC.z=rise;
+        P=float3(.5*L,.5*L+.125,asfloat(asuint(.5*rise)+3u));
+        Q=float3(.625*L,.625*L+.125,asfloat(asuint(.625*rise)+1u));
+        ok=ok&&sim_face_crossing(P,Q,A,wideB,wideC,A,wideB,wideC,true,time,w,n,side)
+             &&all(isfinite(w))&&abs(w.y-exp2(-23.))<exp2(-26.);
         // A one-ulp departure from the vertex changes the plane height
         // along the displacement, even when both endpoint dots round to zero.
         edgeB=float3(1,1,1);edgeC=float3(0,16,1);
@@ -714,8 +758,7 @@ fn sim_face_crossing_finds_either_side_and_moving_faces_across_units() -> Result
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_self_normal_preserves_crossings_and_gap_direction_across_units() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_unit"),(CLOTH_SELF,"cloth_self_normal")],
-        "groupshared float SELF_MARGIN;", r#"
+    cloth_numeric_contract(&["closest","self_geometry"], "groupshared float SELF_MARGIN;", r#"
         SELF_MARGIN=.03*scale;float distance;
         float3 delta=float3(0,0,-.001)*scale,old_delta=-delta,area=float3(0,0,1)*scale*scale;
         float3 n=cloth_self_normal(delta,old_delta,area,true,2*SELF_MARGIN,distance);
@@ -729,37 +772,31 @@ fn cloth_self_normal_preserves_crossings_and_gap_direction_across_units() -> Res
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_face_region_tolerance_tracks_thickness_across_units() -> Result<()> {
-    // Execute the shipped face-region expression, with projected points just
-    // inside, at the boundary and well outside a finite triangular face.
-    let epsilon = CLOTH_BODY.lines().find(|s| s.contains("float face_epsilon=")).unwrap();
-    let predicate = CLOTH_BODY.lines().find(|s| s.contains("bool face_region=")).unwrap();
-    let checks = format!(r#"
+    cloth_numeric_contract(&["closest"], "groupshared float THICKNESS;", r#"
         THICKNESS=.01*scale;
         float3 a=0,b=float3(1,0,0)*scale,c=float3(0,1,0)*scale,w;
-        for(uint j=0;j<3;j++) {{
+        for(uint j=0;j<3;j++) {
             float3 projected=float3(.5,j==0?.1:(j==1?0.:-.001),0)*scale;
             float3 closest=cloth_closest(projected,a,b,c,w);
-            {epsilon}
-            {predicate}
+            bool face_region=cloth_face_region(w,projected,closest,THICKNESS);
             ok=ok&&(face_region==(j<2));
-        }}
+        }
         // Vary thickness independently of triangle size: the contact band
         // follows the fabric, rather than collider tessellation or world units.
-        for(uint j=0;j<6;j++) {{
+        for(uint j=0;j<6;j++) {
             THICKNESS=(j/2==0?.001:(j/2==1?.01:.1))*scale;
             float3 projected=float3(.5*scale,(j%2==0?-1e-6:-1e-3)*THICKNESS,0);
             float3 closest=cloth_closest(projected,a,b,c,w);
-            {epsilon}
-            {predicate}
+            bool face_region=cloth_face_region(w,projected,closest,THICKNESS);
             ok=ok&&(face_region==(j%2==0));
-        }}"#);
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_closest")], "groupshared float THICKNESS;", &checks)
+        }
+    "#)
 }
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_stretch_uses_rest_length_for_collapsed_edges() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_SOLVER,"StretchConstraint"), (CLOTH_SOLVER,"cloth_load_stretch"), (CLOTH_SOLVER,"cloth_project_stretch"), (CLOTH_SOLVER,"cloth_stretch")], r#"
+    cloth_numeric_contract(&["stretch"], r#"
         groupshared float3 cloth_x[4];
         float3 p_load(uint i){return cloth_x[i];}
         void p_store(uint i,float3 x){cloth_x[i]=x;}groupshared float rest_length;
@@ -781,7 +818,7 @@ fn cloth_stretch_uses_rest_length_for_collapsed_edges() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_bend_keeps_small_hinges_and_rejects_collapsed_faces() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_HINGE,"BendConstraint"), (CLOTH_HINGE,"cloth_load_bend"), (CLOTH_HINGE,"cloth_project_bend"), (CLOTH_HINGE,"cloth_bend")], r#"
+    cloth_numeric_contract(&["hinge"], r#"
         groupshared float3 cloth_x[4];
         float3 p_load(uint i){return cloth_x[i];}
         void p_store(uint i,float3 x){cloth_x[i]=x;}
@@ -811,7 +848,9 @@ fn cloth_bend_keeps_small_hinges_and_rejects_collapsed_faces() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_contact_projection_and_friction_preserve_mass_and_length_units() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_unit"),(CLOTH_SELF,"cloth_contacts_jacobi")], r#"
+    cloth_numeric_contract(&["closest","self"], r#"
+        #define CLOTH_SKIP_GENERATE
+        #define CLOTH_SKIP_REFIT
         static const uint CLOTH_VERTICES=4,CONTACT_CAPACITY=1;
         groupshared float3 cloth_x[4],correction[4];
         groupshared uint pair_probe;
@@ -857,7 +896,9 @@ fn cloth_self_contact_friction_is_coulomb_and_equal_and_opposite() -> Result<()>
     // both copies of the row see the same data and must apply opposite,
     // equal corrections. Small relative travel sticks, large travel slips
     // by the Coulomb cone 0.6 times the normal multiplier.
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_unit"),(CLOTH_SELF,"cloth_contacts_jacobi")], r#"
+    cloth_numeric_contract(&["closest","self"], r#"
+        #define CLOTH_SKIP_GENERATE
+        #define CLOTH_SKIP_REFIT
         static const uint CLOTH_VERTICES=2;
         groupshared float3 cloth_x[2],cloth_old[2],correction[2];
         float3 p_load(uint i){return i<2?cloth_x[i]:float3(0);}
@@ -892,21 +933,22 @@ fn cloth_self_contact_friction_is_coulomb_and_equal_and_opposite() -> Result<()>
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_tangent_fallback_is_relative_to_the_local_tangent() -> Result<()> {
-    let predicate = CLOTH_SOLVER.lines().find(|s| s.contains("float tangent_length2=")).unwrap();
-    let checks = format!(r#"
-        for(uint j=0;j<3;j++) {{
-            float3 n=float3(1,2,3)*scale*scale;
+    cloth_numeric_contract(&["closest"], "", r#"
+        for(uint j=0;j<3;j++) {
+            float3 n=cloth_unit(float3(1,2,3)*scale*scale);
             float3 t=j==0?float3(1,0,0)*scale:(j==1?float3(1,2,3)*scale:float3(0));
-            {predicate}
-            ok=ok&&length(t)>0&&abs(dot(cloth_unit(t),n))<1e-5;
-        }}"#);
-    cloth_numeric_contract(&[(CLOTH_CLOSEST,"cloth_unit")], "", &checks)
+            t=cloth_surface_tangent(n,t);
+            float3 direction=cloth_unit(t);
+            float3 expected=j==0 ? cloth_unit(float3(1,0,0)-n.x*n) : cloth_unit(cross(float3(0,1,0),n));
+            ok=ok&&length(t)>0&&length(direction-expected)<1e-5;
+        }
+    "#)
 }
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn cloth_segment_degeneracy_tracks_thickness_for_either_edge() -> Result<()> {
-    cloth_numeric_contract(&[(CLOTH_SELF,"cloth_segments")], "groupshared float SELF_MARGIN;", r#"
+    cloth_numeric_contract(&["closest","self_geometry"], "groupshared float SELF_MARGIN;", r#"
         SELF_MARGIN=.03*scale;float s,t;
         float3 p=float3(-.5,0,0)*scale,q=-p,a=float3(0,-.5,0)*scale,b=-a;
         cloth_segments(p,q,a,b,2*SELF_MARGIN,s,t);ok=ok&&abs(s-.5)<1e-5&&abs(t-.5)<1e-5;
@@ -923,8 +965,7 @@ fn cloth_segment_degeneracy_tracks_thickness_for_either_edge() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn volume_shear_resolves_small_strain_under_uniform_dilation() -> Result<()> {
-    let volume = include_str!("../../../libraries/sim/soft/volume.slang");
-    cloth_numeric_contract(&[(volume, "soft_iso_constraint")], "", r#"
+    cloth_numeric_contract(&["iso_constraint"], "", r#"
         float3 diagonal,offDiagonal;
         float3 x=float3(0,scale,0), y=float3(-scale,0,0), z=float3(0,0,scale);
         float j=dot(x,cross(y,z));
@@ -940,65 +981,63 @@ fn volume_shear_resolves_small_strain_under_uniform_dilation() -> Result<()> {
 fn soft_contact_resolves_interior_swept_crossing() -> Result<()> {
     // The face's unnormalized signed gap at the stationary origin is
     // proportional to (t - 1/4)(t - 3/4). Both endpoint gaps are positive.
-    let contact = include_str!("../../../libraries/sim/soft/contact.slang");
-    let source = contact.replace("#include \"sim/soft/closest.slang\"", CLOTH_CLOSEST)
-        .replace("Inputs inputs", "ContactInputs inputs");
-    let solve = include_str!("../../../libraries/sim/soft/contact_constraint.slang");
-    let setup = format!(r#"
-        struct ContactInputs {{ uint collider; float restOffset,contactOffset,staticFriction,dynamicFriction; }};
+    let setup = r#"
+        struct ContactInputs { uint collider; float restOffset,contactOffset,staticFriction,dynamicFriction; };
         groupshared float3 delta;
         groupshared float shift;
         groupshared bool rotating;
         groupshared bool resting, embedded, rim, thinBoard, reverseFaces;
         groupshared float3 split;
-        float3 vertex(uint id,float t) {{
-            if(thinBoard) {{
+        float3 vertex(uint id,float t) {
+            if(thinBoard) {
                 // The stationary sample clears the top by 1.2 mm. The bottom
                 // lies inside the 4 mm envelope but faces away from the sample.
                 float height=id<3 ? -.001 : -.003;
                 uint corner=id<3 ? id : 5-id;
                 return corner==0 ? float3(-1,height,-1) :
                     (corner==1 ? float3(0,height,1) : float3(1,height,-1));
-            }}
-            if(rim) {{
+            }
+            if(rim) {
                 // +X wall contains the projection; +Y tread ends 1.5 mm to its left.
                 if(id<3) return id==0?float3(-.0012,-1,-1):(id==1?float3(-.0012,1,-1):float3(-.0012,0,1));
                 return id==3?float3(-.0015,0,-1):(id==4?float3(-1,0,0):float3(-.0015,0,1));
-            }}
+            }
             float3 center=float3(t,t-0.1875,shift);
             float3 u=float3(1,t,0),v=float3(0,0,-1);
-            if(rotating) {{center=0;u=float3(1-t,t-.5,0);}}
-            if(resting) {{center=0; u=float3(1,0,0);}}
+            if(rotating) {center=0;u=float3(1-t,t-.5,0);}
+            if(resting) {center=0; u=float3(1,0,0);}
             return center+(id==0?-2*u-2*v:(id==1?2*u-2*v:4*v));
-        }}
-        float3 previous_collider_position_load(uint i) {{return vertex(i,0);}}
-        float3 collider_position_load(uint i) {{return vertex(i,1);}}
-        uint4 boundary_ids_load(uint i) {{return 0;}}
-        float4 boundary_weights_load(uint i) {{return float4(1,0,0,0);}}
-        float3 p_load(uint i) {{return resting?float3(0,embedded?-.0005:.0002,0):(rotating?float3(.25,-.5,0):0);}}
-        float3 old_load(uint i) {{return resting?float3(0,embedded?-.0002:.0002,0):-p_load(i);}}
-        float mass_load(uint i) {{return 1;}}
-        uint4 step_clock_load(uint i) {{return 1;}}
-        float step_fraction_load(uint i) {{return 1;}}
-        uint geometry_triangle_count(uint i) {{return rim?2:1;}}
-        uint3 geometry_triangle_load(uint i,uint f) {{return uint3(0,1,2)+3*(reverseFaces?1-f:f);}}
-        float3 collider_lo_load(uint i) {{return -100;}}
-        float3 collider_hi_load(uint i) {{return 100;}}
-        float3 split_shift_load(uint i) {{return split;}}
-        void split_shift_store(uint i,float3 value) {{split=value;}}
-        void p_store(uint i,float3 value) {{delta=value-p_load(i);}}
+        }
+        float3 previous_collider_position_load(uint i) {return vertex(i,0);}
+        float3 collider_position_load(uint i) {return vertex(i,1);}
+        uint4 boundary_ids_load(uint i) {return 0;}
+        float4 boundary_weights_load(uint i) {return float4(1,0,0,0);}
+        float3 p_load(uint i) {return resting?float3(0,embedded?-.0005:.0002,0):(rotating?float3(.25,-.5,0):0);}
+        float3 old_load(uint i) {return resting?float3(0,embedded?-.0002:.0002,0):-p_load(i);}
+        float mass_load(uint i) {return 1;}
+        uint4 step_clock_load(uint i) {return 1;}
+        float step_fraction_load(uint i) {return 1;}
+        uint geometry_triangle_count(uint i) {return rim?2:1;}
+        uint3 geometry_triangle_load(uint i,uint f) {return uint3(0,1,2)+3*(reverseFaces?1-f:f);}
+        float3 collider_lo_load(uint i) {return -100;}
+        float3 collider_hi_load(uint i) {return 100;}
+        float3 split_shift_load(uint i) {return split;}
+        void split_shift_store(uint i,float3 value) {split=value;}
+        void p_store(uint i,float3 value) {delta=value-p_load(i);}
         groupshared float4 plane, endPlane;
         groupshared float3 motion;
-        void collider_plane_store(uint i,float4 v) {{plane=v;}}
-        float4 collider_plane_load(uint i) {{return plane;}}
-        void collider_end_plane_store(uint i,float4 v) {{endPlane=v;}}
-        float4 collider_end_plane_load(uint i) {{return endPlane;}}
-        void collider_motion_store(uint i,float3 v) {{motion=v;}}
-        float3 collider_motion_load(uint i) {{return motion;}}
-        {source}
-        {solve}
-    "#);
-    cloth_numeric_contract(&[], &setup, r#"
+        void collider_plane_store(uint i,float4 v) {plane=v;}
+        float4 collider_plane_load(uint i) {return plane;}
+        void collider_end_plane_store(uint i,float4 v) {endPlane=v;}
+        float4 collider_end_plane_load(uint i) {return endPlane;}
+        void collider_motion_store(uint i,float3 v) {motion=v;}
+        float3 collider_motion_load(uint i) {return motion;}
+        #define Inputs ContactInputs
+        #include "sim/soft/contact.slang"
+        #undef Inputs
+        #include "sim/soft/contact_constraint.slang"
+    "#;
+    cloth_numeric_contract(&[], setup, r#"
         ContactInputs params={0,.001,.002,0,0};
         delta=0; split=0; rim=false; thinBoard=false; reverseFaces=false; resting=false; embedded=false; rotating=false;
         shift=i==0?10:0;
@@ -1029,8 +1068,6 @@ fn soft_contact_resolves_interior_swept_crossing() -> Result<()> {
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn soft_surface_separates_a_tread_between_clear_vertices() -> Result<()> {
-    let kernel = include_str!("../../../libraries/sim/soft/programs/surface_features.slang");
-    let response = include_str!("../../../libraries/sim/soft/contact_constraint.slang");
     let setup = r#"
         struct FeatureInputs { float restOffset,staticFriction,dynamicFriction; };
         groupshared float3 p[3],split[3];
@@ -1039,12 +1076,14 @@ fn soft_surface_separates_a_tread_between_clear_vertices() -> Result<()> {
         void p_store(uint i,float3 v) {p[i]=v;}
         float3 split_shift_load(uint i) {return split[i];}
         void split_shift_store(uint i,float3 v) {split[i]=v;}
+        #include "sim/soft/closest.slang"
+        #define SOFT_FEATURE_ROW
+        #include "sim/soft/contact_constraint.slang"
+        #define Inputs FeatureInputs
+        #include "sim/soft/triangle_pair.slang"
+        #undef Inputs
     "#;
-    let separate = cloth_declaration(kernel,"separate_triangle").replace("Inputs inputs","FeatureInputs inputs");
-    let functions = [(CLOTH_CLOSEST,"cloth_closest"),(response,"contact_displacements"),
-        (kernel,"TrianglePair"),(kernel,"consider_axis"),(kernel,"clear_pair"),(kernel,"triangle_axes"),
-        (separate.as_str(),"separate_triangle")];
-    cloth_numeric_contract(&functions, setup, r#"
+    cloth_numeric_contract(&[], setup, r#"
         // Only the nodes outside the finite tread move below it. Their edges
         // reach across its rim to the node that remains above the top.
         float3 face[3]={float3(0,0,-1),float3(-1,0,0),float3(0,0,1)};
@@ -1070,51 +1109,97 @@ fn soft_surface_separates_a_tread_between_clear_vertices() -> Result<()> {
         }
         separate_triangle(uint3(0,1,2),old,face,face,params);
         for(uint j=0;j<3;j++) ok=ok&&all(asuint(p[j])==predictedBits[j])&&all(split[j]==0);
+        // Start half a rest offset above the tread and finish below it,
+        // well past the rim. Neither endpoint crosses the finite triangle.
+        params.restOffset=.02*scale;
+        travel=float3(1,-.012,0)*scale;
+        for(uint j=0;j<3;j++) {
+            old[j]=float3(-.01+.001*float(j==1),.01,.001*float(j==2))*scale;
+            precise float3 predicted=old[j]+travel;
+            p[j]=predicted; predictedBits[j]=asuint(predicted); split[j]=0;
+        }
+        separate_triangle(uint3(0,1,2),old,face,face,params);
+        for(uint j=0;j<3;j++) ok=ok&&all(asuint(p[j])==predictedBits[j])&&all(split[j]==0);
+        // A stationary shell over the same tread needs its resting clearance.
+        for(uint j=0;j<3;j++) { p[j]=old[j]; split[j]=0; }
+        separate_triangle(uint3(0,1,2),old,face,face,params);
+        for(uint j=0;j<3;j++) ok=ok&&abs(p[j].y-params.restOffset)<1e-5*scale;
+        // At nanometre scale the squared in-plane edge normal underflows.
+        // A coplanar patch outside the rim must be pushed radially outward.
+        float tiny=1e-9;
+        for(uint j=0;j<3;j++) {
+            face[j]=(j==0?float3(0,0,-1):(j==1?float3(-1,0,0):float3(0,0,1)))*tiny;
+            old[j]=float3(.01+.001*float(j==1),0,.001*float(j==2))*tiny;
+            p[j]=old[j]; split[j]=0;
+        }
+        params.restOffset=.02*tiny;
+        separate_triangle(uint3(0,1,2),old,face,face,params);
+        for(uint j=0;j<3;j++) ok=ok&&abs(p[j].x-params.restOffset)<1e-5*tiny&&p[j].y==0;
     "#)
 }
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn soft_volume_recovers_signed_volume_without_launching_the_nodes() -> Result<()> {
-    let rate = include_str!("../../../libraries/sim/soft/rate.slang");
-    let volume = include_str!("../../../libraries/sim/soft/volume.slang");
-    let setup = format!(r#"
+    let setup = r#"
         groupshared float3 nodes[4], shifts[4];
-        groupshared uint error;
-        uint4 tet_load(uint i) {{return uint4(0,1,2,3);}}
-        float3 tet_grad1_load(uint i) {{return float3(1,0,0);}}
-        float3 tet_grad2_load(uint i) {{return float3(0,1,0);}}
-        float3 tet_grad3_load(uint i) {{return float3(0,0,1);}}
-        float3 old_load(uint i) {{return float3(i==1,i==2,i==3);}}
-        float3 p_load(uint i) {{return nodes[i];}}
-        void p_store(uint i,float3 v) {{nodes[i]=v;}}
-        float3 split_shift_load(uint i) {{return shifts[i];}}
-        void split_shift_store(uint i,float3 v) {{shifts[i]=v;}}
-        float mass_load(uint i) {{return 1;}}
-        float2 tet_compliance_load(uint i) {{return 1;}}
-        float2 tet_lambda_load(uint i) {{return 0;}}
-        void tet_lambda_store(uint i,float2 v) {{}}
-        void attempt_error_atomic_max(uint i,uint v) {{error=v;}}
-        {rate}
-        {volume}
-    "#);
-    cloth_numeric_contract(&[], &setup, r#"
+        groupshared uint error, moved;
+        groupshared float restSize;
+        uint4 tet_load(uint i) {return uint4(0,1,2,3);}
+        float3 tet_grad1_load(uint i) {return float3(1,0,0)/restSize;}
+        float3 tet_grad2_load(uint i) {return float3(0,1,0)/restSize;}
+        float3 tet_grad3_load(uint i) {return float3(0,0,1)/restSize;}
+        float3 old_load(uint i) {return float3(i==1,i==2,-float(i==3));}
+        float3 p_load(uint i) {return nodes[i];}
+        void p_store(uint i,float3 v) {nodes[i]=v;}
+        float3 split_shift_load(uint i) {return shifts[i];}
+        void split_shift_store(uint i,float3 v) {shifts[i]=v;}
+        float mass_load(uint i) {return 1;}
+        float2 tet_compliance_load(uint i) {return 1;}
+        float2 tet_lambda_load(uint i) {return 0;}
+        void tet_lambda_store(uint i,float2 v) {}
+        void moving_atomic_max(uint i,uint v) {moved=max(moved,v);}
+        void attempt_error_atomic_max(uint i,uint v) {error=v;}
+        #include "sim/soft/rate.slang"
+        #include "sim/soft/volume.slang"
+    "#;
+    cloth_numeric_contract(&[], setup, r#"
         float3 initial[4];
+        restSize=1;
         error=0;
+        moved=0;
         for(uint k=0;k<4;++k) {
             initial[k]=old_load(k);
             if(k==3) initial[k].z=(float(i)-2)*.01;
             nodes[k]=initial[k];
             shifts[k]=0;
         }
-        soft_project_tet(0,1./240.,0,true);
+        // Recovery is geometric even with damping and an inverted previous tet.
+        soft_project_tet(0,1./240.,.01,true);
         float j=dot(nodes[1]-nodes[0],cross(nodes[2]-nodes[0],nodes[3]-nodes[0]));
         float3 sum=0;
         for(uint k=0;k<4;++k) {
             sum+=shifts[k];
             ok=ok&&length(nodes[k]-initial[k]-shifts[k])<1.e-6;
         }
-        ok=ok&&error==0&&j>.15&&length(sum)<1.e-6;
+        ok=ok&&error==0&&moved==1&&j>.15&&length(sum)<1.e-6;
+        // Compress the rest tet towards a line. The Newton denominator is
+        // positive in both cases, but the full step would launch the nodes.
+        restSize=scale;
+        for(uint trial=0;trial<2;++trial) {
+            float thin=trial==0?1.e-6:.01;
+            error=0;
+            moved=0;
+            for(uint k=0;k<4;++k) {
+                initial[k]=float3(k==1,k==2,k==3)*float3(1,thin,thin)*scale;
+                nodes[k]=initial[k];
+                shifts[k]=0;
+            }
+            soft_project_tet(0,1./240.,0,true);
+            ok=ok&&error==1&&moved==0;
+            for(uint k=0;k<4;++k)
+                ok=ok&&all(nodes[k]==initial[k])&&all(shifts[k]==0);
+        }
     "#)
 }
 

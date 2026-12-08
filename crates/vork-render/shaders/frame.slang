@@ -1,13 +1,16 @@
+#ifndef VORK_FRAME_SET
+#define VORK_FRAME_SET 0
+#endif
 import vork_constants;
 #if defined(VORK_METAL) && defined(VORK_STAGED_CAMERA)
-[[vk::binding(34,0)]] StructuredBuffer<uint> vork_table_args : register(t30);
+[[vk::binding(34,VORK_FRAME_SET)]] StructuredBuffer<uint> vork_table_args : register(t30);
 T metal_path_call<T>(uint slot,T value,StructuredBuffer<uint> resources) { __intrinsic_asm "vork_metal_call($0,$1,$2)"; }
 #endif
 __exported import vork_prelude;
 __exported import vork_visibility;
 __exported import vork_sampling;
-[[vk::binding(0,0)]] ConstantBuffer<Frame> frame : register(b0);
-[[vk::binding(1,0)]] StructuredBuffer<Object> objects : register(t1);
+[[vk::binding(0,VORK_FRAME_SET)]] ConstantBuffer<Frame> frame : register(b0);
+[[vk::binding(1,VORK_FRAME_SET)]] StructuredBuffer<Object> objects : register(t1);
 // Candidates one inline ray query may hand its walk (loop_bound.slang): every
 // primitive the installed scene can deliver along a ray, with repeat headroom,
 // never below the floor (rt::Rays::candidate_allowance). Zero means a uniform
@@ -42,17 +45,17 @@ float4x4 object_normal(uint object) {return object_normal_matrix(objects[object]
 #ifndef VORK_FRAME_LIGHTS_REGISTER
 #define VORK_FRAME_LIGHTS_REGISTER t2
 #endif
-[[vk::binding(2,0)]] StructuredBuffer<Light> lights : register(VORK_FRAME_LIGHTS_REGISTER);
-[[vk::binding(3,0)]] Texture2D env_specular : register(t0);
-[[vk::binding(4,0)]] SamplerState env_sampler : register(s0);
-[[vk::binding(5,0)]] Texture2D env_diffuse : register(t1);
-[[vk::binding(6,0)]] Texture2D env_brdf : register(t2);
+[[vk::binding(2,VORK_FRAME_SET)]] StructuredBuffer<Light> lights : register(VORK_FRAME_LIGHTS_REGISTER);
+[[vk::binding(3,VORK_FRAME_SET)]] Texture2D env_specular : register(t0);
+[[vk::binding(4,VORK_FRAME_SET)]] SamplerState env_sampler : register(s0);
+[[vk::binding(5,VORK_FRAME_SET)]] Texture2D env_diffuse : register(t1);
+[[vk::binding(6,VORK_FRAME_SET)]] Texture2D env_brdf : register(t2);
 #ifndef VORK_FRAME_CLUSTERS_REGISTER
 #define VORK_FRAME_CLUSTERS_REGISTER b3
 #endif
-[[vk::binding(7,0)]] ConstantBuffer<ClusterConfig> clusters : register(VORK_FRAME_CLUSTERS_REGISTER);
-[[vk::binding(8,0)]] StructuredBuffer<uint> cluster_lights : register(t4);
-[[vk::binding(9,0)]] Texture3D<float4> scattering_fits : register(t3);
+[[vk::binding(7,VORK_FRAME_SET)]] ConstantBuffer<ClusterConfig> clusters : register(VORK_FRAME_CLUSTERS_REGISTER);
+[[vk::binding(8,VORK_FRAME_SET)]] StructuredBuffer<uint> cluster_lights : register(t4);
+[[vk::binding(9,VORK_FRAME_SET)]] Texture3D<float4> scattering_fits : register(t3);
 
 
 // A 64 x 64 LTC plane precedes five nine-layer blocks of brushed GGX fits.
@@ -75,6 +78,9 @@ float4 brdf_texel(float2 uv) {
 }
 float3 brdf_moments(float2 uv) {return brdf_texel(uv).rgb;}
 float brdf_average_albedo(float roughness) {return brdf_texel(float2(0.,roughness)).a;}
+#ifdef VORK_FRAME_ALBEDO_MODULE
+__exported import VORK_FRAME_ALBEDO_MODULE;
+#else
 float4 dielectric_energy_texel(float nv, float roughness, float eta) {
     let at=eta/(1.+eta)*float(REG_BRDF_IOR_STEPS);
     let first=min(uint(at),REG_BRDF_IOR_STEPS-1u);
@@ -121,6 +127,8 @@ float brushed_directional_deficit(float3 local,float roughness,float anisotropy,
 float2 brushed_mean_deficits(float roughness,float anisotropy,float eta,bool sheet) {
     return brushed_terms(17.,0u,roughness,anisotropy,eta,sheet).xy;
 }
+
+#endif
 
 float dielectric_albedo(float nv,float roughness,float eta) {
     return eta==1. ? 0. : dielectric_directional_terms(nv,roughness,eta).x;

@@ -73,14 +73,14 @@ float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uin
     let coord=(float2(p)+.5)/frame.ao.w-.5;let base=int2(floor(coord));
     let view_depth=-(mul(float4(position,1.),frame.view)).z;
     let thickness=max(REG_AO_FILTER_MIN_THICKNESS,view_depth*REG_AO_FILTER_DEPTH_SCALE);
+    let key_mask=ao_receiver_key(match_object ? ~0u : 0u,frame.flags.w>0.);
+    let required_key=receiver_key & key_mask;
     var sum=0.;var weights=0.;var incident=float3(0.);
     for(var y=1-REG_AO_UPSAMPLE_RADIUS;y<=REG_AO_UPSAMPLE_RADIUS;y++) {for(var x=1-REG_AO_UPSAMPLE_RADIUS;x<=REG_AO_UPSAMPLE_RADIUS;x++) {
         let q=clamp(base+int2(x,y),int2(0),int2(dimensions(ao_texture))-1);
         let tap=ao_texture.Load(int3(q,0));if (tap.y<=0.) {continue;}
         let site=ao_cell_receivers.Load(int3(q,0));
-        let tap_key=asuint(site.w);
-        if(match_object && ao_receiver_object(tap_key)!=ao_receiver_object(receiver_key)) {continue;}
-        if(frame.flags.w>0. && ao_receiver_world(tap_key)!=ao_receiver_world(receiver_key)) {continue;}
+        if((asuint(site.w) & key_mask)!=required_key) {continue;}
         let other=site.xyz;
         let other_normal=decode_octahedron(tap.zw);
         let dz=dot(other-position,n)/thickness;
@@ -89,7 +89,44 @@ float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uin
         sum+=tap.x*weight;weights+=weight;
         if (frame.flags.w>0.) {incident+=indirect.Load(int3(q,0)).rgb*weight;}
     }}
-    if (weights<=REG_POSITIVE_EPSILON) {return float4(0.,0.,0.,1.);}
+    if (weights<=REG_POSITIVE_EPSILON) {
+        let extent=int2(dimensions(ao_texture));
+        let center=int2(round(coord));
+        var best_distance=0.;
+        var donor=int2(-1);
+        let max_ring=4*REG_AO_UPSAMPLE_RADIUS;
+        for(var ring=0;ring<=max_ring;ring++) {
+            for(var row=0;row<=2*max_ring;row++) {
+                if(row>2*ring) {break;}
+                let dy=row-ring;
+                // Visit each perimeter cell once, in row order.
+                let full_row=abs(dy)==ring;
+                let cells=full_row ? 2*ring+1 : 2;
+                for(var cell=0;cell<=2*max_ring;cell++) {
+                    if(cell>=cells) {break;}
+                    let dx=full_row ? cell-ring : (cell==0 ? -ring : ring);
+                    let q=center+int2(dx,dy);
+                    if(any(q<0) || any(q>=extent)) {continue;}
+                    let site=ao_cell_receivers.Load(int3(q,0));
+                    if((asuint(site.w) & key_mask)!=required_key) {continue;}
+                    let tap=ao_texture.Load(int3(q,0));
+                    if(tap.y<=0.) {continue;}
+                    let delta=site.xyz-position;
+                    let donor_normal=decode_octahedron(tap.zw);
+                    if(dot(n,donor_normal)<0.9 || abs(dot(delta,n))>thickness ||
+                       abs(dot(delta,donor_normal))>thickness) {continue;}
+                    let distance=dot(delta,delta);
+                    if(donor.x<0 || distance<best_distance) {best_distance=distance;donor=q;}
+                }
+            }
+            if(donor.x>=0) {
+                var radiance=float3(0.);
+                if(frame.flags.w>0.) {radiance=indirect.Load(int3(donor,0)).rgb;}
+                return float4(radiance,ao_texture.Load(int3(donor,0)).x);
+            }
+        }
+        return float4(0.,0.,0.,1.);
+    }
     return float4(incident/weights,sum/weights);
 }
 
@@ -159,9 +196,6 @@ StudioReceiver studio_receiver(int2 p, uint2 size) {
         receiver.object=raster_ids.Load(int3(p,0)).y;
         receiver.normal=raster_normals.Load(int3(p,0)).xyz;
     }
-    if (receiver.depth<1.) {
-        receiver.normal=decode_octahedron(unpackHalf2x16ToFloat(packHalf2x16(encode_octahedron(receiver.normal))));
-    }
     return receiver;
 }
 float studio_caster_depth(int2 p, uint2 size) {
@@ -183,7 +217,8 @@ StudioReceiver studio_receiver(int2 p, uint2 size) {
     StudioReceiver receiver;
     receiver.depth=studio_depth[index];
     receiver.object=asuint(studio_depth[2u*pixels+index]);
-    receiver.normal=decode_octahedron(unpackHalf2x16ToFloat(asuint(studio_depth[pixels+index])));
+    let oct=unpackHalf2x16ToFloat(asuint(studio_depth[pixels+index]));
+    receiver.normal=oct.x>1. ? float3(0.) : decode_octahedron(oct);
     return receiver;
 }
 float store_studio_guides(int2 p, uint2 size) {
@@ -206,7 +241,8 @@ float store_studio_guides(int2 p, uint2 size) {
     let index=uint(p.y)*size.x+uint(p.x);
     studio_casters[index]=caster;
     studio_depth[index]=z;
-    studio_depth[pixels+index]=z<1. ? asfloat(packHalf2x16(encode_octahedron(n))) : 0.;
+    let oct=z<1. && dot(n,n)>0. ? encode_octahedron(n) : float2(2.,0.);
+    studio_depth[pixels+index]=asfloat(packHalf2x16(oct));
     studio_depth[2u*pixels+index]=asfloat(object);
     return caster;
 }
@@ -285,7 +321,7 @@ float studio_observation(int2 p,float z,float3 normal) {
     let key=normalize(axis+radius*spread*(cos(angle)*basis[0]+sin(angle)*basis[1]));
     let direction=mul(frame.view,float4(key,0.)).xyz;
     let cosine=dot(normal,direction);
-    if (cosine<=0.) return 1.;
+    if (!(cosine>0.)) return 1.;
     let travel=mul(float4(direction*reach,0.),frame.vp);
     // Clip against the near plane before projecting the endpoint.
     let limit=travel.z<0. ? min(1.,-start.z/travel.z) : 1.;
@@ -301,9 +337,27 @@ float studio_observation(int2 p,float z,float3 normal) {
     var q=p;
     var entry=0.;
     var blocked=0.;
-    // Each interval before the endpoint crosses a grid boundary on at
-    // least one axis. The ray can cross at most width + height boundaries.
-    for (uint crossed=0u;crossed<size.x+size.y;crossed++) {
+    // Spend the first part of the budget on contiguous hierarchy traversal:
+    // a thin silhouette can fall entirely between two evenly spaced probes.
+    // For long unresolved rays, distribute the remaining visits across the
+    // visible tail. Clip that tail to the viewport before choosing a stride.
+    let edge=select(step>0,float2(size)-origin,origin);
+    let screen_end=min(1.,min(edge.x*stride.x,edge.y*stride.y));
+    const uint contiguous=32u;
+    const uint probes=16u;
+    let offset=float(screen_ray_hash(uint2(p),1u,0u)&65535u)/65536.;
+    var tail_start=0.;
+    var spacing=0.;
+    for (uint crossed=0u;crossed<contiguous+probes;crossed++) {
+        if (crossed==contiguous) {
+            tail_start=entry;
+            spacing=max(screen_end-entry,0.)/float(probes);
+        }
+        if (crossed>=contiguous) {
+            entry=max(entry,tail_start+(float(crossed-contiguous)+offset)*spacing);
+            if (entry>=screen_end) break;
+            q=int2(floor(origin+span*entry));
+        }
         if (any(q<0) || any(q>=int2(size)) || !(entry<1.)) break;
         // Device depth is affine along the projected segment. If its
         // entire interval is nearer than the block minimum, no texel in
@@ -344,10 +398,12 @@ float studio_observation(int2 p,float z,float3 normal) {
         let front=mul(float4(other-center-direction*(reach*t),0.),frame.view).z;
         let above=dot(normal,other-center);
         if (above<=pixel_width || front<=pixel_width || front>=reach*.5) continue;
-        blocked=smoothstep(pixel_width,3.*pixel_width,above)
+        let hit=smoothstep(pixel_width,3.*pixel_width,above)
             *smoothstep(pixel_width,4.*pixel_width,front)
             *saturate(1.-front/(reach*.5))*(1.-t);
-        break;
+        blocked=max(blocked,hit);
+        // All remaining weights are bounded by their decreasing reach fade.
+        if (blocked>=1.-t) break;
     }
     return 1.-frame.clay_surface.w*blocked*saturate(3.*cosine);
 }

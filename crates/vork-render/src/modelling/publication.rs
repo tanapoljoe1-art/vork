@@ -1,5 +1,4 @@
-//! Serialize bevel output while its mesh and other operation results are live.
-//! Scene-load parsing consumes the published bytes after modelling finishes.
+//! Publish modelling results as packed scene buffers or explicit JSON.
 use super::*;
 use std::io::{self, Write};
 use vork_limits::host::Array;
@@ -92,6 +91,45 @@ fn attributes(mesh: &Mesh) -> impl Iterator<Item = (&str, Column<'_>)> {
             Column::Positions(&mesh.positions),
         )))
         .chain(channels[before..].iter().map(attr))
+}
+
+pub(super) fn pack<'a>(
+    mesh: &Mesh,
+    identity: blake3::Hash,
+    buffers: &mut Value,
+    columns: &mut vork_std::PackedColumns,
+    room: &'a Budget,
+    charge: &mut Reservation<'a>,
+) -> Result<Value> {
+    let mut attrs = serde_json::Map::new();
+    let mut indices = Value::Null;
+    let mut pending = Vec::new();
+    for (i, (semantic, column)) in attributes(mesh)
+        .map(|(name, column)| (Some(name), column))
+        .chain(std::iter::once((None, Column::Indices(&mesh.faces))))
+        .enumerate()
+    {
+        let (kind, count, width) = column.shape();
+        let count = u32::try_from(count).context("modelling column exceeds buffer count limit")?;
+        let mut name = format!("~modelling-{identity}-{i}");
+        while buffers.get(&name).is_some() && !columns.contains_key(&name) {
+            name.push('_');
+        }
+        if !columns.contains_key(&name) {
+            let len = (count as usize).checked_mul(width).context("modelling column size overflow")?;
+            let words = room.array("modelling output column", len, |i| column.word(i))?;
+            pending.push((name.clone(), serde_json::json!({"type":kind,"count":count}), words));
+        }
+        match semantic {
+            Some(semantic) => { attrs.insert(semantic.into(), name.into()); }
+            None => indices = name.into(),
+        }
+    }
+    for (name, descriptor, words) in pending {
+        buffers[name.as_str()] = descriptor;
+        columns.insert(name, words.retain(charge).into());
+    }
+    Ok(serde_json::json!({"attributes":attrs,"indices":indices,"material_ranges":mesh.material_ranges()}))
 }
 
 struct View<'a> {
@@ -340,6 +378,30 @@ mod tests {
             assert_eq!(geometry["attributes"]["POSITION"]["file"].as_str(), Some(filename));
             Ok(())
         })?;
+        let identity = blake3::hash(b"mesh");
+        let reserved = format!("~modelling-{identity}-0");
+        let packed_bytes = (9 + 3 + 3) * size_of::<u32>();
+        for limit in [packed_bytes - 1, packed_bytes] {
+            let budget = Budget::new(limit);
+            let mut charge = Phase::default().reserve(&budget, "test columns")?;
+            let mut buffers = serde_json::json!({});
+            buffers[reserved.as_str()] = serde_json::json!({"type":"f32","data":[1.]});
+            let mut columns = Default::default();
+            let result = pack(&mesh, identity, &mut buffers, &mut columns, &budget, &mut charge);
+            if limit < packed_bytes {
+                assert!(result.unwrap_err().is::<vork_limits::host::Error>());
+                assert!(columns.is_empty());
+                assert_eq!(budget.available(), limit);
+                continue;
+            }
+            let geometry = result?;
+            assert_eq!(budget.available(), 0);
+            assert!(!columns.contains_key(&reserved));
+            assert_eq!(geometry["material_ranges"], mesh.geometry()["material_ranges"]);
+            let attr = geometry["attributes"]["custom\"attribute"].as_str().unwrap();
+            assert_eq!(columns[attr].as_slice(), &[0.5f32.to_bits(); 3]);
+            assert_eq!(buffers[attr], serde_json::json!({"type":"f32","count":3}));
+        }
         let expected = mesh.geometry();
         let (bytes, peak) = crate::test_heap::peak(|| serialize(&mesh, &room));
         let bytes = bytes?;

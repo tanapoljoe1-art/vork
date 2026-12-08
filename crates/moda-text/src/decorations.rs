@@ -1006,10 +1006,6 @@ mod tests {
         assert!((poly[4][1] - (20.0 - t / 2.0)).abs() < 1e-6);
     }
 
-    fn round6(v: f64) -> f64 {
-        (v * 1e6).round() / 1e6
-    }
-
     #[test]
     fn decoration_length_parse() {
         assert_eq!(DecorationLength::parse("auto"), Some(None));

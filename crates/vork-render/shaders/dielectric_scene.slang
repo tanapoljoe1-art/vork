@@ -1,7 +1,6 @@
 import loop_bound;
 import vork_material_table;
 import point_sphere;
-import point_disc;
 import vork_ray_alpha;
 import curve_candidate;
 import catcher;
@@ -265,7 +264,7 @@ void validate_boundary<V:IVariant,P:IProgram,let first_known:bool=false>(Varying
             if(!first_known || i!=0u)
 #endif
             {other=surface_at<V,P>(v,entering,s.view,k,Lobe(i,0.)).closure;}
-            if (other.geometry_thin_walled!=c.geometry_thin_walled || other.specular_ior!=c.specular_ior || other.specular_weight!=c.specular_weight || other.transmission_dispersion_scale!=c.transmission_dispersion_scale || other.transmission_dispersion_abbe_number!=c.transmission_dispersion_abbe_number || any(other.transmission_color!=c.transmission_color) || other.transmission_depth!=c.transmission_depth) {path_boundary_error(REG_PATH_BOUNDARY_AMBIGUOUS,v.object);}
+            if (other.geometry_thin_walled!=c.geometry_thin_walled || other.specular_ior!=c.specular_ior || optical_ior_weight(other)!=optical_ior_weight(c) || other.transmission_dispersion_scale!=c.transmission_dispersion_scale || other.transmission_dispersion_abbe_number!=c.transmission_dispersion_abbe_number || any(other.transmission_color!=c.transmission_color) || other.transmission_depth!=c.transmission_depth) {path_boundary_error(REG_PATH_BOUNDARY_AMBIGUOUS,v.object);}
         }
     }
 }
@@ -364,7 +363,7 @@ bool boundary_contact_possible<G:IHitGeometry>(G g,uint solid,float3 world,float
     return false;
 }
 // Containment and coincident contacts resolve the first geometric boundary
-// in the interval. Gaussian captures have no solid interior.
+// in the interval. Point discs and Gaussian captures have no solid interior.
 bool dielectric_candidate<G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,inout SurfaceQuery query,
         uint mask,RayDesc ray,out RayIntersection candidate,out float distance) {
 #ifndef VORK_NO_PROCEDURAL_HITS
@@ -378,60 +377,9 @@ bool dielectric_candidate<G:IHitGeometry>(G g,RaytracingAccelerationStructure sc
             return intersect_point_sphere(pose.xyz,pose.w,query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),
                 ray.TMin,ray.TMax,distance);
         }
-        if(hit_geometry_kind<G>(g,record)==REG_HIT_KIND_DISC) {
-            let primitive=query.CandidatePrimitiveIndex();
-            candidate=RayIntersection(instance,query.CandidateInstanceID(),primitive,float2(-1.,0.));
-            let pose=point_pose<G>(g,record,primitive);
-            return point_disc_hit(pose.xyz,pose.w,point_disc_normal<G>(g,record,primitive),
-                query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),ray.TMin,ray.TMax,distance);
-        }
     }
 #endif
     return decode_surface_candidate(g,scene,query,mask,ray,candidate,distance);
-}
-// The hit-position interval in which other solids touch a crossing. False
-// when no other solid's bounds reach it, so no contact traversal is needed.
-bool contact_range<G:IHitGeometry>(G g,float3 origin,float3 direction,DielectricHit first,float3 world,float3 error,float3 face,
-    uint object,uint2 tables,out RayDesc ray,out float maximum) {
-    ray={};maximum=0.;
-    if(first.t<0.) return false;
-    let distance_error=boundary_distance_error(error,face,direction);
-    if(!boundary_contact_possible<G>(g,object,world,error+abs(direction)*distance_error,tables)) return false;
-    maximum=min(REG_FP32_MAX,first.t+distance_error);
-    ray.Origin=origin;ray.Direction=direction;ray.TMin=max(0.,first.t-distance_error);
-    ray.TMax=asfloat(min(asuint(REG_FP32_MAX),asuint(maximum)+1u));
-    return true;
-}
-enum ContactStep { Candidate, Skip, Done }
-// Classify the current query candidate. The caller owns traversal and its bound.
-ContactStep classify_contact<G:IHitGeometry,let N:uint>(G g,RaytracingAccelerationStructure scene,inout SurfaceQuery query,
-    uint mask,RayDesc ray,float maximum,DielectricHit first,float3 origin,float3 world,uint object,
-    BoundaryEvent<N> event,PathOccupancy<N> state,uint2 tables VORK_WORK_PARAMETER,out DielectricHit hit) {
-    hit={};
-#ifdef VORK_MEDIUM_WORK_LIMIT
-    if(!medium_work_step(medium_work)) return ContactStep.Done;
-#endif
-    RayIntersection candidate;
-    float distance;
-    if(!dielectric_candidate(g,scene,query,mask,ray,candidate,distance) || distance>maximum) return ContactStep.Skip;
-    let instance=candidate.instance_index;let primitive=candidate.primitive_index;
-    if(instance==first.instance && primitive==first.primitive) return ContactStep.Skip;
-    let identity=instance_solid<G>(g,instance,tables);
-    if(identity==0xffffffffu || !catcher_keeps(query.CandidateInstanceID())) return ContactStep.Skip;
-    if(identity==object || (event.count!=0u && event.contains(state,identity)) || !solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),world,tables)) return ContactStep.Skip;
-    hit.t=first.t;hit.instance=instance;hit.primitive=primitive;hit.object=query.CandidateInstanceID();
-    hit.barycentrics=candidate.barycentrics;hit.world_to_object=query.CandidateWorldToObject3x4();
-#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
-    hit.gaussian_point=origin+ray.Direction*distance;
-#endif
-#ifdef VORK_MEDIUM_WORK_LIMIT
-    if(!medium_work_step(medium_work)) return ContactStep.Done;
-#endif
-    return ContactStep.Candidate;
-}
-// A contact joins the event only as a solid, non-thin transmitting surface.
-bool contact_solid(HitSurface h) {
-    return !h.s.discarded && h.s.closure.geometry_opacity>0. && !h.s.closure.geometry_thin_walled && h.s.closure.transmission_weight>0.;
 }
 BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,let defer_single:bool=false>(G g,
     RaytracingAccelerationStructure scene,float3 origin,float3 direction,DielectricHit first,float3 world,float3 error,float3 face,
@@ -439,18 +387,39 @@ BoundaryEvent<N> boundary_event<V:IVariant,P:IProgram,G:IHitGeometry,let N:uint,
     BoundaryEvent<N> event={};
     if(N==0u) {path_cross(state,boundary,entering);return event;}
     if(!defer_single) event.add(state,boundary,entering);
-    RayDesc ray;float maximum;
-    if(event.exhausted || N<=1u || !contact_range<G>(g,origin,direction,first,world,error,face,boundary.object,tables,ray,maximum)) return event;
+    if(event.exhausted || N<=1u || first.t<0.) return event;
+    let distance_error=boundary_distance_error(error,face,direction);
+    if(!boundary_contact_possible<G>(g,boundary.object,world,error+abs(direction)*distance_error,tables)) return event;
+    let maximum=min(REG_FP32_MAX,first.t+distance_error);
+    RayDesc ray;
+    ray.Origin=origin;ray.Direction=direction;ray.TMin=max(0.,first.t-distance_error);
+    ray.TMax=asfloat(min(asuint(REG_FP32_MAX),asuint(maximum)+1u));
     SurfaceQuery query;
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,mask,ray);
     for(uint trips=0u;query.Proceed();trips++) {
         if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_DIELECTRIC_CONTACT)) {event.exhausted=true;return event;}
-        DielectricHit hit;
-        let step=classify_contact<G,N>(g,scene,query,mask,ray,maximum,first,origin,world,boundary.object,event,state,tables VORK_WORK_ARGUMENT,hit);
-        if(step==ContactStep.Skip) continue;
-        if(step==ContactStep.Done) break;
+#ifdef VORK_MEDIUM_WORK_LIMIT
+        if(!medium_work_step(medium_work)) break;
+#endif
+        RayIntersection candidate;
+        float distance;
+        if(!dielectric_candidate(g,scene,query,mask,ray,candidate,distance) || distance>maximum) continue;
+        let instance=candidate.instance_index;let primitive=candidate.primitive_index;
+        if(instance==first.instance && primitive==first.primitive) continue;
+        let identity=instance_solid<G>(g,instance,tables);
+        if(identity==0xffffffffu || !catcher_keeps(query.CandidateInstanceID())) continue;
+        if(identity==boundary.object || (event.count!=0u && event.contains(state,identity)) || !solid_bounds_hold<G>(g,identity,query.CandidateWorldToObject3x4(),world,tables)) continue;
+        DielectricHit hit={};
+        hit.t=first.t;hit.instance=instance;hit.primitive=primitive;hit.object=query.CandidateInstanceID();
+        hit.barycentrics=candidate.barycentrics;hit.world_to_object=query.CandidateWorldToObject3x4();
+#if !defined(VORK_NO_PROCEDURAL_HITS) || defined(VORK_NATIVE_CURVES)
+        hit.gaussian_point=origin+ray.Direction*distance;
+#endif
+#ifdef VORK_MEDIUM_WORK_LIMIT
+        if(!medium_work_step(medium_work)) break;
+#endif
         let h=dielectric_surface<V,P,G>(g,hit,direction,pixel,contact_lobe);
-        if(!contact_solid(h)) continue;
+        if(h.s.discarded || !(h.s.closure.geometry_opacity>0.) || h.s.closure.geometry_thin_walled || !(h.s.closure.transmission_weight>0.)) continue;
         let b=boundary_descriptor<V,P,G,true>(g,hit,direction,h,tables,pixel,contact_lobe.index==LOBE_PICK);
         // A staged lone crossing needs no tagged transaction. Start one only
         // once a second distinct solid passes the normal contact tests.

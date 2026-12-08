@@ -163,26 +163,26 @@
     "shape_sphere_indices": {
       "type": "u32",
       "file": "geometry.bin",
-      "offset": 0,
+      "offset": 60400,
       "count": 4416
     },
     "shape_sphere_normal": {
       "type": "vec3",
       "file": "geometry.bin",
-      "offset": 17664,
-      "count": 4416
+      "offset": 43900,
+      "count": 825
     },
     "shape_sphere_position": {
       "type": "vec3",
       "file": "geometry.bin",
-      "offset": 17664,
-      "count": 4416
+      "offset": 34000,
+      "count": 825
     },
     "shape_sphere_uv0": {
       "type": "vec2",
       "file": "geometry.bin",
-      "offset": 70656,
-      "count": 4416
+      "offset": 53800,
+      "count": 825
     },
     "shape_plane_indices": {
       "type": "u32",

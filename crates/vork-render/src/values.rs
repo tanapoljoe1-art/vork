@@ -396,12 +396,7 @@ pub(crate) fn offset_storage(s: &InstalledScene) -> OffsetValues {
     let mut groups = std::collections::BTreeMap::<u32, OffsetGroup>::new();
     for &object in &s.dynamic_objects {
         let root = &s.roots[object];
-        let bits = if root.time_offset == 0. {
-            0
-        } else {
-            root.time_offset.to_bits()
-        };
-        let group = groups.entry(bits).or_default();
+        let group = groups.entry(root.time_offset_key()).or_default();
         group.offset = root.time_offset;
         group.objects.push(object);
         group.nodes.push(root.node);
@@ -411,12 +406,7 @@ pub(crate) fn offset_storage(s: &InstalledScene) -> OffsetValues {
             continue;
         };
         let root = &s.roots[draw.object as usize];
-        let bits = if root.time_offset == 0. {
-            0
-        } else {
-            root.time_offset.to_bits()
-        };
-        let group = groups.entry(bits).or_default();
+        let group = groups.entry(root.time_offset_key()).or_default();
         group.offset = root.time_offset;
         group.deforms.push(index);
         group.nodes.push(root.node);
@@ -960,15 +950,7 @@ impl FrameSlot {
                         0
                     },
                 environment_links.map_or(0, |link| link.mask),
-                match &render.settings.integrator {
-                    vork_scene::Integrator::Raster(_) => {
-                        let limit=crate::constants::RASTER_TRANSMISSION_BOUNCES;
-                        #[cfg(test)]
-                        let limit=r.reference_transport_bounces.unwrap_or(limit);
-                        limit
-                    },
-                    vork_scene::Integrator::Path(_) => 0,
-                },
+                transmission_bounces(render),
                 transmission_word(render),
             ],
             medium: [s.medium_base,s.rays.as_ref().map_or(0,|r|r.emitters),s.environment_base,u32::from(environment_visibility & constants::RAY_VOLUME!=0) | (u32::from(s.has_interior_media)<<1)],
@@ -1553,6 +1535,10 @@ fn integrator_flags(render: &vork_scene::Render, has_subsurface: bool) -> u32 {
         | (u32::from(settings.base_color_emission) * INTEGRATOR_BASE_COLOR_EMISSION)
 }
 
+fn transmission_bounces(render: &vork_scene::Render) -> u32 {
+    render.settings.integrator.raster().map_or(0, |r| u32::from(r.transmission_bounces))
+}
+
 /// frame.environment_links.w: environment refraction (bit 0) and the solid
 /// glass thickness technique (2 approximate, 0 mesh exits; transmission.slang).
 fn transmission_word(render: &vork_scene::Render) -> u32 {
@@ -1648,6 +1634,7 @@ pub(crate) fn capture_uniform(
     u.projection[3] = (constants::OUTPUT_FLOAT_COLOR | (crate::compositor::channel_flags(s, &render.compositor))) as f32;
     u.sampling = s.sampling.uniform(samples as usize * visibility_samples as usize, visibility_samples as usize);
     u.sampling[3] = if s.plan.decoupled { visibility_samples } else { 0 };
+    u.environment_links[2] = transmission_bounces(render);
     u.environment_links[3] = transmission_word(render);
     u.post[2] = 0.;
     u.post[3] = effective_lens.filter(|_| s.plan.decoupled && visibility_samples > 1)

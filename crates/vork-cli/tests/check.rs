@@ -908,7 +908,7 @@ fn incomplete_installed_final_recipe_is_refused_before_rendering() {
 }
 
 #[test]
-fn cargo_std_recipes_work_with_only_the_blender_lut_staged() {
+fn relocated_cli_requires_installed_std_recipes_even_with_blender_lut() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let source = std::fs::canonicalize(env!("CARGO_BIN_EXE_vork")).unwrap();
@@ -919,7 +919,10 @@ fn cargo_std_recipes_work_with_only_the_blender_lut_staged() {
     let scene = root.join("scene.json");
     std::fs::write(&scene, vork_scene::STARTER_SCENE).unwrap();
     let result = binary().arg("check").arg(&scene).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(result.status.code(), Some(2), "{error}");
+    let expected = root.canonicalize().unwrap().join("libraries/std");
+    assert!(error.contains(&expected.display().to_string()), "{error}");
 }
 
 #[test]
@@ -931,7 +934,6 @@ fn installed_std_recipe_names_are_discovered() {
     let library = root.join("libraries/std");
     for (path, bytes) in [
         ("profiles/discovered.json", br#"{"version":1,"primary":"raster","shading":"clay","fragment":"std/lighting","delivery":"std/delivery/video"}"#.as_slice()),
-        ("profiles/Realtime.json", br#"{"version":1,"primary":"raster"}"#),
         ("fragments/lighting.json", include_bytes!("../../../libraries/std/fragments/studio.json")),
         ("delivery/video.json", include_bytes!("../../../libraries/std/delivery/previs.json")),
     ] {
@@ -963,8 +965,6 @@ fn installed_std_recipe_names_are_discovered() {
     }
     expect_error("std/missing", "unknown profile std/missing", "available: std/discovered");
     expect_error("std/final", "unknown profile std/final", "available: std/discovered");
-    expect_error("std/realtime", "std/realtime is reserved", "until real-time ships");
-    expect_error("std/Realtime", "std/realtime is reserved", "until real-time ships");
     std::fs::create_dir(library.join("profiles/directory.json")).unwrap();
     expect_error("std/directory", "unknown profile std/directory", "available: std/discovered");
     for (field, path, unknown, available) in [
@@ -1549,12 +1549,16 @@ fn surface_and_environment_share_prelude_constants() {
 fn builder_sidecars_are_portable_and_use_the_scene_writer() {
     let work = tempfile::tempdir().unwrap();
     let directory = work.path();
+    // Another user can occupy this shared name while the scene directory is writable.
+    std::fs::write(directory.join("vork-scene-writes"), b"").unwrap();
     let heights = vec![vec![0; 24]; 24];
     let terrain = json!({"scene":{"version":2,"nodes":[]},"name":"hill","spacing":1,"height":heights});
     let run = |args: &[&str], request: &Value| {
         let request_path = directory.join("request.json");
         std::fs::write(&request_path, request.to_string()).unwrap();
         let output = Command::new(support::binary()).current_dir(directory)
+            .env("TMPDIR", directory)
+            .env("TMP", directory)
             .args(args).arg(request_path).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         output.stdout
@@ -1670,18 +1674,10 @@ fn rigid_builder_checks_the_rewritten_scene_before_writing() {
         {"node":"ruler0","shape":{"type":"triangle_mesh"}},
         {"node":"ruler1","shape":{"type":"triangle_mesh"}},
     ]);
-    let shared = run(request(scene.clone(), colliders.clone()));
-    assert!(!shared.status.success());
-    let stderr = String::from_utf8_lossy(&shared.stderr);
-    assert!(stderr.contains("triangle_mesh collider nodes cannot share a geometry entry; give \"ruler1\" its own"), "{stderr}");
-    assert!(!destination.exists());
-
-    scene["geometry"]["second_ruler"] = scene["geometry"]["ruler"].clone();
-    scene["nodes"].as_array_mut().unwrap().last_mut().unwrap()["children"][0]["geometry"] =
-        json!("second_ruler");
-    let separate = run(request(scene, colliders));
-    assert!(separate.status.success(), "{}", String::from_utf8_lossy(&separate.stderr));
-    assert!(destination.is_file());
+    let shared = run(request(scene, colliders));
+    assert!(shared.status.success(), "{}", String::from_utf8_lossy(&shared.stderr));
+    let reply: Value = serde_json::from_slice(&std::fs::read(&destination).unwrap()).unwrap();
+    assert_scene_loads(&reply["scene"]);
 }
 
 #[test]
@@ -1743,4 +1739,39 @@ fn dense_smoke_colliders_require_opt_in_for_build_and_replay() {
     refuse(replay("check", false));
     refuse(replay("render", false));
     accept(replay("check", true));
+}
+
+#[test]
+fn check_solid_glass_requires_closed_point_surfaces() {
+    let mut scene = json!({
+        "version": 2,
+        "geometry": {"points":{"topology":"points","point_shape":"disc",
+            "attributes":{"POSITION":{"type":"vec3","data":[[0,0,0]]},
+                          "NORMAL":{"type":"vec3","data":[[0,0,-1]]}},
+            "widths":{"type":"f32","data":[2]}}},
+        "materials": {"glass":{"inputs":{"transmission_weight":1}}},
+        "nodes": [{"type":"camera","translation":[0,0,3]},
+                  {"type":"mesh","name":"sheet","geometry":"points","materials":["glass"]}]
+    });
+    let refused = check(&scene);
+    let reason = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(3), "{reason}");
+    assert!(reason.contains("geometry_thin_walled: true"), "{reason}");
+
+    // Instancing exercises expanded raster points, which retain per-row normals.
+    scene["nodes"][1]["instances"] = json!({"attributes":{"TRANSLATION":{"type":"vec3","data":[[0,0,0]]}}});
+    let raster = check_with(&scene, "std/final");
+    let warning = String::from_utf8_lossy(&raster.stderr);
+    assert!(raster.status.success(), "{warning}");
+    assert!(warning.contains("object `sheet` uses solid glass material `glass` on an open surface"), "{warning}");
+
+    scene["materials"]["glass"]["inputs"]["geometry_thin_walled"] = json!(true);
+    let thin = check(&scene);
+    assert!(thin.status.success(), "{}", String::from_utf8_lossy(&thin.stderr));
+
+    scene["materials"]["glass"]["inputs"]["geometry_thin_walled"] = json!(false);
+    scene["geometry"]["points"]["point_shape"] = json!("sphere");
+    scene["geometry"]["points"]["attributes"].as_object_mut().unwrap().remove("NORMAL");
+    let sphere = check(&scene);
+    assert!(sphere.status.success(), "{}", String::from_utf8_lossy(&sphere.stderr));
 }

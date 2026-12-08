@@ -188,6 +188,8 @@ fn mesh(
         "closed profile must enclose an area; use a nondegenerate polygon"
     );
     let edges = if section_closed { n } else { n - 1 };
+    let steps = if closed { m } else { m - 1 };
+    crate::check_shape_vertices(0, edges.saturating_mul(steps), 4)?;
     // Reject crossing and overlapping edges before tessellation. No profile-specific tolerances.
     let orient = |a: DVec2, b: DVec2, c: DVec2| (b - a).perp_dot(c - a);
     let on = |a: DVec2, b: DVec2, p: DVec2| orient(a, b, p) == 0. && (p - a).dot(p - b) <= 0.;
@@ -219,7 +221,6 @@ fn mesh(
             );
         }
     }
-    let steps = if closed { m } else { m - 1 };
     let mut direction = Vec::with_capacity(steps);
     let mut distance = vec![0.];
     for i in 0..steps {
@@ -391,6 +392,7 @@ fn mesh(
             .map(|p| point(p.x as f32, p.y as f32))
             .collect();
         let tessellation = fill(&[contour], f32::EPSILON)?;
+        crate::check_shape_vertices(mesh.p.len(), tessellation.vertices.len(), 2)?;
         let lo = profile.iter().copied().reduce(DVec2::min).unwrap();
         let hi = profile.iter().copied().reduce(DVec2::max).unwrap();
         for (r, sign) in [(0, -1.), (m - 1, 1.)] {

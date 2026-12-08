@@ -73,6 +73,8 @@ impl Programs {
             .filter_map(|(index, program)| program.capabilities.lit.then_some(index))
     }
 
+    pub(crate) fn has_surface_programs(&self) -> bool { !self.compiled.is_empty() }
+
     pub(crate) fn callable_count(&self) -> u32 {
         let (coverage, emission) = self.callable_variants();
         (self.compiled.len() + coverage.len() + emission.len() + self.lit_units().count()) as u32

@@ -39,9 +39,22 @@ pub(crate) fn tile_distribution(
         total += f64::from(tile.bound) * f64::from(tile.cells);
         sums.push((tile.address, total));
     }
+    // path_sampler.sample_unit draws the centers of 2^23 equal bins. Snap
+    // boundaries to bin edges so replay measures the discrete draw exactly.
+    // Reserve one bin for each remaining positive tile, including partial edges.
+    const BINS: usize = 1 << 23;
+    let count = sums.len();
+    ensure!(count <= BINS, "more emitting tiles than path sample bins");
+    let mut previous = 0;
     Ok(sums
         .into_iter()
-        .map(|(address, sum)| [address, ((sum / total) as f32).to_bits()])
+        .enumerate()
+        .map(|(index, (address, sum))| {
+            let nearest = ((sum / total) * BINS as f64).round() as usize;
+            let end = nearest.clamp(previous + 1, BINS - (count - index - 1));
+            previous = end;
+            [address, (end as f32 / BINS as f32).to_bits()]
+        })
         .collect())
 }
 
@@ -87,35 +100,28 @@ pub(crate) fn dense_tile_distribution(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    #[ignore = "requires pinned Slang and a GPU"]
-    fn proposal_pdf_matches_replay_in_scaled_world_space() -> Result<()> {
-        use crate::{Renderer, medium, pipelines};
-        let r = Renderer::new()?;
-        let kernel = r#"
-import volume_emission;
-[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
-export uint medium_word(uint index) {
-    // Five cells in X, two occupied tiles, with a partial tile at the boundary.
-    uint data[9]={2u,5u,1u,1u,2u,0u,asuint(.25),2u,asuint(1.)};
-    return data[index];
-}
-[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
-    let p=volume_emission_proposal(0u);
-    let cell=emission_cell_volume(p.grid_cells,float3x3(2.,0.,0.,0.,3.,0.,0.,0.,4.));
-    float3 point;
-    let pdf=p.sample((float(id.x)+.5)/64.,float3(.375,.5,.5),cell,point);
-    let chord=emission_chord(float3(0.),float3(.5,0.,0.),10.);
-    result[id.x]=float4(point.x,pdf,p.pdf(point,cell),chord);
-}
-"#;
-        let entries = [pipelines::buffer_entry(
-            0,
-            wgpu::ShaderStages::COMPUTE,
-            wgpu::BufferBindingType::Storage { read_only: false },
-        )];
+    fn run_kernel(r: &crate::Renderer, kernel: &str, words: &[u32]) -> Result<Vec<f32>> {
+        use crate::{medium, pipelines};
+        let input = crate::init(
+            &r.device,
+            "emission proposal",
+            bytemuck::cast_slice(words),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let entries = [
+            pipelines::buffer_entry(
+                0,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::BufferBindingType::Storage { read_only: false },
+            ),
+            pipelines::buffer_entry(
+                1,
+                wgpu::ShaderStages::COMPUTE,
+                wgpu::BufferBindingType::Storage { read_only: true },
+            ),
+        ];
         let pipeline =
-            medium::test_pipeline(&r, kernel, &medium::Native::default(), &entries, (64, 1, 1))?;
+            medium::test_pipeline(r, kernel, &medium::Native::default(), &entries, (64, 1, 1))?;
         let output = r.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 64 * 16,
@@ -125,10 +131,16 @@ export uint medium_word(uint index) {
         let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: output.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: output.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: input.as_entire_binding(),
+                },
+            ],
         });
         let mut encoder = r.device.create_command_encoder(&Default::default());
         {
@@ -138,7 +150,61 @@ export uint medium_word(uint index) {
             pass.dispatch_workgroups(1, 1, 1);
         }
         r.queue.submit([encoder.finish()]);
-        let data = crate::emitter_weights::tests::read(&r, &output)?;
+        crate::emitter_weights::tests::read(r, &output)
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang and a GPU"]
+    fn dark_partial_corner_is_reachable_and_has_reverse_density() -> Result<()> {
+        let dims = [57; 3];
+        let width = tile_width(dims);
+        let records = dense_tile_distribution(dims, width, |_, origin, _| {
+            let lower_endpoint = if origin == [56; 3] { 0. } else { 1. };
+            Ok(lower_endpoint + 0.001)
+        })?;
+        let words = [records.len() as u32, 57, 57, 57, width]
+            .into_iter()
+            .chain(records.into_iter().flatten())
+            .collect::<Vec<_>>();
+        let kernel = r#"
+import volume_emission;
+import path_sampler;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[[vk::binding(1,0)]] StructuredBuffer<uint> words;
+export uint medium_word(uint index) { return words[index]; }
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let p=volume_emission_proposal(0u);
+    float3 point;
+    let pdf=p.sample(sample_unit(0xffffffffu),float3(.5),1.,point);
+    result[id.x]=float4(all(point==float3(56.5)) ? 1. : 0.,pdf,p.pdf(float3(56.5),1.),0.);
+}
+"#;
+        let data = run_kernel(&crate::Renderer::new()?, kernel, &words)?;
+        assert_eq!(&data[..3], &[1., 1. / 8388608., 1. / 8388608.]);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires pinned Slang and a GPU"]
+    fn proposal_pdf_matches_replay_in_scaled_world_space() -> Result<()> {
+        use crate::Renderer;
+        let r = Renderer::new()?;
+        let kernel = r#"
+import volume_emission;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[[vk::binding(1,0)]] StructuredBuffer<uint> words;
+export uint medium_word(uint index) { return words[index]; }
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let p=volume_emission_proposal(0u);
+    let cell=emission_cell_volume(p.grid_cells,float3x3(2.,0.,0.,0.,3.,0.,0.,0.,4.));
+    float3 point;
+    let pdf=p.sample((float(id.x)+.5)/64.,float3(.375,.5,.5),cell,point);
+    let chord=emission_chord(float3(0.),float3(.5,0.,0.),10.);
+    result[id.x]=float4(point.x,pdf,p.pdf(point,cell),chord);
+}
+"#;
+        // Five cells in X, two occupied tiles, with a partial tile at the boundary.
+        let words = [2, 5, 1, 1, 2, 0, 0.25f32.to_bits(), 2, 1f32.to_bits()];
+        let data = run_kernel(&r, kernel, &words)?;
         for (i, sample) in data.chunks_exact(4).enumerate() {
             let mass_per_cell = if i < 16 { 0.25 / 2. } else { 0.75 };
             assert_eq!(sample[0] < 2., i < 16);
@@ -149,11 +215,37 @@ export uint medium_word(uint index) {
         Ok(())
     }
     #[test]
+    fn extreme_weights_keep_a_draw_for_every_positive_tile() -> Result<()> {
+        for peak in 0..5 {
+            let records = tile_distribution((0..5).map(|address| EmissionTile {
+                address,
+                cells: 1,
+                bound: if address == peak {
+                    f32::MAX
+                } else {
+                    f32::MIN_POSITIVE
+                },
+            }))?;
+            let mut start = 0.;
+            for [_, bits] in records {
+                let end = f32::from_bits(bits) * 8388608.;
+                assert_eq!(end.fract(), 0.);
+                assert!(start + 0.5 < end);
+                start = end;
+            }
+            assert_eq!(start, 8388608.);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn partial_edge_tile_has_smaller_volume() -> Result<()> {
         let cdf = dense_tile_distribution([5, 1, 1], 2, |_, lo, _| {
             Ok(if lo[0] >= 2 { 1. } else { 0. })
         })?;
-        assert_eq!(cdf, [[1, (2f32 / 3.).to_bits()], [2, 1f32.to_bits()]]);
+        assert_eq!([cdf[0][0], cdf[1][0]], [1, 2]);
+        assert!((f32::from_bits(cdf[0][1]) - 2. / 3.).abs() <= 0.5 / 8388608.);
+        assert_eq!(f32::from_bits(cdf[1][1]), 1.);
         Ok(())
     }
     #[test]

@@ -423,7 +423,7 @@ mod tests {
         let mut layout = vork_slang::InputLayout {
             fields: vec![vork_slang::InputField {
                 name: "gain_in_stops".into(), ty: vork_slang::Type::Float,
-                offset: 1, enumeration: None, cases: None, range: None,
+                offset: 1, enumeration: None, range: None,
             }],
             words: 2,
         };
@@ -772,7 +772,9 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
     var seed=pixel.x+pixel.y*0x9e3779b9u;
     seed=(seed^(seed>>16u))*0x45d9f3bu;seed=(seed^(seed>>16u))*0x45d9f3bu;seed=seed^(seed>>16u);
     let u=f32(seed)*2.3283064365386963e-10*2.-1.;
-    return encoded+sign(u)*(1.-sqrt(1.-abs(u)))*.0033*(255./(exp2(depth)-1.))*dither;
+    let noise=sign(u)*(1.-sqrt(1.-abs(u)))*.0033*(255./(exp2(depth)-1.))*dither;
+    // Quantization noise may reach a display endpoint. It must not create extended-range colour.
+    return clamp(encoded+noise,min(encoded,vec3(0.)),max(encoded,vec3(1.)));
 }}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{
     let temporal=display_frame.words[{temporal}];

@@ -197,7 +197,7 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
     let mut scene = crate::test_scene(value, base)?;
     let decoded = buffers::SceneBuffers::decode(&scene, base)?;
     let named = ProgramBuffers::install(r, &scene, &decoded)?;
-    let (declarations, _) = stage_declarations(&scene, &scene.materials["all"])?;
+    let declarations = stage_declarations(&scene, &scene.materials["all"])?;
     let expected = prepare_program(
         r,
         &scene,

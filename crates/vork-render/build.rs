@@ -1,3 +1,5 @@
+#[path = "../vork-slang/build_tool_path.rs"]
+mod build_tool_path;
 #[path = "src/path_queue_tail.rs"]
 mod path_queue_tail;
 #[path = "src/object_abi.rs"]
@@ -14,6 +16,7 @@ mod shader_cache;
 #[path = "build_simulation.rs"]
 mod simulation;
 use simulation::hash_tree;
+mod build_lock;
 #[path = "../vork-media/build_avformat.rs"]
 mod avformat;
 fn build_hwdecode() {
@@ -62,28 +65,24 @@ fn build_hwdecode() {
     println!("cargo:rustc-cfg=vork_nvdecode");
     println!("cargo:rustc-env=VORK_NATIVE_FOOTAGE_READER=nvdec:60");
 }
-/// Identity of the code that determines retained simulation state. Track
-/// whole trees so a new module or include is covered immediately. Cargo
-/// watches those same directories, including new files, and the build does
-/// not depend on dep-info from a previous compilation.
-fn simulation_identity() {
+fn simulation_identity(lock: &build_lock::RendererPackages) {
     let mut hash = blake3::Hasher::new();
-    for tree in [
-        "src", "../vork-slang/src",
-        "../../vendor/wgpu", "../../vendor/wgpu-core", "../../vendor/wgpu-hal", "../../vendor/wgpu-types",
-    ] {
-        println!("cargo:rerun-if-changed={tree}");
-        hash_tree(Path::new(tree), &mut hash);
-    }
-    let lock = fs::read_to_string("../../Cargo.lock").unwrap();
-    for package in lock.split("[[package]]") {
-        if package.lines().any(|line| line.starts_with("name = \"wgpu") || line == "name = \"naga\"") {
-            hash.update(package.as_bytes());
-        }
-    }
+    println!("cargo:rerun-if-changed=build_simulation.rs");
+    simulation::hash_executor(Path::new("."), &mut hash);
+    println!("cargo:rerun-if-changed=../../Cargo.toml");
+    let workspace: toml::Value = toml::from_str(&fs::read_to_string("../../Cargo.toml").unwrap()).unwrap();
+    lock.hash_simulation(&mut hash, |name, hash| {
+        let path = workspace["patch"]["crates-io"].get(name)
+            .and_then(|patch| patch.get("path")).and_then(toml::Value::as_str)
+            .unwrap_or_else(|| panic!("missing local source path for simulation dependency {name}"));
+        let path = Path::new("../..").join(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        hash_tree(&path, hash);
+    });
     println!("cargo:rustc-env=VORK_SIMULATION_ID={}", hash.finalize());
 }
 fn main() {
+    build_tool_path::configure();
     build_hwdecode();
     println!("cargo:rustc-env=VORK_BUILD_PROFILE={}", std::env::var("PROFILE").unwrap());
     // Explicit opt-in: directory layout must not change test admission.
@@ -165,6 +164,7 @@ fn main() {
     for file in [
         closure.as_str(),
         "build.rs",
+        "build_lock.rs",
         "build_slang.rs",
         "../../libraries/std/openpbr_core.slang",
         "src/forward_variant.rs",
@@ -198,12 +198,9 @@ fn main() {
     // Naga translates the validated shader-module path. A passthrough module
     // already contains the target program and does not depend on this compiler.
     let lock = fs::read_to_string("../../Cargo.lock").unwrap();
-    let naga = lock.split("[[package]]").filter(|package| {
-        package.lines().any(|line| line == r#"name = "naga""#)
-    }).collect::<Vec<_>>();
-    assert_eq!(naga.len(), 1, "identify the Naga compiler used by wgpu");
-    println!("cargo:rustc-env=VORK_NAGA_COMPILER={}", blake3::hash(naga[0].trim().as_bytes()));
-    simulation_identity();
+    let packages = build_lock::RendererPackages::parse(&lock);
+    println!("cargo:rustc-env=VORK_NAGA_COMPILER={}", packages.naga_identity());
+    simulation_identity(&packages);
 
     // Export proof also covers local edits to the canvas, sound and output
     // implementations. These sources are separate from renderer cache inputs.

@@ -50,7 +50,10 @@ impl CompactDash {
         let limit = if corners {
             let count = period
                 .and_then(|n| usize::try_from(n).ok())
-                .ok_or("stroke-dasharray corner period exceeds the host address range")?;
+                .ok_or_else(super::tessellator::dash_work_error)?;
+            if count > super::tessellator::MAX_DASH_STEPS {
+                return Err(super::tessellator::dash_work_error());
+            }
             memory::check(
                 count
                     .checked_mul(std::mem::size_of::<f64>())
@@ -140,6 +143,23 @@ impl CompactDash {
 
     pub(super) fn corners(&self) -> Option<&[f64]> {
         self.rounded.as_deref()
+    }
+
+    /// Upper bound on any single run length emitted by this pattern.
+    /// Used to lower-bound the walk steps required for a contour before walking it.
+    pub(super) fn max_run_length(&self) -> f64 {
+        if let Some(values) = &self.rounded {
+            return values.iter().copied().fold(0.0_f64, f64::max);
+        }
+        let max_exact: BigUint = self
+            .sources
+            .iter()
+            .map(|source| {
+                let max = source.values.iter().copied().fold(0.0_f64, f64::max);
+                source.exact(max, self.unit)
+            })
+            .sum();
+        to_distance(&max_exact, self.unit)
     }
 
     pub(super) fn is_solid(&self) -> bool {

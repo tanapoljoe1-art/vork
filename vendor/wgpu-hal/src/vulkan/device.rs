@@ -991,17 +991,25 @@ impl super::Device {
         } else {
             None
         };
-        // Threshold-enabled devices use the admission dispatch even for
-        // requests outside the threshold's scope.
-        let dispatch = block_admission.or_else(|| self.allocation_budget_threshold.map(|_| {
-            super::allocation_budget::Admission::new(&self.shared.raw, [u64::MAX; vk::MAX_MEMORY_TYPES])
-        }));
+        let dispatch = block_admission.unwrap_or_else(|| super::allocation_budget::Admission::new(
+            &self.shared.raw, [u64::MAX; vk::MAX_MEMORY_TYPES]));
         let mut allocate = |desc: &gpu_allocator::vulkan::AllocationCreateDesc<'_>| {
-            if let Some(dispatch) = dispatch {
-                dispatch.run(&mut allocator, desc)
-            } else {
-                (allocator.allocate(desc), None)
+            if prefer_dedicated && matches!(desc.allocation_scheme, gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(_)) {
+                // Reuse the preferred heap's free space before buying a block.
+                // A natural exact-size allocation may proceed on this attempt too.
+                let mut compact = dispatch;
+                compact.remaining_by_type = compact.remaining_by_type.map(|free| free.min(requirements.size));
+                let shared = gpu_allocator::vulkan::AllocationCreateDesc {
+                    allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    ..desc.clone()
+                };
+                let attempt = compact.run(&mut allocator, &shared);
+                if !matches!(attempt, (Err(gpu_allocator::AllocationError::OutOfMemory), Some(refusal))
+                    if refusal.size > requirements.size) {
+                    return attempt;
+                }
             }
+            dispatch.run(&mut allocator, desc)
         };
         let original_types = desc.requirements.memory_type_bits;
         let (mut result, mut recorded_refusal) = super::allocation_budget::try_preferred(&mut desc, &mut allocate);
@@ -1224,8 +1232,15 @@ impl crate::Device for super::Device {
             requirements.alignment = requirements.alignment.max(16);
         }
 
+        // Two buffers larger than half a shared block cannot fit in it together.
+        // Give device-local storage its exact backing in that range. A refused
+        // dedicated allocation can still reuse an existing shared block.
+        let prefer_dedicated = location == gpu_allocator::MemoryLocation::GpuOnly
+            && desc.usage.intersects(wgt::BufferUses::STORAGE_READ_ONLY | wgt::BufferUses::STORAGE_READ_WRITE)
+            && requirements.size > self.max_shared_memory_block_size / 2
+            && requirements.size < self.max_shared_memory_block_size;
         let allocation = self
-            .allocate_resource(name, requirements, location, true, gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw), false)
+            .allocate_resource(name, requirements, location, true, gpu_allocator::vulkan::AllocationScheme::DedicatedBuffer(raw), prefer_dedicated)
             .inspect_err(|_| {
                 unsafe { self.shared.raw.destroy_buffer(raw, None) };
             })?;

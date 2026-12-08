@@ -602,8 +602,8 @@ class PackageReleaseTests(unittest.TestCase):
                               'assert (Path(__file__).parent / "libraries/blender/filmic.exr").is_file()\n'
                               'assert not list((Path(__file__).parent / "shaders").glob("*.metal-library-v1.entry.xz"))\n'
                               f'Path({str(binary.with_suffix(".args"))!r}).write_text(json.dumps(sys.argv[1:]))\n'
-                              'for key in "aba":\n'
-                              '    subprocess.run([os.environ["VORK_RECEIPT_PYTHON"], os.environ["VORK_RADV_RECEIPT_LOOKUP"], key * 64, "path_raygen"], input=bytes.fromhex("03022307") + key.encode(), check=True)\n'
+                              'for key, program in [("a", "ignored"), ("b", "test/fog"), ("b", "test/mist"), ("a", "ignored")]:\n'
+                              '    subprocess.run([os.environ["VORK_RECEIPT_PYTHON"], os.environ["VORK_RADV_RECEIPT_LOOKUP"], key * 64, "path_raygen"], input=bytes.fromhex("03022307") + key.encode(), env=dict(os.environ, VORK_RADV_PROGRAM=program + " stage-30 raygen"), check=True)\n'
                               'name = "a" * 64 + ".slang-variant-v1.entry"\n'
                               '(Path(os.environ["VORK_CACHE_DIR"]) / name).write_bytes(lzma.decompress((Path(__file__).parent / "shaders" / (name + ".xz")).read_bytes()))\n'
                               'if sys.platform == "darwin":\n'
@@ -646,14 +646,15 @@ class PackageReleaseTests(unittest.TestCase):
                                       '--output', str(root / 'shaders'), check=True, capture_output=True, text=True,
                                       env=dict(os.environ, VORK_SLANGC=str(compiler),
                                                VORK_RADV_RECEIPT_SNAPSHOT=str(snapshot), VORK_RADV_SOURCE=str(ROOT)))
-            self.assertEqual(run.stderr.count('admitted (known AMD refusal'), 3)
+            self.assertEqual(run.stderr.count('admitted (known AMD refusal'), 4)
             for row in rows:
                 self.assertIn(f'record {row["id"]}', run.stderr)
-            self.assertEqual(run.stdout.splitlines()[-3:], [
+            self.assertEqual(run.stdout.splitlines()[-4:], [
                 'V710 modules admitted with known AMD refusals (2):',
                 f'  entry path_raygen BLAKE3 {"a" * 64} SHA-256 {rows[0]["input_sha256"]}; '
                 f'scene vork-raygen/height-fog; program std/height_fog; record {rows[0]["id"]}',
-                f'  entry path_raygen BLAKE3 {"b" * 64} SHA-256 {rows[1]["input_sha256"]}; record {rows[1]["id"]}',
+                f'  entry path_raygen BLAKE3 {"b" * 64} SHA-256 {rows[1]["input_sha256"]}; program test/fog stage-30 raygen; record {rows[1]["id"]}',
+                f'  entry path_raygen BLAKE3 {"b" * 64} SHA-256 {rows[1]["input_sha256"]}; program test/mist stage-30 raygen; record {rows[1]["id"]}',
             ])
             self.assertTrue((root / 'shaders' / (shader + '.xz')).is_file())
             if sys.platform == 'darwin':
@@ -1095,9 +1096,10 @@ class PackageReleaseTests(unittest.TestCase):
                           if entry.isfile() and entry.name.startswith(('examples/', 'skills/'))}
                 self.assertEqual(actual, expected)
                 self.assertNotIn('examples/murmuration/scene.json', actual) # export-example-absent: asserts private scene is excluded
-                scenes = {name for name in actual if name.startswith('examples/')
-                          and name.endswith('.json') and not name.endswith('.profile.json')}
-                self.assertEqual(len(scenes), 5)
+                for shot in json.loads((ROOT / 'dist/example-shots.json').read_text()):
+                    self.assertIn(shot['path'], actual)
+                    if 'external_source' not in shot and shot['profile'] is not None:
+                        self.assertIn(shot['profile'], actual)
                 for path in ('LICENSE', 'sdk/LICENSE', 'python/LICENSE'):
                     self.assertEqual(package.extractfile(path).read(), (ROOT / 'LICENSE').read_bytes())
                 self.assertNotIn('LICENSE-MIT', package.getnames())

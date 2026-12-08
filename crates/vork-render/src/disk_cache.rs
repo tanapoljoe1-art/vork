@@ -6,13 +6,13 @@ pub(crate) mod setup_recipes;
 pub(crate) use pipeline_seed::setup_recipe;
 pub(crate) use pipeline_seed::{RasterCapabilities, NativeWriter, PipelineFamily, PipelineInput};
 #[doc(hidden)]
-pub use pipeline_seed::{capture_release_capabilities, downloaded_seed_files, publish_downloaded_seed_pair, release_cache_inputs};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use pipeline_seed::{capture_release_capabilities, cloud_seed_base, cloud_seed_build, downloaded_seed_files, has_complete_seed_pair, publish_downloaded_seed_pair, release_cache_inputs};
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[doc(hidden)]
 pub use pipeline_seed::{SEED_PLATFORM, SeedAsset, pipeline_seed_asset};
 #[cfg(target_os = "linux")]
 pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_seed_families};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use pipeline_seed::pending_seed_download;
 
 use crate::constants::{DISK_CACHE_BUDGET, DISK_CACHE_HEADROOM_DIVISOR};
@@ -239,7 +239,11 @@ fn reserve_bytes(
         }
     }
 
-    let budget = current_budget(root, bytes, staged);
+    let mut budget = current_budget(root, bytes, staged);
+    // Reclaim abandoned stages before evicting committed entries or refusing space.
+    if (bytes - credit).saturating_add(incoming) > budget && recover_staged_entries(root) {
+        budget = current_budget(root, bytes, staged);
+    }
     if incoming > budget || pinned > budget - incoming {
         return Ok(None);
     }
@@ -295,7 +299,8 @@ fn trim_to_budget(
     bytes
 }
 
-fn configured_budget() -> u64 {
+#[doc(hidden)]
+pub fn configured_budget() -> u64 {
     std::env::var("VORK_CACHE_BYTES")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -504,7 +509,11 @@ fn recover_store_lock(root: &Path, file: fs::File) -> std::io::Result<StoreLock>
 
 #[doc(hidden)]
 pub fn cache_root() -> PathBuf {
-    std::env::var_os("VORK_CACHE_DIR").map(PathBuf::from).unwrap_or_else(default_root)
+    resolve_cache_root(std::env::var_os("VORK_CACHE_DIR"))
+}
+
+fn resolve_cache_root(directory: Option<std::ffi::OsString>) -> PathBuf {
+    directory.filter(|value| !value.is_empty()).map(PathBuf::from).unwrap_or_else(default_root)
 }
 
 /// Platform cache location for the same content-addressed store and trim policy.
@@ -773,14 +782,28 @@ pub(crate) fn write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     publish_parts(path, parts).map(|_| ())
 }
 
-fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
-    publish_entry(path, parts, true)
+/// Setup observes best-effort writes from all compiler and renderer worker threads.
+static ENTRY_WRITE_FAILURE: std::sync::OnceLock<fn(&Path, &str)> = std::sync::OnceLock::new();
+
+#[doc(hidden)]
+pub fn observe_entry_write_failures(report: fn(&Path, &str)) {
+    ENTRY_WRITE_FAILURE.set(report).expect("entry write observer already installed");
 }
 
-/// Stage independent entries concurrently. Only final budget accounting,
-/// eviction and the rename share the store lock.
+fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<bool> {
+    let result = publish_entry(path, parts, true);
+    if let Some(report) = ENTRY_WRITE_FAILURE.get() {
+        match &result {
+            Ok(true) => {}
+            Ok(false) => report(path, "insufficient cache space or cache budget"),
+            Err(error) => report(path, &error.to_string()),
+        }
+    }
+    result
+}
+
+/// Stage independent entries concurrently between admission and publication.
 fn publish_entry(path: &Path, parts: &[&[u8]], evict: bool) -> std::io::Result<bool> {
-    let root = path.parent().unwrap();
     let incoming = parts
         .iter()
         .try_fold(blake3::OUT_LEN as u64, |n, p| n.checked_add(p.len() as u64))
@@ -788,7 +811,17 @@ fn publish_entry(path: &Path, parts: &[&[u8]], evict: bool) -> std::io::Result<b
     if incoming > configured_budget() {
         return Ok(false);
     }
-    let mut staged = open_stage(root)?;
+    match stage_and_publish(path, parts, evict, incoming) {
+        Err(error) if matches!(error.kind(),
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+        ) => Ok(false),
+        result => result,
+    }
+}
+
+fn stage_and_publish(path: &Path, parts: &[&[u8]], evict: bool, incoming: u64) -> std::io::Result<bool> {
+    let root = path.parent().unwrap();
+    let Some(mut staged) = admit_stage(root, incoming)? else { return Ok(false) };
     fill_stage(path, parts, &mut staged)?;
     let lock = acquire_store_lock(root)?;
     let ordinary = path.extension().is_some_and(|ext| ext == "entry")
@@ -840,16 +873,18 @@ impl Drop for StagedEntry {
 
 const STAGED_DIRECTORY: &str = "pending-entries";
 
-fn recover_staged_entries(root: &Path) {
-    let Ok(entries) = fs::read_dir(root.join(STAGED_DIRECTORY)) else { return };
+fn recover_staged_entries(root: &Path) -> bool {
+    let mut reclaimed = false;
+    let Ok(entries) = fs::read_dir(root.join(STAGED_DIRECTORY)) else { return false };
     for entry in entries.flatten() {
         let path = entry.path();
         if let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path)
             && file.try_lock().is_ok()
         {
-            let _ = fs::remove_file(&path);
+            reclaimed |= fs::remove_file(&path).is_ok();
         }
     }
+    reclaimed
 }
 
 fn create_stage(root: &Path, prefix: &str) -> std::io::Result<(PathBuf, fs::File)> {
@@ -866,20 +901,43 @@ fn create_stage(root: &Path, prefix: &str) -> std::io::Result<(PathBuf, fs::File
     }
 }
 
-fn open_stage(root: &Path) -> std::io::Result<StagedEntry> {
+/// The logical length reserves the complete envelope even while its writer is
+/// still checksumming. Only admission and publication hold the store lock.
+fn admit_stage(root: &Path, incoming: u64) -> std::io::Result<Option<StagedEntry>> {
+    let _lock = acquire_store_lock(root)?;
     let directory = root.join(STAGED_DIRECTORY);
     fs::create_dir_all(&directory)?;
-    loop {
-        let (path, file) = create_stage(&directory, "entry-")?;
-        let staged = StagedEntry { path, file: Some(file) };
-        match staged.file.as_ref().unwrap().try_lock() {
-            Ok(()) if staged.path.try_exists()? => return Ok(staged),
-            // Trim may acquire the file lock and unlink it between create
-            // and try_lock. Retry with a fresh name in either case.
-            Ok(()) | Err(std::fs::TryLockError::WouldBlock) => continue,
-            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    // Free space alone is a conservative staging limit. Committed entries
+    // may provide eviction credit at publication, after the stage is filled.
+    let fits = || -> std::io::Result<bool> {
+        let reserved = pending_bytes(&directory)?;
+        Ok(incoming.saturating_add(reserved) <= current_budget(root, 0, 0))
+    };
+    // An abandoned stage consumes both logical reservations and disk blocks.
+    // Recheck both after recovery, under the same store lock.
+    if !(fits()? || (recover_staged_entries(root) && fits()?)) {
+        return Ok(None);
+    }
+    let (path, file) = create_stage(&directory, "entry-")?;
+    let stage = StagedEntry { path, file: Some(file) };
+    let file = stage.file.as_ref().unwrap();
+    file.try_lock()?;
+    file.set_len(incoming)?;
+    Ok(Some(stage))
+}
+
+fn pending_bytes(directory: &Path) -> std::io::Result<u64> {
+    let mut reserved = 0u64;
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => reserved = reserved.saturating_add(metadata.len()),
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
         }
     }
+    Ok(reserved)
 }
 
 fn fill_stage(path: &Path, parts: &[&[u8]], stage: &mut StagedEntry) -> std::io::Result<blake3::Hash> {
@@ -911,6 +969,12 @@ fn publish_locked(path: &Path, parts: &[&[u8]]) -> std::io::Result<blake3::Hash>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_override_uses_platform_cache_root() {
+        assert_eq!(resolve_cache_root(Some("".into())), default_root());
+        assert_eq!(resolve_cache_root(Some(".".into())), Path::new("."));
+    }
 
     #[test]
     fn warm_cache_open_recovers_legacy_reservation_when_idle() {
@@ -1117,25 +1181,34 @@ mod tests {
 
         fn engine(src: &Path) -> blake3::Hash {
             let mut hash = blake3::Hasher::new();
-            hash_tree(src, &mut hash);
+            hash_executor(src, &mut hash);
             hash.finalize()
         }
 
         #[test]
-        fn simulation_identity_covers_modules_with_trailing_comments() {
+        fn checkpoints_follow_executor_edits_only() {
             let root = tempfile::tempdir().unwrap();
             let src = root.path().join("src");
-            fs::create_dir_all(src.join("programs")).unwrap();
-            fs::write(src.join("compute.rs"), "include!(\"solver.rs\");\n").unwrap();
-            fs::write(src.join("solver.rs"), "fn seed() -> u32 { 0 }\n").unwrap();
-            fs::write(src.join("programs.rs"), "mod nested; // Solver bindings.\n").unwrap();
-            let module = src.join("programs/nested.rs");
-            fs::write(&module, "fn bindings() -> u32 { 1 }\n").unwrap();
-
-            let before = engine(&src);
-            assert_eq!(before, engine(&src));
-            fs::write(module, "fn bindings() -> u32 { 2 }\n").unwrap();
-            assert_ne!(before, engine(&src), "editing the declared module must change the simulation identity");
+            let executor = src.join("compute");
+            fs::create_dir_all(&executor).unwrap();
+            for &file in SHARED_EXECUTOR_FILES {
+                let path = root.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"").unwrap();
+            }
+            let bindings = executor.join("compute_pages.rs");
+            fs::write(&bindings, "fn binding() {}").unwrap();
+            let before = engine(root.path());
+            fs::write(src.join("compute_declarations_tests.rs"), "updated test").unwrap();
+            fs::write(src.join("canvas.rs"), "updated renderer").unwrap();
+            assert_eq!(before, engine(root.path()));
+            for file in ["src/rt.rs", "src/buffers_storage_planner.rs", "src/geometry_chain.rs"] {
+                fs::write(root.path().join(file), b"changed").unwrap();
+                assert_ne!(before, engine(root.path()), "{file}");
+                fs::write(root.path().join(file), b"").unwrap();
+            }
+            fs::write(bindings, "fn binding(slot: u32) {}").unwrap();
+            assert_ne!(before, engine(root.path()));
         }
     }
 
@@ -1328,12 +1401,50 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pending_envelope_consumes_headroom_before_its_first_write() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = 1024;
+        TEST_AVAILABLE_SPACE.with(|space| {
+            space.replace(Some(Box::new(move |_| budget * DISK_CACHE_HEADROOM_DIVISOR)));
+        });
+        let held = admit_stage(root.path(), budget - blake3::OUT_LEN as u64).unwrap().unwrap();
+        let path = root.path().join("another.entry");
+        assert!(!write_entry(&path, b"x").unwrap());
+        assert!(!path.exists());
+        drop(held);
+        assert!(write_entry(&path, b"x").unwrap());
+        TEST_AVAILABLE_SPACE.with(|space| space.take());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reservation_rechecks_free_space_before_evicting_committed_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let kept = root.path().join("keep.entry");
+        fs::write(&kept, [0; 64]).unwrap();
+        let live = admit_stage(root.path(), 64).unwrap().unwrap();
+        let orphan = root.path().join(STAGED_DIRECTORY).join("orphan.tmp");
+        fs::write(&orphan, [0; 1024]).unwrap();
+        TEST_AVAILABLE_SPACE.with(|space| {
+            space.replace(Some(Box::new(move |_| {
+                if orphan.exists() { 0 } else { 128 * DISK_CACHE_HEADROOM_DIVISOR }
+            })));
+        });
+        let _lock = acquire_store_lock(root.path()).unwrap();
+        assert!(reserve(root.path(), 64, &[], &[], true).unwrap());
+        assert!(kept.exists());
+        assert!(live.path.exists());
+        TEST_AVAILABLE_SPACE.with(|space| space.take());
+    }
+
     #[test]
     fn concurrent_publication_worker() {
         let Some(root) = std::env::var_os("VORK_PUBLICATION_TEST_ROOT") else { return };
         let root = PathBuf::from(root);
         if std::env::var_os("VORK_PUBLICATION_TEST_INTERRUPT").is_some() {
-            let mut stage = open_stage(&root).unwrap();
+            let mut stage = admit_stage(&root, 256 * 1024 + 32).unwrap().unwrap();
             // Leave only the beginning of the replacement's envelope on disk.
             let partial = entry_hasher(&root.join("shared.entry")).finalize();
             stage.file.as_mut().unwrap().write_all(&partial.as_bytes()[..16]).unwrap();
@@ -1410,6 +1521,19 @@ mod tests {
         assert!(active_stage_survived, "trim reclaimed a live writer's staging file");
         assert!(published_while_staging, "other writers waited for an unfinished stage");
         assert_eq!(read(&shared).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            let live = admit_stage(root.path(), 64).unwrap().unwrap();
+            TEST_AVAILABLE_SPACE.with(|space| {
+                space.replace(Some(Box::new(|_| 128 * DISK_CACHE_HEADROOM_DIVISOR)));
+            });
+            let next = root.path().join("next.entry");
+            assert!(write_entry(&next, b"next").unwrap());
+            assert_eq!(read(&next).unwrap(), b"next");
+            assert!(live.path.exists());
+            assert!(!staged.exists());
+            TEST_AVAILABLE_SPACE.with(|space| space.take());
+        }
         store.trim();
         assert!(!staged.exists(), "trim did not reclaim the killed writer's staging file");
     }
@@ -1494,7 +1618,14 @@ mod tests {
     fn pipeline_budget_worker() {
         let Some(root) = std::env::var_os("VORK_PIPELINE_TEST_ROOT") else { return; };
         let path = PathBuf::from(root).join("driver.entry");
+        static FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
+        observe_entry_write_failures(|_, _| { FAILURES.fetch_add(1, Relaxed); });
         write_entry(&path, b"previous").unwrap();
+        assert_eq!(FAILURES.load(Relaxed), 0);
+        // Shader writers use the best-effort API, which accepts a budget refusal.
+        write(&path, &[0; 1024]).unwrap();
+        assert_eq!(FAILURES.load(Relaxed), 1);
         assert!(!write_entry(&path, &[0; 1024]).unwrap());
         assert_eq!(read_pipeline(&path).as_deref(), Some(&b"previous"[..]));
     }

@@ -669,6 +669,28 @@ import bsdf;
 
 
 
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn path_argument_tables_follow_metal_layout() {
+        use crate::binding_abi::{PATH_MATERIAL_TEXTURES, PATH_MATERIAL_SAMPLERS, PATH_RAY_HITS};
+        use crate::passes::path::TraceLayout;
+        use vork_slang::registry::{MATERIAL_SAMPLER_CAPACITY, MATERIAL_TEXTURE_CAPACITY};
+        let stage = ShaderStages::COMPUTE;
+        let globals = TraceLayout::global_entries(stage);
+        let materials = TraceLayout::material_entries((MATERIAL_TEXTURE_CAPACITY, MATERIAL_SAMPLER_CAPACITY), stage, true);
+        let hits = [crate::rt::hit_buffers_entry(0, stage)];
+        let slots = metal_slots(&[&globals, &materials, &[], &hits], stage);
+        let registers = crate::forward_variant::hit_kernel_registers("path", false);
+        for (group, binding, slot, register) in [
+            (1, 1, PATH_MATERIAL_TEXTURES, "VORK_MATERIAL_TEXTURES_REGISTER"),
+            (1, 2, PATH_MATERIAL_SAMPLERS, "VORK_MATERIAL_SAMPLERS_REGISTER"),
+            (3, 0, PATH_RAY_HITS, "VORK_HIT_REGISTER"),
+        ] {
+            assert!(slots.contains(&(group, binding, "buffer", slot)));
+            assert!(registers.contains(&format!("-D{register}=b{slot}")));
+        }
+    }
+
     #[test]
     fn gi_accumulation_preserves_native_binding_slots() {
         let globals=crate::rt::gi_entries();let materials=crate::pipelines::material_entries(true);

@@ -122,14 +122,10 @@ mod tests {
     }
 }
 
-/// The scene a collider is read from, typed as admission types a loaded
-/// scene: the regular expander, then the regular lowerer and parser over the
-/// whole document, so every spelling of a resource names the table entry it
-/// lowers to. Two things stay out, and no collider fact depends on either:
-/// generator geometry that no collider node draws (see
-/// [`crate::expand::expand_drawn`]), and the programs of the solver this
-/// build replaces, which leave with it, so a stale pass of the old solver
-/// cannot block its rebuild.
+/// Use regular scene expansion and lowering so collider resources resolve as
+/// they would at admission. Expand only drawn generator geometry, and omit
+/// the schedule the builder is still assembling and the solver programs it
+/// will replace. None of these supply collider data.
 pub(crate) fn collider_scene(document: &Value, nodes: &HashSet<&str>,
     replaced: Option<&Map<String, Value>>) -> Result<Scene> {
     let document = document.as_object().context("supply a scene object")?;
@@ -137,9 +133,9 @@ pub(crate) fn collider_scene(document: &Value, nodes: &HashSet<&str>,
     if let (Some(owned), Some(programs)) = (replaced, scene.get_mut("programs").and_then(Value::as_object_mut)) {
         programs.retain(|name, _| !owned.contains_key(name));
     }
-    Scene::parse_value_with_source(scene, b"", None, || {
-        anyhow::bail!("collider lookup has no source text")
-    })
+    scene.as_object_mut().context("supply a scene object")?.remove("simulation");
+    let source = serde_json::value_to_vec(&scene)?;
+    Scene::parse_value_with_source(scene, &source, None, || vork_scene::v2::diagnostics::read_document(&source))
 }
 
 /// The path from a root to the named node.

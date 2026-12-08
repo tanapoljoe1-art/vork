@@ -24,6 +24,10 @@ pub(super) fn admit(scene: &v2::Scene, questions: &[Question]) -> Result<()> {
             "not built yet: this answer needs the GPU program writing buffer {name:?} each frame; \
              ask reads buffers listed in simulation.state"
         );
+        ensure!(
+            !scene.is_volume_take_destination(name),
+            "ask: buffer {name:?} comes from a volume take and is stored as a sparse grid; ask a non-volume state buffer"
+        );
         // The columns checkpoints keep are the ones a tick leaves; install
         // leaves out the same attempt scratch.
         if scratch.is_none() { scratch = Some(scene.rigid_attempt_scratch()?); }
@@ -173,6 +177,26 @@ pub(super) fn answers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_take_state_is_refused_during_admission() -> Result<()> {
+        let scene = crate::test_scene(json!({
+            "version": 2, "nodes": [{"type":"camera"},{"type":"mesh","geometry":"smoke"}],
+            "geometry": {"smoke":{"topology":"volume","attributes":{"density":"field"},
+                "take":"smoke.vtake","generation":"recorded","output":"smoke"}},
+            "buffers": {"field":{"type":"f32","dims":[2,2,2]}, "ticks":{"type":"u32","data":[0]}},
+            "materials": {"tick":{"program":"tick","inputs":{"n":{"buffer":"ticks"}}}},
+            "programs": {"tick":{"dispatch":1,"schedule":"simulation","source":
+                "struct Inputs {}; void compute(ComputeContext c, Inputs i) { n_store(0, n_load(0) + 1); }"}},
+            "simulation": {"t0":0,"dt":1,"seed":1,"state":["field","ticks"],"init":["tick"],"steps":["tick"]}
+        }), Path::new("."))?;
+        for question in [json!({"buffer":"field"}), json!({"buffer":"field","read":"count"})] {
+            let batch = super::super::questions(&json!([{"buffer":"ticks"}, question]))?;
+            let error = admit(&scene, &batch).unwrap_err();
+            assert!(error.to_string().contains("volume take"), "{error}");
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]

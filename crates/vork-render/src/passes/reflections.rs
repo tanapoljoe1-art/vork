@@ -109,11 +109,12 @@ impl Resources {
         let (receivers,normals)=(&v.receivers,&v.normals);
         let frame_rays = rays.context("ray reflections need the scene TLAS")?;
         let tlas = &frame_rays.tlas;
-        let alpha = &s
+        let installed_rays = s
             .rays
             .as_ref()
-            .context("ray reflections need the scene TLAS")?
-            .alpha;
+            .context("ray reflections need the scene TLAS")?;
+        let alpha = &installed_rays.alpha;
+        let weights = frame_rays.emitter_weights_binding(installed_rays)?;
         let pipeline = s.reflections.as_ref().map(|pipeline|pipeline.current(false))
             .context("incomplete installed ray reflection plan")?;
         let geometry=frame_rays.hit_bindings();
@@ -143,7 +144,7 @@ impl Resources {
             entry(19, slots.as_entire_binding()),
             entry(20,reflection_guides.as_entire_binding()),
             entry(21,range),entry(22,accumulation.as_entire_binding()),
-            entry(23,frame_rays.emitter_weights.as_ref().map_or(alpha,|w|&w.buffer).as_entire_binding()),
+            entry(23,weights.as_entire_binding()),
         ];
         let trace = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ray reflection resources"),
@@ -856,6 +857,7 @@ float response(uint test,Closure c,ReflectionBsdf state,float3 view,float3 direc
         broad.apply_settings(tiny.render.settings.clone())?;
         let render=|scene:Scene| -> Result<Vec<[f32;4]>> {
             let mut installed=r.install(scene,path.parent().unwrap())?;
+            assert!(installed.rays.as_ref().unwrap().emitter_weights.is_some(), "ray reflections need the mesh emitter distribution");
             let mut frame=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
             Ok(installed.render_frame(&r, &mut frame, 0.)?.linear_rgba.context("linear reflection regression")?)
         };

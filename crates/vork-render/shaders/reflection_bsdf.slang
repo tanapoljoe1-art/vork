@@ -5,6 +5,7 @@ import bsdf_microfacet;
 import closure;
 import openpbr_core;
 import bsdf_film;
+import dielectric_interface;
 import bsdf_energy;
 // NDF proposal shared by finite-emitter and environment quadrature. Its
 // cancelled D term keeps narrow lobes finite without missing a sharp highlight.
@@ -34,7 +35,9 @@ ReflectionBsdf reflection_bsdf(Closure base,Closure outer,float3 scale,float thr
 #else
     let optical=base.optical_ior;
 #endif
-    r.data[9]=float4(base.transmission_weight,base.geometry_thin_walled ? 1. : 0.,optical,0.);
+    // Small integer flags round-trip exactly through the packed half-float record.
+    let flags=uint(base.geometry_thin_walled)|(uint(dielectric_specular_only(base))<<1u);
+    r.data[9]=float4(base.transmission_weight,float(flags),optical,0.);
     r.data[8]=float4(1.,1.,1.,0.); // composition transmittance, independent of material visibility
     return r;
 }
@@ -49,7 +52,11 @@ Closure reflection_bsdf_closure(ReflectionBsdf r,bool coat) {
         c.specular_ior=r.data[7].y;c.specular_color=float3(1.);c.specular_weight=1.;
         c.geometry_tangent=r.data[11].xyz;c.specular_roughness_anisotropy=r.data[11].w;
     } else {
-        c.transmission_weight=r.data[9].x;c.geometry_thin_walled=r.data[9].y!=0.;
+        let flags=uint(r.data[9].y);
+        c.transmission_weight=r.data[9].x;c.geometry_thin_walled=(flags&1u)!=0u;
+#ifndef VORK_NO_GLTF_TINT
+        if ((flags&2u)!=0u) {c.gltf_flags=REG_FLAG_GLTF_DIELECTRIC_SPECULAR;}
+#endif
         c.base_color=r.data[0].xyz;c.base_weight=1.;
         c.specular_color=r.data[1].xyz;c.specular_weight=r.data[1].w;
         c.geometry_normal=normalize(r.data[2].xyz);c.specular_roughness=r.data[2].w;

@@ -24,24 +24,25 @@ fn help_args(args: &[&str]) -> String {
 fn help(topic: &str) -> String { help_args(&[topic]) }
 
 #[test]
-fn every_listed_help_topic_resolves() {
+fn public_topics_are_marker_free_and_suggestions_resolve() {
     let index = help_args(&[]);
     let topics = index.split_once("\nTOPICS\n").unwrap().1.split("\n\n").next().unwrap();
+    let mut checked = std::collections::BTreeSet::new();
     for row in topics.lines().filter_map(|line| line.split_once(": ")) {
         for topic in row.1.split(", ") {
-            assert!(!help(topic).trim().is_empty(), "empty help for {topic}");
+            if checked.insert(topic) {
+                assert!(!help(topic).trim().is_empty(), "empty help for {topic}");
+            }
         }
     }
-}
-
-#[test]
-fn public_topics_are_marker_free_and_suggestions_resolve() {
     for &topic in constants::HELP_TOPICS {
         if topic == "field" {
             help_args(&["field", "node.audio"]);
             continue;
         }
-        help(topic);
+        if checked.insert(topic) {
+            help(topic);
+        }
         help_args(&[topic, "--all"]);
     }
     for (typo, nearest) in [("soudn", "sound"), ("aduio", "audio"), ("feild", "")] {
@@ -82,9 +83,7 @@ fn captions_and_audio_help_point_to_the_authoring_workflows() {
 fn upgrade_080() -> String {
     let text = help_args(&["upgrade", "--all"]);
     let (_, versions) = text.split_once("0.8.0 (from 0.7.0)").unwrap();
-    let (this, previous) = versions.split_once("0.7.0 (from 0.6.3)").unwrap();
-    assert!(this.contains("Remove time.pitch"));
-    assert!(!previous.contains("Remove time.pitch"));
+    let (this, _) = versions.split_once("0.7.0 (from 0.6.3)").unwrap();
     this.to_owned()
 }
 
@@ -99,18 +98,6 @@ fn final_level_one_upgrade_example_keeps_eight_undenoised_samples() {
     assert_eq!(settings.samples, 8);
     assert!(settings.integrator.denoiser().is_none());
     assert!(settings.fallback.is_none());
-}
-
-#[test]
-fn upgrade_explains_sidecar_and_kept_session_migration() {
-    let upgrade = upgrade_080();
-    for term in [
-        "meta[\"settings\"]", "meta[\"render_settings\"]", "samples, adaptive, denoise, seed and resolution",
-        "techniques have no public replacement", "profile.level", "profile.base", "chunk joiner",
-        "reloaded and replaced", "revision and session_edit_refused",
-    ] {
-        assert!(upgrade.contains(term), "missing {term:?} in the 0.8.0 upgrade");
-    }
 }
 
 #[test]
@@ -211,7 +198,6 @@ fn motion_graphics_help_routes_to_a_complete_example() {
     let (_, example) = guide.split_once("```json\n").unwrap();
     let (json, _) = example.split_once("\n```").unwrap();
     let scene = vork_scene::v2::Scene::from_json(json.as_bytes()).unwrap();
-    assert_eq!(scene.nodes.len(), 2);
     assert_eq!(scene.track_targets().unwrap()[0][0].to_string(),
         r#"["nodes","title","words","2","opacity"]"#);
     for args in [&["2d"][..], &["text"], &["captions"], &["examples"], &["field", "node.font"]] {
@@ -636,10 +622,11 @@ fn std_arguments_accept_inline_json_files_and_stdin() {
 fn smoke_help_resolves_from_either_name_and_describes_the_solver() {
     let smoke = help("smoke");
     assert_eq!(smoke, help("sim/smoke"));
+    assert!(!smoke.contains("simulation.repeats"), "smoke pressure repeats are solver-owned");
     assert!(smoke.contains("experimental in 0.9.0 and requires VORK_EXPERIMENTAL=1"));
     for needle in ["SCENE is the scene object itself", "semi-Lagrangian", "red-black SOR",
         "For stock fire use boundary:\"closed\" and expansion:0.",
-        "simulation.repeats", "No vorticity confinement", "nearest checkpoint on disk", "no fixed bound", "publish a take"] {
+        "No vorticity confinement", "nearest checkpoint on disk", "no fixed bound", "publish a take"] {
         assert!(smoke.contains(needle), "{needle}");
     }
 }

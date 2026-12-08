@@ -61,6 +61,7 @@ basisu_c_sys = { version = "0.9.1", features = ["encoder", "extra"] }
 lzma-rs = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 texture2ddecoder = "0.1.2"
 serde = { version = "1", features = ["derive"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
@@ -76,6 +77,8 @@ objc2 = "0.6"
 objc2-metal = "0.3"
 
 [build-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 cc = "1"
 pkg-config = "0.3"
 vork-slang = { path = "../vork-slang" }
@@ -87,6 +90,7 @@ path = "../vork-scene"
 features = ["test-support"]
 
 [features]
+internal-meshcheck = []
 macci-capture = ["wgpu/macci-capture"]
 # Internal CPU-stage measurements; absent from ordinary builds.
 frame-profile = []

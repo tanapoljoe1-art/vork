@@ -209,14 +209,6 @@ impl CameraProgram {
         effects::camera_uses_time(self.module(abi)?, self.camera_entry.as_deref(), self.sensor_entry.as_deref(), self.calibration_entry.as_deref())
     }
 
-    /// Whether the clock can affect calibration independently of the ray and sensor stages.
-    pub fn calibration_uses_time(&self, abi: &Abi) -> Result<bool> {
-        let Some(entry) = self.calibration_entry.as_deref() else {
-            return Ok(false);
-        };
-        effects::camera_uses_time(self.module(abi)?, None, None, Some(entry))
-    }
-
     /// Whether the clock affects the calibration fields used for point sizing.
     #[doc(hidden)]
     pub fn point_projection_uses_time(&self, abi: &Abi) -> Result<bool> {
@@ -318,6 +310,7 @@ mod tests {
             let p=compiler.compile_camera(&abi,&source,Path::new("camera-effects.slang"),"cameraeffects")?;
             let words=p.inputs.pack(&BTreeMap::new(),|_,_|unreachable!())?;
             assert_eq!(p.uses_time(&abi)?,body.contains("c.time"),"{body}");
+            assert!(!p.point_projection_uses_time(&abi)?, "{body}");
             assert_eq!(p.needs_spectral(&abi,&words.iter().copied().map(Some).collect::<Vec<_>>())?,expected,"{body}");
             if body.contains("wavelength_scale=i.scale") {
                 let mut identity=words.iter().copied().map(Some).collect::<Vec<_>>();

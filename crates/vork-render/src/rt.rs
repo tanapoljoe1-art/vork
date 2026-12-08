@@ -465,16 +465,14 @@ pub(crate) fn automatic_refraction_supported(_device_type: wgpu::DeviceType, fea
     features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY | HIT_BUFFER_FEATURES)
 }
 
-/// Resolve the automatic technique before requirements, prewarm and installation.
-/// Explicit ray remains an error on unsupported devices; screen is always retained.
+/// Elide screen capture for opaque scenes and select a provider for automatic refraction.
 pub(crate) fn resolve_refraction(scene: &mut Scene, device_type: wgpu::DeviceType, features: wgpu::Features) {
-    if !scene.render.settings.integrator.raster().is_some_and(|r| r.refraction == vork_scene::Refraction::Auto) {return;}
+    if !scene.render.settings.integrator.raster().is_some_and(|r| matches!(r.refraction, vork_scene::Refraction::Auto | vork_scene::Refraction::Screen)) {return;}
     let transmission = may_refract(scene);
-    let staged_screen = scene.render.settings.staged_refraction;
     if let Some(raster) = scene.render.settings.integrator.raster_mut() {
         raster.refraction = if !transmission {
             vork_scene::Refraction::Environment
-        } else if !staged_screen && automatic_refraction_supported(device_type, features) {
+        } else if raster.refraction == vork_scene::Refraction::Auto && automatic_refraction_supported(device_type, features) {
             vork_scene::Refraction::Ray
         } else {
             vork_scene::Refraction::Screen
@@ -750,6 +748,8 @@ pub(crate) struct Rays {
     instance_options: Vec<crate::gpu_tlas::InstanceOptions>,
     /// Offset of the path emitter topology in the shared ray table.
     pub(crate) emitters: u32,
+    /// Number of mesh emitter sources written at `emitters` in `alpha`.
+    pub(crate) emitter_sources: u32,
     pub(crate) probe_emitters: bool,
     pub(crate) emitter_weights: Option<crate::emitter_weights::Plan>,
     /// Offset of per-instance solid-boundary capability descriptors.
@@ -1496,6 +1496,7 @@ impl Rays {
         uploads.write_buffer(&self.alpha, u64::from(self.hit_record_words[edit.draw].unwrap()) * 4,
             bytemuck::cast_slice(&edit.record));
         if let Some((words, weights)) = edit.emitters {
+            self.emitter_sources = words[0];
             uploads.write_buffer(&self.alpha, u64::from(self.emitters) * 4, bytemuck::cast_slice(&words));
             if let Some(plan) = weights { self.emitter_weights = Some(plan); }
         }
@@ -1741,13 +1742,15 @@ impl Rays {
             && crate::emitters::has_sources(draws,instances,materials,true);
         let gi_emitters=integrator.raster().is_some_and(|r|r.fast_gi.as_ref().is_some_and(|g|g.method==vork_scene::FastGiMethod::Ray))
             && crate::emitters::has_sources(draws,instances,materials,true);
-        let mut topology = if path || probe_emitters || gi_emitters || shared_emitter_sources || integrator.reflections()==Some(vork_scene::Reflections::Ray) {
+        let reflection_emitters = integrator.reflections() == Some(vork_scene::Reflections::Ray)
+            && crate::emitters::has_sources(draws, instances, materials, true);
+        let mut topology = if path || probe_emitters || gi_emitters || shared_emitter_sources || reflection_emitters {
             crate::emitters::emitter_topology_counts(draws, &ray_instances, materials, !path, |slot,draw| {
                 emitter_primitive_count(&draws[draw], points[draw].as_ref(), point_rows[slot])
             })?
         } else { vec![0, 0, 0] };
-        let weights = path || probe_emitters || gi_emitters || shared_emitter_sources;
-        let area_layout = if weights && topology[0] != 0 {
+        let emitter_sources = topology[0];
+        let area_layout = if emitter_sources != 0 {
             Some(crate::emitters::share_subtrees(&mut topology, draws, &ray_instances, &point_rows, &d.limits())?)
         } else { None };
         let absorbing=ray_instances.iter().filter_map(|&(draw,object)| {
@@ -1788,6 +1791,7 @@ impl Rays {
             shadow_bounds,
             opaque: draws.iter().all(|draw| !materials[draw.material].may_filter_connection() && draw.procedural_points.is_none() && draw.curves.is_none()),
             emitters,
+            emitter_sources,
             probe_emitters,
             emitter_weights: area_layout.map(|layout| crate::emitter_weights::Plan::new(r, emitters, layout)).transpose()?,
             boundaries,
@@ -1943,6 +1947,20 @@ impl FrameRays {
             }).transpose()?;
         let shadow_bounds=installed.shadow_bounds.as_ref().map(|plan|crate::shadow_containment::Slot::new(r,plan,objects)).transpose()?;
         Ok(Some(Self { shadow_bounds, tlas, walk_tlas, placement, topology_changed:false, emitter_geometry_changed:false, placement_revision:0, motion_bytes:0, rebuilt_exposure:false, #[cfg(test)] builds:0, #[cfg(test)] refits:0, #[cfg(test)] rebuilds:0, hit_buffers: Vec::new(), sphere_blas, deformed, emitter_weights:installed.emitter_weights.as_ref().map(|p|crate::emitter_weights::Slot::new(p,d)) }))
+    }
+
+    /// Bind the frame's float emitter-weights buffer whenever the ray table has
+    /// mesh emitter sources; fall back to the `alpha` placeholder only when the
+    /// emitter table is empty and shaders will not index the weights binding.
+    pub(crate) fn emitter_weights_binding<'a>(&'a self, installed: &'a Rays) -> Result<&'a wgpu::Buffer> {
+        if installed.emitter_sources > 0 {
+            self.emitter_weights
+                .as_ref()
+                .map(|weights| &weights.buffer)
+                .context("mesh emitter topology requires an allocated emitter_weights buffer")
+        } else {
+            Ok(&installed.alpha)
+        }
     }
 }
 
@@ -2229,7 +2247,7 @@ pub(crate) fn resolve_empty_receivers(scene: &mut Scene, stages: &std::collectio
             raster.fast_gi=None;
             raster.probes=None;
             if raster.reflections==vork_scene::Reflections::Auto {raster.reflections=vork_scene::Reflections::Environment;}
-            if raster.refraction==vork_scene::Refraction::Auto {raster.refraction=vork_scene::Refraction::Environment;}
+            if matches!(raster.refraction, vork_scene::Refraction::Auto | vork_scene::Refraction::Screen) {raster.refraction=vork_scene::Refraction::Environment;}
         }
     }
 

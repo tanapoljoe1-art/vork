@@ -619,17 +619,6 @@
         }
       ]
     },
-    "Choice2": {
-      "anyOf": [
-        {
-          "format": "float",
-          "type": "number"
-        },
-        {
-          "$ref": "#/$defs/Auto"
-        }
-      ]
-    },
     "CliffSettings": {
       "additionalProperties": false,
       "properties": {
@@ -2361,23 +2350,6 @@
           "maximum": 255,
           "minimum": 0,
           "type": "integer"
-        },
-        "rays_per_pixel": {
-          "$ref": "#/$defs/Choice",
-          "default": "auto"
-        },
-        "resolution_scale": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0.0,
-              "format": "float",
-              "maximum": 1.0,
-              "type": "number"
-            },
-            {
-              "$ref": "#/$defs/Auto"
-            }
-          ]
         }
       },
       "type": "object"
@@ -5777,20 +5749,14 @@
           "default": {
             "bounces": 0,
             "diffuse": {
-              "bounces": null,
-              "rays_per_pixel": "auto",
-              "resolution_scale": "auto"
+              "bounces": null
             },
             "glossy": {
-              "bounces": null,
-              "rays_per_pixel": "auto",
-              "resolution_scale": "auto"
+              "bounces": null
             },
             "indirect_clamp": 0.0,
             "transmission": {
-              "bounces": null,
-              "rays_per_pixel": "auto",
-              "resolution_scale": "auto"
+              "bounces": null
             }
           },
           "description": "Total and per-lobe bounds on transport after primary visibility."
@@ -5877,6 +5843,16 @@
             },
             "source_origin": {
               "type": "null"
+            },
+            "stop_output": {
+              "description": "Writable single-u32 binding whose element zero is published by publish_stop.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "binding alias for publish_stop(uint value); fixed single-u32 simulation output",
+              "x-help-path": "program.stop_output",
+              "x-source": "vork simulation contract"
             }
           },
           "required": [
@@ -5950,6 +5926,16 @@
               "x-help": "virtual filename|null; inline source only; resolves local imports",
               "x-help-path": "program.source_origin",
               "x-source": "vork program source location"
+            },
+            "stop_output": {
+              "description": "Writable single-u32 binding whose element zero is published by publish_stop.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "binding alias for publish_stop(uint value); fixed single-u32 simulation output",
+              "x-help-path": "program.stop_output",
+              "x-source": "vork simulation contract"
             }
           },
           "required": [
@@ -6011,6 +5997,16 @@
             },
             "source_origin": {
               "type": "null"
+            },
+            "stop_output": {
+              "description": "Writable single-u32 binding whose element zero is published by publish_stop.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "binding alias for publish_stop(uint value); fixed single-u32 simulation output",
+              "x-help-path": "program.stop_output",
+              "x-source": "vork simulation contract"
             }
           },
           "required": [
@@ -6142,7 +6138,7 @@
             "string",
             "null"
           ],
-          "x-help": "node-name|null; only this subtree draws and is lit; objects outside still cast shadows; null = whole scene",
+          "x-help": "node-name|null; raster draws and lights this subtree; outside objects still cast shadows; path renders the whole scene with a warning; null = whole scene",
           "x-help-path": "render.root",
           "x-source": "vork (explicit contract/technique choice)"
         }
@@ -6466,17 +6462,13 @@
         "diffuse": {
           "$ref": "#/$defs/Lobe",
           "default": {
-            "bounces": null,
-            "rays_per_pixel": "auto",
-            "resolution_scale": "auto"
+            "bounces": null
           }
         },
         "glossy": {
           "$ref": "#/$defs/Lobe",
           "default": {
-            "bounces": null,
-            "rays_per_pixel": "auto",
-            "resolution_scale": "auto"
+            "bounces": null
           }
         },
         "indirect_clamp": {
@@ -6487,9 +6479,7 @@
         "transmission": {
           "$ref": "#/$defs/Lobe",
           "default": {
-            "bounces": null,
-            "rays_per_pixel": "auto",
-            "resolution_scale": "auto"
+            "bounces": null
           }
         }
       },
@@ -6864,7 +6854,7 @@
           "type": "number"
         },
         "steps": {
-          "description": "Number of erosion steps. Zero skips erosion.",
+          "description": "Number of erosion steps, up to 4096. Zero skips erosion.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -7195,7 +7185,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.0/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.1/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {

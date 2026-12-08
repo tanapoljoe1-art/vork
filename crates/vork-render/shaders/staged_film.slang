@@ -25,17 +25,16 @@ float4 finish_path_sample(uint pixel, uint index, float4 value, PathMoment momen
     path_moments[pixel].count = moment.count;
     let pilot = path_pilot_count(uint(frame.temporal.y));
     if (index < pilot || !isinf(moment.tail_fraction)) {
-        let delta_y = dot(delta.xyz, path_luminance);
-        let variance = abs(moment.luminance_variance);
+        let delta_power = path_color_power(delta.xyz);
+        let variance = abs(moment.color_variance);
         // Weighted Welford update for the same observations and weights as the film.
-        let next = max(0., (1. - weight) * variance
-            + weight * delta_y * dot(value.xyz - moment.mean.xyz, path_luminance));
+        let next = max(0., (1. - weight) * (variance + weight * delta_power));
         let rest = 1. - weight;
         path_moments[pixel].squared_weights = rest * rest * moment.squared_weights + weight * weight;
         // Retain a newly discovered fluctuation from an exactly constant pilot
         // until the checkpoint, so every draw in the current block keeps its weight.
-        let late = index >= pilot && (moment.luminance_variance < 0. || (variance == 0. && delta_y != 0.));
-        path_moments[pixel].luminance_variance = late ? -next : next;
+        let late = index >= pilot && (moment.color_variance < 0. || (variance == 0. && delta_power > 0.));
+        path_moments[pixel].color_variance = late ? -next : next;
     }
     path_moments[pixel].mean = moment.mean;
     // The exposure already contains index copies of the preceding mean.

@@ -421,8 +421,9 @@ fn prepare_format(
         }
     }
     if describe && format == image::ImageFormat::Png {
-        let reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
+        let reader = png_decoder(bytes).read_info()?;
         let info = reader.info();
+        check_png_iccp(bytes, info.icc_profile.is_some())?;
         description.srgb = info.srgb.is_some();
         description.gamma = info.gama_chunk.map(|g| g.into_value());
         description.chromaticities = info.chrm_chunk.map(Chromaticities::Png);
@@ -450,12 +451,7 @@ fn prepare_format(
             };
         }
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    // As `bounded`: sides are checked on the decoder's header below, before any pixel is decoded.
-    if !paint { reader.no_limits(); }
-    let mut decoder = reader.into_decoder()?;
-    let (width, height) = decoder.dimensions();
-    side(max_side, "image", width as usize, height as usize)?;
+    let mut decoder = bounded_decoder(format, bytes, max_side, paint)?;
     if describe && description.named.is_none() {
         description.icc = if canvas { decoder.icc_profile().ok().flatten() } else { decoder.icc_profile()? };
     }
@@ -818,7 +814,7 @@ pub(crate) fn decode_format(
 ) -> anyhow::Result<image::DynamicImage> {
     crate::failure::contain("the image decoder", || {
         Ok(match bounded(format, bytes, max_side)? {
-            Bounded::Image(reader) => reader.decode()?,
+            Bounded::Image(decoder) => image::DynamicImage::from_decoder(decoder)?,
             Bounded::ExrGrey(grey) => grey.decode(bytes)?,
         })
     })
@@ -842,11 +838,8 @@ pub(crate) fn decode_png16_bytes(
         return Ok(None);
     }
     crate::failure::contain("the image decoder", || {
-        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
-        reader.no_limits();
-        let decoder = reader.into_decoder()?;
+        let decoder = bounded_decoder(image::ImageFormat::Png, bytes, max_side, false)?;
         let (width, height) = decoder.dimensions();
-        side(max_side, "image", width as usize, height as usize)?;
         let color = decoder.color_type();
         let length = usize::try_from(decoder.total_bytes())?;
         let mut pixels = Vec::new();
@@ -867,8 +860,7 @@ pub(crate) fn header(
     use image::ImageDecoder;
     crate::failure::contain("the image decoder", || {
         Ok(match bounded(format, bytes, max_side)? {
-            Bounded::Image(reader) => {
-                let decoder = reader.into_decoder()?;
+            Bounded::Image(decoder) => {
                 let (width, height) = decoder.dimensions();
                 (width, height, decoder.color_type())
             }
@@ -889,8 +881,9 @@ pub(crate) fn usd_auto_srgb(format: image::ImageFormat, bytes: &[u8]) -> anyhow:
         ))
     };
     if format == image::ImageFormat::Png {
-        let reader = png::Decoder::new(std::io::Cursor::new(bytes)).read_info()?;
+        let reader = png_decoder(bytes).read_info()?;
         let info = reader.info();
+        check_png_iccp(bytes, info.icc_profile.is_some())?;
         if let Some(cicp) = info.coding_independent_code_points
             && cicp.matrix_coefficients == 0 && cicp.is_video_full_range_image
             && cicp.transfer_function != 2
@@ -912,14 +905,18 @@ pub(crate) fn usd_auto_srgb(format: image::ImageFormat, bytes: &[u8]) -> anyhow:
                 return Ok(false);
             }
         }
-        return Ok(info.bit_depth == png::BitDepth::Eight
-            && matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba));
+        // PLTE entries are RGB8 regardless of the bit depth of their indices.
+        return Ok(info.color_type == png::ColorType::Indexed
+            || (info.bit_depth == png::BitDepth::Eight
+                && matches!(info.color_type, png::ColorType::Rgb | png::ColorType::Rgba)));
     }
     // Float channels hold linear values: OpenUSD's auto reads an OpenEXR raw.
     if format == image::ImageFormat::OpenExr {
         return Ok(false);
     }
-    let mut decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_decoder()?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(metadata_limits());
+    let mut decoder = reader.into_decoder()?;
     Ok(decoder.icc_profile()?.as_deref().and_then(icc_srgb).unwrap_or_else(|| {
         matches!(decoder.color_type(), image::ColorType::Rgb8 | image::ColorType::Rgba8)
     }))
@@ -936,11 +933,18 @@ fn usd_auto_srgb_uses_png_metadata_before_storage_layout() -> anyhow::Result<()>
         if let Some(gamma) = gamma {
             encoder.set_source_gamma(png::ScaledFloat::new(gamma));
         }
+        if color == png::ColorType::Indexed {
+            encoder.set_palette(vec![128, 64, 32]);
+        }
         let bytes_per_channel = if depth == png::BitDepth::Sixteen { 2 } else { 1 };
         encoder.write_header()?.write_image_data(&vec![0; color.samples() * bytes_per_channel])?;
         usd_auto_srgb(image::ImageFormat::Png, &bytes)
     };
     use png::{BitDepth::{Eight, Sixteen}, ColorType::{GrayscaleAlpha, Rgb, Rgba}};
+    for depth in [png::BitDepth::One, png::BitDepth::Two, png::BitDepth::Four, Eight] {
+        assert!(infer(png::ColorType::Indexed, depth, None)?);
+        assert!(!infer(png::ColorType::Indexed, depth, Some(1.))?);
+    }
     assert!(infer(Rgb, Eight, None)?);
     assert!(infer(Rgba, Eight, None)?);
     assert!(!infer(Rgba, Eight, Some(1.))?);
@@ -962,41 +966,125 @@ fn side(max_side: u32, what: &str, width: usize, height: usize) -> anyhow::Resul
     Ok(())
 }
 
-/// A bounded image: the image decoder's reader, or an OpenEXR part it does not read.
+/// Allocation budget for reading headers and ancillary metadata chunks
+/// (matches `png`'s 64 MiB default). Large enough for valid ICC profiles,
+/// metadata blocks and a single scanline at maximum texture dimensions, while
+/// rejecting oversized compressed metadata chunks before pixel decoding.
+const METADATA_ALLOC_LIMIT: u64 = 64 * 1024 * 1024;
+
+fn metadata_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(METADATA_ALLOC_LIMIT);
+    limits
+}
+
+fn png_decoder(bytes: &[u8]) -> png::Decoder<std::io::Cursor<&[u8]>> {
+    png::Decoder::new_with_limits(
+        std::io::Cursor::new(bytes),
+        png::Limits { bytes: METADATA_ALLOC_LIMIT as usize },
+    )
+}
+
+/// Whether a PNG stream contains an `iCCP` chunk before the first `IDAT`.
+/// `png 0.18` bounds `iCCP` decompression with `Limits::bytes`, but swallows
+/// `LimitsExceeded` inside `parse_iccp` and leaves `info.icc_profile` as `None`.
+fn png_has_iccp_before_idat(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return false;
+    }
+    let mut offset = 8usize;
+    while let Some(header) = bytes.get(offset..offset + 8) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        let kind = &header[4..8];
+        if kind == b"IDAT" || kind == b"IEND" {
+            return false;
+        }
+        if kind == b"iCCP" {
+            return true;
+        }
+        let Some(next) = offset.checked_add(12).and_then(|o| o.checked_add(len)) else {
+            return false;
+        };
+        offset = next;
+    }
+    false
+}
+
+fn check_png_iccp(bytes: &[u8], has_profile: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        has_profile || !png_has_iccp_before_idat(bytes),
+        "the PNG iCCP profile exceeds the {} MiB metadata limit or is corrupt",
+        METADATA_ALLOC_LIMIT / (1024 * 1024),
+    );
+    Ok(())
+}
+
+/// Open a decoder under the header/metadata allocation limit, validate its
+/// dimensions against `max_side`, and then raise the pixel-decode budget to
+/// match the validated image (or `image::Limits::default()` when `default_cap`
+/// is set, as for unbounded-side canvas paints).
+fn bounded_decoder<'a>(
+    format: image::ImageFormat,
+    bytes: &'a [u8],
+    max_side: u32,
+    default_cap: bool,
+) -> anyhow::Result<Box<dyn image::ImageDecoder + 'a>> {
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(metadata_limits());
+    let mut decoder = reader.into_decoder()?;
+    let (width, height) = decoder.dimensions();
+    side(max_side, "image", width as usize, height as usize)?;
+    if format == image::ImageFormat::Png && png_has_iccp_before_idat(bytes) {
+        check_png_iccp(bytes, decoder.icc_profile()?.is_some())?;
+    }
+    // Device-sized float and 16-bit images can exceed image's default 512 MiB
+    // decode budget. Dimensions are validated above; pixel-decode limits are
+    // sized to the validated image without lifting header-time chunk limits.
+    let limits = if default_cap {
+        image::Limits::default()
+    } else {
+        let original_bpp = u64::from(decoder.original_color_type().bits_per_pixel().div_ceil(8));
+        let original_bytes = u64::from(width)
+            .saturating_mul(u64::from(height))
+            .saturating_mul(original_bpp);
+        let pixel_bytes = decoder.total_bytes().max(original_bytes);
+        let intermediate = METADATA_ALLOC_LIMIT.max(bytes.len() as u64);
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(pixel_bytes.saturating_add(intermediate));
+        limits
+    };
+    decoder.set_limits(limits)?;
+    Ok(Box::new(decoder))
+}
+
+/// A bounded image: the image decoder after header and side admission, or an
+/// OpenEXR part the image crate does not read.
 enum Bounded<'a> {
-    Image(image::ImageReader<std::io::Cursor<&'a [u8]>>),
+    Image(Box<dyn image::ImageDecoder + 'a>),
     ExrGrey(ExrGrey),
 }
 
-/// A reader for an image whose sides, and for EXR each part's data window, fit
+/// A decoder for an image whose sides, and for EXR each part's data window, fit
 /// `max_side`.
 fn bounded(
     format: image::ImageFormat,
     bytes: &[u8],
     max_side: u32,
 ) -> anyhow::Result<Bounded<'_>> {
-    let side = |what: &str, width: usize, height: usize| side(max_side, what, width, height);
     if format == image::ImageFormat::OpenExr {
         // The EXR decoder allocates each part's data window, which a header may
         // place far outside the image it displays.
         let metadata = exr::meta::MetaData::read_from_buffered(bytes, false)?;
         for header in &metadata.headers {
-            side("data window", header.layer_size.width(), header.layer_size.height())?;
+            side(max_side, "data window", header.layer_size.width(), header.layer_size.height())?;
         }
         if let Some(grey) = ExrGrey::find(&metadata)? {
-            side("image", grey.size.0, grey.size.1)?;
+            side(max_side, "image", grey.size.0, grey.size.1)?;
             return Ok(Bounded::ExrGrey(grey));
         }
     }
-    let reader = || image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    let (width, height) = reader().into_dimensions()?;
-    side("image", width as usize, height as usize)?;
-    let mut reader = reader();
-    // Device-sized float images can exceed image's default 512 MiB decode
-    // budget. Dimensions (including EXR data windows) are bounded above;
-    // actual GPU allocations retain their device capacity checks.
-    reader.no_limits();
-    Ok(Bounded::Image(reader))
+    Ok(Bounded::Image(bounded_decoder(format, bytes, max_side, false)?))
 }
 
 /// An OpenEXR part read as grey. The image decoder reads the first non-deep part
@@ -1561,6 +1649,100 @@ mod tests {
                 && error.contains("part 1 (layer height) has channels Y"),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_png_iccp_chunk_is_refused_by_every_decoder_entry() -> anyhow::Result<()> {
+        use image::GenericImageView;
+        use vork_scene::v2::{ColorSpace, WorkingColorSpace};
+        let iccp_payload = {
+            let mut info = png::Info::with_size(1, 1);
+            info.color_type = png::ColorType::Rgb;
+            info.icc_profile = Some(std::borrow::Cow::Owned(vec![0u8; 65 * 1024 * 1024]));
+            let mut encoded = Vec::new();
+            {
+                let mut writer = png::Encoder::with_info(&mut encoded, info)?.write_header()?;
+                writer.write_image_data(&[128, 128, 128])?;
+            }
+            // Extract the compressed iCCP chunk payload to reuse in both 8-bit and 16-bit PNGs.
+            let mut offset = 8;
+            let mut found = None;
+            while offset + 12 <= encoded.len() {
+                let len = u32::from_be_bytes(encoded[offset..offset + 4].try_into()?) as usize;
+                let kind = &encoded[offset + 4..offset + 8];
+                let data = &encoded[offset + 8..offset + 8 + len];
+                if kind == b"iCCP" {
+                    found = Some(data.to_vec());
+                    break;
+                }
+                offset += 12 + len;
+            }
+            found.expect("encoder must emit an iCCP chunk")
+        };
+        let make_png = |depth: png::BitDepth| -> anyhow::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            {
+                let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.set_depth(depth);
+                let mut writer = encoder.write_header()?;
+                writer.write_chunk(png::chunk::iCCP, &iccp_payload)?;
+                let pixel = if depth == png::BitDepth::Sixteen { &[0, 128, 0, 128, 0, 128][..] } else { &[128, 128, 128][..] };
+                writer.write_image_data(pixel)?;
+            }
+            Ok(bytes)
+        };
+        let png8 = make_png(png::BitDepth::Eight)?;
+        let png16 = make_png(png::BitDepth::Sixteen)?;
+        let path = std::path::Path::new("oversized-iccp.png");
+        let assert_limit_refused = |label: &str, error: anyhow::Error| {
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("exceeds the 64 MiB metadata limit")
+                    || message.contains("Memory limit exceeded")
+                    || message.contains("limits are exceeded"),
+                "{label}: unexpected error: {message}"
+            );
+        };
+
+        for (tag, bytes) in [("png8", &png8), ("png16", &png16)] {
+            for space in [None, Some(ColorSpace::Srgb), Some(ColorSpace::NonColor)] {
+                assert_limit_refused(&format!("{tag} decode_color({space:?})"), super::decode_color(path, bytes, 16384, space, WorkingColorSpace::Srgb).unwrap_err());
+                assert_limit_refused(&format!("{tag} decode_color_format({space:?})"), super::decode_color_format(image::ImageFormat::Png, bytes, 16384, space, WorkingColorSpace::Srgb).unwrap_err());
+                assert_limit_refused(&format!("{tag} decode_material({space:?})"), super::decode_material(path, bytes, 16384, space, WorkingColorSpace::LinearRec709).err().unwrap());
+                assert_limit_refused(&format!("{tag} decode_light({space:?})"), super::decode_light(path, bytes, 16384, space, WorkingColorSpace::LinearRec709).unwrap_err());
+                assert_limit_refused(&format!("{tag} decode_canvas_paint({space:?})"), super::decode_canvas_paint(path, bytes, u32::MAX, space).unwrap_err());
+                assert_limit_refused(&format!("{tag} decode_canvas_graph({space:?})"), super::decode_canvas_graph(path, bytes, 16384, space, WorkingColorSpace::LinearRec709).unwrap_err());
+            }
+            assert_limit_refused(&format!("{tag} decode"), super::decode(path, bytes, 16384).unwrap_err());
+            assert_limit_refused(&format!("{tag} decode_format"), super::decode_format(image::ImageFormat::Png, bytes, 16384).unwrap_err());
+            assert_limit_refused(&format!("{tag} header"), super::header(image::ImageFormat::Png, bytes, 16384).unwrap_err());
+            assert_limit_refused(&format!("{tag} usd_auto_srgb"), super::usd_auto_srgb(image::ImageFormat::Png, bytes).unwrap_err());
+        }
+        assert_limit_refused("png16 decode_png16_bytes", super::decode_png16_bytes(&png16, 16384).unwrap_err());
+
+        // A valid 16-bit PNG whose decoded pixels exceed METADATA_ALLOC_LIMIT (64 MiB) still decodes.
+        let (width, height) = (4096u32, 2050u32); // 4096 * 2050 * 8 = 67,174,400 bytes (> 64 MiB)
+        let mut large_png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut large_png, width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Sixteen);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header()?;
+            let mut stream = writer.stream_writer()?;
+            let row = vec![0u8; width as usize * 8];
+            for _ in 0..height {
+                std::io::Write::write_all(&mut stream, &row)?;
+            }
+            stream.finish()?;
+        }
+        let (w, h, color, pixels) = super::decode_png16_bytes(&large_png, 4096)?.expect("16-bit PNG");
+        assert_eq!((w, h, color, pixels.len()), (width, height, image::ColorType::Rgba16, width as usize * height as usize * 8));
+        assert_eq!(super::header(image::ImageFormat::Png, &large_png, 4096)?, (width, height, image::ColorType::Rgba16));
+        assert_eq!(super::decode_format(image::ImageFormat::Png, &large_png, 4096)?.dimensions(), (width, height));
+        assert_eq!(super::decode_color(path, &large_png, 4096, Some(ColorSpace::Srgb), WorkingColorSpace::Srgb)?.dimensions(), (width, height));
         Ok(())
     }
 }

@@ -7,7 +7,6 @@ struct Inputs {
 static const uint NONE = 0xffffffff;
 groupshared uint words[64], rows[64];
 groupshared uint mergingA, mergingB;
-groupshared uint exhausted;
 
 void notice(uint word, uint tick, uint a, uint b) {
     if (ccd_status_load(word) == NONE) {
@@ -53,7 +52,7 @@ void begin(ComputeContext ctx, Inputs inputs) {
     remaining_store(0,admitted ? ctx.dt : 0.);
     advance_store(0,0.);
     if (admitted) {
-        work_counts_store(RIGID_SWEEPS,0); work_counts_store(RIGID_IMPACT_VISITS,0); work_counts_store(RIGID_EXHAUSTED_SWEEPS,0); work_counts_store(RIGID_MERGES,0); work_counts_store(RIGID_IMPACT_PAIRS,0);
+        work_counts_store(RIGID_SWEEPS,0); work_counts_store(RIGID_IMPACT_VISITS,0); work_counts_store(RIGID_MERGES,0); work_counts_store(RIGID_IMPACT_PAIRS,0);
     }
 }
 
@@ -63,14 +62,17 @@ void compute(ComputeContext ctx, Inputs inputs) {
     if (inputs.operation==2) {
         // Only the final accepted component trajectories contribute notices.
         // Each root keeps its limiting pair and uncertified interval.
-        for (uint id=0;work_counts_load(RIGID_EXHAUSTED_SWEEPS)!=0 && id<tube_lower_count;++id) {
+        uint exhausted=0;
+        for (uint id=0;id<tube_lower_count;++id) {
             if (local_uncertified_load(id)<=0. || inverse_mass_load(id)==0. || parent_load(id)!=id) continue;
+            ++exhausted;
             if (ccd_status_load(RIGID_EXHAUSTED)==NONE) {
                 ccd_status_store(RIGID_EXHAUSTED_ROOT,id);
                 ccd_status_store(RIGID_UNCERTIFIED_SECONDS,asuint(local_uncertified_load(id)));
             }
             notice(RIGID_EXHAUSTED,ctx.frame,limit_a_load(id),limit_b_load(id));
         }
+        work_counts_store(RIGID_EXHAUSTED_SWEEPS,exhausted);
         remaining_store(0,0.); advance_store(0,0.);
         return;
     }
@@ -119,7 +121,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
                 mergeTime=time; mergeRow=rows[i];
             }
         }
-        mergingA=NONE; mergingB=NONE; exhausted=0;
+        mergingA=NONE; mergingB=NONE;
         if (mergeRow!=NONE) {
             mergingA=parent_load(pair_a_load(mergeRow)); mergingB=parent_load(pair_b_load(mergeRow));
             graph_cache_store(1,0);
@@ -138,8 +140,8 @@ void compute(ComputeContext ctx, Inputs inputs) {
 
     // Store each root's decision before broadcasting it to its members.
     // No allowance or released pair may advance a body past its certificate,
-    // except the sweep that spends the budget (docs/design/rigid-degrade.md).
-    uint spent=0, peak=0;
+    // except the sweep that spends the budget (docs/design/sim-rigid.md#sweep-budget-exhaustion).
+    uint peak=0;
     for (uint id=lane;id<tube_lower_count;id+=lanes) {
         if (parent_load(id)!=id || inverse_mass_load(id)==0. || local_active_load(id)==0) continue;
         if (id==mergingA || id==mergingB) continue;
@@ -154,16 +156,15 @@ void compute(ComputeContext ctx, Inputs inputs) {
             uint pair=local_witness_load(id);
             limit_a_store(id,pair!=NONE ? pair_a_load(pair) : id);
             limit_b_store(id,pair!=NONE ? pair_b_load(pair) : NONE);
-            step=local_left_load(id); remainder=0.; spent=1;
+            step=local_left_load(id); remainder=0.;
         }
         local_step_store(id,step);
         local_left_store(id,remainder);
     }
-    words[lane]=spent; rows[lane]=peak;
+    rows[lane]=peak;
     AllMemoryBarrierWithGroupSync();
     if (lane==0) {
-        for (uint i=0;i<lanes;++i) { exhausted|=words[i]; peak=max(peak,rows[i]); }
-        if (exhausted!=0) work_counts_store(RIGID_EXHAUSTED_SWEEPS,work_counts_load(RIGID_EXHAUSTED_SWEEPS)+1);
+        for (uint i=1;i<lanes;++i) peak=max(peak,rows[i]);
         uint sweeps=work_counts_load(RIGID_SWEEPS)+1; work_counts_store(RIGID_SWEEPS,sweeps);
         work_counts_store(RIGID_MAX_SWEEPS,max(work_counts_load(RIGID_MAX_SWEEPS),sweeps));
         work_counts_store(RIGID_MAX_PAIRS,max(work_counts_load(RIGID_MAX_PAIRS),count));
@@ -201,7 +202,6 @@ void compute(ComputeContext ctx, Inputs inputs) {
     for (uint id=lane;id<tube_lower_count;id+=lanes) {
         float rem=local_left_load(id);
         bool active=rem>0.;
-        if (active && local_active_load(id)==0 && local_reset_load(id)==0) local_reset_store(id,2);
         local_active_store(id,active ? 1 : 0);
     }
 }

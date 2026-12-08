@@ -128,12 +128,6 @@ both introduce writes that per-part relay semaphores could hide. Admit read-only
 attachments only with Vulkan 1.3 or KHR/EXT_load_store_op_none (enabled on older APIs);
 otherwise core already tracks the attachment as writable. Metal is unchanged.
 
-Local patch: Vulkan `Buffer::memory_properties` exposes the allocator-selected
-memory properties for owned buffers (imported memory returns unknown). This lets
-optional simulation retention identify a unique backing heap without mixing
-host and device budgets. Remove when upstream exposes equivalent allocation
-metadata. Heap ambiguity is covered by renderer `buffer_heap_tests`.
-
 Local no-op release-preparation support: `src/noop/mod.rs` supplies a finite
 64-byte mock TLAS instance layout/template and permissive texture format
 capabilities for normal resource construction (including integer MSAA targets).
@@ -248,7 +242,9 @@ The Metal completion latch retains the native command-buffer code and serializes
 Local allocation hint: Vulkan uses an individual VkDeviceMemory allocation for
 textures marked PREFER_DEDICATED whose requirements exceed half a shared
 block and fit within one. This avoids whole-block waste on large material
-textures while retaining existing allocation policy for other resources.
+textures. Device-local storage buffers in the same size range first reuse
+compatible space in an existing block. When the preferred heap would need
+a new oversized block, Vulkan allocates just the buffer requirements.
 
 Local patch: `src/vulkan/{mod,adapter,command}.rs` adds
 `Workarounds::QUERY_COPY_COMPUTE_BARRIER` for AMD's PAL/AMDVLK Vulkan drivers

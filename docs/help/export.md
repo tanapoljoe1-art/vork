@@ -24,7 +24,7 @@ four WEIGHTS_0 influences over rest geometry. External joints and their ancestor
 are included as transform dependencies for subtree skins; unrelated object
 payloads outside the selection are omitted. Flat skinned meshes
 omit NORMAL so shading remains flat after deformation. More influence sets,
-morphs, post-skin compute/subdivision/displacement and imported asset expansion
+morphs, post-skin compute/subdivision/displacement and imported asset expansion in clips
 remain refused; influences are never silently truncated.
 
 Uncomplicated single-layer LINEAR/STEP TRS preserves source breakpoints and
@@ -47,6 +47,10 @@ twelve colors on one sphere use one copy of the sphere data and twelve mesh
 definitions. Matching bindings reuse the mesh definition too. Separate geometry
 IDs and skinned meshes retain their own encoding. In the export report, vertices
 and triangles count each mesh definition. `buffer_bytes` counts binary storage.
+
+Static snapshots include rigid imported triangle hierarchies with their source materials
+and textures. Repeated placements of a source share its glTF meshes. Asset material
+and imported-node overrides require a separate bake.
 
 Static instance TRS columns become
 nodes sharing meshes; zero-scale instances stay hidden. Live counts, time-offset

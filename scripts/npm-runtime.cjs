@@ -9,20 +9,12 @@ const target = path.join(__dirname, 'runtime', file);
 function install() {
   if (fs.existsSync(target)) return target;
   const source = require.resolve(meta.name + '-engine/' + file);
-  try {
-    fs.linkSync(source, target);
-  } catch (error) {
-    if (error.code === 'EEXIST') return target;
-    if (!['EXDEV', 'EPERM', 'ENOTSUP'].includes(error.code)) throw error;
-    const temp = fs.mkdtempSync(path.join(path.dirname(target), '.engine-'));
-    try {
-      const copy = path.join(temp, file);
-      fs.copyFileSync(source, copy);
-      fs.chmodSync(copy, fs.statSync(source).mode);
-      try { fs.renameSync(copy, target); }
-      catch (error) { if (!fs.existsSync(target)) throw error; }
-    } finally { fs.rmSync(temp, {recursive: true, force: true}); }
-  }
+  const windows = process.platform === 'win32';
+  const installer = path.join(__dirname, windows ? 'install.ps1' : 'install.sh');
+  const args = windows
+    ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', installer, '-NpmEngine', source, '-RuntimeDirectory', path.dirname(target)]
+    : [installer, '--npm-engine', source, path.dirname(target)];
+  require('node:child_process').execFileSync(windows ? 'powershell.exe' : 'sh', args, {stdio: ['inherit', 'inherit', 'pipe']});
   return target;
 }
 module.exports = install;

@@ -64,10 +64,7 @@ def build(src, name, options):
                     "--parallel", os.environ.get("CMAKE_BUILD_PARALLEL_LEVEL", "8")], check=True)
 
 build(tbb, "build-tbb", ["-DTBB_TEST=OFF", "-DTBB_EXAMPLES=OFF", "-DCMAKE_INSTALL_LIBDIR=lib"])
-if target == "linux-x64":
-    subprocess.run([root / "dist/usd/package-linux", usd, work/"build-usd", archive, sdk, tbb], check=True)
-else:
-    build(usd, "build-usd", ["-DPXR_ENABLE_PYTHON_SUPPORT=OFF", "-DPXR_PREFER_SAFETY_OVER_SPEED=ON", *[
-        f"-DPXR_BUILD_{name}=OFF" for name in ("IMAGING","USD_IMAGING","TESTS","EXAMPLES",
-        "TUTORIALS","USD_TOOLS","EXEC","USD_VALIDATION")]])
-    subprocess.run([sys.executable, root/"dist/usd/package-sdk.py", sdk, usd, tbb, archive], check=True)
+build(usd, "build-usd", ["-DPXR_ENABLE_PYTHON_SUPPORT=OFF", "-DPXR_PREFER_SAFETY_OVER_SPEED=ON", *[
+    f"-DPXR_BUILD_{name}=OFF" for name in ("IMAGING", "USD_IMAGING", "TESTS", "EXAMPLES",
+                                     "TUTORIALS", "USD_TOOLS", "EXEC", "USD_VALIDATION")]])
+subprocess.run([sys.executable, root/"dist/usd/package-sdk.py", sdk, usd, tbb, archive], check=True)

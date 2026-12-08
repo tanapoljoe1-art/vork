@@ -238,7 +238,7 @@ exec \"$VS2D_TEST_PYTHON\" \"$@\"
     def test_wrapper_runs_native_control_without_browser_installers(self):
         scripts = self.work / "bin"
         scripts.mkdir()
-        pin = json.loads(Path(run.__file__).with_name("engines.json").read_text())["vork"]
+        pin = "b" * 40
         stream = {"width": 1920, "height": 1080, "avg_frame_rate": "30/1",
                   "nb_read_frames": "600", "codec_name": "h264", "pix_fmt": "yuv420p"}
         for name, script in {
@@ -250,7 +250,7 @@ shift
 exec "$VS2D_TEST_PYTHON" "$@"
 """,
             "vork": f"""if [ "$1" = --version ]; then
-    echo 'vork test (commit {pin}; API v2)'
+    echo 'vork test (commit {pin[:12]}; API v2)'
 else
     [ "$1" = render ] && [ -f "$2" ] && [ "$3" = --out ] || exit 7
     touch "$4"
@@ -282,7 +282,7 @@ for key in YMIN YMAX UMIN UMAX VMIN VMAX; do echo "lavfi.signalstats.$key=48"; d
                 work = self.work / ("-".join(engines) or "default")
                 result = subprocess.run([
                     "bash", str(Path(run.__file__).with_name("run.sh")), str(self.work), str(work),
-                    "--scene", "encoder-control", *args,
+                    "--scene", "encoder-control", "--vork-commit", pin, *args,
                 ], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 evidence = json.loads((work / "evidence/trials.json").read_text())
@@ -300,6 +300,43 @@ for key in YMIN YMAX UMIN UMAX VMIN VMAX; do echo "lavfi.signalstats.$key=48"; d
         self.assertIn("slack-thread remotion: FAILED", result.stdout)
         evidence = json.loads((self.out / "trials.json").read_text())
         self.assertEqual([row["exit_code"] for row in evidence["trials"]], [7] * 4)
+
+    def test_short_local_commit_and_explicit_replay_pin(self):
+        commit = "b" * 40
+        self.add_engine("vork", f"vork dev (commit {commit[:12]}; API v2)")
+        status, _, evidence, trial = self.replay("--vork-commit", commit)
+        self.assertEqual(status, 0)
+        self.assertEqual(evidence["versions"]["vork"], commit)
+        self.assertEqual(evidence["binaries"][0]["commit"], commit[:12])
+        self.assertEqual(trial.call_count, 4)
+
+    def test_slow_version_probe_finishes_before_export(self):
+        program = self.add_engine("vork", f"vork dev (commit {PIN}; API v2)")
+        program.write_text(program.read_text().replace("printf", "sleep 4\nprintf"))
+        identity, error = run.binary_identity("vork", str(program), self.work, PIN)
+        self.assertIsNone(error)
+        self.assertEqual(identity["commit"], PIN)
+
+    def test_manifest_identifies_binary_built_for_another_store_entry(self):
+        program = self.add_engine("vork", "vork dev")
+        entry = ["file", 0o555, hashlib.sha256(program.read_bytes()).hexdigest()]
+        manifest = {"inputs": {"commit": "b" * 40, "built_commit": PIN}, "files": {"vork": entry}}
+        (self.work / "manifest.json").write_text(json.dumps(manifest))
+        identity, error = run.binary_identity("vork", str(program), self.work, PIN)
+        self.assertIsNone(error)
+        self.assertEqual(identity["commit"], PIN)
+        program.write_text(program.read_text() + "# replaced executable\n")
+        self.assertIsNotNone(run.binary_identity("vork", str(program), self.work, PIN)[1])
+
+    def test_linux_cpu_model_precedes_architecture(self):
+        with (patch.object(run.platform, "system", return_value="Linux"),
+              patch.object(run.platform, "processor", return_value="x86_64"),
+              patch.object(Path, "read_text", return_value="model name\t: Test CPU") as read):
+            self.assertEqual(run.cpu_model(), "Test CPU")
+            read.return_value = "processor: 0"
+            self.assertEqual(run.cpu_model(), "x86_64")
+            read.side_effect = FileNotFoundError()
+            self.assertEqual(run.cpu_model(), "x86_64")
 
     def test_vork_mismatch_is_refused(self):
         program = self.add_engine("vork", f"vork 0.8.0-dev (commit {'b' * 40}; API v2)")

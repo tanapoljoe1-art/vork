@@ -1,5 +1,7 @@
 //! Unstable, internal: all Rust APIs in this crate are free to change.
 
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
+
 // All command output is fallible; the process boundary treats a closed consumer as success.
 macro_rules! output {
     ($($arg:tt)*) => { crate::output::line(format_args!($($arg)*))? };
@@ -18,7 +20,7 @@ mod component_source;
 mod setup_component;
 mod setup_vdb;
 mod setup_usd;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod setup_seed;
 mod supervise;
 mod help;
@@ -49,15 +51,36 @@ enum Take {
     /// Export a take as Alembic geometry and OpenVDB fields.
     Export { file: PathBuf, #[arg(long)] output: PathBuf },
     /// Publish evaluated simulation outputs over the scene clock.
-    Publish { scene: PathBuf, #[arg(long)] output: PathBuf },
+    Publish {
+        scene: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        /// Record every rigid solver tick for retiming and simulation analysis.
+        #[arg(long)]
+        ticks: bool,
+    },
 }
 #[derive(Subcommand)]
 enum Command {
+    /// List incomplete frame indices in an inclusive sequence range as JSON.
+    Status {
+        output: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        frame_start: u32,
+        #[arg(long)]
+        frame_end: u32,
+    },
     /// Publish evaluated simulation outputs.
     #[command(after_help = help_text(help::TAKE))]
     Take { #[command(subcommand)] command: Take },
     /// Create a small offline project ready to render.
     Init(init::Args),
+    #[command(hide = true)]
+    ContinueShaderSetup {
+        cache: PathBuf,
+        #[arg(long)]
+        gpu: Option<vork_render::GpuSelection>,
+    },
     /// Install the bundled vork skill for Claude Code and Codex.
     #[command(verbatim_doc_comment)]
     Skills(skills::Args),
@@ -151,6 +174,7 @@ enum Command {
     },
     #[command(hide = true)]
     Geo(std_command::GeoArgs),
+    #[cfg(feature = "internal-meshcheck")]
     #[command(hide = true)]
     Meshcheck { fragment: PathBuf, geometry: Option<String> },
     /// Read scene values without rendering.
@@ -170,8 +194,6 @@ enum Command {
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
         /// GPU memory vork plans within, in MiB (default: device headroom). Driver-internal and third-party scratch memory can exceed this budget.
-        /// In 0.9.0 the limit does not cover static geometry page uploads.
-        /// If the geometry exceeds available GPU memory, vork can run out of memory instead of refusing the scene up front.
         #[arg(long, value_name = "MIB")]
         gpu_memory_mib: Option<std::num::NonZeroU32>,
     },
@@ -266,8 +288,6 @@ enum Command {
         #[arg(long, value_name = "N|cpu")]
         gpu: Option<vork_render::GpuSelection>,
         /// GPU memory vork plans within, in MiB (default: device headroom). Driver-internal and third-party scratch memory can exceed this budget.
-        /// In 0.9.0 the limit does not cover static geometry page uploads.
-        /// If the geometry exceeds available GPU memory, vork can run out of memory instead of refusing the scene up front.
         #[arg(long, value_name = "MIB")]
         gpu_memory_mib: Option<std::num::NonZeroU32>,
     },
@@ -382,7 +402,7 @@ fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>, gpu_me
         return;
     }
     let Ok(binary) = env::current_exe().and_then(|path| path.canonicalize()) else { return; };
-    if !binary.parent().is_some_and(|root| root.join("shaders/pipeline-seeds").is_dir() || root.join("shaders/pipeline-seed-index.json").is_file()) {
+    if vork_render::disk_cache::cloud_seed_base().is_none() && !binary.parent().is_some_and(|root| root.join("shaders/pipeline-seeds").is_dir() || root.join("shaders/pipeline-seed-index.json").is_file()) {
         return;
     }
     // Probe with the same adapter selection and writable-cache view as the
@@ -448,6 +468,20 @@ fn raise_file_descriptor_limit() {
     }
 }
 
+impl Command {
+    fn checks_tools_only(&self) -> bool {
+        matches!(self, Self::Setup { skip_warmup: true, .. })
+    }
+}
+
+#[test]
+fn setup_worker_checks_tools_only_when_warmup_is_skipped() {
+    for (extra, checks_only) in [(vec!["--skip-warmup"], true), (vec![], false), (vec!["--all"], false)] {
+        let args = Args::try_parse_from(["vork", "setup", "--warmup-worker"].into_iter().chain(extra)).unwrap();
+        assert_eq!(args.command.checks_tools_only(), checks_only);
+    }
+}
+
 fn run() -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
     if supervise::worker() { supervise::lifetime::bind()?; }
@@ -467,11 +501,22 @@ fn run() -> Result<()> {
         Ok(args) => args,
         Err(error) => {
             let code = error.exit_code();
-            if error.use_stderr() { error.print()?; }
+            if error.use_stderr() { let _ = error.print(); }
             else { error.print().map_err(output::error)?; }
             std::process::exit(code);
         }
     };
+    if let Command::Status { output, frame_start, frame_end } = &command {
+        let incomplete = vork_render::incomplete_frames(output, *frame_start..=*frame_end)?;
+        let mut writer = std::io::BufWriter::new(std::io::stdout().lock());
+        writer.write_all(br#"{"incomplete":["#).map_err(output::error)?;
+        for (position, index) in incomplete.enumerate() {
+            if position > 0 { writer.write_all(b",").map_err(output::error)?; }
+            write!(writer, "{index}").map_err(output::error)?;
+        }
+        writer.write_all(b"]}\n").and_then(|_| writer.flush()).map_err(output::error)?;
+        return Ok(());
+    }
     let gpu_memory_mib = match &command {
         Command::Render { gpu_memory_mib, .. } | Command::Session { gpu_memory_mib, .. } => *gpu_memory_mib,
         #[cfg(target_os = "linux")]
@@ -518,23 +563,29 @@ fn run() -> Result<()> {
         {
             let setup = matches!(command, Command::Setup { .. });
             gpu_diagnostics::retry_with_egl(setup)?;
-            prefer_packaged_pipeline_cache(gpu, gpu_memory_mib, setup, setup_restarted);
+            if !command.checks_tools_only() {
+                prefer_packaged_pipeline_cache(gpu, gpu_memory_mib, setup, setup_restarted);
+            }
         }
     }
-    let notify = !matches!(command, Command::Skills(_) | Command::Ask(_) | Command::WriteScene { .. } | Command::ReleaseCacheInputs { .. } | Command::ReleaseLibraryInputs);
+    let notify = !matches!(command, Command::ContinueShaderSetup { .. } | Command::Skills(_) | Command::Ask(_) | Command::WriteScene { .. } | Command::ReleaseCacheInputs { .. } | Command::ReleaseLibraryInputs);
     let result = run_command(command, entry, start);
     if notify { update_notice::after_command(); }
     result
 }
 fn run_command(command: Command, entry: std::time::SystemTime, start: std::time::Instant) -> Result<()> {
+    if let Command::ContinueShaderSetup { cache, gpu } = &command {
+        if let Some(index) = gpu { vork_render::select_gpu(*index); }
+        return setup::continue_catalogue(cache);
+    }
     if let Command::Take { command: Take::Export { file, output } } = &command {
         return vork_take::interchange::export(file, output);
     }
-    if let Command::Take { command: Take::Publish { scene, output } } = &command {
+    if let Command::Take { command: Take::Publish { scene, output, ticks } } = &command {
         #[cfg(target_os = "linux")]
         prefer_packaged_pipeline_cache(None, None, false, false);
         vork_take::Writer::check_destination(output)?;
-        let result = vork_render::Renderer::new()?.publish_take_with_result(scene, output)?;
+        let result = vork_render::Renderer::new()?.publish_take_with_ticks(scene, output, *ticks)?;
         output!("{}", serde_json::to_value(result)?);
         return Ok(());
     }
@@ -594,6 +645,9 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             if *usd { setup_usd::install()?; } else if *all { setup_usd::install_for_setup(); }
             return Ok(());
         }
+        if !skip_warmup {
+            vork_render::disk_cache::observe_entry_write_failures(setup::report_cache_failure);
+        }
         output!("vork {}", env!("VORK_VERSION"));
         output!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH);
         setup::stage("checking FFmpeg")?;
@@ -608,10 +662,11 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         let progress = progress::Monitor::start(vork_slang::progress::Phase::Setup("opening GPU and checking tools"));
         setup::stage("opening GPU")?;
         let _creation_events = supervise::events(false)?;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let prepare_seed: Option<fn(&str, &std::path::Path)> = Some(|key, dir| { setup_seed::prepare(key, dir); });
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         let prepare_seed = None;
+        let prepare_seed = if command.checks_tools_only() { None } else { prepare_seed };
         let renderer=vork_render::Renderer::new_for_setup(prepare_seed).map_err(|error| {
             // Prefer concrete loader failures to the renderer's generic container hint.
             let error = match gpu_diagnostics::report() {
@@ -628,10 +683,13 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         if !skip_warmup {
             renderer.prepare_path_cache();
         }
-        renderer.setup_report_verbose(&mut std::io::stdout().lock(), *verbose).map_err(|error| {
+        let gpu_denoiser = renderer.setup_report_verbose(&mut std::io::stdout().lock(), *verbose).map_err(|error| {
             if error.downcast_ref::<std::io::Error>().is_some() { output::context(error) }
             else { error.context(vork_render::failure::FailureKind::Setup) }
         })?;
+        if let Some(path) = std::env::var_os(supervise::JOURNAL) {
+            std::fs::write(std::path::PathBuf::from(path).join("gpu-denoiser"), gpu_denoiser.to_string())?;
+        }
         let tools_s = tools_start.elapsed().as_secs_f64();
         if *skip_warmup {
             progress.finish();
@@ -647,13 +705,20 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         } else if *record_seed_coverage {
             renderer.install_release_seed()?;
         } else if path_stage.is_empty() {
-            renderer.install_setup(if *all { vork_render::SetupTier::All } else { vork_render::SetupTier::Common })?;
+            setup::install_catalogue(renderer, if *all { vork_render::SetupTier::All } else { vork_render::SetupTier::Common })?;
         } else {
             renderer.warm_path_stages(path_stage)?;
         }
         progress.finish();
         output!("Setup phases: device {:.3} s; tools {:.3} s; shaders/cache {:.3} s", device_s, tools_s, warm_start.elapsed().as_secs_f64());
-        output!("Shader setup completed in {:.3} s",start.elapsed().as_secs_f64());
+        if setup::warmup_cache_incomplete() {
+            if let Some(path) = std::env::var_os(supervise::JOURNAL) {
+                std::fs::write(std::path::PathBuf::from(path).join("warmup-cache-incomplete"), b"")?;
+            }
+            output!("Shader setup finished with incomplete cache persistence in {:.3} s", start.elapsed().as_secs_f64());
+        } else {
+            output!("Shader setup completed in {:.3} s", start.elapsed().as_secs_f64());
+        }
         return Ok(());
     }
     if let Command::Help { topic, field, all } = &command {
@@ -682,6 +747,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
             .map_err(vork_render::failure::scene)?;
         return Ok(());
     }
+    #[cfg(feature = "internal-meshcheck")]
     if let Command::Meshcheck { fragment, geometry } = &command {
         output!("{}", serde_json::to_string(&vork_render::meshcheck::check_fragment(fragment, geometry.as_deref())?)?);
         return Ok(());
@@ -789,7 +855,12 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
     // Process exit reaps input decoders and finishes the pipeline-cache save
     // before reclaiming GPU resources without driver teardown.
     std::io::stdout().flush().map_err(output::error)?;
-    std::io::stderr().flush()?;
+    let _ = std::io::stderr().flush();
+    if report["interrupted"] != true && let Some(cache) = rendered.native_catalogue_cache() {
+        if let Err(error) = setup::request_catalogue(cache) {
+            eprintln!("Could not schedule background shader setup: {error:#}");
+        }
+    }
     rendered.exit_process()
 }
 
@@ -928,6 +999,15 @@ fn topic_for_line(line: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod help_tests {
     use super::*;
+
+    #[test]
+    fn meshcheck_requires_internal_feature() {
+        let parsed = Args::try_parse_from(["vork", "meshcheck", "fragment.json"]);
+        #[cfg(feature = "internal-meshcheck")]
+        assert!(matches!(parsed.unwrap().command, Command::Meshcheck { .. }));
+        #[cfg(not(feature = "internal-meshcheck"))]
+        assert_eq!(parsed.err().unwrap().kind(), clap::error::ErrorKind::InvalidSubcommand);
+    }
 
     #[test]
     fn command_help_hides_document_markers() {

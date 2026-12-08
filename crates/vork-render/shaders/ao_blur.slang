@@ -13,7 +13,7 @@ struct FilterScale {uint4 stride;uint4 tile;};
 [[vk::binding(7,0)]] ConstantBuffer<FilterScale> filter_scale : register(b2);
 float visibility_variance(int2 pixel,uint width) {
     let guide=raw_moments[gi_receiver_index(uint2(pixel),width)];
-    let count=max(guide.z,1.);
+    let count=max(abs(guide.z),1.);
     // Finite observations cannot certify zero population variance.
     return max(guide.y,.25/(count*count));
 }
@@ -26,12 +26,6 @@ void blur_axis(uint2 pixel,int2 axis) {
     let p=int2(pixel);let center=raw_ao.Load(int3(p,0));if (center.y<=0. ) {
         blur_output[p]=center;if (frame.flags.w>0. ) {blur_incident_output[p]=float4(0.);}return;
     }
-    let spread_pass=filter_scale.stride.y!=0u;
-    if(spread_pass && raw_moments[gi_receiver_index(pixel,size.x)].w==0.) {
-        blur_output[p]=center;
-        if(frame.flags.w>0.) blur_incident_output[p]=blur_incident_input.Load(int3(p,0));
-        return;
-    }
     let normal=decode_octahedron(center.zw);var sum=center.x;var retained=1.;var variance=0.;
     var center_light=float4(0.);if(frame.flags.w>0.) center_light=blur_incident_input.Load(int3(p,0));
     var incident=center_light.rgb;
@@ -39,11 +33,17 @@ void blur_axis(uint2 pixel,int2 axis) {
     let receiver=receivers.Load(int3(p,0));
     let receives_world=ao_receiver_world(asuint(receiver.w));
     let thickness=max(REG_AO_FILTER_MIN_THICKNESS,center.y*REG_AO_FILTER_DEPTH_SCALE);
-    for(var offset=-REG_GI_FILTER_RADIUS;offset<=REG_GI_FILTER_RADIUS;offset++) {
+    // Both endpoints of a longer exchange need their complete ordinary filter
+    // neighbourhood. Direct consumers already demand it, including at borders.
+    let wide=filter_scale.stride.y!=0u && frame.flags.w>0. &&
+        raw_moments[gi_receiver_index(pixel,size.x)].z>0.;
+    let radius=wide ? 2*REG_GI_FILTER_RADIUS : REG_GI_FILTER_RADIUS;
+    for(var offset=-radius;offset<=radius;offset++) {
         if(offset==0) continue;
+        let extended=abs(offset)>REG_GI_FILTER_RADIUS;
         let q=p+axis*offset*int(filter_scale.stride.x);
         if(any(q<int2(0)) || any(q>=int2(size))) continue;
-        if(spread_pass && raw_moments[gi_receiver_index(uint2(q),size.x)].w==0.) continue;
+        if(extended && raw_moments[gi_receiver_index(uint2(q),size.x)].z<=0.) continue;
         let tap=raw_ao.Load(int3(q,0));if(tap.y<=0.) continue;
         let tap_normal=decode_octahedron(tap.zw);
         let site=receivers.Load(int3(q,0));
@@ -62,12 +62,19 @@ void blur_axis(uint2 pixel,int2 axis) {
         // Symmetric exchange: every pair transfers equal and opposite flux.
         // Missing/blocked neighbours retain their mass at the center. This is
         // doubly stochastic even at image and geometry boundaries.
-        // The extra spread pass reconstructs incident radiance. The unrelated
-        // escape-visibility estimate must not veto transfer across a noisy
-        // bright patch, and its own reconstruction stops at the usual scales.
-        let weight=(REG_BINOMIAL5_WEIGHTS[uint(abs(offset))]/16.)*exp(-max(dz*dz,reverse_dz*reverse_dz))*
-            pow(max(dot(normal,tap_normal),0.),REG_AO_BLUR_NORMAL_POWER)*range*(spread_pass ? 1. : visibility_range);
-        if(!spread_pass) sum+=(tap.x-center.x)*weight;
+        let spatial=exp(-max(dz*dz,reverse_dz*reverse_dz))*
+            pow(max(dot(normal,tap_normal),0.),REG_AO_BLUR_NORMAL_POWER)*range;
+        float weight;
+        if(extended) {
+            let noise=max(exp2(center_light.w)-1.,0.)+max(exp2(light.w)-1.,0.);
+            let power=(dot(center_light.rgb,center_light.rgb)+dot(light.rgb,light.rgb))/3.;
+            // More uncertain incident estimates use more of the center mass.
+            weight=(REG_BINOMIAL5_WEIGHTS[0]/(16.*2.*REG_GI_FILTER_RADIUS))*
+                spatial*(noise/max(noise+.01*power,1.e-12));
+        } else {
+            weight=(REG_BINOMIAL5_WEIGHTS[uint(abs(offset))]/16.)*spatial*visibility_range;
+            sum+=(tap.x-center.x)*weight;
+        }
         retained-=weight;
         if(frame.flags.w>0.) {incident+=(light.rgb-center_light.rgb)*weight;variance+=max(exp2(light.w)-1.,0.)*weight;}
     }

@@ -52,10 +52,6 @@ impl Links {
     }
     pub fn illuminates(&self, node: usize) -> Selection {self.illuminates.get(node).copied().unwrap_or(ALL)}
     pub fn shadowed_by(&self, node: usize) -> Selection {self.shadowed_by.get(node).copied().unwrap_or(ALL)}
-    pub fn illuminates_any(&self, light: usize, groups: &BTreeSet<u32>) -> bool {
-        let selection = self.illuminates(light);
-        !groups.is_empty() && (selection.all || groups.iter().any(|&group| self.intersects(selection.mask, group)))
-    }
     pub fn casts_on(&self, light: usize, groups: u32) -> bool {
         let selection = self.shadowed_by(light);
         selection.all || self.intersects(selection.mask, groups)

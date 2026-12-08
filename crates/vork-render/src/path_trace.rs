@@ -339,7 +339,8 @@ impl Executable {
 
     pub(crate) fn warm_stage(d:&wgpu::Device,compiler:&crate::pipelines::Compiler,
         layout:wgpu::PipelineLayout,code:&[StageCode],cache:&LibraryCache,key:LayoutKey, mode:u32, link:bool) -> Result<()> {
-        ensure!(code.len()==1,"setup requires exactly one engine stage");
+        // An engine stage can carry fixed engine callables (the medium leg).
+        ensure!(!code.is_empty() && code[1..].iter().all(|stage| stage.fixed),"setup requires one engine stage and only fixed engine callables");
         let target = if link { Prepare::Link } else { Prepare::Library };
         Self::prepare(d,compiler,layout,code,mode,(cache,key),target)?;
         Ok(())

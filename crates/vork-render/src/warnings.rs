@@ -34,6 +34,7 @@ enum Notice {
 pub(crate) enum WarningSource {
     LightVisibility,
     SealedLights,
+    EmissiveBounce,
     OpenPbr(String),
 }
 
@@ -350,8 +351,7 @@ fn presentation(code: &str) -> Presentation {
         | "previs_motion_blur"
         | "clay_custom_materials"
         | "open_solid_transmission"
-        | "output_leftovers"
-        | "output_record_stale" => Presentation::LineOnly,
+        | "output_leftovers" => Presentation::LineOnly,
         "raster_approximation"
         | "openpbr_approximation"
         | "medium_majorant_loose"

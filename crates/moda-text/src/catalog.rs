@@ -898,13 +898,4 @@ mod tests {
             assert!(!c.is_substituted_family(name), "{name}");
         }
     }
-
-    fn oracle_fonts_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .unwrap()
-            .join("fixtures/oracle/fonts")
-    }
-
 }

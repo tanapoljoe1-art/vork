@@ -188,12 +188,34 @@ fn setup_converter(
         return Ok(());
     };
     let state_path = vdb_setup_state_path(executable);
-    let _lock = lock_install(&state_path).context("OpenVDB converter selection unchanged")?;
     let runtime = executable.parent().context("find vork runtime directory")?;
-    let result = match select(runtime) {
-        Ok((source, version)) => {
-            let key = source_key(&source, version);
-            let helper = vdb_helper_path(executable, &key);
+    let selection = select(runtime).map(|(source, version)| {
+        let key = source_key(&source, version);
+        let helper = vdb_helper_path(executable, &key);
+        (source, version, key, helper)
+    });
+    if let Ok((_, _, _, helper)) = &selection
+        && vork_render::vdb_managed_helper(executable)
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(helper)
+        && installed(helper)
+    {
+        return Ok(());
+    }
+    let _lock = match lock_install(&state_path) {
+        Ok(lock) => lock,
+        Err(error) => {
+            let _ = writeln!(
+                io::stderr(),
+                "warning: OpenVDB converter selection unchanged: {error:#}"
+            );
+            return Ok(());
+        }
+    };
+    let result = match selection {
+        Ok((source, version, key, helper)) => {
             if installed(&helper) {
                 Ok((key, helper, false))
             } else {
@@ -203,12 +225,13 @@ fn setup_converter(
         }
         Err(error) => Err(error),
     };
-    match result {
+    let receipt = match result {
         Ok((key, helper, changed)) => {
-            record_state(executable, &VdbSetupState::Ready(key))?;
-            if changed {
+            let receipt = record_state(executable, &VdbSetupState::Ready(key));
+            if changed && receipt.is_ok() {
                 output!("Installed OpenVDB converter at {}", helper.display());
             }
+            receipt
         }
         Err(error) => {
             let cause = format!("{error:#}");
@@ -216,8 +239,14 @@ fn setup_converter(
                 io::stderr(),
                 "warning: OpenVDB converter setup failed: {cause}"
             );
-            record_state(executable, &VdbSetupState::Failed(cause))?;
+            record_state(executable, &VdbSetupState::Failed(cause))
         }
+    };
+    if let Err(error) = receipt {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: OpenVDB converter selection unchanged: {error:#}"
+        );
     }
     Ok(())
 }
@@ -364,6 +393,15 @@ mod tests {
         assert!(!runtime.path().join("vdb").exists());
         assert_eq!(vork_render::vdb_managed_helper(&executable)?, None);
         Ok(())
+    }
+
+    #[test]
+    fn unpublishable_failure_receipt_allows_gpu_setup_to_continue() -> Result<()> {
+        let runtime = tempfile::tempdir()?;
+        let executable = runtime.path().join("vork");
+        fs::write(&executable, [])?;
+        fs::create_dir_all(vdb_setup_state_path(&executable))?;
+        setup_converter(&executable, Some(PLATFORM), |_| bail!("unavailable source"))
     }
 
     fn converter_archive(notice: &str) -> Result<Vec<u8>> {
@@ -514,12 +552,13 @@ mod tests {
 
         let lock = vdb_setup_state_path(&executable).with_extension("setup-lock");
         fs::remove_file(&lock)?;
-        fs::create_dir(&lock)?;
-        let error = setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b)).unwrap_err();
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_a))?;
         assert!(
-            format!("{error:#}")
-                .contains("OpenVDB converter selection unchanged: open component setup lock")
+            !lock.exists(),
+            "reusing the active converter must be read-only"
         );
+        fs::create_dir(&lock)?;
+        setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b))?;
         assert_eq!(active()?, Some(a.clone()));
         fs::remove_dir(&lock)?;
 

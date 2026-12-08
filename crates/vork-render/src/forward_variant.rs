@@ -332,12 +332,17 @@ pub fn hit_kernel_registers(module: &str, probes: bool) -> Vec<String> {
         "gi_ray" => 12,
         "reflections_hits" => 14,
         "probe_update" => 14,
-        "path" => 19,
+        "path" => crate::binding_abi::PATH_MATERIAL_FIRST,
         _ => return Vec::new(),
     };
     let mut defines = material_registers(material);
     defines.push("-DVORK_HIT_KERNEL".to_owned());
-    defines.push(format!("-DVORK_HIT_REGISTER=b{}",material+5+if probes {3} else {0}));
+    let hit_slot = if module == "path" {
+        crate::binding_abi::PATH_RAY_HITS
+    } else {
+        material + crate::binding_abi::MATERIAL.len() as u32 + if probes { 3 } else { 0 }
+    };
+    defines.push(format!("-DVORK_HIT_REGISTER=b{hit_slot}"));
     if module == "gi_ray" {
         defines.push(format!("-DVORK_GI_QUERY_REGISTER=u{}",material+6+if probes {3} else {0}));
         defines.push(format!("-DVORK_GI_GUIDE_REGISTER=u{}",material+7+if probes {3} else {0}));

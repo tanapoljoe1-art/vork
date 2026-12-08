@@ -366,6 +366,22 @@ impl std::fmt::Display for NonFinite {
 }
 impl std::error::Error for NonFinite {}
 
+/// NanoVDB tree nodes occupy disjoint byte ranges, in any address order.
+#[derive(Default)]
+struct GridNodeRanges(std::collections::BTreeMap<usize, usize>);
+
+impl GridNodeRanges {
+    fn claim(&mut self, start: usize, size: usize, limit: usize) -> Result<()> {
+        let end = start.checked_add(size).filter(|end| *end <= limit)
+            .context("grid node out of bounds")?;
+        // Disjoint ranges are also ordered by end, so one predecessor suffices.
+        ensure!(self.0.range(..end).next_back().is_none_or(|(_, &prior_end)| prior_end <= start),
+            "overlapping NanoVDB tree nodes");
+        self.0.insert(start, end);
+        Ok(())
+    }
+}
+
 /// The least and greatest stored value, inactive voxels and the sparse
 /// background included. Optional NanoVDB min/max statistics are not trusted
 /// (raw grids may omit them).
@@ -386,17 +402,19 @@ pub(crate) fn grid_range(words:&[u32], width:u32)->Result<(f32,f32)> {
         }
         Ok(())
     }
-    fn node(w:&[u32],at:usize,level:u32,width:u32,range:&mut (f32,f32))->Result<()> {
+    fn node(w:&[u32],at:usize,level:u32,width:u32,range:&mut (f32,f32),nodes:&mut GridNodeRanges)->Result<()> {
         let vector=width==3;
         if level==0 {
             let table=at+if vector {128}else{96};
+            nodes.claim(at, table-at+512*width as usize*4, w.len()*4)?;
             for i in 0..512 {value(w,table+i*width as usize*4,width,range)?;}
         } else {
             let (count,mask,table)=if level==2 {(32768,4128,8256)}else{(4096,544,1088)};
             let stride=if vector {16}else{8};
+            nodes.claim(at, table+count*stride, w.len()*4)?;
             for i in 0..count {
                 let slot=at+table+i*stride;
-                if word(w,at+mask+(i/32)*4)? & (1<<(i%32)) !=0 {node(w,offset(w,at,slot)?,level-1,width,range)?;}
+                if word(w,at+mask+(i/32)*4)? & (1<<(i%32)) !=0 {node(w,offset(w,at,slot)?,level-1,width,range,nodes)?;}
                 else {value(w,slot,width,range)?;}
             }
         }
@@ -408,11 +426,13 @@ pub(crate) fn grid_range(words:&[u32], width:u32)->Result<(f32,f32)> {
     let size=if width==3 {96}else{64};
     let count=word(words,root+24)? as usize;
     ensure!(count<=words.len()/8,"invalid grid tile count");
+    let mut nodes = GridNodeRanges::default();
+    nodes.claim(root, size+count*32, words.len()*4)?;
     for i in 0..count {
         let tile=root+size+i*32;
         let child=offset(words,root,tile+8)?;
         if child==root {value(words,tile+20,width,&mut range)?;}
-        else {node(words,child,2,width,&mut range)?;}
+        else {node(words,child,2,width,&mut range,&mut nodes)?;}
     }
     Ok(range)
 }

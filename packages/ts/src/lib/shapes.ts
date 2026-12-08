@@ -39,6 +39,13 @@ function segments(value: number, minimum: number): number {
   if (!Number.isSafeInteger(value) || value < minimum) throw new RangeError(`segments must be an integer >= ${minimum}`);
   return value;
 }
+// Bound the expanded attribute and index arrays, including duplicated seam vertices.
+const MAX_SHAPE_VERTICES = 262_144;
+function checkVertexCount(count: number): void {
+  if (count > MAX_SHAPE_VERTICES)
+    throw new RangeError(`std geometry exceeds the limit of ${MAX_SHAPE_VERTICES} vertices per shape; reduce subdivisions`);
+}
+
 class Mesh {
   POSITION: V3[] = []; NORMAL: V3[] = []; TEXCOORD_0: V2[] = []; indices: number[] = [];
   vertex(p: V3, n: V3, uv: V2): number {
@@ -82,6 +89,7 @@ export function sphere(name: string = "sphere", {radius = 1, segments: longitude
   {radius?: number; segments?: number; rings?: number} = {}): GeometryFragment {
   checkOptions(unknown, shapeOptionNames.sphere);
   positive(radius, 'radius'); segments(longitude, 3); segments(rings, 2);
+  checkVertexCount((longitude + 1) * (rings + 1));
   const mesh = new Mesh();
   for (let y=0; y<=rings; y++) for (let x=0; x<=longitude; x++) {
     const a=y*Math.PI/rings, [c,s]=azimuth(x,longitude);
@@ -99,6 +107,8 @@ export function sphere(name: string = "sphere", {radius = 1, segments: longitude
 
 function frustum(name: string, bottom: number, top: number, height: number, count: number): GeometryFragment {
   positive(height,'height'); segments(count,3);
+  const caps = top > 0 ? 2 : 1;
+  checkVertexCount(2 * (count + 1) + caps * (count + 2));
   const mesh = new Mesh();
   const slope=(bottom-top)/height;
   for (let x=0; x<=count; x++) {
@@ -143,6 +153,7 @@ export function torus(name: string = "torus", {radius = 1, tube = 0.25, segments
   {radius?: number; tube?: number; segments?: number; rings?: number} = {}): GeometryFragment {
   checkOptions(unknown, shapeOptionNames.torus);
   positive(radius,'radius'); positive(tube,'tube'); segments(count,3); segments(rings,3);
+  checkVertexCount((count + 1) * (rings + 1));
   tube = clampRadii([tube], [[radius, [0]]])[0]!;
   const mesh=new Mesh();
   for (let x=0;x<=count;x++) for (let y=0;y<=rings;y++) {
@@ -162,12 +173,13 @@ export function capsule(name: string = "capsule", {radius = 0.5, height = 2, seg
   checkOptions(unknown, shapeOptionNames.capsule);
   positive(radius,'radius'); positive(height,'height'); segments(count,3); segments(rings,2);
   radius = clampRadii([radius], [[height, [0, 0]]])[0]!;
+  const equators = height > 2 * radius ? 1 : 0, rows = 2 * rings + equators;
+  checkVertexCount((count + 1) * (rows + 1));
   const fragment=sphere(name,{radius,segments:count,rings:2*rings});
   if (height===2*radius) return fragment;
   const buffer=fragment.buffers[`${name}_position`]!;
   const positions=buffer.data as number[][];
   // Insert a second equator only when there is a straight section between caps.
-  const equators=height>2*radius?1:0, rows=2*rings+equators;
   const mesh=new Mesh();
   for (let y=0;y<=rows;y++) for (let x=0;x<=count;x++) {
     const row=y<=rings?y:y-equators, index=row*(count+1)+x;
@@ -201,6 +213,8 @@ export function roundedBox(name: string = "rounded_box", {size = [1,1,1], radius
   // and normals, with duplicate vertices only for their face UV seams.
   const half = Math.ceil(count/2);
   const inner = size.map(s => s/2-radius);
+  const [nx, ny, nz] = inner.map(h => 2 * half + 1 + Number(h > 0)) as V3;
+  checkVertexCount(2 * (nx * ny + ny * nz + nz * nx));
   // Measure chart coordinates from the nearest edge. Reconstructing the full
   // extent as (size/2-radius)+radius can round past it and put UVs outside [0,1].
   const uv = (q: number, n: number, extent: number) => q<0 || n<0
@@ -242,6 +256,7 @@ export function grid(name: string = "grid", {size = [2, 2], segments: count = [1
   size.forEach(v => positive(v, 'size'));
   if (!Array.isArray(count) || count.length !== 2) throw new RangeError('segments must be [x, z] integers >= 1');
   const nx = segments(count[0], 1), nz = segments(count[1], 1);
+  checkVertexCount((nx + 1) * (nz + 1));
   const mesh = new Mesh();
   for (let z = 0; z <= nz; z++)
     for (let x = 0; x <= nx; x++)
@@ -256,10 +271,13 @@ export function grid(name: string = "grid", {size = [2, 2], segments: count = [1
 }
 
 const SMOOTH_COSINE = Math.cos(SMOOTH_ANGLE_DEGREES * Math.PI / 180);
+function sharpCorner(incoming: V2, outgoing: V2): boolean {
+  return incoming[0] * outgoing[0] + incoming[1] * outgoing[1] < SMOOTH_COSINE;
+}
 /** A profile corner's normals: one shared normal when it turns by at most the smooth angle, else
  * the incoming and outgoing edge normals. */
 function corner(incoming: V2, outgoing: V2): [V2, V2] {
-  if (incoming[0] * outgoing[0] + incoming[1] * outgoing[1] < SMOOTH_COSINE) return [incoming, outgoing];
+  if (sharpCorner(incoming, outgoing)) return [incoming, outgoing];
   const r = incoming[0] + outgoing[0], y = incoming[1] + outgoing[1], length = Math.hypot(r, y);
   const shared: V2 = [r / length, y / length];
   return [shared, shared];
@@ -285,6 +303,7 @@ export function revolve(name: string = "revolve", {profile, segments: count = SH
   const loop = profile.length > 2 && same(profile[0]!, profile[profile.length - 1]!);
   const points = loop ? profile.slice(0, -1) : profile, n = points.length;
   if (loop && n < 3) throw new RangeError('a closed profile needs three distinct points');
+  checkVertexCount((count + 1) * (n + Number(loop)));
   points.forEach(([r], i) => {
     if (r === 0 && !loop && i > 0 && i < n - 1) throw new RangeError('only the first and last points of an open profile may lie on the axis');
   });
@@ -306,6 +325,11 @@ export function revolve(name: string = "revolve", {profile, segments: count = SH
     normal.push([sign * (y1 - y0) / l, -sign * (r1 - r0) / l]);
     length.push(length[e]! + l);
   }
+  // Interior sharp corners emit separate rows for the two edge normals.
+  let rows = path.length;
+  for (let i = 1; i < edges; i++)
+    if (sharpCorner(normal[i - 1]!, normal[i]!)) rows++;
+  checkVertexCount((count + 1) * rows);
   const mesh = new Mesh();
   const row = ([r, y]: V2, [nr, ny]: V2, v: number): number => {
     const first = mesh.POSITION.length;

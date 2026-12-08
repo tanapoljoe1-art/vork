@@ -1408,6 +1408,34 @@ fn clip_half_plane(
 // Dash (:205-432)
 // ---------------------------------------------------------------------------
 
+/// Maximum dash/gap walk steps admitted for one path's dashed stroke.
+pub(super) const MAX_DASH_STEPS: usize = 1_000_000;
+/// Maximum dash-expanded stroke vertices admitted for one path's dashed stroke.
+pub(super) const MAX_DASH_VERTICES: usize = 4_000_000;
+
+pub(super) fn dash_work_error() -> String {
+    format!("stroke-dasharray expansion exceeds the {MAX_DASH_STEPS} step budget")
+}
+
+pub(super) fn dash_vertex_error() -> String {
+    format!("stroke-dasharray expansion exceeds the {MAX_DASH_VERTICES} vertex budget")
+}
+
+fn dash_vertices_per_piece(
+    line_cap: LineCap,
+    stroke_width: f64,
+    clip_aligned: bool,
+) -> Result<usize, String> {
+    if line_cap == LineCap::Round {
+        let half = if clip_aligned { stroke_width } else { stroke_width / 2.0 };
+        let cap_segments = round_arc_segments(half, std::f64::consts::PI, 10)?;
+        // Two body triangles (6 vertices) plus two semicircle cap fans.
+        Ok(6usize.saturating_add(cap_segments.saturating_mul(6)))
+    } else {
+        Ok(6)
+    }
+}
+
 /// A dashed stroke's input, split by how it is stroked: `open` pieces (caps at
 /// both ends, joins at interior vertices) and `closed` pieces (whole contours).
 #[cfg(test)]
@@ -1488,6 +1516,11 @@ fn dash_contours<'a>(
         ContourDash::Compact(pattern) if !aligned => Some(pattern.phase(scaled_offset)?),
         _ => None,
     };
+    let bytes_per_vertex = 2 * std::mem::size_of::<f64>()
+        + 3 * std::mem::size_of::<f32>()
+        + if parameterized { 2 * std::mem::size_of::<f32>() } else { 0 };
+    let mut walked_steps: usize = 0;
+    let mut emitted_dash_vertices: usize = 0;
     for (id, (Contour { points, closed }, clip_aligned, window)) in contours.enumerate() {
         let raw = path_points_to_segments(points, closed);
         let total: f64 = raw.iter().map(|s| s.arc_length).sum();
@@ -1505,24 +1538,61 @@ fn dash_contours<'a>(
             }
             continue;
         }
-        // Every complete positive dash on an open span needs at least two
-        // triangles. Count only whole interior periods; a starting phase or
-        // seam can remove one. Stop before expanding an unaddressable mesh.
-        if !aligned && period > 0.0 {
-            let repeats = ((total / period).floor() - 1.0).max(0.0);
-            let vertices = repeats * on_per_period as f64 * 6.0;
-            if vertices > INDEXED_VERTICES as f64 {
-                return Err("stroke-dasharray exceeds the 32-bit draw vertex budget".into());
+        // Bound dash expansion before flattening or walking the contour.
+        // Whole periods give a lower bound on walk steps (including gaps and
+        // zero-length entries) and on emitted open-dash vertices (including
+        // round caps). Live counters enforce the same bounds for partial
+        // periods and factored animated patterns.
+        let mut cached_vpd: Option<usize> = None;
+        let mut vpd = || -> Result<usize, String> {
+            if let Some(value) = cached_vpd {
+                return Ok(value);
             }
-            memory::check((vertices as usize).saturating_mul(2 * std::mem::size_of::<f64>()))?;
+            let value = dash_vertices_per_piece(line_cap, stroke_width, clip_aligned)?;
+            cached_vpd = Some(value);
+            Ok(value)
+        };
+        if period > 0.0 {
+            let whole_periods = (total / period).floor();
+            let min_steps = whole_periods * normalized.len() as f64;
+            if !min_steps.is_finite() || walked_steps as f64 + min_steps > MAX_DASH_STEPS as f64 {
+                return Err(dash_work_error());
+            }
+            // Count only whole interior periods; a starting phase or seam can remove one.
+            let interior_dashes = (whole_periods - 1.0).max(0.0) * on_per_period as f64;
+            if interior_dashes > 0.0 {
+                let per_dash = vpd()?;
+                let total_vertices = emitted_dash_vertices as f64 + interior_dashes * per_dash as f64;
+                if !total_vertices.is_finite() || total_vertices > MAX_DASH_VERTICES as f64 {
+                    return Err(dash_vertex_error());
+                }
+                memory::check((total_vertices as usize).saturating_mul(bytes_per_vertex))?;
+            }
+        } else if let ContourDash::Compact(pattern) = dash_pattern {
+            let max_run = pattern.max_run_length();
+            if max_run > 0.0 {
+                let min_steps = (total / max_run).floor();
+                if !min_steps.is_finite() || walked_steps as f64 + min_steps > MAX_DASH_STEPS as f64 {
+                    return Err(dash_work_error());
+                }
+            }
         }
         // Aligned dashes: the pattern is re-fitted per span between corners, as an explicit on/off run over the
         // sub-path (the offset does not apply). Corners come from the unflattened segments.
         let aligned_pattern = aligned
-            .then(|| {
+            .then(|| -> Result<Vec<f64>, String> {
                 let corners = segment_corner_positions(&raw, closed);
-                aligned_dash_intervals(total, &corners, closed, normalized)
-                    .map(|iv| intervals_as_walk_pattern(&iv, total))
+                let intervals = aligned_dash_intervals(total, &corners, closed, normalized)?;
+                if !intervals.is_empty() {
+                    let per_dash = vpd()?;
+                    let total_vertices = emitted_dash_vertices
+                        .saturating_add(intervals.len().saturating_mul(per_dash));
+                    if total_vertices > MAX_DASH_VERTICES {
+                        return Err(dash_vertex_error());
+                    }
+                    memory::check(total_vertices.saturating_mul(bytes_per_vertex))?;
+                }
+                Ok(intervals_as_walk_pattern(&intervals, total))
             })
             .transpose()?;
         // Dashes follow the curve: the walk runs over the path flattened like
@@ -1544,50 +1614,78 @@ fn dash_contours<'a>(
         let start = seg_start(&first.seg);
         let end = seg_end(&last.seg);
         let mut at_start = true;
-        let mut sink = |cmd, distance: f64| -> Result<(), String> {
-            let p = match cmd {
-                WalkCmd::Move(p) => {
-                    if !points.is_empty() {
-                        if closed && at_start && points.first() == Some(&start) {
-                            std::mem::swap(&mut head, &mut points);
-                            std::mem::swap(&mut head_along, &mut along);
-                        } else {
-                            emit(id, clip_aligned, false, false, &mut points, StrokeCoordinates { along: &along, ..coordinates })?;
-                        }
-                        at_start = false;
-                        points.clear();
-                        along.clear();
-                    }
-                    p
-                }
-                WalkCmd::Line(p) => p,
-            };
-            // A zero chord has no strip. Keep distance and positions in step.
-            if points.last() != Some(&p) {
-                push_point(&mut points, p)?;
-                if parameterized {
-                    push_point(&mut along, window.along((distance / draw_length).clamp(0.0, 1.0)))?;
+        let mut emit_piece = |id, clip_aligned, looped: bool, head, pts: &mut Vec<P>, along_slice: &[f64]| -> Result<(), String> {
+            if !looped {
+                let per_dash = vpd()?;
+                emitted_dash_vertices = emitted_dash_vertices.saturating_add(per_dash);
+                if emitted_dash_vertices > MAX_DASH_VERTICES {
+                    return Err(dash_vertex_error());
                 }
             }
-            Ok(())
+            emit(id, clip_aligned, looped, head, pts, StrokeCoordinates { along: along_slice, ..coordinates })
         };
-        if let Some(phase) = &phase {
-            let mut cursor = phase.cursor.clone();
-            visit_path_runs(
-                &segments,
-                phase.is_on,
-                phase.remaining,
-                || Ok(cursor.next_length()),
-                &mut sink,
-            )?;
-        } else {
-            let pattern = aligned_pattern.as_deref().unwrap_or(normalized);
-            let offset = if aligned { 0.0 } else { scaled_offset };
-            let Some((mut index, on, remaining)) = super::dash::seed_dash_phase(pattern, offset) else { continue };
-            visit_path_runs(&segments, on, remaining, || {
-                index = (index + 1) % pattern.len();
-                Ok(pattern[index])
-            }, &mut sink)?;
+        {
+            let mut sink = |cmd, distance: f64| -> Result<(), String> {
+                let p = match cmd {
+                    WalkCmd::Move(p) => {
+                        if !points.is_empty() {
+                            if closed && at_start && points.first() == Some(&start) {
+                                std::mem::swap(&mut head, &mut points);
+                                std::mem::swap(&mut head_along, &mut along);
+                            } else {
+                                emit_piece(id, clip_aligned, false, false, &mut points, &along)?;
+                            }
+                            at_start = false;
+                            points.clear();
+                            along.clear();
+                        }
+                        p
+                    }
+                    WalkCmd::Line(p) => p,
+                };
+                // A zero chord has no strip. Keep distance and positions in step.
+                if points.last() != Some(&p) {
+                    push_point(&mut points, p)?;
+                    if parameterized {
+                        push_point(&mut along, window.along((distance / draw_length).clamp(0.0, 1.0)))?;
+                    }
+                }
+                Ok(())
+            };
+            if let Some(phase) = &phase {
+                let mut cursor = phase.cursor.clone();
+                visit_path_runs(
+                    &segments,
+                    phase.is_on,
+                    phase.remaining,
+                    || {
+                        walked_steps = walked_steps.saturating_add(1);
+                        if walked_steps > MAX_DASH_STEPS {
+                            return Err(dash_work_error());
+                        }
+                        Ok(cursor.next_length())
+                    },
+                    &mut sink,
+                )?;
+            } else {
+                let pattern = aligned_pattern.as_deref().unwrap_or(normalized);
+                let offset = if aligned { 0.0 } else { scaled_offset };
+                let Some((mut index, on, remaining)) = super::dash::seed_dash_phase(pattern, offset) else { continue };
+                visit_path_runs(
+                    &segments,
+                    on,
+                    remaining,
+                    || {
+                        walked_steps = walked_steps.saturating_add(1);
+                        if walked_steps > MAX_DASH_STEPS {
+                            return Err(dash_work_error());
+                        }
+                        index = (index + 1) % pattern.len();
+                        Ok(pattern[index])
+                    },
+                    &mut sink,
+                )?;
+            }
         }
         if !head.is_empty() && points.last() == Some(&end) {
             points.pop();
@@ -1598,17 +1696,17 @@ fn dash_contours<'a>(
                 memory::reserve(&mut along, head_along.len())?;
                 along.extend(head_along.into_iter().map(|s| s + 1.0));
             }
-            emit(id, clip_aligned, false, true, &mut points, StrokeCoordinates { along: &along, ..coordinates })?;
+            emit_piece(id, clip_aligned, false, true, &mut points, &along)?;
         } else {
             if !head.is_empty() {
-                emit(id, clip_aligned, false, true, &mut head, StrokeCoordinates { along: &head_along, ..coordinates })?;
+                emit_piece(id, clip_aligned, false, true, &mut head, &head_along)?;
             }
             if !points.is_empty() {
                 let looped = closed
                     && at_start
                     && points.first() == Some(&start)
                     && points.last() == Some(&end);
-                emit(id, clip_aligned, looped, false, &mut points, StrokeCoordinates { along: &along, ..coordinates })?;
+                emit_piece(id, clip_aligned, looped, false, &mut points, &along)?;
             }
         }
 
@@ -4728,6 +4826,120 @@ mod stroke_cap_tests {
         let fill = fill_path(PathContours::new(&points, true), FillRule::NonZero);
         assert!(fill.dropped.is_none());
         assert!(!fill.tris.is_empty());
+    }
+
+    #[test]
+    fn excessive_dash_expansion_is_refused_across_static_round_multi_aligned_and_sampled() {
+        let line = |x: f64, y: f64| {
+            vec![
+                PathCmd::Move { x: 0.0, y: 0.0 },
+                PathCmd::Line { x, y },
+            ]
+        };
+        let dash = |points: &[PathCmd], width, pattern: &[f64], cap| {
+            tessellate_combined_with_dash_trim(
+                points,
+                width,
+                false,
+                None,
+                Some(pattern),
+                0.0,
+                cap,
+                LineJoin::Miter,
+                FillRule::NonZero,
+                StrokeAlign::Center,
+            )
+        };
+
+        // Static butt-cap repros well below u32::MAX vertices.
+        for (end, pattern) in [
+            ((100_000.0, 100_000.0), [0.0001, 0.0001]),
+            ((1_000.0, 0.0), [0.0001, 0.0001]),
+        ] {
+            let g = dash(&line(end.0, end.1), 2.0, &pattern, LineCap::Butt);
+            let err = g.stroke_dropped.as_deref().expect("excessive butt dash must refuse");
+            assert!(err.contains("stroke-dasharray") && err.contains("budget"), "{err}");
+            assert_eq!(g.vertex_count, 0);
+        }
+
+        // Round-cap dashes whose steps fit MAX_DASH_STEPS but whose cap fans exceed MAX_DASH_VERTICES.
+        let g = dash(&line(1_000.0, 0.0), 2.0, &[0.001, 0.001], LineCap::Round);
+        let err = g.stroke_dropped.as_deref().expect("round-cap dash vertex blowup must refuse");
+        assert!(err.contains("vertex budget"), "{err}");
+        assert_eq!(g.vertex_count, 0);
+
+        // Multi-contour path: each contour fits alone (100k steps), combined exceeds budget.
+        let mut multi = Vec::new();
+        for i in 0..12 {
+            let y = i as f64 * 10.0;
+            multi.push(PathCmd::Move { x: 0.0, y });
+            multi.push(PathCmd::Line { x: 100.0, y });
+        }
+        let g = dash(&multi, 2.0, &[0.001, 0.001], LineCap::Butt);
+        let err = g.stroke_dropped.as_deref().expect("multi-contour dash blowup must refuse");
+        assert!(err.contains("stroke-dasharray") && err.contains("budget"), "{err}");
+
+        // Corner-aligned dashes enforce the same budget.
+        let g = with_dash_alignment(true, || {
+            dash(&line(1_000.0, 0.0), 2.0, &[0.0001, 0.0001], LineCap::Butt)
+        });
+        let err = g.stroke_dropped.as_deref().expect("aligned dash blowup must refuse");
+        assert!(err.contains("stroke-dasharray") && err.contains("budget"), "{err}");
+
+        // Sampled animated dashes with coprime periods bypass static period rounding.
+        use moda_scene::dash::{DashList, SampledDash};
+        let coprime = SampledDash {
+            list: DashList::Lengths(vec![0.0001; 3].into())
+                .mix(&DashList::Lengths(vec![0.0001; 5].into()), 0.5),
+            scale: 1.0,
+        };
+        let g = tessellate_with_pattern_cached(
+            &line(1_000.0, 0.0),
+            2.0,
+            false,
+            None,
+            Some(DashPattern::Sampled(&coprime)),
+            0.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            FillRule::NonZero,
+            StrokeAlign::Center,
+            false,
+        );
+        let err = g.stroke_dropped.as_deref().expect("sampled coprime dash must refuse");
+        assert!(err.contains("stroke-dasharray") && err.contains("budget"), "{err}");
+
+        // A mixed pattern with a few larger entries keeps max_run_length high enough to pass
+        // the pre-check (50_000 / 0.1 = 500_000 <= MAX_DASH_STEPS), while the live walk/vertex
+        // budget still refuses the dense interior runs.
+        let mut left = vec![0.0001; 1001];
+        left[0] = 0.1;
+        let mut right = vec![0.0001; 1003];
+        right[0] = 0.1;
+        let skewed = SampledDash {
+            list: DashList::Lengths(left.into()).mix(&DashList::Lengths(right.into()), 0.5),
+            scale: 1.0,
+        };
+        let g = tessellate_with_pattern_cached(
+            &line(50_000.0, 0.0),
+            2.0,
+            false,
+            None,
+            Some(DashPattern::Sampled(&skewed)),
+            0.0,
+            LineCap::Butt,
+            LineJoin::Miter,
+            FillRule::NonZero,
+            StrokeAlign::Center,
+            false,
+        );
+        let err = g.stroke_dropped.as_deref().expect("skewed sampled dash must refuse during walk");
+        assert!(err.contains("stroke-dasharray") && err.contains("budget"), "{err}");
+
+        // Ordinary dashed path well within budget succeeds.
+        let ok = dash(&line(1_000.0, 0.0), 2.0, &[4.0, 4.0], LineCap::Round);
+        assert_eq!(ok.stroke_dropped, None);
+        assert!(ok.vertex_count > 0);
     }
 }
 

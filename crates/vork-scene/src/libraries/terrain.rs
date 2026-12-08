@@ -43,7 +43,7 @@ pub struct Noise {
 #[serde(deny_unknown_fields)]
 #[schemars(rename = "TerrainErode")]
 pub struct Erode {
-    /// Number of erosion steps. Zero skips erosion.
+    /// Number of erosion steps, up to 4096. Zero skips erosion.
     pub steps: usize,
     /// Nonnegative rain depth per step in metres. Zero runs thermal erosion only.
     pub rain: f64,

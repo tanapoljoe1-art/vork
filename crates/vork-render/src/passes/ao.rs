@@ -153,12 +153,7 @@ impl Resources {
         // Query selection is shared by both blur axes and every upsampling tap.
         let cell_receivers = image("AO selected receivers", aw, ah, wgpu::TextureFormat::Rgba32Float);
         if enabled && s.plan.effects.indirect {
-            let spread = s.light_plan.nodes.iter().any(|&index| matches!(
-                s.nodes[index].node.kind,
-                vork_scene::v2::NodeKind::Light { shape: vork_scene::LightShape::Rectangle | vork_scene::LightShape::Ellipse, spread, .. }
-                    if spread < std::f32::consts::TAU / 3.
-            ));
-            let steps = reconstruction_steps(extent, spread);
+            let steps = reconstruction_steps(extent);
             let ao_view = image("AO filtered visibility depth normal", aw, ah, wgpu::TextureFormat::Rgba32Float);
             let incident_horizontal = incident_image("hemisphere incident radiance");
             let (receivers, post_normals) = guides.context("AO needs retained slot receivers")?;
@@ -206,14 +201,11 @@ impl Resources {
             } else { 0 };
             let mut source_words=vec![0u32;source_records as usize*64];
             let topology=s.rays.as_ref().unwrap();
-            // Dispatch mode matches GiSources.batch.w in gi_ray.slang:
-            // 0 = ordinary beauty, 1 = pilots, 2 = spread beauty.
-            let beauty_mode = if spread { 2 } else { 0 };
             for band in 0..bands {
                 for batch_index in 0..batches {
                     let at=((band*batches+batch_index)*64) as usize;
                     source_words[at..at+4].copy_from_slice(&[topology.emitters,topology.implicit[2],topology.implicit[3],environment_size]);
-                    source_words[at+4..at+8].copy_from_slice(&[batch_index*batch,band*band_rows,(ah-band*band_rows).min(band_rows),beauty_mode]);
+                    source_words[at+4..at+8].copy_from_slice(&[batch_index*batch,band*band_rows,(ah-band*band_rows).min(band_rows),0]);
                 }
             }
             for band in 0..bands {
@@ -225,11 +217,12 @@ impl Resources {
             let visibility = {
                 let frame_rays = rays.context("ray GI needs the scene TLAS")?;
                 let tlas = &frame_rays.tlas;
-                let table = &s
+                let installed_rays = s
                     .rays
                     .as_ref()
-                    .context("ray GI needs the scene TLAS")?
-                    .alpha;
+                    .context("ray GI needs the scene TLAS")?;
+                let table = &installed_rays.alpha;
+                let weights = frame_rays.emitter_weights_binding(installed_rays)?;
                 (
                     s.gi.as_ref().map(|pipeline|pipeline.current(false)),
                     "ray GI plan",
@@ -244,7 +237,7 @@ impl Resources {
                         entry(16, table.as_entire_binding()),
                         entry(17, wgpu::BindingResource::TextureView(&cell_receivers)),
                         entry(18,sources.as_entire_binding()),
-                        entry(19,frame_rays.emitter_weights.as_ref().map_or(table,|weights|&weights.buffer).as_entire_binding()),
+                        entry(19,weights.as_entire_binding()),
                         entry(20,wgpu::BindingResource::TextureView(ambient)),
                         entry(21,diffuse_response.as_entire_binding()),
                         entry(22,wgpu::BindingResource::TextureView(&demand[demand_ping])),
@@ -336,7 +329,7 @@ impl Resources {
     }
 }
 
-fn reconstruction_steps([w,h]: [u32;2], spread: bool) -> Vec<[u32;4]> {
+fn reconstruction_steps([w,h]: [u32;2]) -> Vec<[u32;4]> {
     let max_step=(w.min(h)/vork_slang::registry::GI_FILTER_EXTENT_PER_STEP)
         .clamp(1,vork_slang::registry::GI_FILTER_MAX_STEP);
     let mut steps=Vec::new();
@@ -345,7 +338,7 @@ fn reconstruction_steps([w,h]: [u32;2], spread: bool) -> Vec<[u32;4]> {
         steps.push([step,0,0,0]);
         step*=2;
     }
-    if spread {steps.push([step,1,0,0]);}
+    steps.last_mut().unwrap()[1]=1;
     steps
 }
 
@@ -547,7 +540,7 @@ mod accumulation_tests {
             label:Some("exact demand qualification"),layout:Some(&layout),module:&module,
             entry_point:Some("build"),compilation_options:Default::default(),cache:r.compiler.cache(),
         });
-        for (w,h,spread) in [(1u32,1u32,false),(3,5,false),(131,129,false),(257,255,false),(1920,1080,false),(320,180,true),(257,255,true)] {
+        for (w,h) in [(1u32,1u32),(3,5),(131,129),(257,255),(1920,1080),(320,180)] {
           for diffuse in [false,true] {
             let (cw,ch)=(w.div_ceil(2),h.div_ceil(2));
             let texture=|width,height,format| d.create_texture(&wgpu::TextureDescriptor {
@@ -586,7 +579,7 @@ mod accumulation_tests {
             let rv=receivers.create_view(&Default::default());let av=ambient.create_view(&Default::default());
             let mv=masks.each_ref().map(|t|t.create_view(&Default::default()));
             let mut encoder=d.create_command_encoder(&Default::default());let mut ping=0;
-            for step in demand_steps(&reconstruction_steps([w,h],spread)) {
+            for step in demand_steps(&reconstruction_steps([w,h])) {
                 let next=1-ping;
                 let parameter=init(d,"exact demand interval",bytemuck::cast_slice(&[step[0],step[1],step[2],step[3],0,0,cw,ch]),wgpu::BufferUsages::UNIFORM);
                 let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -613,14 +606,14 @@ mod accumulation_tests {
             // Independent oracle: original clipped full-resolution square.
             let max_step=(w.min(h)/64).clamp(1,16);let mut stride=1;let mut radius=2i32;
             while stride<=max_step {radius+=2*stride as i32;stride*=2;}
-            if spread {radius+=2*stride as i32;}
             for y in 0..ch {for x in 0..cw {
                 let lo=[((x as i32-radius)*2).max(0),((y as i32-radius)*2).max(0)];
                 let hi=[((x as i32+radius+1)*2).min(w as i32),((y as i32+radius+1)*2).min(h as i32)];
                 let expected=consumers.iter().any(|&(px,py)|(px as i32)>=lo[0] && (px as i32)<hi[0] && (py as i32)>=lo[1] && (py as i32)<hi[1]);
                 let at=(y*row+x*4) as usize;
                 let actual=u32::from_ne_bytes(mapped[at..at+4].try_into().unwrap());
-                assert_eq!(actual,u32::from(expected),"{w}x{h}, diffuse={diffuse}, cell ({x},{y})");
+                let direct=consumers.iter().any(|&(px,py)| px/2==x && py/2==y);
+                assert_eq!(actual,u32::from(expected) | (u32::from(direct)<<1),"{w}x{h}, diffuse={diffuse}, cell ({x},{y})");
             }}
           }
         }
@@ -644,11 +637,11 @@ export float3 ray_eye() {return float3(0.);}
     axis=normalize(axis);
     GiProposal guide={};guide.axis[0]=axis;guide.weight[0]=1.;guide.total=1.;
     guide.cap_height=(id.x&2u)!=0u ? .05 : 0.;
-    guide.spread=(id.x&4u)!=0u;
+    if((id.x&4u)!=0u) guide.cap_height=.9;
     let edge=(id.x&1u)==0u ? 1.-REG_FP32_EPSILON*.5 : 1.-1./65536.;
     uint sampled;
     let direction=gi_proposal_direction(guide,axis,float2(edge,float(c>>16u)/65536.),float2(0.),sampled);
-    let height=(id.x&2u)!=0u ? .05 : 1.-REG_GI_GUIDE_COSINE;
+    let height=max(guide.cap_height,1.-REG_GI_GUIDE_COSINE);
     let minimum=gi_guide_mix(guide)/(2.*REG_PI*height);
     result[id.x]=float4(gi_proposal_pdf(guide,axis,direction,sampled)/minimum,
         gi_proposal_pdf(guide,axis,direction)/minimum,length(direction),float(sampled));
@@ -699,7 +692,7 @@ export float3 ray_eye() {return float3(0.);}
             visibility[at]=a;lighting[at]=b;
             for c in 0..3 {expected[c]+=f64::from(lighting[at][c]);}
             expected[3]+=f64::from(visibility[at][0]);
-            guides[at]=[0.,0.03,16.,if y<5 {1.} else {0.}];
+            guides[at]=[0.,0.03,if y<5 {16.} else {-16.},0.];
         }}
         r.queue.write_texture(receivers.as_image_copy(),bytemuck::cast_slice(&positions),wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(w*16),rows_per_image:Some(h)},extent(w,h));
         for (image,data) in [(&ao[0],&visibility),(&incident[0],&lighting)] {
@@ -715,18 +708,29 @@ export float3 ray_eye() {return float3(0.);}
         });
         let av=ao.each_ref().map(|t|t.create_view(&Default::default()));let iv=incident.each_ref().map(|t|t.create_view(&Default::default()));
         let rv=receivers.create_view(&Default::default());let mut encoder=d.create_command_encoder(&Default::default());let mut ping=0;
-        for (step,spread_pass) in [(1u32,0u32),(2,0),(4,0),(8,0),(16,0),(4,1)] {
-            let scale=init(d,"conservation scale",bytemuck::cast_slice(&[step,spread_pass,0,0,0,0,w,h]),wgpu::BufferUsages::UNIFORM);
-            for pipeline in &pipelines {
-                let next=1-ping;
-                let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
-                    entry(0,wgpu::BindingResource::TextureView(&rv)),entry(1,uniform.as_entire_binding()),
-                    entry(2,wgpu::BindingResource::TextureView(&av[next])),entry(3,wgpu::BindingResource::TextureView(&av[ping])),
-                    entry(4,wgpu::BindingResource::TextureView(&iv[next])),entry(5,wgpu::BindingResource::TextureView(&iv[ping])),
-                    entry(6,guide.as_entire_binding()),entry(7,scale.as_entire_binding()),
-                ]});
-                {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(w.div_ceil(8),h.div_ceil(8),1);}
-                ping=next;
+        let probe=d.create_buffer(&wgpu::BufferDescriptor {label:Some("wide incident tap"),size:16,
+            usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
+        let dispatch=|encoder:&mut wgpu::CommandEncoder, step:u32, coarsest:u32, axis:usize, ping:usize| {
+            let scale=init(d,"conservation scale",bytemuck::cast_slice(&[step,coarsest,0,0,0,0,w,h]),wgpu::BufferUsages::UNIFORM);
+            let pipeline=&pipelines[axis];
+            let next=1-ping;
+            let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
+                entry(0,wgpu::BindingResource::TextureView(&rv)),entry(1,uniform.as_entire_binding()),
+                entry(2,wgpu::BindingResource::TextureView(&av[next])),entry(3,wgpu::BindingResource::TextureView(&av[ping])),
+                entry(4,wgpu::BindingResource::TextureView(&iv[next])),entry(5,wgpu::BindingResource::TextureView(&iv[ping])),
+                entry(6,guide.as_entire_binding()),entry(7,scale.as_entire_binding()),
+            ]});
+            {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(w.div_ceil(8),h.div_ceil(8),1);}
+        };
+        // The only red source is (0,0). A noisy estimate must exchange incident
+        // radiance four cells away, beyond the ordinary two-tap radius.
+        dispatch(&mut encoder,1,1,0,0);
+        encoder.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo {origin:wgpu::Origin3d {x:4,y:0,z:0},..incident[1].as_image_copy()},
+            wgpu::TexelCopyBufferInfo {buffer:&probe,layout:Default::default()},extent(1,1));
+        for (step,coarsest) in [(1,0),(2,0),(4,0),(8,0),(16,0),(4,1)] {
+            for axis in 0..2 {
+                dispatch(&mut encoder,step,coarsest,axis,ping);
+                ping=1-ping;
             }
         }
         let row=512u32;let plane=u64::from(row*h);
@@ -736,6 +740,10 @@ export float3 ray_eye() {return float3(0.);}
         }
         let submission=r.queue.submit([encoder.finish()]);let(tx,rx)=std::sync::mpsc::channel();
         readback.map_async(wgpu::MapMode::Read,..,move|v|{let _=tx.send(v);});r.wait(Some(submission))?;rx.recv()??;
+        let (tx,rx)=std::sync::mpsc::channel();
+        probe.map_async(wgpu::MapMode::Read,..,move|v|{let _=tx.send(v);});r.wait(None)?;rx.recv()??;
+        let probe_values=probe.get_mapped_range(..);
+        assert!(f32::from_ne_bytes(probe_values[..4].try_into().unwrap())>0.,"no long-range incident transfer");
         let mapped=readback.get_mapped_range(..);let mut actual=[0f64;4];let mut negative_visibility=false;
         for y in 0..h {for x in 0..w {
             let at=(y*row+x*16) as usize;

@@ -63,16 +63,12 @@ impl MotionInputs {
         let mut input = Self { left_base, params: Some(params), ..Default::default() };
         // Tile velocities are metres per second along the domain axes. Dense
         // velocity snapshots already use carrier coordinates per second.
-        let velocity_scale = geometry.tile_grid.as_ref().map_or([1.;3], |grid| {
-            // Older expanded smoke records stored cell size on the producer.
-            let size=grid.domain_size.or_else(|| scene.materials.values().find_map(|material| {
-                if !material.buffer_inputs().any(|(name,buffer)|name=="centred" && buffer==velocity) { return None; }
-                let Some(Input::Vector(cell))=material.inputs.get("cell") else {return None};
-                let cell: [f32;3]=cell.as_slice().try_into().ok()?;
-                Some(std::array::from_fn(|axis|cell[axis]*grid.dimensions[axis] as f32))
-            })).unwrap_or([2.;3]);
-            size.map(|extent|2./extent)
-        });
+        let velocity_scale = if let Some(grid) = &geometry.tile_grid {
+            grid.domain_size.context("tile-grid velocity requires tile_grid.domain_size")?
+                .map(|extent| 2. / extent)
+        } else {
+            [1.; 3]
+        };
         table.extend(temporal_grid_params(velocity_scale));
         for (members, targets, offset) in [
             (&mut endpoints.current, &mut input.current, abi::TEMPORAL_PARAMS_LEFT_VELOCITY),
@@ -131,6 +127,9 @@ pub(crate) struct Generations {
     /// Each generation's packed sparse channels, decoded once on the host
     /// from the live carriers or a recorded take.
     sparse: BTreeMap<crate::compute::ComputeTimeKey, BTreeMap<String, crate::sparse_volume::Channel>>,
+    /// Keep every emission proposal used by the exposure as its shutter samples
+    /// revisit the same sparse snapshots out of order.
+    emission_proposals: emission::SparseProposals,
     /// Generations whose recorded take channels have been read.
     recorded: std::collections::BTreeSet<crate::compute::ComputeTimeKey>,
     /// The frame table's sparse region, a cache over `sparse`.
@@ -395,15 +394,20 @@ impl Generations {
             write_descriptors(&dense.sparse_current, upper.is_some().then_some(&lower_at))?;
             write_descriptors(&dense.sparse_next, Some(&upper_at))?;
         }
+        Ok(self.sparse_sample_ranges())
+    }
+
+    fn sparse_sample_ranges(&self) -> BTreeMap<String, [u32; 2]> {
         let mut ranges = BTreeMap::<String, [u32; 2]>::new();
         for (buffer, channel) in self.sparse.values().flatten() {
-            let (lo, hi) = channel.range;
+            // The sparse shader sums eight rounded contributions without clamping.
+            let (lo, hi) = crate::medium::sparse_sample_range(channel.range.0, channel.range.1);
             ranges.entry(buffer.clone()).and_modify(|range| {
                 range[0] = f32::from_bits(range[0]).min(lo).to_bits();
                 range[1] = f32::from_bits(range[1]).max(hi).to_bits();
             }).or_insert([lo.to_bits(), hi.to_bits()]);
         }
-        Ok(ranges)
+        ranges
     }
 
     /// Region bytes a frame redo needs after publication of the last sample.
@@ -708,7 +712,7 @@ impl Dense {
         for &params in &self.motion_params {
             r.queue.write_buffer(table, params, bytemuck::cast_slice(&motion.unwrap_or_default()));
         }
-        self.emission.publish(r,table,&ranges,&values);
+        self.emission.publish(r,table,&ranges,&values, lower.and_then(|key| generations.sparse.get(key)), &mut generations.emission_proposals);
         for certificate in &self.certificates {
             let mut words=certificate.words.clone();
             for (name,slot) in &certificate.grids {
@@ -765,6 +769,27 @@ fn reduce(@builtin(global_invocation_id) id:vec3<u32>,@builtin(num_workgroups) g
 mod tests {
     use super::*;
     use vork_scene::v2;
+
+    #[test]
+    fn dynamic_sparse_ranges_cover_rounded_samples_across_generations() {
+        let mut generations = Generations::default();
+        // At the center of eight equal voxels, each subnormal contribution
+        // rounds to one unit and their sum exceeds the seven-unit voxel.
+        let voxel = f32::from_bits(7);
+        for (tick, value) in [(0, -voxel), (1, voxel)] {
+            let channel = crate::sparse_volume::Channel {
+                live_scalar_dims: None, emission_ranges: Default::default(),
+                name: "density".into(), words: Vec::new(), range: (value.min(0.), value.max(0.)),
+            };
+            generations.insert_sparse(Some(crate::compute::ComputeTimeKey::nominal(tick, 0)),
+                vec![("density".into(), channel)]);
+        }
+        let [lo, hi] = generations.sparse_sample_ranges()["density"].map(f32::from_bits);
+        let half = std::hint::black_box(0.5f32);
+        let sample: f32 = (0..8).map(|_| voxel * half * half * half).sum();
+        assert!(sample > voxel);
+        assert!(lo <= -sample && hi >= sample, "range [{lo}, {hi}] misses ±{sample}");
+    }
 
     #[cfg(vork_private_tests)]
     #[test]
@@ -1273,6 +1298,7 @@ mod tests {
             for tick in 0..4 {
                 let key = crate::compute::ComputeTimeKey::nominal(tick, 0);
                 let channel = crate::sparse_volume::Channel {
+                live_scalar_dims: None, emission_ranges: Default::default(),
                     name: "density".into(),
                     words: vec![0; 22],
                     range: (0.0, 0.0),
@@ -1336,6 +1362,7 @@ mod tests {
         let start = base_bytes + dense.endpoint_bytes;
         let mut generations = Generations::default();
         let make_channel = |name: &str, len: usize, tag: u32| crate::sparse_volume::Channel {
+                live_scalar_dims: None, emission_ranges: Default::default(),
             name: name.into(),
             words: vec![tag; len],
             range: (0.0, 1.0),
@@ -1423,6 +1450,48 @@ mod tests {
         });
         generations.select_sparse(&r, &closed_table, base_bytes, dense, Some(&keys[0]), None, false)?;
         generations.select_sparse(&r, &closed_table, base_bytes, dense, Some(&keys[2]), None, false)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang and a GPU"]
+    fn initially_empty_dense_grid_publishes_thick_extinction() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let mut value = dense_medium_fixture();
+        // Start empty. The existing step adds dt (1/8) to each density cell.
+        value["programs"]["init"]["source"] = serde_json::json!(
+            "struct Inputs {}; void compute(ComputeContext c, Inputs i) { d_store(c.id.x, 0.); v_store(c.id.x, float3(0.)); }"
+        );
+        value["programs"]["medium"]["source"] = serde_json::json!(
+            "import std.grid; struct Inputs { FloatGrid d; VectorGrid v; };
+             MediumCoefficients medium(MediumContext c, Inputs i) {
+                 MediumCoefficients m = {}; m.absorption = 4096. * sample_grid(i.d, c.position); return m;
+             }"
+        );
+        value["render"]["resolution"] = serde_json::json!([8, 8]);
+        let mut scene: Scene = v2::from_test_value(value)?;
+        scene.render.settings = v2::Settings::with_integrator(v2::Integrator::Path(Default::default()));
+        scene.render.settings.samples = 1;
+        scene.render.settings.disable_denoiser();
+        let installed = renderer.install_media_for_test(scene, Path::new("."))?;
+        let certificate = installed.dense.as_ref().context("missing dense publication")?
+            .emission.emitters.iter().find(|c| c.extinction).context("missing extinction tile certificate")?;
+        let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+        for time in [0., 0.125, 0.] {
+            slot.submit(&installed, &renderer, time)?;
+            slot.collect(&renderer)?;
+            let cache = certificate.cache.lock().unwrap();
+            let Some((_, Ok(emission::TilePayload::Extinction(bounds)))) = cache.as_ref() else {
+                bail!("missing published extinction bounds at {time}");
+            };
+            let peak = bounds.iter().map(|&bits| f32::from_bits(bits)).fold(0., f32::max);
+            eprintln!("smoke time {time}, peak tile extinction {peak}");
+            if time == 0. {
+                assert!(peak < 1., "empty smoke published {peak}");
+            } else {
+                assert!(peak > 256. && peak < 4096., "thick smoke published {peak}");
+            }
+        }
         Ok(())
     }
 

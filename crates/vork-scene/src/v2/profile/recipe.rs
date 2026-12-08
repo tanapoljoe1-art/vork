@@ -51,8 +51,6 @@ impl<T> Default for Choice<T> {
 pub struct Lobe {
     #[schemars(with = "u8")]
     pub bounces: Option<u8>,
-    pub rays_per_pixel: Choice<u32>,
-    pub resolution_scale: Choice<f32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -282,9 +280,7 @@ fn validate_fields(value: &serde_json::Value, parent: &str) -> Result<()> {
             "version description base delivery fragment primary shading secondary sampling reconstruct"
         }
         "secondary" => "bounces indirect_clamp diffuse glossy transmission",
-        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" => {
-            "bounces rays_per_pixel resolution_scale"
-        }
+        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" => "bounces",
         "sampling" => "samples auto_samples fallback_samples noise_target seed",
         _ => return Ok(()),
     };
@@ -656,11 +652,10 @@ impl Profile {
             "secondary.indirect_clamp must be finite and nonnegative"
         );
         let raster = blocks.primary == Primary::Raster;
-        // The legacy raster providers have fixed depth limits. Zero disables
-        // secondary work; any other cap must match what the provider runs.
+        let max_transmission = RasterIntegrator::MAX_TRANSMISSION_BOUNCES;
         ensure!(
-            !raster || matches!(secondary.bounces, 0 | 12),
-            "secondary.bounces: the current raster provider supports only 0 or 12; use primary=ray for other limits"
+            !raster || secondary.bounces <= max_transmission,
+            "secondary.bounces: raster supports 0..={max_transmission}; use primary=ray for other limits"
         );
         ensure!(
             !raster || secondary.indirect_clamp == 0.,
@@ -669,36 +664,14 @@ impl Profile {
         for (name, lobe, raster_limit) in [
             ("diffuse", &mut secondary.diffuse, 1),
             ("glossy", &mut secondary.glossy, 1),
-            ("transmission", &mut secondary.transmission, 12),
+            ("transmission", &mut secondary.transmission, max_transmission),
         ] {
-            let count = *lobe.bounces.get_or_insert(secondary.bounces);
+            let inherited = if raster { secondary.bounces.min(raster_limit) } else { secondary.bounces };
+            let count = *lobe.bounces.get_or_insert(inherited);
             ensure!(
-                !raster || count == 0 || count == raster_limit,
-                "secondary.{name}.bounces: the current raster provider supports only 0 or {raster_limit}; use primary=ray for other limits"
+                !raster || count <= raster_limit,
+                "secondary.{name}.bounces: raster supports 0..={raster_limit}; use primary=ray for other limits"
             );
-            if let Choice::Fixed(scale) = lobe.resolution_scale {
-                ensure!(
-                    blocks.primary == Primary::Raster,
-                    "secondary.{name}.resolution_scale requires primary=raster (use auto)"
-                );
-                ensure!(
-                    scale > 0. && scale <= 1.,
-                    "secondary.{name}.resolution_scale must be in (0,1]"
-                );
-                anyhow::bail!(
-                    "secondary.{name}.resolution_scale is unsupported by the current raster provider (use auto)"
-                );
-            }
-            if let Choice::Fixed(count) = lobe.rays_per_pixel {
-                ensure!(
-                    blocks.primary == Primary::Raster,
-                    "secondary.{name}.rays_per_pixel requires primary=raster (use auto)"
-                );
-                ensure!(
-                    count == 0,
-                    "secondary.{name}.rays_per_pixel cannot set a positive count with the current raster provider (use auto or set 0 to disable secondary launches for the lobe)"
-                );
-            }
         }
         let sampling = &blocks.sampling;
         let fixed = match sampling.samples {
@@ -811,7 +784,6 @@ impl Profile {
             Settings {
                 approximate_path_looks: true,
                 approximate_field_boundaries: true,
-                staged_refraction: true,
                 direct_only: !active,
                 center_lighting: clay,
                 object_grey: clay,
@@ -822,25 +794,18 @@ impl Profile {
                 pinhole_instant: clay,
                 filtering: RasterFiltering::WholeImageOidn,
                 ..Settings::with_integrator(Integrator::Raster(RasterIntegrator {
-                    fast_gi: (active
-                        && blocks.secondary.diffuse.bounces != Some(0)
-                        && blocks.secondary.diffuse.rays_per_pixel != Choice::Fixed(0))
+                    fast_gi: (active && blocks.secondary.diffuse.bounces != Some(0))
                     .then_some(FastGi {
                         method: FastGiMethod::Auto,
                     }),
-                    reflections: if active
-                        && blocks.secondary.glossy.bounces != Some(0)
-                        && blocks.secondary.glossy.rays_per_pixel != Choice::Fixed(0)
-                    {
+                    reflections: if active && blocks.secondary.glossy.bounces != Some(0) {
                         Reflections::Auto
                     } else {
                         Reflections::Environment
                     },
-                    refraction: if active
-                        && blocks.secondary.transmission.bounces != Some(0)
-                        && blocks.secondary.transmission.rays_per_pixel != Choice::Fixed(0)
-                    {
-                        Refraction::Auto
+                    transmission_bounces: blocks.secondary.transmission.bounces.unwrap_or(blocks.secondary.bounces).min(blocks.secondary.bounces),
+                    refraction: if active && blocks.secondary.transmission.bounces != Some(0) {
+                        Refraction::Screen
                     } else {
                         Refraction::Environment
                     },

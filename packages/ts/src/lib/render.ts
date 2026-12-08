@@ -81,7 +81,8 @@ function renderArguments(scene: string, options: RenderOptions): string[] {
   if (options.profile !== undefined) args.push('--profile', options.profile);
   for (const [key, value] of Object.entries(options.set ?? {})) {
     checkOptions({[key]: value}, callKeys);
-    args.push('--set', `${key}=${JSON.stringify(value)}`);
+    const encoded = key === 'resolution' && typeof value === 'string' ? value : JSON.stringify(value);
+    args.push('--set', `${key}=${encoded}`);
   }
   if (options.channels?.length) args.push('--channels', options.channels.join(','));
   return args;

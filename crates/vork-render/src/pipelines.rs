@@ -827,7 +827,7 @@ impl Compiler {
                 saved.segment = None;
                 if !written {
                     static WARNED: std::sync::Once = std::sync::Once::new();
-                    WARNED.call_once(|| eprintln!(
+                    WARNED.call_once(|| diagnostic!(
                         "WARNING: Pipeline cache store budget refused a Vulkan cache segment. New entries remain available in this process."
                     ));
                 }
@@ -1273,7 +1273,6 @@ impl Compiler {
     pub(crate) fn is_known_input(&self,key:Option<blake3::Hash>)->bool {
         key.is_some_and(|key|self.is_known(&key))
     }
-    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn remember(&self, key: impl Into<Option<blake3::Hash>>) {
         let Some(key)=key.into() else {return;};
         self.cache.get().known.lock().unwrap().remember(key);
@@ -1955,7 +1954,10 @@ impl VariantCompile {
         matches!(self, Self::Pinned)
     }
 }
-type AfterSubmit = std::sync::Arc<Mutex<Option<Box<dyn FnOnce(vork_slang::compile_memory::PathWorker) + Send>>>>;
+struct AfterSubmit {
+    working_set: u64,
+    start: Box<dyn FnOnce(vork_slang::compile_memory::PathWorker) + Send>,
+}
 
 /// A retained variant; the caller supplies a pipeline fallback or keeps its existing passes.
 #[derive(Clone)]
@@ -1963,7 +1965,7 @@ pub(crate) struct Drawn<P = wgpu::RenderPipeline> {
     variant: std::sync::Arc<OnceLock<P>>,
     fallback: Option<P>,
     deferred: bool,
-    after_submit: Option<AfterSubmit>,
+    after_submit: Option<std::sync::Arc<Mutex<Option<AfterSubmit>>>>,
 }
 impl<P> Drawn<P> {
     pub(crate) fn inline(pipeline:P)->Self {
@@ -1973,6 +1975,7 @@ impl<P> Drawn<P> {
         fallback: P,
         compiler: &Compiler,
         mode: u32,
+        working_set: u64,
         build: impl FnOnce(&Compiler, vork_slang::compile_memory::PathWorker) -> Result<P> + Send + 'static,
     ) -> Self
     where P: Clone + Send + Sync + 'static {
@@ -2005,15 +2008,15 @@ impl<P> Drawn<P> {
             });
         });
         Self { variant, fallback: Some(fallback), deferred: true,
-            after_submit: Some(std::sync::Arc::new(Mutex::new(Some(job)))) }
+            after_submit: Some(std::sync::Arc::new(Mutex::new(Some(AfterSubmit { working_set, start: job })))) }
     }
     pub(crate) fn submitted(&self) where P: Clone {
         use vork_slang::compile_memory::PathAdmission;
         if let Some(pending) = &self.after_submit {
             let mut pending = pending.lock().unwrap();
-            if pending.is_none() { return; }
-            match vork_slang::compile_memory::try_path_driver() {
-                PathAdmission::Start(permit) => pending.take().unwrap()(permit),
+            let Some(job) = pending.as_ref() else { return; };
+            match vork_slang::compile_memory::try_path_driver(job.working_set) {
+                PathAdmission::Start(permit) => (pending.take().unwrap().start)(permit),
                 PathAdmission::Retry => {}
                 PathAdmission::KeepGeneric => {
                     pending.take();
@@ -2092,8 +2095,6 @@ impl ProgramKernel {
         let all = (crate::forward_variant::SHADING_LAYERS | crate::forward_variant::SHADING_METAL) as FeatureMask;
         match self {
             Self::Gi { emitter_profiles, .. } => Some(Self::Gi { features: all, emitter_profiles }),
-            // Apple's M2/M2 Pro Metal compiler hangs on the generic reflection kernel.
-            #[cfg(not(target_os = "macos"))]
             Self::Reflections { emitter_profiles, .. } => Some(Self::Reflections { features: all, emitter_profiles }),
             Self::Probes {directional,..} => Some(Self::Probes { features: all, directional }),
             // Evaluation and composition share the scene's record layout and diffusion storage.
@@ -3663,14 +3664,6 @@ fn warm_geometry(r:&Renderer, p:&CachedPipelines, keys:Vec<GeometryKey>) -> Resu
 #[cfg(test)]
 mod registry_identity_tests {
     use super::*;
-
-    #[test]
-    fn reflection_superset_availability() {
-        let exact = ProgramKernel::Reflections {
-            features: crate::forward_variant::FEATURE_SPECIALIZED, emitter_profiles: false,
-        };
-        assert_eq!(exact.choices().superset.is_some(), !cfg!(target_os = "macos"));
-    }
 
     #[test]
     fn secondary_setup_keys_are_shared_across_source_bounds() {

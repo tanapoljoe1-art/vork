@@ -1,6 +1,10 @@
+#[path = "../vork-slang/build_tool_path.rs"]
+mod build_tool_path;
+mod slang_prelude;
 use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
+    build_tool_path::configure();
     // Compile the same Slang entry points used by the renderer into the host
     // bake. The generated code and its prelude are build-time inputs only.
     let shaders = PathBuf::from("../vork-render/shaders");
@@ -9,7 +13,7 @@ fn main() {
     for source in ["src/terrain/host.cpp", "../../dist/slang.json"] {
         println!("cargo:rerun-if-changed={source}");
     }
-    for name in ["VORK_SLANGC", "VORK_BUILD_REAL_SLANGC", "PATH"] {
+    for name in ["VORK_SLANGC", "VORK_BUILD_REAL_SLANGC"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let name = format!("slangc{}", env::consts::EXE_SUFFIX);
@@ -61,15 +65,8 @@ fn main() {
     // Slang can emit the prelude path from its own build machine. Resolve
     // against the selected toolchain, just like the filesystem companion.
     let source = fs::read_to_string(&generated).unwrap();
-    let (prelude, code) = source
-        .split_once('\n')
-        .expect("generated Slang C++ prelude");
-    assert!(prelude.contains("slang-cpp-prelude.h"), "{prelude}");
-    fs::write(
-        &generated,
-        format!("#include <slang-cpp-prelude.h>\n{code}"),
-    )
-    .unwrap();
+    let source = slang_prelude::resolve(&source).expect("resolve generated Slang C++ prelude");
+    fs::write(&generated, source).unwrap();
 
     cc::Build::new()
         .cpp(true)

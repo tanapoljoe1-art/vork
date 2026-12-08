@@ -834,6 +834,19 @@ fn setback_at_boolean_cut_stays_inside_capsule_support() {
         .iter()
         .map(|p| -f64::from(p[0]))
         .fold(f64::NEG_INFINITY, f64::max);
+    // Bend only the upper dome past the side plane. The cut below the
+    // equator has the same incident faces and must keep its setback.
+    let mut bent = cut.clone();
+    for [x, y, _] in &mut bent.positions {
+        *x -= 1.5 * (*y - 0.5).max(0.);
+    }
+    let budget = vork_limits::host::Budget::new(usize::MAX);
+    let result = test_bevel(&bent, &name("baked"), 0.0368, 1, 1., &budget).unwrap();
+    let extent = result.positions.iter()
+        .filter(|p| p[1] < 0.45)
+        .map(|p| -f64::from(p[0]))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(extent <= limit + 2. * f32::EPSILON as f64, "{extent} > {limit}");
     let rotation = DQuat::from_rotation_y(0.7);
     let translation = DVec3::new(1., 2., 3.);
     let separation = 5.;

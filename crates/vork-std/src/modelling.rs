@@ -160,6 +160,7 @@ impl Mesh {
         Self::with_streams(room, &points, &faces, |p, f| vork_manifold::validate(p, f, room))
     }
 
+    #[cfg(test)]
     pub(crate) fn solid(&self) -> Result<Solid> {
         self.solid_in(&vork_limits::host::Budget::new(usize::MAX)).map(|(solid, _)| solid)
     }
@@ -235,6 +236,28 @@ impl Mesh {
         Ok(())
     }
 
+    pub fn material_ranges(&self) -> Vec<Value> {
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        while start < self.slots.len() {
+            let slot = self.slots[start];
+            let count = self.slots[start..]
+                .iter()
+                .take_while(|&&x| x == slot)
+                .count();
+            ranges.push(json!({"start":start*3,"count":count*3,"material_index":slot}));
+            start += count;
+        }
+        // Preserve the trailing slot through ordinary buffer geometry even if no
+        // face currently uses it. Interior gaps follow from the slot indices.
+        if self.slot_count > 1 && !self.slots.contains(&(self.slot_count - 1)) {
+            ranges.push(
+                json!({"start":self.faces.len()*3,"count":0,"material_index":self.slot_count-1}),
+            );
+        }
+        ranges
+    }
+
     pub fn geometry(&self) -> Value {
         let mut attrs = json!({"POSITION":{"type":"vec3","data":self.positions}});
         for (name, ch) in self.channels.iter() {
@@ -258,32 +281,23 @@ impl Mesh {
                 .collect();
             attrs[name.as_str()] = json!({"type":kind,"data":data});
         }
-        let mut ranges = Vec::new();
-        let mut start = 0;
-        while start < self.slots.len() {
-            let slot = self.slots[start];
-            let count = self.slots[start..]
-                .iter()
-                .take_while(|&&x| x == slot)
-                .count();
-            ranges.push(json!({"start":start*3,"count":count*3,"material_index":slot}));
-            start += count;
-        }
-        // Preserve the trailing slot through ordinary buffer geometry even if no
-        // face currently uses it. Interior gaps follow from the slot indices.
-        if self.slot_count > 1 && !self.slots.contains(&(self.slot_count - 1)) {
-            ranges.push(
-                json!({"start":self.faces.len()*3,"count":0,"material_index":self.slot_count-1}),
-            );
-        }
         let indices = self.faces.iter().flatten().collect::<Vec<_>>();
-        json!({"attributes":attrs,"indices":{"type":"u32","data":indices},"material_ranges":ranges})
+        json!({"attributes":attrs,"indices":{"type":"u32","data":indices},"material_ranges":self.material_ranges()})
     }
 }
 
 pub fn boolean(operation: BooleanOperation, inputs: Vec<(&GeometryOperand, Mesh)>) -> Result<Mesh> {
+    boolean_in(operation, inputs, &vork_limits::host::Budget::new(usize::MAX))
+}
+
+pub fn boolean_in(
+    operation: BooleanOperation,
+    inputs: Vec<(&GeometryOperand, Mesh)>,
+    room: &vork_limits::host::Budget,
+) -> Result<Mesh> {
     ensure!(inputs.len() >= 2, "boolean needs at least two operands");
     let mut sources = BTreeMap::new();
+    let mut solid_charges = Vec::new();
     let mut solids = Vec::new();
     let mut channels = BTreeMap::new();
     let mut slot_count = 0u32;
@@ -318,8 +332,8 @@ pub fn boolean(operation: BooleanOperation, inputs: Vec<(&GeometryOperand, Mesh)
                 values: Vec::new(),
             });
         }
-        let solid = mesh
-            .solid()
+        let (solid, charge) = mesh
+            .solid_in(room)
             .with_context(|| format!("operand {}", operand.name()))?;
         let offset = slot_count;
         slot_count = slot_count
@@ -351,6 +365,7 @@ pub fn boolean(operation: BooleanOperation, inputs: Vec<(&GeometryOperand, Mesh)
             sources.insert(id, (offset, mesh));
             names.insert(id, format!("inputs[{index}] ({})", operand.name()));
         }
+        solid_charges.push(charge);
         solids.push(solid);
     }
     let op = match operation {
@@ -359,11 +374,13 @@ pub fn boolean(operation: BooleanOperation, inputs: Vec<(&GeometryOperand, Mesh)
         BooleanOperation::Intersection => Operation::Intersection,
     };
     let exact = match solids.as_slice() {
-        [only] => only.exact(),
+        [only] => only.exact_in(room),
         _ => Solid::combine(&solids, op)
             .map_err(anyhow::Error::msg)?
-            .exact(),
+            .exact_in(room),
     }?;
+    drop(solids);
+    drop(solid_charges);
     let refusal = |invalid: vork_manifold::Invalid| {
         let mut at: Vec<_> = invalid
             .sources
@@ -387,11 +404,11 @@ pub fn boolean(operation: BooleanOperation, inputs: Vec<(&GeometryOperand, Mesh)
             extent as f64 * f32::EPSILON as f64,
         )
     };
-    let packed = vork_manifold::pack(exact).map_err(refusal)?;
+    let packed = vork_manifold::pack_in(exact, room).map_err(refusal)?;
     // Coincident patches go to the earliest operand. The chart cuts that
     // takes are made on the packed boundary and stored at f32 in turn.
     let boundary = match priority::resolve(&sources, operation, packed)? {
-        (split, true) => vork_manifold::pack(split).map_err(refusal)?,
+        (split, true) => vork_manifold::pack_in(split, room).map_err(refusal)?,
         (packed, false) => packed,
     };
     let mut out = Mesh {

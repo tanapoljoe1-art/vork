@@ -5,6 +5,7 @@ its Basis Universal sources (Apache-2.0; copyright headers retained).
 Upstream: https://github.com/beicause/basisu_c_sys
 
 Local changes:
+- The build script discovers encoder sources relative to Cargo’s current package directory so a cached build script works in a relocated checkout.
 - `BU_COMP_FLAGS_NO_STATS` leaves the C wrapper statistics pointer null.
 - `BU_COMP_FLAGS_NO_UASTC_HINTS` skips ETC1/ETC2/BC1 hint generation when
   encoding UASTC for ASTC or BC7. The intermediate UASTC hint bits differ;

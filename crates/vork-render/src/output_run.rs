@@ -68,6 +68,10 @@ fn sequence(path: &Path) -> bool {
     matches!(Destination::of(path), Destination::Directory | Destination::Exr)
 }
 
+pub(crate) fn numbered_sequence(path: &Path) -> bool {
+    frame_directory(path) || Destination::of(path) == Destination::Exr && path.file_name().and_then(split_field).is_some()
+}
+
 fn selection_name(frames: &RangeInclusive<u32>) -> String {
     format!("{:0OUTPUT_FRAME_DIGITS$}-{:0OUTPUT_FRAME_DIGITS$}", frames.start(), frames.end())
 }
@@ -314,6 +318,12 @@ fn namespace(path: &Path, outputs: &[Output], frames: Option<&RangeInclusive<u32
         } else {
             literal(path.file_stem().unwrap().as_encoded_bytes())
         };
+        // Receipt coverage is per frame even when two renders select different planes.
+        if is_directory && !outputs.contains(&Output::Color) {
+            let mut color = stem.clone();
+            color.extend(literal(b".png"));
+            files.push(color);
+        }
         for output in outputs {
             let Some(suffix) = output.png_suffix() else { continue };
             if !is_directory && *output == Output::Color {
@@ -411,8 +421,13 @@ fn file_id(path: &Path) -> Option<(u64, u128)> {
 
 /// The files a scene reads, by identity. No file a run writes or replaces may be one
 /// of them, however it is spelt: a link, `..`, another case, a hard link.
-#[derive(Default)]
-pub(crate) struct Inputs(std::collections::HashMap<(u64, u128), PathBuf>);
+#[derive(Clone, Default)]
+pub(crate) struct Inputs {
+    paths: std::collections::HashMap<(u64, u128), PathBuf>,
+    pub(crate) request: Option<std::sync::Arc<resume::Request>>,
+    pub(crate) lease: Option<resume::Lease>,
+    protected: Vec<PathBuf>,
+}
 
 impl Inputs {
     /// The files `paths` name, each read as its loader reads it. Every literal path that
@@ -422,12 +437,17 @@ impl Inputs {
     pub(crate) fn of(paths: impl IntoIterator<Item = (PathBuf, ResourceRead)>) -> Result<Self> {
         let mut inputs = Self::default();
         for (path, read) in paths {
-            if read == ResourceRead::Footage && crate::footage::is_sequence(&path) {
-                for frame in crate::footage::sequence_matches(&path)? {
-                    if let Some(id) = file_id(&frame) { inputs.0.entry(id).or_insert(frame); }
+            if read == ResourceRead::Take && path.is_dir() {
+                for input in vork_take::interchange::input_paths(&path).with_context(|| format!("list take inputs in {}", path.display()))? {
+                    if let Some(id) = file_id(&input) { inputs.paths.entry(id).or_insert(input); }
                 }
             }
-            if let Some(id) = file_id(&path) { inputs.0.entry(id).or_insert(path); }
+            if read == ResourceRead::Footage && crate::footage::is_sequence(&path) {
+                for frame in crate::footage::sequence_matches(&path)? {
+                    if let Some(id) = file_id(&frame) { inputs.paths.entry(id).or_insert(frame); }
+                }
+            }
+            if let Some(id) = file_id(&path) { inputs.paths.entry(id).or_insert(path); }
         }
         Ok(inputs)
     }
@@ -453,7 +473,7 @@ impl Inputs {
 
     /// The scene input `path` is, if any.
     pub(crate) fn holds(&self, path: &Path) -> Option<&Path> {
-        self.0.get(&file_id(path)?).map(PathBuf::as_path)
+        self.paths.get(&file_id(path)?).map(PathBuf::as_path)
     }
 
     /// Refuse, naming each, any of `paths` that is a scene input.
@@ -640,8 +660,8 @@ struct Loaded {
     /// The entries of the record at the run's own receipt name, which a successful run
     /// carries into its own.
     carried: Vec<(Vec<u8>, String)>,
-    /// Each other completion record of the destination with the names its run wrote.
-    others: Vec<(PathBuf, HashSet<Vec<u8>>)>,
+    /// Frame indices covered by current sequence receipts.
+    frames: std::collections::BTreeSet<u32>,
     /// Every name now in the directory.
     present: HashSet<Vec<u8>>,
 }
@@ -652,7 +672,7 @@ fn load_records(destination: &Path, receipt: &Path) -> Result<Loaded> {
     use std::io::BufRead;
     let dir = directory(destination);
     let mut loaded = Loaded::default();
-    let Loaded { records, carried, others, present } = &mut loaded;
+    let Loaded { records, carried, frames, present } = &mut loaded;
     let mut names = Vec::new();
     let mut journals = Vec::new();
     match fs::read_dir(dir) {
@@ -671,8 +691,14 @@ fn load_records(destination: &Path, receipt: &Path) -> Result<Loaded> {
     for path in receipt_names(destination, &names) {
         let Some(head) = open_regular(&path).as_ref().and_then(read_head) else { continue };
         if !head.for_destination(destination) { continue; }
-        if path != receipt {
-            others.push((path.clone(), head.files.iter().filter_map(|file| stored_bytes(&file.name)).collect()));
+        if sequence(destination) {
+            let mut indices = head.files.iter().filter_map(|file| ranges::frame_of(destination, &file.name)).peekable();
+            if indices.peek().is_some() {
+                frames.extend(indices);
+            } else if let Some(record) = open_regular(&path).and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
+                && let Some(rows) = record["frames"].as_array() {
+                frames.extend(rows.iter().filter_map(ranges::row_index));
+            }
         }
         for (name, digest) in head.entries() {
             if path == receipt { carried.push((name.clone(), digest.clone())); }
@@ -816,12 +842,19 @@ struct Progress {
     published: BTreeMap<Vec<u8>, String>,
     /// Earlier vork files this run moved aside and verified; removed when it ends.
     displaced: Vec<PathBuf>,
+    retired: Vec<(Vec<u8>, String)>,
+    pending: Vec<(PathBuf, tempfile::TempPath, String, Role)>,
+    prepared: Option<PathBuf>,
+    superseded: Vec<(PathBuf, serde_json::Value)>,
     moves: usize,
     complete: bool,
 }
 
 /// One destination of a run, admitted.
 struct Run {
+    inputs: Inputs,
+    defer: bool,
+    prepared_key: Option<String>,
     path: PathBuf,
     dir: PathBuf,
     receipt: PathBuf,
@@ -839,12 +872,20 @@ impl Run {
         let planned = plan(path, outputs, frames, chunk);
         inputs.refuse(planned.iter().map(|(file, _)| file))?;
         let receipt = sidecar(path, "meta.json", chunk);
-        let Loaded { records, carried, others, present: names } = load_records(path, &receipt)?;
+        let Loaded { records, carried, frames: covered, present: names } = {
+            let _gate = claim::Gate::open(directory(path))?;
+            load_records(path, &receipt)?
+        };
         let dir = directory(path).to_owned();
-        let mut run = Self {
-            path: path.to_owned(), dir, receipt, records, carried,
+        let defer = sequence(path) && (!carried.is_empty() || covered.range(frames.clone()).next().is_some());
+        let superseded = if sequence(path) && names.iter().any(|name| name.starts_with(RUN_PREFIX.as_bytes())) {
+            resume::superseded(path, frames, inputs)?
+        } else { Vec::new() };
+        let prepared_key = if defer { resume::key(inputs, &receipt)? } else { None };
+        let run = Self {
+            inputs: inputs.clone(), defer, prepared_key, path: path.to_owned(), dir, receipt, records, carried,
             plan: planned.iter().map(|(file, role)| (file.file_name().unwrap().as_encoded_bytes().to_vec(), *role)).collect(),
-            progress: Default::default(),
+            progress: std::sync::Mutex::new(Progress { superseded, ..Default::default() }),
         };
         // What admission finds only refuses early. Nothing is remembered from it: a file
         // is replaced only after `place` has read the object it moved aside.
@@ -865,14 +906,14 @@ impl Run {
                 error.context(format!("also in the way: {}", others.join(", ")))
             });
         }
-        run.warn_about_other_files(&others, &names);
+        run.warn_about_other_files(&names);
         Ok(run)
     }
 
     /// Warn, before rendering, about vork files this run leaves in place that a reader
     /// of the folder could take for part of its output. Nothing is changed. This is the
     /// one place that knows which earlier files a record proves are vork's.
-    fn warn_about_other_files(&self, others: &[(PathBuf, HashSet<Vec<u8>>)], present: &HashSet<Vec<u8>>) {
+    fn warn_about_other_files(&self, present: &HashSet<Vec<u8>>) {
         // Files the record this run replaces lists that this run does not write: frames
         // past a shorter clip's end, channels it no longer writes. Its own record lists
         // them only under `kept`, so a later run may still replace them.
@@ -886,19 +927,7 @@ impl Run {
                     this render's meta.json lists only what it writes. Delete them if you no longer need them",
                     if left.len() == 1 { "1 file" } else { "files" }, self.path.display(), self.dir.display(), listed(&left)));
         }
-        // Another completion record of this destination (the whole clip's, or a chunk's)
-        // that lists files this run replaces stops matching the folder.
-        for (receipt, files) in others {
-            let mut replaced: Vec<_> = self.plan.iter()
-                .filter(|(name, role)| **role != Role::Receipt && files.contains(*name) && present.contains(*name))
-                .map(|(name, _)| name).collect();
-            if replaced.is_empty() { continue; }
-            replaced.sort();
-            crate::warnings::dropped("output_record_stale", serde_json::json!(receipt),
-                format!("this render replaces files that {} lists ({}); that record no longer describes the folder \
-                    (its SHA-256 for them will not match) and {} describes them",
-                    receipt.display(), listed(&replaced), self.receipt.display()));
-        }
+
     }
 
     /// Whether the open file at planned `name` is vork's to replace in role `role`.
@@ -967,6 +996,26 @@ impl Run {
         let files: Vec<_> = order.iter().map(|&i| taken[i].take().unwrap()).collect();
         let roles: Vec<_> = order.iter().map(|&i| roles[i]).collect();
         let mut progress = self.progress.lock().unwrap_or_else(|error| error.into_inner());
+        if self.defer {
+            for ((path, _, _), role) in files.iter().zip(&roles) {
+                if present(path)?.is_some() {
+                    let ours = match open_regular(path) {
+                        Some(mut file) => self.vouches(*role, path.file_name().unwrap().as_encoded_bytes(), &mut file, &progress)?,
+                        None => false,
+                    };
+                    if !ours { return Err(foreign_frame(path)); }
+                }
+            }
+            progress.pending.extend(files.into_iter().zip(roles).map(|((path, staged, digest), role)| {
+                (path, staged.into_temp_path(), digest, role)
+            }));
+            return Ok(());
+        }
+        self.publish_ready(&mut progress, files, roles)
+    }
+
+    fn publish_ready(&self, progress: &mut Progress, files: Vec<(PathBuf, tempfile::NamedTempFile, String)>, roles: Vec<Role>) -> Result<()> {
+        resume::supersede(self, progress)?;
         let lines: String = files.iter().zip(&roles).filter(|(_, role)| **role == Role::Payload)
             .map(|((path, _, digest), _)| format!("{} {digest}\n", hex(path.file_name().unwrap().as_encoded_bytes()))).collect();
         if !lines.is_empty() {
@@ -975,7 +1024,7 @@ impl Run {
             crash_point("journal", &self.dir);
         }
         for ((path, staged, digest), role) in files.into_iter().zip(roles) {
-            self.place(&mut progress, staged, &path, role)?;
+            self.place(progress, staged, &path, role)?;
             progress.needed |= role == Role::Payload;
             progress.published.insert(path.file_name().unwrap().as_encoded_bytes().to_vec(), digest);
             crash_point("publish", &path);
@@ -1054,6 +1103,24 @@ impl Run {
         let serde_json::Value::Object(mut record) = serde_json::from_slice(bytes).context("completion record")? else {
             anyhow::bail!("a completion record is a JSON object");
         };
+        if self.defer {
+            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            self.work(&mut progress)?;
+            let mut replaced: std::collections::BTreeSet<u32> = progress.pending.iter().filter_map(|(path, _, _, _)| {
+                ranges::frame_of(&self.path, &stored_name(path.file_name()?))
+            }).collect();
+            if let Some(rows) = record.get("frames").and_then(|rows| rows.as_array()) {
+                replaced.extend(rows.iter().filter_map(ranges::row_index));
+            }
+            resume::supersede(self, &mut progress)?;
+            ranges::retire(self, &mut progress, &replaced)?;
+            resume::retired(&mut progress)?;
+            for (path, temp, digest, role) in std::mem::take(&mut progress.pending) {
+                let file = fs::OpenOptions::new().read(true).write(true).open(&temp)?;
+                let staged = tempfile::NamedTempFile::from_parts(file, temp);
+                self.publish_ready(&mut progress, vec![(path, staged, digest)], vec![role])?;
+            }
+        }
         let mut files = self.progress.lock().unwrap_or_else(|error| error.into_inner()).published.clone();
         if Destination::of(&self.path) == Destination::Video {
             // The encoder publishes a movie itself.
@@ -1061,8 +1128,12 @@ impl Run {
             if let Some(digest) = digest { files.insert(self.path.file_name().unwrap().as_encoded_bytes().to_vec(), digest); }
         }
         let mut kept = BTreeMap::new();
-        for (name, digest) in &self.carried {
-            if !files.contains_key(name) { kept.insert(name.clone(), digest.clone()); }
+        {
+            let progress = self.progress.lock().unwrap_or_else(|error| error.into_inner());
+            let previous = if self.defer { &progress.retired } else { &self.carried };
+            for (name, digest) in previous {
+                if !files.contains_key(name) { kept.insert(name.clone(), digest.clone()); }
+            }
         }
         let list = |entries: &BTreeMap<Vec<u8>, String>| -> serde_json::Value {
             entries.iter().map(|(name, digest)| serde_json::json!({"name": stored(name), "sha256": digest})).collect()
@@ -1096,6 +1167,11 @@ impl Drop for Run {
     fn drop(&mut self) {
         let progress = self.progress.get_mut().unwrap_or_else(|error| error.into_inner());
         let Some(work) = &progress.work else { return };
+        progress.pending.clear();
+        if let Some(path) = &progress.prepared {
+            let _ = fs::remove_file(path);
+            let _ = fs::remove_dir(parent(path));
+        }
         progress.journal = None;
         for aside in &progress.displaced { let _ = fs::remove_file(aside); }
         if progress.complete || !progress.needed { let _ = fs::remove_file(work.join(JOURNAL)); }
@@ -1104,12 +1180,41 @@ impl Drop for Run {
 }
 
 mod claim;
+mod ranges;
+pub(crate) mod resume;
+
+/// Return the selected indices without a receipt matching all of that frame's files.
+pub fn incomplete_frames(path: &Path, frames: RangeInclusive<u32>) -> Result<impl Iterator<Item = u32> + use<>> {
+    anyhow::ensure!(numbered_sequence(path) && !frames.is_empty(), "expected a frame sequence and an inclusive frame range");
+    let dir = directory(path);
+    let names = match fs::read_dir(dir) {
+        Ok(entries) => entries.map(|entry| entry.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).with_context(|| format!("read frame directory {}", dir.display())),
+    };
+    let entries: BTreeMap<_, _> = names.iter().map(|name| (name.as_encoded_bytes(), name)).collect();
+    let mut complete = HashSet::new();
+    for receipt in receipt_names(path, &names) {
+        let Some(head) = open_regular(&receipt).and_then(|file| read_head(&file)) else { continue };
+        if !head.for_destination(path) { continue; }
+        let mut matches = BTreeMap::new();
+        for file in &head.files {
+            let Some(index) = ranges::frame_of(path, &file.name) else { continue };
+            if !frames.contains(&index) || complete.contains(&index) { continue; }
+            let digest = stored_bytes(&file.name).and_then(|name| entries.get(name.as_slice()).copied())
+                .and_then(|name| payload_digest(&dir.join(name)));
+            *matches.entry(index).or_insert(true) &= digest.as_ref() == Some(&file.sha256);
+        }
+        complete.extend(matches.into_iter().filter_map(|(i, yes)| yes.then_some(i)));
+    }
+    Ok(frames.filter(move |i| !complete.contains(i)))
+}
 use claim::Claim;
 
 pub(crate) struct OutputRun {
     // A frame writer's `Sink` keeps its run until the writer is done.
     runs: std::sync::Arc<[Run]>,
-    _claims: Vec<Claim>,
+    _claims: std::sync::Arc<[Claim]>,
 }
 
 /// Where a frame writer publishes one destination's files.
@@ -1227,10 +1332,13 @@ impl OutputRun {
             by_directory.entry(directory).or_default().push((path, names));
         }
         // Claim every destination before checking what its names hold.
-        let claims = by_directory
-            .into_iter()
-            .map(|(directory, names)| Claim::acquire(directory, &names))
-            .collect::<Result<Vec<_>>>()?;
+        let claims = if let Some(lease) = &inputs.lease {
+            lease.for_selection(paths, &frames, outputs)?
+        } else {
+            by_directory.into_iter()
+                .map(|(directory, names)| Claim::acquire(directory, &names))
+                .collect::<Result<Vec<_>>>()?.into()
+        };
         let runs = paths.iter().map(|path| Run::admit(path, outputs, &frames, chunk, inputs)).collect::<Result<Vec<_>>>()?;
         Ok(Self { runs: runs.into(), _claims: claims })
     }
@@ -1267,6 +1375,16 @@ impl OutputRun {
         for (path, bytes) in metadata {
             let run = self.run(path)?;
             if *path != run.receipt { run.publish_bytes(vec![(path.clone(), bytes.clone())])?; }
+        }
+        // Finish private staging for every destination before any old receipt
+        // is retired. A stopped multi-output command can reuse each generation.
+        for (path, bytes) in metadata {
+            let run = self.run(path)?;
+            if *path == run.receipt && run.prepared_key.is_some() {
+                let record = serde_json::from_slice(bytes).context("completion record")?;
+                let mut progress = run.progress.lock().unwrap_or_else(|e| e.into_inner());
+                resume::prepare(run, &mut progress, record)?;
+            }
         }
         for (path, bytes) in metadata {
             let run = self.run(path)?;
@@ -2474,32 +2592,146 @@ mod tests {
         run.complete(&[(sidecar(&path, "meta.json", chunk), format!(r#"{{"version":3,"run":"{generation}"}}"#).into_bytes())])
     }
 
-    /// Audit 366-2: a sequence rerender stopped after some frames, and a later
-    /// overlapping chunk, leave a whole-clip record that fails its digests.
     #[test]
-    fn mixed_frames_fail_the_whole_clip_record() -> Result<()> {
-        const TEST: &str = "output_run::tests::mixed_frames_fail_the_whole_clip_record";
-        if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            return render_sequence(Path::new(&root), 0..=2, Selection::Clip, "new");
+    fn status_requires_one_receipt_for_all_channels_of_a_frame() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("frames/");
+        fs::create_dir(&dir)?;
+        let channels = ["000024.png", "000024.depth.png"];
+        for (generation, chunk) in [("old", None), ("new", Some(24..=24))] {
+            let files: Vec<_> = channels.iter().map(|name| serde_json::json!({
+                "name": name, "sha256": sha256(format!("{generation} {name}").as_bytes())
+            })).collect();
+            fs::write(sidecar(&dir, "meta.json", chunk.as_ref()), serde_json::to_vec(&serde_json::json!({
+                "schema": RECEIPT_SCHEMA, "output": ["."], "files": files
+            }))?)?;
         }
-        let root = tempfile::tempdir()?;
-        let whole = sidecar(&root.path().join("frames/"), "meta.json", None);
-        render_sequence(root.path(), 0..=2, Selection::Clip, "old")?;
-        assert_eq!(listed_files_match(&whole), Some(true));
-        let status = run_child(TEST, root.path(), "VORK_OUTPUT_EXIT_AT", "publish:2")?;
-        assert_eq!(status.code(), Some(STOPPED));
-        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&whole)?)?["run"], "old");
-        assert_eq!(listed_files_match(&whole), Some(false), "frames 0 and 1 are new");
+        for name in channels { fs::write(dir.join(name), format!("old {name}"))?; }
+        assert!(incomplete_frames(&dir, 24..=24)?.next().is_none());
+        fs::write(dir.join(channels[0]), format!("new {}", channels[0]))?;
+        assert_eq!(incomplete_frames(&dir, 24..=24)?.collect::<Vec<_>>(), [24]);
+        fs::write(dir.join(channels[1]), format!("new {}", channels[1]))?;
+        assert!(incomplete_frames(&dir, 24..=24)?.next().is_none());
+        Ok(())
+    }
 
+    #[test]
+    fn staged_replacement_identity_includes_input_contents_and_command() -> Result<()> {
         let root = tempfile::tempdir()?;
-        let frames = root.path().join("frames/");
-        render_sequence(root.path(), 0..=2, Selection::Clip, "old")?;
-        render_sequence(root.path(), 1..=1, Selection::Chunk, "chunk")?;
-        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", Some(&(1..=1)))), Some(true));
-        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", None)), Some(false), "the chunk replaced frame 1");
-        // Both records vouch for what they wrote: the whole clip renders again.
-        render_sequence(root.path(), 0..=2, Selection::Clip, "again")?;
-        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", None)), Some(true));
+        let scene = root.path().join("scene.json");
+        let receipt = root.path().join("frames/meta.json");
+        let identify = |command: &str| {
+            let mut inputs = Inputs::of([(scene.clone(), ResourceRead::File)])?;
+            inputs.request = Some(resume::Request::new(command.to_owned()));
+            resume::key(&inputs, &receipt)
+        };
+        fs::write(&scene, b"old")?;
+        let key = identify("previs")?;
+        assert_ne!(key, identify("final")?);
+        fs::write(&scene, b"new")?;
+        assert_ne!(key, identify("previs")?);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_partial_publication_keeps_survivors_and_can_finish() -> Result<()> {
+        const TEST: &str = "output_run::tests::interrupted_partial_publication_keeps_survivors_and_can_finish";
+        fn draw(dir: &Path, range: RangeInclusive<u32>, selection: Selection, generation: &str, inputs: &Inputs) -> Result<()> {
+            let path = dir.to_owned();
+            let run = OutputRun::begin(&[path], &[Output::Color, Output::Depth, Output::Camera], range.clone(), selection, inputs)?;
+            for i in range.clone() {
+                for suffix in [".png", ".depth.png"] {
+                    write_frame(&run, dir, &png_frame_path(dir, i as usize, suffix),
+                        format!("{generation} {i} {suffix}").as_bytes())?;
+                }
+            }
+            let chunk = (selection == Selection::Chunk).then_some(&range);
+            run.complete(&[
+                (sidecar(dir, "camera.json", chunk), serde_json::to_vec(&generation)?),
+                (sidecar(dir, "timings.json", chunk), serde_json::to_vec(&range)?),
+                (sidecar(dir, "meta.json", chunk), br#"{"version":3}"#.to_vec()),
+            ])
+        }
+        fn render(root: &Path, range: RangeInclusive<u32>, selection: Selection, generation: &str) -> Result<Vec<u32>> {
+            let dir = root.join("frames/");
+            fs::create_dir_all(&dir)?;
+            let mut inputs = Inputs { request: Some(resume::Request::new(format!("{generation}-{range:?}"))), ..Default::default() };
+            let repair = resume::restore(std::slice::from_ref(&dir), range.clone(), selection,
+                &[Output::Color, Output::Depth, Output::Camera], &inputs)?;
+            if let Some(repair) = repair {
+                inputs.lease = Some(repair.lease.clone());
+                inputs.request = None;
+                let drawn = repair.missing.clone();
+                for span in drawn.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
+                    let selection = if repair.whole_selection(span) { selection } else { Selection::Chunk };
+                    draw(&dir, span[0]..=*span.last().unwrap(), selection, generation, &inputs)?;
+                }
+                repair.finish()?;
+                return Ok(drawn);
+            }
+            draw(&dir, range.clone(), selection, generation, &inputs)?;
+            Ok(range.collect())
+        }
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            render(Path::new(&root), 1..=2, Selection::Chunk, "new")?;
+            return Ok(());
+        }
+        for (layout, fragments, retirements, displacements) in
+            [("whole", 2, 1, 4), ("adjacent", 2, 2, 4), ("same selection", 0, 1, 6)]
+        {
+            for (phase, count) in [("fragment", fragments), ("retire", retirements), ("retired", 1),
+                ("displace", displacements), ("publish", 7)] {
+                for n in 1..=count {
+                    let root = tempfile::tempdir()?;
+                    let frames = root.path().join("frames/");
+                    if layout == "adjacent" {
+                        render(root.path(), 0..=1, Selection::Chunk, "old")?;
+                        render(root.path(), 2..=3, Selection::Chunk, "old")?;
+                    } else {
+                        render(root.path(), 0..=3, Selection::Clip, "old")?;
+                        if layout == "same selection" {
+                            render(root.path(), 1..=2, Selection::Chunk, "old")?;
+                        }
+                    }
+                    let step = format!("{phase}:{n}");
+                    assert_eq!(run_child(TEST, root.path(), "VORK_OUTPUT_EXIT_AT", &step)?.code(), Some(STOPPED), "{step}");
+                    let missing: Vec<_> = incomplete_frames(&frames, 0..=3)?.collect();
+                    if layout == "adjacent" && (step == "retire:1" || step == "fragment:2") {
+                        assert!(missing == [1] || missing == [2], "{step} {missing:?}");
+                    } else {
+                        let expected = if phase == "fragment" || step == "publish:7" { vec![] } else { vec![1, 2] };
+                        assert_eq!(missing, expected, "{step}");
+                    }
+                    let intact = matches!(phase, "fragment" | "retire");
+                    let expected_draws = if intact { &[][..] } else { &missing };
+                    assert_eq!(render(root.path(), 1..=2, Selection::Chunk, "new")?, expected_draws, "{layout} {step}");
+                    if intact {
+                        assert_eq!(listed_files_match(&sidecar(&frames, "meta.json", Some(&(1..=2)))),
+                            Some(true), "{layout} {step}: replacement receipt");
+                    }
+                    assert!(incomplete_frames(&frames, 0..=3)?.next().is_none(), "{step}");
+                    let names = fs::read_dir(&frames)?.map(|e| e.map(|entry| entry.file_name()))
+                        .collect::<std::io::Result<Vec<_>>>()?;
+                    for receipt in receipt_names(&frames, &names).into_iter().filter(|path| path.exists()) {
+                        assert_eq!(listed_files_match(&receipt), Some(true), "{layout} {step}: {}", receipt.display());
+                    }
+                    for i in 0..=3 {
+                        let generation = if (1..=2).contains(&i) { "new" } else { "old" };
+                        for suffix in [".depth.png", ".png"] {
+                            assert_eq!(fs::read_to_string(png_frame_path(&frames, i, suffix))?,
+                                format!("{generation} {i} {suffix}"), "{step}");
+                        }
+                    }
+                }
+            }
+        }
+        // A different command can complete the same range before the old
+        // command returns. Its success must invalidate the old recovery marker.
+        let root = tempfile::tempdir()?;
+        render(root.path(), 0..=3, Selection::Clip, "old")?;
+        assert_eq!(run_child(TEST, root.path(), "VORK_OUTPUT_EXIT_AT", "publish:1")?.code(), Some(STOPPED));
+        assert_eq!(render(root.path(), 1..=2, Selection::Chunk, "different")?, [1, 2]);
+        assert_eq!(render(root.path(), 1..=2, Selection::Chunk, "new")?, [1, 2]);
         Ok(())
     }
 
@@ -2554,27 +2786,113 @@ mod tests {
         Ok(())
     }
 
-    /// Windows agent QA item 1: a whole clip, then a chunk of it in another profile.
-    /// The chunk warns that the whole clip's record no longer describes the folder, that
-    /// record's digests fail for the replaced frames, and the chunk's record matches.
     #[test]
-    fn a_chunk_over_a_finished_clip_names_the_record_it_outdates() -> Result<()> {
+    fn interrupted_staging_preserves_the_entire_previous_generation() -> Result<()> {
         let root = tempfile::tempdir()?;
         let frames = root.path().join("frames/");
-        let whole = sidecar(&frames, "meta.json", None);
-        render_sequence(root.path(), 0..=7, Selection::Clip, "final")?;
-        let warnings = warned(|| render_sequence(root.path(), 0..=3, Selection::Chunk, "previs"))?;
-        let stale: Vec<_> = warnings.iter().filter(|(code, _)| code == "output_record_stale").collect();
-        assert_eq!(stale.len(), 1, "{warnings:?}");
-        assert!(stale[0].1.contains(&whole.display().to_string()) && stale[0].1.contains("000000.png") && stale[0].1.contains("000003.png"), "{}", stale[0].1);
-        assert_eq!(listed_files_match(&whole), Some(false));
-        let chunk = sidecar(&frames, "meta.json", Some(&(0..=3)));
-        assert_eq!(listed_files_match(&chunk), Some(true));
-        // The other way round: a whole clip over a chunk names the chunk's record.
-        let warnings = warned(|| render_sequence(root.path(), 0..=7, Selection::Clip, "final2"))?;
-        assert!(warnings.iter().any(|(code, message)| code == "output_record_stale" && message.contains(&chunk.display().to_string())), "{warnings:?}");
+        render_sequence(root.path(), 0..=4, Selection::Clip, "old")?;
+        let whole = frames.join("meta.json");
+        let original = fs::read(&whole)?;
+        let run = OutputRun::begin(std::slice::from_ref(&frames), &[Output::Color], 1..=3, Selection::Chunk, &Default::default())?;
+        write_frame(&run, &frames, &frames.join("000001.png"), b"replacement")?;
+        drop(run);
+        assert_eq!(fs::read(&whole)?, original);
         assert_eq!(listed_files_match(&whole), Some(true));
-        assert_eq!(listed_files_match(&chunk), Some(false));
+        assert!(run_directories(&frames).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_channels_cannot_both_claim_one_frame() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames");
+        fs::create_dir(&frames)?;
+        let paths = std::slice::from_ref(&frames);
+        let _color = OutputRun::begin(paths, &[Output::Color], 1..=3, Selection::Chunk, &Default::default())?;
+        assert!(OutputRun::begin(paths, &[Output::Depth], 2..=4, Selection::Chunk, &Default::default()).is_err());
+        let _adjacent = OutputRun::begin(paths, &[Output::Depth], 4..=6, Selection::Chunk, &Default::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn partial_replacement_preserves_zero_coverage_exposure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        fs::create_dir(&frames)?;
+        let run = OutputRun::begin(std::slice::from_ref(&frames), &[Output::Color], 0..=3, Selection::Clip, &Default::default())?;
+        let empty = crate::Exposure { coverage: 0., clipped: Some(f64::NAN), near_black: f64::NAN, mean: f64::NAN };
+        let covered = crate::Exposure { coverage: 1., clipped: Some(0.25), near_black: 0.5, mean: 0.75 };
+        let rows = [(0, empty), (1, covered), (2, covered), (3, empty)];
+        for &(i, _) in &rows {
+            write_frame(&run, &frames, &png_frame_path(&frames, i, ".png"), b"original")?;
+        }
+        let metadata = serde_json::json!({
+            "frames": rows.map(|(i, e)| serde_json::json!({"index": i, "exposure": e.json()})),
+            "exposure": crate::shot::exposure_summary(&rows),
+        });
+        run.complete(&[(sidecar(&frames, "meta.json", None), serde_json::to_vec(&metadata)?)])?;
+        drop(run);
+
+        render_sequence(root.path(), 2..=2, Selection::Chunk, "replacement")?;
+        for (range, survivors) in [(0..=1, &rows[..2]), (3..=3, &rows[3..])] {
+            let receipt = sidecar(&frames, "meta.json", Some(&range));
+            let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+            assert_eq!(record["exposure"], crate::shot::exposure_summary(survivors).unwrap());
+            assert_eq!(listed_files_match(&receipt), Some(true));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn partial_replacements_partition_overlapping_and_adjacent_ranges() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        render_sequence(root.path(), 0..=7, Selection::Clip, "final")?;
+        #[cfg(unix)]
+        let receipt_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(frames.join("meta.json"))?.permissions().mode() & 0o777
+        };
+        for (range, generation) in [(2..=4, "middle"), (5..=6, "adjacent"), (1..=5, "overlap")] {
+            render_sequence(root.path(), range, Selection::Chunk, generation)?;
+        }
+        let names = fs::read_dir(&frames)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+        let actual: Vec<_> = receipt_names(&frames, &names).into_iter().filter(|p| p.exists()).collect();
+        assert_eq!(actual.len(), 4);
+        for (range, generation) in [(0..=0,"final"), (1..=5,"overlap"), (6..=6,"adjacent"), (7..=7,"final")] {
+            let receipt = sidecar(&frames, "meta.json", Some(&range));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&receipt)?.permissions().mode() & 0o777;
+                assert_eq!(mode, receipt_mode, "{} has mode {mode:o}, expected {receipt_mode:o}", receipt.display());
+            }
+            let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+            assert_eq!(record["run"], generation);
+            assert_eq!(listed_files_match(&receipt), Some(true));
+            assert_eq!(record["files"].as_array().unwrap().len(), range.count());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn take_inputs_protect_archives_and_manifest_members_by_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let archive = root.path().join("spray.vtake");
+        let directory = root.path().join("water");
+        fs::create_dir(&directory)?;
+        fs::write(&archive, b"archive")?;
+        let manifest = directory.join("index.json");
+        fs::write(&manifest, br#"{"version":1,"generation":"g","outputs":{"water":[{"time":[0,1],"topology":"Points","arrays":[],"file":12}]}}"#)?;
+        let sample = directory.join("00000012");
+        fs::write(&sample, b"sample")?;
+        let inputs = Inputs::of([(archive.clone(), ResourceRead::Take), (directory.clone(), ResourceRead::Take)])?;
+        for path in [archive, manifest, sample] {
+            let alias = root.path().join("out");
+            fs::hard_link(&path, &alias)?;
+            assert!(inputs.refuse([&alias]).is_err(), "{}", path.display());
+            fs::remove_file(alias)?;
+        }
         Ok(())
     }
 
@@ -2651,7 +2969,7 @@ mod tests {
             if fs::metadata(&locked).is_ok() && unsafe { libc::geteuid() } != 0 {
                 assert!(listed.is_err(), "an unlistable pattern is an error");
             }
-            assert!(Inputs::of([(root.path().join("absent/%04d.png"), ResourceRead::Footage)])?.0.is_empty());
+            assert!(Inputs::of([(root.path().join("absent/%04d.png"), ResourceRead::Footage)])?.paths.is_empty());
         }
         Ok(())
     }

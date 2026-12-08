@@ -1,6 +1,4 @@
-//! Repair singular voxel contacts on a finer lattice, then coarsen along
-//! whole grid planes. Every interface remains conforming and every source
-//! triangle intersected by the original voxelizer remains covered.
+//! Regularize singular voxel contacts by filling incident empty cells.
 use super::{Cell, VoxelGrid, check_boundary};
 use anyhow::{Context, Result};
 use std::collections::BTreeSet;
@@ -145,63 +143,7 @@ fn regularize(grid: &mut Grid, bad: &[bool; 256]) -> bool {
     true
 }
 
-// Assign each cubical vertex, outgoing edge, face and cell to its low corner.
-fn euler_term(mask: u8) -> i32 {
-    i32::from(mask != 0)
-        - [0xaa, 0xcc, 0xf0]
-            .into_iter()
-            .filter(|m| mask & m != 0)
-            .count() as i32
-        + [0x88, 0xa0, 0xc0]
-            .into_iter()
-            .filter(|m| mask & m != 0)
-            .count() as i32
-        - i32::from(mask & 0x80 != 0)
-}
-
-fn remove_plane(
-    grid: &Grid,
-    axis: usize,
-    cut: usize,
-    bad: &[bool; 256],
-    euler: &[i32; 256],
-) -> Result<Option<Grid>> {
-    let mut dims = grid.dims;
-    dims[axis] -= 1;
-    let mut next = Grid::new(dims)?;
-    for c in Grid::positions(dims) {
-        let mut q = c;
-        if c[axis] >= cut {
-            q[axis] += 1;
-        }
-        let mut value = grid.get(q);
-        if c[axis] == cut - 1 {
-            q[axis] += 1;
-            value |= grid.get(q);
-        }
-        next.set(c, value);
-    }
-    let mut slab = dims.map(|n| n + 1);
-    slab[axis] = 1;
-    let mut change = 0;
-    for mut v in Grid::positions(slab) {
-        for k in cut - 1..=cut + 1 {
-            v[axis] = k;
-            change -= euler[grid.mask(v) as usize];
-        }
-        for k in cut - 1..=cut {
-            v[axis] = k;
-            let mask = next.mask(v) as usize;
-            if bad[mask] {
-                return Ok(None);
-            }
-            change += euler[mask];
-        }
-    }
-    Ok((change == 0).then_some(next))
-}
-
-pub(super) fn adapt(voxels: &mut VoxelGrid, factor: usize) -> Result<bool> {
+pub(super) fn repair(voxels: &mut VoxelGrid) -> Result<bool> {
     let mut grid = Grid::new(std::array::from_fn(|i| voxels.planes[i].len() - 1))?;
     for &c in &voxels.occupied {
         grid.set(c, 1);
@@ -209,27 +151,6 @@ pub(super) fn adapt(voxels: &mut VoxelGrid, factor: usize) -> Result<bool> {
     let bad = std::array::from_fn(|m| !connected(m as u8) || !connected(!(m as u8)));
     if !regularize(&mut grid, &bad) {
         return Ok(false);
-    }
-    let euler = std::array::from_fn(|i| euler_term(i as u8));
-    let solid: i64 = Grid::positions(grid.dims.map(|n| n + 1))
-        .map(|v| i64::from(euler[grid.mask(v) as usize]))
-        .sum();
-    if i128::from(solid) * 2 != voxels.source_topology.iter().sum::<i128>() {
-        return Ok(false);
-    }
-    for step in [2, 4].into_iter().filter(|&s| s <= factor) {
-        for axis in 0..3 {
-            let planes = &mut voxels.planes[axis];
-            for coordinate in (step / 2..*planes.last().unwrap()).step_by(step) {
-                let cut = planes
-                    .binary_search(&coordinate)
-                    .expect("current refinement plane exists");
-                if let Some(next) = remove_plane(&grid, axis, cut, &bad, &euler)? {
-                    grid = next;
-                    planes.remove(cut);
-                }
-            }
-        }
     }
     voxels.occupied = Grid::positions(grid.dims)
         .filter(|&c| grid.get(c) != 0)
@@ -240,28 +161,4 @@ pub(super) fn adapt(voxels: &mut VoxelGrid, factor: usize) -> Result<bool> {
         voxels.planes.iter().map(Vec::len).max().unwrap() - 1,
     )
     .is_ok())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn coarsening_keeps_planes_that_bound_a_thin_tunnel() -> Result<()> {
-        let dims = [4, 4, 2];
-        let occupied: BTreeSet<_> = Grid::positions(dims).filter(|c| c[..2] != [1, 1]).collect();
-        let mut grid = VoxelGrid {
-            occupied: occupied.clone(),
-            planes: dims.map(|n| (0..=n).collect()),
-            width: 1.,
-            source_topology: vec![0],
-        };
-        assert!(adapt(&mut grid, 2)?);
-        assert_eq!(grid.planes[2], vec![0, 2]);
-        let cell =
-            |p: Cell| std::array::from_fn(|i| grid.planes[i].partition_point(|&x| x <= p[i]) - 1);
-        assert!(occupied.iter().all(|&p| grid.occupied.contains(&cell(p))));
-        assert!(!grid.occupied.contains(&cell([1, 1, 0])));
-        Ok(())
-    }
 }

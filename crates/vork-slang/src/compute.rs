@@ -44,58 +44,112 @@ pub struct ComputeBinding {
     pub access: ComputeAccess,
 }
 
-/// Slang prints the source line followed by a caret under the nonconstant expression.
-fn compute_error(error: anyhow::Error, origin: &Path, bindings: &str, accessors: &[ComputeBinding]) -> anyhow::Error {
-    let mut message = compute_diagnostic(&format!("{error:#}"), origin);
-    let needs_hint = message.lines().zip(message.lines().skip(1)).any(|(source, marker)| {
-        let Some((_, source)) = source.split_once("| ") else { return false };
-        let Some((_, marker)) = marker.split_once("| ") else { return false };
-        if !marker.contains("expression does not evaluate to a compile-time constant") { return false; }
-        let Some(start) = marker.find('^') else { return false };
-        let Some(before) = source.get(..start) else { return false };
-        let Some(extent) = before.rsplit_once('[').and_then(|(_, prefix)| {
-            if prefix.contains(']') { return None; }
-            source[before.len()-prefix.len()..].split_once(']').map(|(extent,_)| extent)
-        }) else { return false };
-        extent.split(|c:char| !c.is_ascii_alphanumeric() && c != '_').any(|word| {
-            (word.ends_with("_count") && bindings.contains(&format!("property uint {word} "))) ||
-            (word.ends_with("_dims") && bindings.contains(&format!("property uint3 {word} ")))
-        })
-    });
-    if needs_hint {
-        message.push_str("\nhint: size a fixed array from a literal or a declared maximum, and bounds-check against the runtime count.");
-    }
-    if let Some(binding) = read_only_write(&message, accessors) {
-        let explanation = match binding.access {
+impl ComputeBinding {
+    /// A namespace cannot be called. Import these names at lower lookup priority
+    /// so authored functions with the same spelling still resolve normally.
+    pub fn declare_read_only_writes(&self, header: &mut String) -> Result<()> {
+        let explanation = match self.access {
+            ComputeAccess::Writable => return Ok(()),
             ComputeAccess::CallbackInput => "callback control inputs can only be read. Update the buffer in its producing pass.",
             ComputeAccess::Previous => "previous values are snapshots. Write through a writable current binding.",
-            _ => "a pass outside a recorded solver only reads its buffers, and a frame pass only reads simulation state. Write a buffer of your own; a solver changes through its callbacks or by re-running its builder.",
+            ComputeAccess::ReadOnly => "a pass outside a recorded solver only reads its buffers, and a frame pass only reads simulation state. Write a buffer of your own; a solver changes through its callbacks or by re-running its builder.",
         };
-        message.push_str(&format!("\nhint: {} is bound read-only here: {explanation}", binding.alias));
+        let alias = &self.alias;
+        let operations: &[&str] = match self.kind {
+            BufferType::U32 => COMPUTE_ATOMICS,
+            BufferType::F32 => &["add"],
+            _ => &[],
+        };
+        writeln!(header, "namespace _vork_read_only_{alias} {{")?;
+        let mut declare = |name: &str| writeln!(header,
+            "[deprecated(\"hint: {alias} is bound read-only here: {explanation}\")] namespace {name} {{}}");
+        declare(&format!("{alias}_store"))?;
+        for op in operations { declare(&format!("{alias}_atomic_{op}"))?; }
+        writeln!(header, "}}\nusing namespace _vork_read_only_{alias};")?;
+        Ok(())
     }
-    anyhow::anyhow!(message)
 }
 
-/// The binding of a write operation omitted because of its declared access.
-fn read_only_write<'a>(message: &str, accessors: &'a [ComputeBinding]) -> Option<&'a ComputeBinding> {
-    message.split("undefined identifier '").skip(1).find_map(|rest| {
-        let identifier = rest.split('\'').next()?;
-        let (alias, operation) = if let Some(alias) = identifier.strip_suffix("_store") {
-            (alias, None)
-        } else {
-            let (alias, operation) = identifier.rsplit_once("_atomic_")?;
-            (alias, Some(operation))
+/// Use Slang's constant-expression error code and logical source location. Resolve
+/// it against the compiler's captured bytes, including includes and virtual roots.
+pub(super) fn extent_hint(diagnostics: &str, work: &Path, files: &filesystem::Observations) -> &'static str {
+    let read = |file: &str| {
+        let bytes = files.get(&filesystem::Query { op: 0, path: work.join(file) })?.as_ref()?;
+        std::str::from_utf8(bytes).ok()
+    };
+    let mut lines = diagnostics.lines();
+    while let Some(header) = lines.next() {
+        if !header.starts_with("error[E39999]:") { continue; }
+        let Some(location) = lines.next().and_then(|line| line.trim().strip_prefix("--> ")) else { continue };
+        let Some((file_line, column)) = location.rsplit_once(':') else { continue };
+        let Some((file, line)) = file_line.rsplit_once(':') else { continue };
+        let (Ok(line), Ok(column)) = (line.parse::<usize>(), column.parse::<usize>()) else { continue };
+
+        let root = read(filesystem::PROGRAM_FILENAME).and_then(|s| s.split_once("#line 1 \"compute.slang\"\n"));
+        let callback = read("sim_callback.slang").and_then(|s| s.split_once("#line 1 \"sim_callback.slang\"\n"));
+        if root.is_none() && callback.is_none() { return ""; }
+        // The compiler can report a logical filename introduced by any #line,
+        // including in a generated authoring tool's source or an included file.
+        let source = match file {
+            "compute.slang" => root.map(|(_, source)| source),
+            "sim_callback.slang" => callback.map(|(_, source)| source),
+            _ => read(file),
         };
-        let binding = accessors.iter().find(|binding| binding.alias == alias)?;
-        if binding.access == ComputeAccess::Writable { return None; }
-        let supported = match (binding.kind, operation) {
-            (_, None) => true,
-            (BufferType::U32, Some(operation)) => COMPUTE_ATOMICS.contains(&operation),
-            (BufferType::F32, Some(operation)) => operation == "add",
-            _ => false,
-        };
-        supported.then_some(binding)
-    })
+        let located = source.and_then(|source| {
+            diagnostic_offset(source, true, file, line, column).map(|offset| (source, offset))
+        }).or_else(|| files.iter().find_map(|(query, bytes)| {
+            if query.op != 0 { return None; }
+            let source = std::str::from_utf8(bytes.as_deref()?).ok()?;
+            if !source.contains(file) { return None; }
+            diagnostic_offset(source, false, file, line, column).map(|offset| (source, offset))
+        }));
+        let Some((source, offset)) = located else { continue };
+        let tokens = metal_source::tokens(source);
+        let mut brackets = Vec::new();
+        for (index, &(pos, token)) in tokens.iter().enumerate() {
+            if token == "[" { brackets.push(index); }
+            if token != "]" { continue; }
+            if let Some(open) = brackets.pop()
+                && (tokens[open].0..pos).contains(&offset)
+                && tokens[open+1..index].iter().any(|&(_, word)| {
+                    let ty = if word.ends_with("_count") { "uint" } else if word.ends_with("_dims") { "uint3" } else { return false };
+                    [root, callback].into_iter().flatten().any(|(header, _)| header.contains(&format!("property {ty} {word} "))
+                        || header.contains(&format!("extern static const {ty} {word};")))
+                })
+            {
+                return "\nhint: size a fixed array from a literal or a declared maximum, and bounds-check against the runtime count.";
+            }
+        }
+    }
+    ""
+}
+
+/// Slang counts columns in Unicode scalar values and reports one-based locations.
+fn diagnostic_offset(source: &str, mut matches_file: bool, file: &str, line: usize, column: usize) -> Option<usize> {
+    let mut next_line = 1usize;
+    let mut start = 0;
+    for physical in source.split_inclusive('\n') {
+        let directive = physical.trim().strip_prefix('#').map(str::trim_start)
+            .and_then(|s| s.strip_prefix("line")).and_then(|s| s.strip_prefix(char::is_whitespace));
+        if let Some(args) = directive {
+            let (number, name) = args.trim().split_once(char::is_whitespace).unwrap_or((args.trim(), ""));
+            if let Ok(number) = number.parse() {
+                next_line = number;
+                if let Some(name) = name.trim().strip_prefix('"').and_then(|s| s.split('"').next()) {
+                    matches_file = name == file;
+                }
+                start += physical.len();
+                continue;
+            }
+        }
+        if matches_file && next_line == line {
+            let (byte, _) = physical.char_indices().nth(column.checked_sub(1)?)?;
+            return Some(start + byte);
+        }
+        start += physical.len();
+        next_line = next_line.saturating_add(1);
+    }
+    None
 }
 
 pub const COMPUTE_ATOMICS: &[&str] = &["add","sub","min","max","and","or","xor","exchange","compare_exchange"];
@@ -124,16 +178,6 @@ fn vork_page_atomic(a:vec2<u32>,op:u32,v:u32,desired:u32)->u32{return vork_compu
 "#;
 
 impl Compiler {
-    /// The same typed access declarations used to generate the authored accessors.
-    pub fn with_compute_bindings(mut self, bindings: Vec<ComputeBinding>) -> Self {
-        self.compute_bindings = bindings.into();
-        self
-    }
-
-    pub(super) fn compute_error(&self, error: anyhow::Error, origin: &Path, bindings: &str) -> anyhow::Error {
-        compute_error(error, origin, bindings, &self.compute_bindings)
-    }
-
     /// Keep solver resources in the compute adapter. Its imported callback
     /// module sees only the generated read accessors for authored bindings.
     pub fn with_sim_callback(mut self, source: &str, readers: &str) -> Result<Self> {
@@ -188,16 +232,10 @@ impl Compiler {
         let probe = format!(
             "{program}ConstantBuffer<Inputs> vork_inputs; [shader(\"compute\")][numthreads(1,1,1)] void vork_entry() {{}}"
         );
-        let diagnostic = |error: anyhow::Error| self.compute_error(error, origin, bindings);
+        let diagnostic = |error: anyhow::Error| anyhow::anyhow!(compute_diagnostic(&format!("{error:#}"), origin));
         let inputs = load_inputs(&mut |compiler| {
             let _event = progress::announce("compute reflection probe", &origin.to_string_lossy());
-            // The probe dumps the AST, which names every definition of compute.
-            let reflected = compiler.run(&work, &probe, &includes, true).map_err(|error| {
-                match enums::compute_beside_fluid_module(&work.0) {
-                    Ok(Some(message)) => anyhow::anyhow!(message),
-                    _ => diagnostic(error),
-                }
-            })?;
+            let reflected = compiler.run(&work, &probe, &includes, true).map_err(diagnostic)?;
             let mut inputs = InputLayout::reflect(&reflected.reflection)?;
             enums::reflect(&work.0, &mut inputs)?;
             ensure!(
@@ -251,32 +289,6 @@ mod tests {
     }
 
     #[test]
-    fn access_hint_requires_a_read_only_binding_and_a_supported_write() {
-        let accessors = [
-            ("density", BufferType::F32, ComputeAccess::ReadOnly),
-            ("ids", BufferType::U32, ComputeAccess::ReadOnly),
-            ("writable", BufferType::F32, ComputeAccess::Writable),
-            ("previous_writable", BufferType::F32, ComputeAccess::Previous),
-            ("swirl", BufferType::F32, ComputeAccess::CallbackInput),
-        ].map(|(alias, kind, access)| ComputeBinding { alias: alias.into(), kind, access });
-        for (missing, hint) in [
-            ("density_store", Some("density is bound read-only here")),
-            ("density_atomic_add", Some("density is bound read-only here")),
-            ("density_atomic_min", None),
-            ("ids_atomic_min", Some("ids is bound read-only here")),
-            ("writable_atomic_min", None),
-            ("unknown_store", None),
-            ("previous_writable_store", Some("previous_writable is bound read-only here: previous values are snapshots")),
-            ("swirl_store", Some("swirl is bound read-only here: callback control inputs")),
-        ] {
-            let error = anyhow::anyhow!("compute.slang(3): error 30015: undefined identifier '{missing}'.");
-            let message = compute_error(error, Path::new("authored.slang"), "", &accessors).to_string();
-            assert_eq!(message.contains("hint:"), hint.is_some(), "{message}");
-            if let Some(hint) = hint { assert!(message.contains(hint), "{message}"); }
-        }
-    }
-
-    #[test]
     #[ignore = "requires pinned Slang"]
     fn callback_inputs_reflect_only_instance_fields() -> Result<()> {
         let compiler = Compiler::discover().with_sim_callback(
@@ -304,6 +316,41 @@ mod tests {
     }
 
     #[test]
+    fn runtime_extent_uses_error_code_and_source_location() {
+        let work = Path::new("workspace");
+        let header = "property uint3 grid_dims { get { return shape; } }";
+        let source = "struct Inputs {}; void f() { uint values[\n /* ] */ grid_dims.x]; }";
+        let files = [(filesystem::Query { op: 0, path: work.join(filesystem::PROGRAM_FILENAME) },
+            Some(format!("{header}\n{}", compute_source(source)).into_bytes()))].into();
+        let location = "\n --> compute.slang:2:11";
+        assert!(!extent_hint(&format!("error[E39999]: alternate wording{location}"), work, &files).is_empty());
+        assert!(extent_hint(&format!("error[E30015]: alternate wording{location}"), work, &files).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn read_only_write_lookup_checks_expanded_calls_and_allows_authored_functions() -> Result<()> {
+        let compiler = Compiler::discover();
+        let mut header = String::from("struct Tick {uint frame;float time;float dt;uint reserved;};
+            [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;};
+            [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;\n");
+        ComputeBinding { alias: "mass".into(), kind: BufferType::F32, access: ComputeAccess::ReadOnly }
+            .declare_read_only_writes(&mut header)?;
+        let src = "#define STORE mass_store\nstruct Inputs {};
+            void compute(ComputeContext c, Inputs i) { STORE(0, 1.0); }";
+        let path = Path::new("expanded.slang");
+        let error = compiler.compile_compute(src, path, &header, 1).unwrap_err();
+        assert!(format!("{error:#}").contains("hint: mass is bound read-only here"), "{error:#}");
+        let unsupported = src.replace("#define STORE mass_store", "#define STORE mass_atomic_min");
+        let error = compiler.compile_compute(&unsupported, path, &header, 1).unwrap_err();
+        assert!(!format!("{error:#}").contains("bound read-only here"), "{error:#}");
+        let valid = format!("void mass_store(uint index, float value) {{}}\n{src}");
+        let program = compiler.compile_compute(&valid, path, &header, 1)?;
+        assert!(!program.warnings.contains("bound read-only here"), "{}", program.warnings);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires pinned Slang"]
     fn runtime_count_extent_names_the_fix_and_authored_file() {
         let error = Compiler::discover().compile_compute(
@@ -315,6 +362,23 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("extent.slang:1:"), "{message}");
         assert!(message.contains("size a fixed array from a literal or a declared maximum, and bounds-check against the runtime count"), "{message}");
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn runtime_extent_in_an_include_keeps_its_location() -> Result<()> {
+        let work = Workspace::new()?;
+        let include = work.0.join("extent.slangh");
+        fs::write(&include, "#line 40 \"authored grid.slang\"\ntypedef uint Scratch[\n /* ] */ 2 + result_dims.x];")?;
+        let error = Compiler::discover().compile_compute(
+            "#include \"extent.slangh\"\nstruct Inputs {}; void compute(ComputeContext c, Inputs i) {}",
+            &work.0.join("solver.slang"),
+            "StructuredBuffer<uint3> shapes; property uint3 result_dims { get { return shapes[0]; } }",
+            1,
+        ).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("authored grid.slang:41:") && message.contains("hint: size a fixed array"), "{message}");
+        Ok(())
     }
 
     #[test]
@@ -450,44 +514,60 @@ mod tests {
     #[test]
     #[ignore = "requires pinned Slang and Python SDK"]
     fn compute_includes_cloth_templates() -> Result<()> {
+        check_cloth_templates(None)
+    }
+    #[test]
+    #[ignore = "requires pinned Slang and Python SDK"]
+    fn compute_includes_cloth_templates_with_body_collider() -> Result<()> {
+        check_cloth_templates(Some("body"))
+    }
+    fn check_cloth_templates(collider: Option<&str>) -> Result<()> {
         let script=r#"
-import json
+import json, sys
 from vork.cloth import attach
-scenes=[]
-for collider in [None,'body']:
-    scene=dict(buffers=dict(p=dict(type='vec3',data=[[0,1,0],[1,1,0],[0,1,1]]),uv=dict(type='vec2',data=[[0,0],[-1,0],[0,1]]),bp=dict(type='vec3',data=[[-1,0,-1],[1,0,-1],[0,0,1]])),geometry=dict(cloth=dict(attributes=dict(POSITION='p',TEXCOORD_0='uv')),body=dict(attributes=dict(POSITION='bp'))),nodes=[dict(type='mesh',name='cloth',geometry='cloth'),dict(type='mesh',name='body',geometry='body')])
-    attach(scene,'cloth',collider=collider,pins=[0])
-    scenes.append(scene)
-print(json.dumps(scenes))
+scene=dict(buffers=dict(p=dict(type='vec3',data=[[0,1,0],[1,1,0],[0,1,1]]),uv=dict(type='vec2',data=[[0,0],[-1,0],[0,1]]),bp=dict(type='vec3',data=[[-1,0,-1],[1,0,-1],[0,0,1]])),geometry=dict(cloth=dict(attributes=dict(POSITION='p',TEXCOORD_0='uv')),body=dict(attributes=dict(POSITION='bp'))),nodes=[dict(type='mesh',name='cloth',geometry='cloth'),dict(type='mesh',name='body',geometry='body')])
+attach(scene,'cloth',collider=sys.argv[1] or None,pins=[0])
+print(json.dumps(scene))
 "#;
         let python=if cfg!(target_os="windows") {"python"} else {"python3"};
-        let output=std::process::Command::new(python).args(["-c",script])
+        let output=std::process::Command::new(python).args(["-c",script,collider.unwrap_or_default()])
             .env("PYTHONPATH",Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/python"))
             .output().context("generate configured cloth wrappers with the Python SDK")?;
         ensure!(output.status.success(),"cloth authoring failed: {}",String::from_utf8_lossy(&output.stderr));
-        let scenes:Vec<serde_json::Value>=serde_json::from_slice(&output.stdout)?;
-        for scene in scenes {
-            for material in scene["materials"].as_object().unwrap().values() {
-                let program = &scene["programs"][material["program"].as_str().unwrap()];
-                let mut bindings=String::from("struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;");
-                // The renderer supplies these evaluated-geometry accessors; this
-                // code-only test checks includes/types, while L4 tests exercise sampling.
-                bindings+="float3 geometry_POSITION_load(uint i){return float3(0);} float3 geometry_POSITION_load(Geometry g,uint i){return float3(0);} float3 geometry_to_world(Geometry g,float3 p){return p;}";
-                for (alias, value) in material["inputs"].as_object().unwrap() {
-                    let Some(target) = value["buffer"].as_str() else {continue;};
-                    let buffer=&scene["buffers"][target];
-                    let ty=match buffer["type"].as_str().unwrap() {"f32"=>"float","u32"=>"uint","vec2"=>"float2","vec3"=>"float3","vec4"=>"float4",_=>unreachable!()};
-                    // The renderer defines `<alias>_count` for every bound buffer as a
-                    // property read from a runtime binding record (vork-render
-                    // compute.rs address_header). A property getter, as there, is never a
-                    // compile-time constant, so templates get no stronger contract here.
-                    let count=buffer["data"].as_array().map_or(0,|d| d.len());
-                    bindings+=&format!("property uint {alias}_count {{get {{return {count}u;}}}} {ty} {alias}_load(uint i){{return {ty}(0);}} void {alias}_store(uint i,{ty} value){{}}");
-                    if ty=="uint" {bindings+=&format!("uint {alias}_atomic_max(uint i,uint value){{return 0u;}}");}
-                }
-                let result=Compiler::discover().compile_compute(program["source"].as_str().unwrap(),Path::new("cloth-include.slang"),&bindings,64)?;
-                ensure!(result.dependencies.is_empty(),"bundled cloth includes must not depend on checkout paths");
+        let scene: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        for material in scene["materials"].as_object().unwrap().values() {
+            let name = material["program"].as_str().context("cloth material program")?;
+            let program = &scene["programs"][name];
+            let source = program["source"].as_str().or_else(|| {
+                vork_scene::libraries::compute_program(program["program"].as_str()?)
+            }).with_context(|| format!("resolve cloth program {name}"))?;
+            let mut bindings=String::from("struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;");
+            // The renderer supplies these evaluated-geometry accessors; this
+            // code-only test checks includes/types, while L4 tests exercise sampling.
+            bindings += "
+                float3 geometry_POSITION_load(uint i){return float3(0);}
+                float3 geometry_POSITION_load(Geometry g,uint i){return float3(0);}
+                float3 geometry_to_world(Geometry g,float3 p){return p;}
+                float3 geometry_direction_to_world(Geometry g,float3 direction){return direction;}
+                float3 _vork_geometry_tick_end_position(Geometry g,uint i){return float3(0);}
+                float3 _vork_geometry_tick_end_direction(Geometry g,float3 direction){return direction;}
+            ";
+            for (alias, value) in material["inputs"].as_object().unwrap() {
+                let Some(target) = value["buffer"].as_str() else {continue;};
+                let buffer=&scene["buffers"][target];
+                let ty=match buffer["type"].as_str().unwrap() {"f32"=>"float","u32"=>"uint","vec2"=>"float2","vec3"=>"float3","vec4"=>"float4",_=>unreachable!()};
+                // The renderer defines `<alias>_count` for every bound buffer as a
+                // property read from a runtime binding record (vork-render
+                // compute.rs address_header). A property getter, as there, is never a
+                // compile-time constant, so templates get no stronger contract here.
+                let count=buffer["data"].as_array().map_or(0,|d| d.len());
+                bindings+=&format!("property uint {alias}_count {{get {{return {count}u;}}}} {ty} {alias}_load(uint i){{return {ty}(0);}} void {alias}_store(uint i,{ty} value){{}}");
+                if ty=="uint" {bindings+=&format!("uint {alias}_atomic_max(uint i,uint value){{return 0u;}}");}
             }
+            let result = Compiler::discover()
+                .compile_compute(source, Path::new("cloth-include.slang"), &bindings, 64)
+                .with_context(|| format!("compile cloth program {name}"))?;
+            ensure!(result.dependencies.is_empty(),"bundled cloth includes must not depend on checkout paths");
         }
         Ok(())
     }
@@ -500,13 +580,12 @@ print(json.dumps(scenes))
         let programs: Vec<_> = scene["programs"].as_object().unwrap().iter()
             .filter(|(_, program)| program["schedule"] == "simulation")
             .map(|(name, _)| name.as_str()).collect();
-        check_fluid_templates(json, &programs, &[])
+        check_fluid_templates(json, &programs)
     }
     #[test]
     #[ignore = "requires pinned Slang"]
     #[cfg(vork_private_tests)]
     fn fluid_pass_outside_the_module_table_does_not_compile() -> Result<()> {
-        // FLUID_PASS and the 0.4.0-0.8.0 stage numbers select from one table.
         let scene: serde_json::Value = serde_json::from_str(include_str!("../../../examples/water/scene.json"))?; // export-example-private: only compiled with VORK_PRIVATE_TESTS=1
         let source = scene["programs"]["bin_clear"]["source"].as_str().unwrap();
         ensure!(source.contains("#define FLUID_PASS fluid_bin_clear\n"), "builder form changed");
@@ -518,26 +597,24 @@ print(json.dumps(scenes))
     }
     #[test]
     #[ignore = "requires pinned Slang"]
-    fn compute_includes_frozen_040_fluid_without_status() -> Result<()> {
+    fn compute_includes_fluid_without_status() -> Result<()> {
         // Original water with whitewater, impact without whitewater, and a
         // drop with a published film cover the old authored binding patterns.
-        // Their wrappers end at the include and select passes by stage input.
         for scene in [
             include_str!("../../vork-render/tests/fixtures/water-0.4.0/scene.json"),
             include_str!("../../vork-render/tests/fixtures/water-0.4.0/impact.json"),
             include_str!("../../vork-render/tests/fixtures/water-0.4.0/drop-film.json"),
         ] {
-            check_fluid_templates(scene, &["init","marker_publish","fit","film_publish"], &["stage"])?;
+            check_fluid_templates(scene, &["init","marker_publish","fit","film_publish"])?;
         }
-        check_fluid_templates(include_str!("../../vork-render/tests/fixtures/water-0.4.0/scene.json"), &["white_step"], &["stage"])
+        check_fluid_templates(include_str!("../../vork-render/tests/fixtures/water-0.4.0/scene.json"), &["white_step"])
     }
     #[test]
-    #[cfg(vork_private_tests)] // Reads the private scenes; the frozen 0.4.0 fixtures carry the include-only form publicly.
+    #[cfg(vork_private_tests)]
     #[ignore = "requires pinned Slang"]
     fn compute_includes_greenlight_fluid_programs() -> Result<()> {
-        // Frozen 0.8.0-era wrappers: fit and film publication end at the
-        // module include and rely on it for the entry; solver passes are
-        // whole vendored sources selected by their stage input.
+        // Fit and film use bundled modules. The Greenlight scenes also contain
+        // standalone solver programs with their own stage input.
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scenes/greenlight/scene");
         for name in ["sim-drop-tiny.json", "sim-drop-shift.json"] {
             let scene: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(directory.join(name))?)?;
@@ -554,8 +631,6 @@ print(json.dumps(scenes))
         }
         Ok(())
     }
-    /// Compiles each named program; `inputs` are the input fields it must reflect:
-    /// none for FLUID_PASS wrappers, `stage` for 0.4.0-0.8.0 include-only wrappers.
     /// A frozen builder wrapper and its binding shapes, with source rewritten by
     /// `edit`. The fixture states the wrappers' shared preamble (constants,
     /// geometry, empty Inputs) once, as lines, and each wrapper's pass ending.
@@ -572,122 +647,40 @@ print(json.dumps(scenes))
     }
     #[test]
     #[ignore = "requires pinned Slang"]
-    fn compute_beside_a_fluid_module_is_refused_from_the_parse() -> Result<()> {
-        // The wrapper an unreleased builder wrote (#4195 to #4350): the module
-        // include, then its own compute. Multi-pass and single-pass modules.
-        for (name, module) in [("bin_clear", "solver"), ("fit", "surface")] {
-            let include = format!("#include \"fluid/{module}.slang\"\n");
-            let retired = format!("{include}void compute(ComputeContext ctx, Inputs inputs) {{ fluid_{name}(ctx); }}\n");
-            let (source, bindings) = water_program(name, |source| source.replace(&format!("#define FLUID_PASS fluid_{name}\n{include}"), &retired))?;
-            let error = format!("{:#}", Compiler::discover().compile_compute(&source, Path::new("retired.slang"), &bindings, 64).unwrap_err());
-            ensure!(error.starts_with("line ") && error.contains("(fluid/entry.slang)")
-                && error.ends_with("Regenerate the scene with vork.fluid.build"), "{name}: {error}");
-            // Quoting that form in a comment or an inactive block is not a definition.
-            for quoted in [format!("/*\n{retired}*/\n"), format!("#if 0\n{retired}#endif\n")] {
-                let (source, bindings) = water_program(name, |source| source.replace("struct Inputs {};\n", &format!("struct Inputs {{}};\n{quoted}")))?;
-                Compiler::discover().compile_compute(&source, Path::new("quoted.slang"), &bindings, 64)
-                    .with_context(|| format!("{name} quoting the retired form"))?;
-            }
-        }
-        Ok(())
-    }
-    #[test]
-    #[ignore = "requires pinned Slang"]
-    fn single_pass_fluid_modules_run_their_pass_when_none_is_chosen() -> Result<()> {
-        // Include-only wrappers with empty Inputs, as surface and film accepted before #4408.
-        for name in ["fit", "film_publish"] {
+    fn fluid_entry_requires_a_named_pass() -> Result<()> {
+        for name in ["bin_clear", "fit", "film_publish"] {
             let (source, bindings) = water_program(name, |source| source.replace(&format!("#define FLUID_PASS fluid_{name}\n"), ""))?;
-            let program = Compiler::discover().compile_compute(&source, Path::new("include-only.slang"), &bindings, 64)
-                .with_context(|| format!("{name} without FLUID_PASS"))?;
-            ensure!(program.inputs.fields.is_empty(), "{name}: {:?}", program.inputs.fields);
+            let error = Compiler::discover().compile_compute(&source, Path::new("missing-pass.slang"), &bindings, 64).unwrap_err();
+            ensure!(format!("{error:#}").contains("define FLUID_PASS"), "{error:#}");
         }
         Ok(())
     }
+
     #[test]
     #[ignore = "requires pinned Slang"]
-    fn fluid_stage_outside_the_pass_table_is_refused() -> Result<()> {
-        // A 0.4.0 wrapper (no fluid_status binding) and a 0.8.0-form wrapper
-        // with one: both select a pass by stage from the module's table.
-        let frozen: serde_json::Value = serde_json::from_str(include_str!("../../vork-render/tests/fixtures/water-0.4.0/scene.json"))?;
-        let (status_less, status_less_bindings) = (frozen["programs"]["divergence"]["source"].as_str().unwrap().to_owned(), fluid_bindings(&frozen));
-        ensure!(!status_less_bindings.contains("VORK_FLUID_STATUS_BOUND"), "fixture gained a status binding");
-        let (with_status, status_bindings) = water_program("pressure_surface", |source| source
-            .replace("struct Inputs {};", "struct Inputs {int stage=0;};").replace("#define FLUID_PASS fluid_pressure_surface\n", ""))?;
-        let invalid_default = with_status.replace("struct Inputs {int stage=0;};", "struct Inputs {int stage=99;};");
-        for (source, bindings, valid) in [(&status_less, &status_less_bindings, 2), (&with_status, &status_bindings, 21)] {
-            let layout = Compiler::discover().compile_compute(source, Path::new("stage.slang"), bindings, 64)?.inputs;
-            let pack = |values: serde_json::Value| layout.pack(&serde_json::from_value(values).unwrap(), |_, _| unreachable!());
-            pack(serde_json::json!({"stage": valid}))?;
-            pack(serde_json::json!({"stage": f64::from(valid)}))?; // Scene numbers arrive as floats.
-            pack(serde_json::json!({}))?; // The initializer, 0, is fluid_init.
-            for stage in [serde_json::json!(99), serde_json::json!(99.)] {
-                let error = format!("{:#}", pack(serde_json::json!({"stage": stage})).unwrap_err());
-                ensure!(error.starts_with("input stage: 99 is not a FluidStage; expected one of 0 (fluid_init), 1 (fluid_transfer_velocity)"), "{error}");
-            }
+    fn duplicate_compute_reports_slang_redefinition() -> Result<()> {
+        let (source, bindings) = water_program("fit", |source| source.to_owned() + "void compute(ComputeContext ctx, Inputs inputs) { fluid_fit(ctx); }\n")?;
+        let origin = Path::new("duplicate.slang");
+        let compiler = Compiler::discover();
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let identity = compiler.prepare_bound_program(&abi, &source, origin, &bindings).err().context("duplicate compute accepted by identity")?;
+        let probe = compiler.compile_compute(&source, origin, &bindings, 64).unwrap_err();
+        for error in [identity, probe] {
+            let message = format!("{error:#}");
+            ensure!(message.contains("error[E30201]") && message.contains("compute"), "{message}");
         }
-        let layout = Compiler::discover().compile_compute(&invalid_default, Path::new("stage.slang"), &status_bindings, 64)?.inputs;
-        let error = format!("{:#}", layout.pack(&BTreeMap::new(), |_, _| unreachable!()).unwrap_err());
-        ensure!(error.starts_with("input stage: the program's default 99 is not a FluidStage"), "{error}");
         Ok(())
     }
-    #[test]
-    #[ignore = "requires pinned Slang"]
-    fn authored_fluid_stage_enum_restricts_no_input() -> Result<()> {
-        // A program's own FluidStage and an unrelated int stage: only the
-        // declaration fluid/entry.slang makes selects passes.
-        let program = Compiler::discover().compile_compute(
-            "enum FluidStage {Rise=3,Fall=5}; struct Inputs {int stage=0;}; void compute(ComputeContext ctx, Inputs inputs) { result_store(ctx.id.x, uint(inputs.stage + int(FluidStage::Rise))); }",
-            Path::new("authored-stage.slang"),
-            "struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset { uint4 value; }; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset; [[vk::binding(2,0)]] RWStructuredBuffer<uint> result; void result_store(uint i,uint v){result[i]=v;}",
-            64)?;
-        let stage = program.inputs.fields.iter().find(|field| field.name == "stage").context("stage input")?;
-        ensure!(stage.cases.is_none() && stage.enumeration.is_none(), "authored stage restricted: {:?}", stage.cases);
-        let words = program.inputs.pack(&serde_json::from_value(serde_json::json!({"stage": 7}))?, |_, _| unreachable!())?;
-        ensure!(words[stage.offset] == 7, "stage packed as {}", words[stage.offset]);
-        program.inputs.pack(&BTreeMap::new(), |_, _| unreachable!())?;
-        Ok(())
-    }
-    #[test]
-    #[ignore = "requires pinned Slang"]
-    fn authored_fluid_entry_paths_are_not_the_fluid_module() -> Result<()> {
-        // Authored includes whose paths end in fluid/entry.slang: neither is the
-        // module vork writes into the compiler workspace.
-        let authored = Workspace::new()?;
-        for directory in ["myfluid", "vendor/fluid", "other/fluid"] {
-            fs::create_dir_all(authored.0.join(directory))?;
-        }
-        fs::write(authored.0.join("myfluid/entry.slang"), "enum FluidStage {Rise=3,Fall=5};\n")?;
-        fs::write(authored.0.join("vendor/fluid/entry.slang"), "enum FluidStage {Rise=3,Fall=5};\n")?;
-        fs::write(authored.0.join("other/fluid/entry.slang"), "void compute(ComputeContext ctx, Inputs inputs) { result_store(ctx.id.x, 1u); }\n")?;
-        let origin = authored.0.join("authored.slang");
-        let bindings = "struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset { uint4 value; }; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset; [[vk::binding(2,0)]] RWStructuredBuffer<uint> result; void result_store(uint i,uint v){result[i]=v;}";
-        for include in ["myfluid/entry.slang", "vendor/fluid/entry.slang"] {
-            let program = Compiler::discover().compile_compute(
-                &format!("#include \"{include}\"\nstruct Inputs {{int stage=0;}}; void compute(ComputeContext ctx, Inputs inputs) {{ result_store(ctx.id.x, uint(inputs.stage + int(FluidStage::Rise))); }}"),
-                &origin, bindings, 64)?;
-            let stage = program.inputs.fields.iter().find(|field| field.name == "stage").context("stage input")?;
-            ensure!(stage.cases.is_none(), "{include} restricted stage: {:?}", stage.cases);
-            let words = program.inputs.pack(&serde_json::from_value(serde_json::json!({"stage": 7}))?, |_, _| unreachable!())?;
-            ensure!(words[stage.offset] == 7, "stage packed as {}", words[stage.offset]);
-        }
-        // Two definitions of compute, neither in the fluid module: Slang's own
-        // redefinition error, not the retired fluid wrapper's refusal.
-        let error = Compiler::discover().compile_compute(
-            "struct Inputs {int stage=0;};\n#include \"other/fluid/entry.slang\"\nvoid compute(ComputeContext ctx, Inputs inputs) { result_store(ctx.id.x, 2u); }",
-            &origin, bindings, 64).err().context("two definitions of compute compiled")?;
-        let error = format!("{error:#}");
-        ensure!(!error.contains("vork.fluid.build") && error.contains("compute"), "{error}");
-        Ok(())
-    }
-    fn check_fluid_templates(json:&str, programs:&[&str], inputs:&[&str]) -> Result<()> {
+
+    /// Compile each named fluid wrapper and verify its empty input layout.
+    fn check_fluid_templates(json:&str, programs:&[&str]) -> Result<()> {
         let scene:serde_json::Value=serde_json::from_str(json)?;
         let bindings=fluid_bindings(&scene);
         for &name in programs {
             let source=scene["programs"][name]["source"].as_str().unwrap();
             let result=Compiler::discover().compile_compute(source,Path::new("fluid-include.slang"),&bindings,64)?;
             ensure!(result.dependencies.is_empty(),"bundled fluid includes must not depend on checkout paths");
-            let fields: Vec<_> = result.inputs.fields.iter().map(|field| field.name.as_str()).collect();
-            ensure!(fields == inputs, "fluid program {name} inputs {fields:?}, expected {inputs:?}");
+            ensure!(result.inputs.fields.is_empty(), "fluid program {name} has unexpected inputs {:?}", result.inputs.fields);
         }
         Ok(())
     }

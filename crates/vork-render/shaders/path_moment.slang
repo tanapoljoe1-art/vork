@@ -1,9 +1,8 @@
-#include "path_uniform_flags.slang"
 import vork_sampling;
 public struct PathMoment {
     public float4 mean;
     // Weighted central moment. A negative sign records a late fluctuation.
-    public float luminance_variance;
+    public float color_variance;
     public uint count;
     public float squared_weights;
     // Ordinary density is in [0,1]. Infinity protects a rare-event region;
@@ -14,12 +13,13 @@ public uint path_pilot_count(uint cap) {return max(16u,uint(sqrt(float(cap))));}
 
 public bool path_monitor(uint2 p) { return (p.x & 3u) == ((p.y >> 2u) & 1u) && (p.y & 3u) == 1u; }
 
-public static const float3 path_luminance = float3(0.2126, 0.7152, 0.0722);
+// Squared RGB distance preserves chromatic fluctuations at constant luminance.
+public float path_color_power(float3 rgb) { return dot(rgb, rgb); }
 
 public float path_relative_variance(PathMoment m) {
-    let mean = dot(m.mean.xyz, path_luminance);
-    let variance = abs(m.luminance_variance) / (1. - m.squared_weights);
-    return variance == 0. ? 0. : variance / (mean * mean);
+    let mean_power = path_color_power(m.mean.xyz);
+    let variance = abs(m.color_variance) / (1. - m.squared_weights);
+    return variance == 0. ? 0. : variance / mean_power;
 }
 
 // At a checkpoint the completed blocks represent exactly prefix planes.
@@ -75,8 +75,4 @@ public float path_required_samples(float relative_variance, uint cap, float thre
     if (relative_variance <= 0.) return float(path_pilot_count(cap));
     if (threshold == 0.) return float(cap);
     return clamp(relative_variance / (threshold * threshold), float(path_pilot_count(cap)), float(cap));
-}
-
-public uint path_seed_frame(uint sampling_flags, uint nominal_frame) {
-    return (sampling_flags & PATH_ANIMATED_SEED) != 0u ? nominal_frame : 0u;
 }

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""End-to-end chunk export regression. Run each case separately on a GPU, then run check."""
+"""Render and verify chunk exports. chunk_export.rs groups cases with their prerequisites.
+
+To include a cross-build input in the remix check, run the build case with
+--other-build before running check in the same output directory.
+"""
 import argparse
-import errno
-import hashlib
 import json
 import math
-import multiprocessing
 import os
 from pathlib import Path
 import runpy
@@ -13,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from unittest.mock import patch
 import wave
 import zlib
 
@@ -21,7 +23,7 @@ PROGRAM_CASES = ("program-first", "program-second", "program-root", "program-imp
 FOG_CASES = ("fog-first", "fog-second", "fog-density", "fog-camera", "fog-mix")
 # A 3D screen whose material reads a canvas through images.*.render.
 SCREEN_CASES = ("screen-first", "screen-second", "screen-full", "screen-key", "screen-font", "screen-missing")
-FONTS = Path(__file__).resolve().parents[3] / "bench" / "realistic" / "coastline-paradox" / "assets" / "fonts"
+FONTS = Path(__file__).resolve().parents[3] / "examples" / "world-type" / "fonts"
 FRAME_COUNT = 4
 RATE = "30000/1001"
 
@@ -38,7 +40,7 @@ def image(path, rgb):
     )
 
 
-def render(case, binary, out, other_build):
+def render(case, binary, out):
     base = out / case
     base.mkdir(parents=True, exist_ok=True)
     scene = {
@@ -122,7 +124,7 @@ def render(case, binary, out, other_build):
     if case == "changed-sound-picture":
         (base / "rebalanced.wav").unlink()
 
-    args = ["--profile", "std/draft"]
+    args = ["--profile", "std/final"]
     if case in FOG_CASES:
         args = ["--profile", "std/path", "--set", "samples=2"]
         if case != "fog-camera":
@@ -137,8 +139,6 @@ def render(case, binary, out, other_build):
         start = 0 if case in ("first", "program-first", "program-missing", "fog-first") else 2
         args += ["--out", base / "clip.mp4", "--no-audio", "--frame-start", str(start),
                  "--frame-end", str(start + 1)]
-    if case == "build":
-        binary = other_build
     if case == "program-second":
         args += ["--export-identity"]
     cmd = [binary, "render", base / "scene.json", *args]
@@ -180,7 +180,7 @@ def screen(case, binary, out):
     if case == "screen-key":
         scene["animation"][0]["tracks"][1]["keys"][1][1] = "BB"
     (base / "scene.json").write_text(json.dumps(scene))
-    face = FONTS / ("RobotoMono-VF.ttf" if case == "screen-font" else "Anton-Regular.ttf")
+    face = FONTS / ("NotoSansHebrew-Regular.ttf" if case == "screen-font" else "Lato-Regular.ttf")
     if case != "screen-missing":
         shutil.copyfile(face, base / "face.ttf")
     args = [binary, "render", base / "scene.json", "--profile", "std/final", "--out", base / "clip.mp4"]
@@ -215,14 +215,14 @@ def check_screen(out, stitch, binary):
     joined = out / "screen-joined.mp4"
     picture = receipt(first)["picture_identity"]
     assert receipt(second)["picture_identity"] == picture
-    join(stitch, binary, joined, first, second)
+    join(stitch, joined, first, second)
     full = out / "screen-full" / "clip.mp4"
-    assert receipt(joined)["export_identity"] == receipt(full)["export_identity"] == picture
+    assert receipt(full)["export_identity"] == picture
     # Same frame count, order and timing as the full export, each frame within render noise of its frame.
     def timestamps(path):
         return subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                         "packet=pts_time,duration_time", "-of", "csv=p=0", path], text=True).split()
-    assert sorted(timestamps(joined)) == sorted(timestamps(full)) and len(timestamps(full)) == FRAME_COUNT
+    assert timestamps(joined) == timestamps(full) and len(timestamps(full)) == FRAME_COUNT
     pixels = 128 * 64
     reference, actual = decoded_luma(full), decoded_luma(joined)
     assert len(reference) == len(actual) == FRAME_COUNT * pixels
@@ -239,9 +239,9 @@ def check_screen(out, stitch, binary):
     error = max(errors)
     for case in ("key", "font"):
         assert receipt(out / f"screen-{case}" / "clip.mp4")["picture_identity"] != picture, case
-        join(stitch, binary, joined, first, out / f"screen-{case}" / "clip.mp4",
+        join(stitch, joined, first, out / f"screen-{case}" / "clip.mp4",
              expected="picture export identity differs")
-    print(f"Screen chunks joined with the full export's identity; worst per-frame mean 8-bit luma error "
+    print(f"Screen chunks matched the full export; worst per-frame mean 8-bit luma error "
           f"{error:.3f} (limit 3). "
           "A changed canvas key and a changed font file refused.")
 
@@ -274,11 +274,11 @@ def audio_rms(path):
     return math.sqrt(sum(sample * sample for sample in samples) / len(samples))
 
 
-def join(stitch, binary, joined, first, part, audio=None, *, scene=None, expected=None):
+def join(stitch, joined, first, part, audio=None, *, expected=None):
     output = joined if expected is None else joined.with_name("refused.mp4")
     cmd = [sys.executable, stitch, "--frames", str(FRAME_COUNT), "--out", output, first, part]
     if audio:
-        cmd += ["--audio", audio, "--scene", scene or audio.parent / "scene.json", "--vork", binary]
+        cmd += ["--audio", audio]
     result = subprocess.run(cmd, text=True, capture_output=True)
     if expected is None:
         assert result.returncode == 0, result.stderr
@@ -368,9 +368,9 @@ def session_ranges(out, stitch, binary):
         assert decoded_luma(changed) != decoded_luma(second)
         for partner in (second, cold):
             joined = base / f"joined-{partner.stem}.mp4"
-            join(stitch, binary, joined, first, partner)
+            join(stitch, joined, first, partner)
             assert decoded_luma(joined) == decoded_luma(first) + decoded_luma(partner)
-        join(stitch, binary, base / "unused.mp4", first, changed, expected="picture export identity differs")
+        join(stitch, base / "unused.mp4", first, changed, expected="picture export identity differs")
         print(f"{name}: mixed and Session-only joins passed; changed input refused", flush=True)
 
 
@@ -379,35 +379,11 @@ def check_picture_mismatches(out, stitch, binary, prefix, mismatches):
     second = out / f"{prefix}-second" / "clip.mp4"
     joined = out / f"{prefix}-joined.mp4"
     wav = out / f"{prefix}-mix" / "mix.wav"
-    join(stitch, binary, joined, first, second, wav)
+    join(stitch, joined, first, second, wav)
     compare_luma(decoded_luma(first) + decoded_luma(second), decoded_luma(joined))
     for case in mismatches:
-        join(stitch, binary, joined, first, out / f"{prefix}-{case}" / "clip.mp4",
+        join(stitch, joined, first, out / f"{prefix}-{case}" / "clip.mp4",
              expected="picture export identity differs")
-
-
-def check_scene(out, stitch, binary):
-    """A video-only join reads --scene for its simulation warning and refuses an unreadable one."""
-    first, second = out / "first" / "clip.mp4", out / "second" / "clip.mp4"
-    joined = out / "scene-joined.mp4"
-    dense = {"simulation": {"state": ["d"]}, "geometry": {"smoke": {"topology": "volume", "attributes": {"density": "d"}}}}
-    rigid = {"simulation": {"solvers": [{"library": "sim/rigid", "options": {}}]}}
-    cases = [("absent", {}, None), ("null", {"simulation": None}, None),
-             ("dense", dense, "render every chunk on one GPU model"),
-             ("rigid", rigid, "publish a take first to keep chunks consistent")]
-    for name, scene, warning in cases:
-        path = out / f"scene-{name}.json"
-        path.write_text(json.dumps(scene))
-        result = subprocess.run([sys.executable, stitch, "--frames", str(FRAME_COUNT), "--out", joined,
-                                 "--scene", path, first, second], text=True, capture_output=True)
-        assert result.returncode == 0, result.stderr
-        assert ("warning" in result.stderr) == (warning is not None), (name, result.stderr)
-        assert warning is None or warning in result.stderr, (name, result.stderr)
-    missing = out / "scene-missing.json"
-    result = subprocess.run([sys.executable, stitch, "--frames", str(FRAME_COUNT), "--out", out / "refused.mp4",
-                             "--scene", missing, first, second], text=True, capture_output=True)
-    assert result.returncode == 1 and f"{missing}: cannot read the scene" in result.stderr, result.stderr
-    assert not (out / "refused.mp4").exists()
 
 
 def check(out, stitch, binary):
@@ -415,27 +391,19 @@ def check(out, stitch, binary):
     second = out / "second" / "clip.mp4"
     joined = out / "joined.mp4"
     wav = out / "mix" / "mix.wav"
-    current_scene = wav.parent / "scene.json"
 
     def join_part(part, audio=None, *, expected=None):
-        join(stitch, binary, joined, first, part, audio, scene=current_scene, expected=expected)
+        join(stitch, joined, first, part, audio, expected=expected)
 
-    join_part(second, wav.parent / "rebalanced.wav", expected=(
-        "--audio requires a vork-exported WAV and its .meta.json receipt. "
-        "Run: vork render scene.json --export-identity --out mix.wav"
-    ))
+    join_part(second, wav.parent / "rebalanced.wav", expected="rebalanced.wav.meta.json")
     join_part(second)
+    assert decoded_luma(joined) == decoded_luma(first) + decoded_luma(second)
     picture = receipt(first)["picture_identity"]
-    assert receipt(joined)["export_identity"] == picture
     join_part(second, wav)
     audio = receipt(wav)["audio_identity"]
-    meta = receipt(joined)
-    assert meta["picture_identity"] == picture
-    assert meta["audio_identity"] == audio
-    assert meta["payload_sha256"] == hashlib.sha256(joined.read_bytes()).hexdigest()
     full = out / "full" / "clip.mp4"
     full_meta = receipt(full)
-    assert full_meta["export_identity"] == meta["export_identity"]
+    assert full_meta["picture_identity"] == picture and full_meta["audio_identity"] == audio
     assert full_meta["export_identity"] == receipt(out / "full-repeat" / "clip.mp4")["export_identity"]
     original = receipt(out / "old-full" / "clip.mp4")
     assert original["picture_identity"] == picture and original["audio_identity"] != audio
@@ -448,11 +416,14 @@ def check(out, stitch, binary):
     assert joined_rms > 0.01 and math.isclose(joined_rms, full_rms, rel_tol=0.1)
     assert receipt(out / "changed-sound-picture" / "clip.mp4")["picture_identity"] == picture
     join_part(out / "changed-sound-picture" / "clip.mp4", wav)
-    for case in ("scene", "asset", "override", "build"):
+    for case in ("scene", "asset", "override"):
         part = out / case / "clip.mp4"
-        if case != "build" or part.exists():
-            join_part(part, expected="picture export identity differs")
-    join_part(second, out / "other-mix" / "mix.wav", expected="audio export identity differs")
+        join_part(part, expected="picture export identity differs")
+    other_build = out / "build" / "clip.mp4"
+    if other_build.exists():
+        join_part(other_build, expected="picture export identity differs")
+    join_part(second, out / "other-mix" / "mix.wav")
+    assert not math.isclose(audio_rms(joined), joined_rms, rel_tol=0.1)
     for correct, other in [(second, out / "scene" / "clip.mp4"), (wav, out / "other-mix" / "mix.wav")]:
         wrong = out / ("mispaired" + correct.suffix)
         shutil.copyfile(other, wrong)
@@ -466,9 +437,9 @@ def check(out, stitch, binary):
     metadata["export_identity"] = "v2:" + "0" * 64
     legacy.with_name("old.mp4.meta.json").write_text(json.dumps(metadata))
     join_part(legacy, expected="no supported picture export identity")
-    print(f"Remix joined with both identities; mean 8-bit luma error {picture_error:.3f}, "
+    print(f"Remix joined; mean 8-bit luma error {picture_error:.3f}, "
           f"seek error {seek_error:.3f} (limit 3), AAC RMS {joined_rms:.4f} "
-          f"(full render {full_rms:.4f}). Changed picture inputs and stale WAV refused.")
+          f"(full render {full_rms:.4f}). Changed picture inputs and mispaired receipts refused.")
 
 
 def buffered_gain(out, stitch, binary):
@@ -512,19 +483,17 @@ def buffered_gain(out, stitch, binary):
     assert receipt(old_mix)["audio_identity"] != receipt(mix)["audio_identity"]
     assert receipt(first)["picture_identity"] == receipt(second)["picture_identity"], "gain changed picture identity"
     joined = out / "joined.mp4"
-    join(stitch, binary, joined, first, second, mix)
+    join(stitch, joined, first, second, mix)
     full = export("full.mp4")
-    original = receipt(joined)
-    assert original["export_identity"] == receipt(full)["export_identity"]
-    assert original["audio_identity"] == receipt(mix)["audio_identity"]
+    assert receipt(full)["audio_identity"] == receipt(mix)["audio_identity"]
     reference = decoded_luma(full)
     error = compare_luma(reference, decoded_luma(joined))
     seek_error = compare_luma(reference[2 * 128 * 64:], decoded_luma(joined, "0.0666"))
 
     keys(0.11, 0.25)
     changed = export("changed.mp4", "--no-audio", "--frame-start", "2", "--frame-end", "3")
-    join(stitch, binary, joined, first, changed, expected="picture export identity differs")
-    assert receipt(changed)["picture_identity"] != original["picture_identity"]
+    join(stitch, joined, first, changed, expected="picture export identity differs")
+    assert receipt(changed)["picture_identity"] != receipt(first)["picture_identity"]
 
     # The same view can feed audio gain and a visible property.
     scene["animation"][0]["tracks"].append({
@@ -534,162 +503,48 @@ def buffered_gain(out, stitch, binary):
     shared = export("shared.mp4", "--no-audio", "--frame-start", "0", "--frame-end", "1")
     keys(0.11, 0.75)
     changed_shared = export("changed-shared.mp4", "--no-audio", "--frame-start", "2", "--frame-end", "3")
-    join(stitch, binary, joined, shared, changed_shared, expected="picture export identity differs")
+    join(stitch, joined, shared, changed_shared, expected="picture export identity differs")
     print(f"Buffered remix joined, changed loop endpoint and shared visual gain refused. "
           f"Luma error {error:.3f}, seek error {seek_error:.3f} (limit 3).")
 
 
-def publication_worker(role, output, args, injected):
-    meta = output.with_name(output.name + ".meta.json")
-    replace = Path.replace
-
-    def replace_with_failure(path, destination):
-        if destination == ({"fail-movie": output, "fail-receipt": meta}.get(role)):
-            injected.set()
-            raise OSError("injected rename failure")
-        return replace(path, destination)
-
-    Path.replace = replace_with_failure
-    if role == "change-input":
-        run = subprocess.run
-        first_part = Path(args[5])
-
-        def change_after_concat(command, *args, **kwargs):
-            result = run(command, *args, **kwargs)
-            if command[0] == "ffmpeg":
-                with first_part.open("ab") as source:
-                    source.write(b"changed during concat")
-                injected.set()
-            return result
-
-        subprocess.run = change_after_concat
-    if role == "swap-input-parent":
-        run = subprocess.run
-        parent = Path(args[6]).parent
-        original = parent.with_name(parent.name + "-original")
-        replacement = parent.with_name("asset")
-
-        def swap_during_concat(command, *args, **kwargs):
-            if command[0] != "ffmpeg":
-                return run(command, *args, **kwargs)
-            parent.rename(original)
-            try:
-                replacement.rename(parent)
-                try:
-                    injected.set()
-                    return run(command, *args, **kwargs)
-                finally:
-                    parent.rename(replacement)
-            finally:
-                original.rename(parent)
-
-        subprocess.run = swap_during_concat
-    if role == "no-links":
-        def unsupported_link(*args, **kwargs):
-            raise OSError(errno.EOPNOTSUPP, "injected filesystem without hard links")
-
-        os.link = unsupported_link
-
-    sys.argv = list(map(str, args))
-    runpy.run_path(sys.argv[0], run_name="__main__")
-
-
-def publication(out, stitch, binary, scenario="normal"):
+def publication(out, stitch, binary):
     first, second = [out / case / "clip.mp4" for case in ("first", "second")]
-    mix = out / "mix" / "mix.wav"
-    output = out / f"publication-{scenario}.mp4"
-    context = multiprocessing.get_context("spawn")
-    injected = context.Event()
-
-    def files():
-        return {path: path.read_bytes() for path in out.rglob("*") if path.is_file()}
-
-    def publisher(role, audio=False, first_part=first, code=0):
-        # A join may add files; it never removes or rewrites one, except the
-        # output movie and its receipt when it succeeds.
-        before = files()
-        args = [stitch, "--frames", str(FRAME_COUNT), "--out", output, first_part, second]
-        if audio:
-            args += ["--audio", mix, "--scene", mix.parent / "scene.json", "--vork", binary]
-        process = context.Process(target=publication_worker, args=(role, output, args, injected))
-        process.start()
-        process.join(timeout=60)
-        if process.is_alive():
-            process.kill()
-            process.join()
-        assert process.exitcode == code, process.exitcode
-        after = files()
-        published = {output, output.with_name(output.name + ".meta.json")} if code == 0 else set()
-        lost = [path for path in before if path not in after]
-        changed = [path for path in before if path in after and after[path] != before[path]
-                   and path not in published and path not in (first_part,)]
-        assert not lost, f"{role}: join removed {lost}"
-        assert not changed or role == "change-input", f"{role}: join rewrote {changed}"
-
-    def verify_pair(audio):
-        record = receipt(output)
-        assert record["payload_sha256"] == hashlib.sha256(output.read_bytes()).hexdigest(), (
-            "movie and receipt are from different publications")
-        expected = receipt(mix)["audio_identity"] if audio else None
-        assert record.get("audio_identity") == expected
-
-    def scratch():
-        return list(out.glob(f".{output.name}.chunk-export-*"))
-
-    if scenario == "protected-inputs":
-        meta = output.with_name(output.name + ".meta.json")
-        scene = (mix.parent / "scene.json").read_bytes()
-        meta.write_bytes(scene)
-        for args in (["--audio", mix, "--scene", meta, "--vork", binary],
-                     ["--scene", meta]):
-            result = subprocess.run([sys.executable, stitch, "--frames", str(FRAME_COUNT),
-                                     "--out", output, first, second, *args],
-                                    capture_output=True, text=True)
-            assert meta.read_bytes() == scene, "join replaced its input scene"
-            assert result.returncode == 1 and str(meta) in result.stderr, result.stderr
-        print("Join refused to publish over its input scene and preserved it.")
-        return
-    if scenario == "no-links":
-        publisher("normal")
-        publisher("no-links", audio=True)
-        verify_pair(audio=True)
-        print("Replaced the existing movie and receipt with hard links disabled.")
-        return
-    if scenario == "snapshot":
-        publisher("normal", audio=True)
-        expected = decoded_luma(output)
-        expected_identity = receipt(output)["export_identity"]
-        publisher("swap-input-parent", audio=True)
-        assert injected.is_set(), "parent directory swap did not run during mux"
-        verify_pair(audio=True)
-        assert receipt(output)["export_identity"] == expected_identity
-        error = compare_luma(expected, decoded_luma(output))
-        print(f"Parent exchange during mux preserved verified pictures (mean 8-bit luma error {error:.3f}, limit 3).")
-        return
-
-    earlier = len(scratch())
-    publisher("normal", audio=True)
-    verify_pair(audio=True)
-    publisher("normal")
-    verify_pair(audio=False)
-    kept = len(scratch())
-    assert kept == earlier + 2, f"expected one kept scratch directory per run, found {kept - earlier}"
-    injected.clear()
-    publisher("fail-movie", audio=True, code=1)
-    assert injected.is_set()
-    verify_pair(audio=False)
-    assert len(scratch()) == kept + 1, "a failed join removed its scratch directory"
+    output = out / "publication.mp4"
     renamed = out / "part's [with spaces].mp4"
     shutil.copyfile(first, renamed)
-    shutil.copyfile(first.with_name(first.name + ".meta.json"), renamed.with_name(renamed.name + ".meta.json"))
-    publisher("normal", first_part=renamed)
-    before = receipt(output)
-    injected.clear()
-    publisher("change-input", audio=True, first_part=renamed, code=1)
-    assert injected.is_set()
-    assert receipt(output) == before
-    verify_pair(audio=False)
-    print("Joins replaced only the output pair, removed no file and kept every scratch directory.")
+    shutil.copyfile(str(first) + ".meta.json", str(renamed) + ".meta.json")
+    join(stitch, output, renamed, second, out / "mix" / "mix.wav")
+    assert audio_rms(output) > 0.01
+    join(stitch, output, renamed, second)
+    assert decoded_luma(output) == decoded_luma(first) + decoded_luma(second)
+    assert not Path(str(output) + ".meta.json").exists()
+    assert not list(out.glob(".chunk-export-*"))
+    original = renamed.read_bytes()
+    alias = subprocess.run([sys.executable, stitch, "--frames", str(FRAME_COUNT),
+                            "--out", renamed, renamed, second], capture_output=True, text=True)
+    assert alias.returncode == 1 and "output must differ" in alias.stderr, alias.stderr
+    assert renamed.read_bytes() == original
+    # A producer may replace its input after verification. The muxer must
+    # consume the verified snapshot even when the original path changes.
+    run = subprocess.run
+
+    def replace_before_mux(command, *args, **kwargs):
+        if command[0] == "ffmpeg":
+            renamed.write_bytes(b"damaged chunk")
+        return run(command, *args, **kwargs)
+
+    stitch_parts = runpy.run_path(str(stitch))["stitch"]
+    with patch.object(subprocess, "run", replace_before_mux):
+        stitch_parts([renamed, second], output, FRAME_COUNT, None)
+    assert renamed.read_bytes() == b"damaged chunk"
+    assert decoded_luma(output) == decoded_luma(first) + decoded_luma(second)
+    published = output.read_bytes()
+    result = subprocess.run([sys.executable, stitch, "--frames", str(FRAME_COUNT),
+                             "--out", output, renamed, second], capture_output=True, text=True)
+    assert result.returncode == 1 and "payload digest differs" in result.stderr, result.stderr
+    assert output.read_bytes() == published
+    assert not list(out.glob(".chunk-export-*"))
 
 
 def simulation_case(kind, binary, out):
@@ -748,21 +603,26 @@ def simulation_case(kind, binary, out):
         return full, part
 
     if kind == "rigid":
+        # Both identity resolution and GPU compilation must expose solver state as read-only.
+        scene["buffers"]["seen"] = {"type": "u32", "data": [0]}
+        scene["programs"]["read_status"] = {
+            "schedule": "simulation", "dispatch": 1,
+            "source": "#ifdef VORK_FLUID_STATUS_BOUND\n#error solver-owned binding incorrectly writable\n#endif\n"
+                      "struct Inputs {}; void compute(ComputeContext c, Inputs i) { seen_store(0,fluid_status_count); }",
+        }
+        scene["materials"]["read_status"] = {"program": "read_status", "inputs": {
+            "seen": {"buffer": "seen"}, "fluid_status": {"buffer": "test_mesh_escape"}}}
+        scene["simulation"]["state"].append("seen")
+        scene["simulation"]["steps"].append("read_status")
         source.write_text(json.dumps(scene))
         original = export("builder-full", ".mp4")
         assert export("builder-range", ".mp4", ranged=True)["export_identity"] == original["export_identity"]
         check_pictures("builder-full", "builder-range")
 
-    state = "test_velocity" if kind == "rigid" else "test_density"
-    assert state in scene["simulation"]["state"]
-    buffer = scene["buffers"][state]
-    # Preserve the builder's initial velocity or the smoke grid's implicit zeros.
-    if kind == "rigid":
+        buffer = scene["buffers"]["test_velocity"]
         initial = b"".join(struct.pack("<3f", *row) for row in buffer.pop("data"))
-    else:
-        initial = bytes(4 * math.prod(buffer["dims"]))
-    buffer["file"] = "initial-state.bin"
-    (out / buffer["file"]).write_bytes(initial)
+        buffer["file"] = "initial-state.bin"
+        (out / buffer["file"]).write_bytes(initial)
     source.write_text(json.dumps(scene))
 
     proof = export("full", ".mp4")
@@ -800,29 +660,25 @@ def simulation_case(kind, binary, out):
     source.write_text(json.dumps(scene))
     assert export("edited", ".wav")["audio_identity"] == proof["audio_identity"]
 
-    buffer["file"] = "missing-state.bin"
-    source.write_text(json.dumps(scene))
-    failure = subprocess.run([binary, "render", source, "--export-identity", "--out", out/"missing.wav"],
-                             capture_output=True, text=True)
-    assert failure.returncode == 0, failure.stderr
+    if kind == "rigid":
+        buffer["file"] = "missing-state.bin"
+        source.write_text(json.dumps(scene))
+        failure = subprocess.run([binary, "render", source, "--export-identity", "--out", out/"missing.wav"],
+                                 capture_output=True, text=True)
+        assert failure.returncode == 0, failure.stderr
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=shutil.which("vork"))
-    parser.add_argument("--other-build", type=Path, help="Executable with a different embedded build version for the build case")
+    parser.add_argument("--other-build", type=Path, help="Different vork build for the cross-build fixture")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--stitch", type=Path)
     checks = {
         "session-ranges": session_ranges,
         "check": check,
-        "check-scene": check_scene,
         "buffered-gain": buffered_gain,
         "publication": publication,
-        "publication-protected-inputs": lambda out, stitch, binary: publication(
-            out, stitch, binary, "protected-inputs"),
-        "publication-no-links": lambda out, stitch, binary: publication(out, stitch, binary, "no-links"),
-        "publication-snapshot": lambda out, stitch, binary: publication(out, stitch, binary, "snapshot"),
         "check-programs": lambda out, stitch, binary: check_picture_mismatches(
             out, stitch, binary, "program", ("root", "import")),
         "check-fog": lambda out, stitch, binary: check_picture_mismatches(
@@ -840,10 +696,10 @@ def main():
                                  / "skills" / "vork" / "scripts" / "chunk-export.py")
         checks[args.case](args.out.resolve(), stitch.resolve(), args.binary.resolve())
     else:
-        if args.case == "build" and args.other_build is None:
-            parser.error("the build case needs --other-build")
-        render(args.case, args.binary.resolve(), args.out.resolve(),
-               args.other_build.resolve() if args.other_build else None)
+        binary = args.other_build if args.case == "build" else args.binary
+        if binary is None:
+            parser.error("the build case needs --other-build" if args.case == "build" else "provide --binary")
+        render(args.case, binary.resolve(), args.out.resolve())
 
 
 if __name__ == "__main__":

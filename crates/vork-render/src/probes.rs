@@ -542,7 +542,9 @@ impl Volume {
     pub(crate) fn slot(&self, s: &InstalledScene, d: &wgpu::Device, view: &crate::view::ViewState, objects: &wgpu::Buffer,
         rays: &rt::FrameRays, material: &wgpu::BindGroup) -> Result<Slot> {
         let storage = self.storage();
-        let table = &s.rays.as_ref().context("probes need the scene ray table")?.alpha;
+        let installed_rays = s.rays.as_ref().context("probes need the scene ray table")?;
+        let table = &installed_rays.alpha;
+        let weights = rays.emitter_weights_binding(installed_rays)?;
         let lighting = &view.lighting;
         let binds = [0, 1].map(|write| {
             let mut entries = pipelines::ray_globals(s, &lighting.uniform, objects, &lighting.lights, &lighting.cluster_config, &lighting.cluster_lights, &lighting.analytic_light_tree);
@@ -553,7 +555,7 @@ impl Volume {
                 entry(14, storage.sums.as_entire_binding()),
                 entry(15, storage.irradiance[write].as_entire_binding()),
                 entry(16, storage.visibility[1].as_entire_binding()),
-                entry(18,rays.emitter_weights.as_ref().map_or(table,|weights|&weights.buffer).as_entire_binding()),
+                entry(18, weights.as_entire_binding()),
                 entry(17, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                     buffer: &storage.batches, offset: 0, size: std::num::NonZeroU64::new(16),
                 })),

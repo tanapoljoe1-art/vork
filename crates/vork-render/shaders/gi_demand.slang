@@ -30,6 +30,7 @@ void build(uint3 id:SV_DispatchThreadID) {
             occupied |= uint(any(ambient.Load(pixel).rgb!=float3(0.)) ||
                 (frame.flags.w>0. && any(float3(response[at],response[at+1u],response[at+2u])!=float3(0.))));
         }}
+        occupied |= occupied<<1u; // preserve the direct-consumer bit at its source
     } else {
         let p=int2(id.xy);let delta=int2(step.value.xy);
         occupied=input_mask.Load(int3(p,0));
@@ -39,7 +40,7 @@ void build(uint3 id:SV_DispatchThreadID) {
             // near borders when the next stride exceeds the current radius.
             // The clamped interval stays inside the final clipped support.
             let q=clamp(p+sign*delta,int2(0),int2(w,h)-1);
-            occupied |= input_mask.Load(int3(q,0));
+            occupied |= input_mask.Load(int3(q,0)) & 1u;
         }
     }
     output_mask[id.xy]=occupied;

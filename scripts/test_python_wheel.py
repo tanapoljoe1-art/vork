@@ -5,9 +5,51 @@ import importlib.machinery
 import importlib.util
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import venv
+
+
+def check_launcher(empty):
+    import os
+    from vork._version import VERSION
+
+    launcher = Path(sys.executable).with_name('vork.exe' if os.name == 'nt' else 'vork')
+    os.environ['VORK_BIN'] = sys.executable
+    result = subprocess.run([launcher, '-c', 'print(41 + 1)'], capture_output=True, check=True)
+    assert result.stdout.strip() == b'42', result
+    os.environ.pop('VORK_BIN')
+    if sys.platform.startswith('linux'):
+        from concurrent.futures import ThreadPoolExecutor
+        from vork import _cli
+        os.environ.update(HOME=empty, XDG_CACHE_HOME='')
+        installer = Path(_cli.__file__).with_name('install.sh')
+        installer.write_text('set -eu\necho installing >> "$HOME/count"\nsleep 1\n'
+                             'mkdir -p "$PREFIX/bin"\ncp /bin/echo "$PREFIX/bin/vork"\n'
+                             'echo installer-progress\n')
+        probe = ('import io,sys; from vork import _cli; sys.stderr = io.StringIO(); '
+                 'print(_cli.executable()); print(sys.stderr.getvalue())')
+        with ThreadPoolExecutor(4) as workers:
+            outputs = list(workers.map(lambda _: subprocess.check_output(
+                [sys.executable, '-I', '-c', probe], text=True, cwd=empty), range(4)))
+        expected = Path(empty) / '.cache/vork/releases' / VERSION / 'bin/vork'
+        assert all(output.splitlines()[0] == str(expected) for output in outputs), outputs
+        assert sum('installer-progress' in output for output in outputs) == 1, outputs
+        assert (Path(empty) / 'count').read_text().splitlines() == ['installing']
+        assert subprocess.check_output([launcher, 'cached']).strip() == b'cached'
+        expected.unlink()
+        result = subprocess.run([sys.executable, '-I', '-c',
+            'import sys; from vork import _cli; sys.stderr = None; _cli.executable()'],
+            check=True, capture_output=True)
+        assert result.stdout == b'', result
+
+
+if sys.argv[1:] == ['--check-launcher']:
+    with tempfile.TemporaryDirectory() as directory:
+        check_launcher(directory)
+    sys.exit(0)
+
 
 ROOT = Path(__file__).resolve().parents[1]
 p = argparse.ArgumentParser(description=__doc__)
@@ -15,11 +57,10 @@ p.add_argument('wheel', type=Path)
 a = p.parse_args()
 version = tomllib.loads((ROOT / 'packages/python/pyproject.toml').read_text())['project']['version']
 assert (ROOT / 'packages/python/LICENSE').read_bytes() == (ROOT / 'LICENSE').read_bytes()
-# The release packager must preserve the same SDK-only contract as pyproject.
+# The release wheel also supplies the native renderer launcher.
 loader = importlib.machinery.SourceFileLoader('package_registries', str(ROOT / 'scripts/package-registries'))
 spec = importlib.util.spec_from_loader(loader.name, loader)
 module = importlib.util.module_from_spec(spec)
-import sys
 sys.path.insert(0, str(ROOT / 'scripts'))
 loader.exec_module(module)
 with tempfile.TemporaryDirectory(prefix='vork-wheel-') as directory:
@@ -45,12 +86,16 @@ assert Path(vork.__file__).is_relative_to(sys.prefix), vork.__file__
 assert 'Root-Is-Purelib: true' in package.read_text('WHEEL')
 assert 'Tag: py3-none-any' in package.read_text('WHEEL')
 assert not package.requires, package.requires
-assert not package.entry_points, package.entry_points
-assert 'npm install -g @voyager-so/vork' in package.read_text('METADATA')
+has_cli = bool(package.entry_points.select(group='console_scripts', name='vork'))
+assert has_cli == (sys.argv[2] == '1')
+if has_cli:
+    for filename in ('install.sh', 'install.ps1'):
+        assert Path(package.locate_file('vork/' + filename)).read_bytes() == (Path(sys.argv[3]) / filename).read_bytes()
+assert 'vork --version' in package.read_text('METADATA')
 assert any(str(f).endswith('licenses/LICENSE') for f in package.files)
-assert not (Path(__import__('sys').executable).parent / ('vork.exe' if os.name == 'nt' else 'vork')).exists()
+assert (Path(sys.executable).parent / ('vork.exe' if os.name == 'nt' else 'vork')).exists() == has_cli
 with tempfile.TemporaryDirectory() as empty:
-    os.environ.pop('VORK_BIN', None)
+    os.environ['VORK_BIN'] = 'missing-test-renderer'
     os.environ['PATH'] = empty
     scene: Scene = {'version': 2, 'nodes': []}
     for call in (lambda: write_scene(scene, str(Path(empty) / 'scene.json')),
@@ -65,4 +110,7 @@ with tempfile.TemporaryDirectory() as empty:
         else:
             raise AssertionError('missing renderer must explain installation')
 print('Installed SDK import, metadata and missing-renderer checks passed')
-''', version], cwd=work, check=True)
+''', version, str(index), str(ROOT)], cwd=work, check=True)
+        if index == 1:
+            subprocess.run([str(python), '-I', str(Path(__file__).resolve()), '--check-launcher'],
+                           cwd=work, check=True)

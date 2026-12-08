@@ -201,7 +201,7 @@ Scene geometry: {std: NAME, ...options}; omit name: the table key or inline posi
 
 <!-- generated-shapes:end -->
 <!-- member scene.$schema -->
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.0/packages/ts/scene.schema.json"
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.1/packages/ts/scene.schema.json"
 The init command adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
 <!-- /member -->
 

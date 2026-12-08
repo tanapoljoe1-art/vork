@@ -248,7 +248,7 @@ thread_local! {
 fn resolve<'a>(scene: &Scene, name: &str, operand: &Operand, budget: &'a Budget) -> Result<OwnedMesh<'a>> {
     let source = &scene.geometry[name];
     let buffers = &operand.buffers;
-    let (g, geometry_charge) = buffers::triangle_geometry(scene, name, buffers, &operand.names, budget)?;
+    let (g, geometry_charge) = buffers::triangle_geometry(scene, name, buffers, &operand.names, true, budget)?;
     #[cfg(test)]
     RESOLVED.with(|count| count.set(count.get() + 1));
     let (mut g, mut geometry_charge) = subdivision::prepare_static(budget, buffers, source, g, geometry_charge)?;
@@ -290,7 +290,7 @@ fn resolve<'a>(scene: &Scene, name: &str, operand: &Operand, budget: &'a Budget)
         .unwrap_or(0)
         .checked_add(1)
         .context("material slot overflow")?;
-    buffers::visit_groups(source, g.indices.len(), slot_count as usize, |r, slot| {
+    buffers::visit_groups(source, g.indices.len(), |r, slot| {
         slots[r.start / 3..r.end / 3].fill(slot as u32);
     })?;
     let mut channels = allocation.fill(descriptors, |_| {
@@ -344,14 +344,7 @@ pub(super) struct Expansion {
     pub deferred: BTreeMap<String, Value>,
 }
 
-pub(super) fn expand(
-    document: &mut Value,
-    base: &Path,
-    leaves: impl FnOnce(&mut Value, &Path, &BTreeSet<String>) -> Result<Expansion>,
-) -> Result<Expansion> {
-    expand_with_budget(document, base, leaves, subdivision::host_budget, disk_cache::Store::host)
-}
-
+#[cfg(test)]
 fn expand_with_budget(
     document: &mut Value,
     base: &Path,
@@ -359,10 +352,14 @@ fn expand_with_budget(
     host_budget: impl Fn() -> u64,
     store: impl FnOnce() -> disk_cache::Store,
 ) -> Result<Expansion> {
-    expand_for(document, base, leaves, host_budget, store, None)
+    expand_for(document, base, leaves, host_budget, store, Output::Load)
 }
 
-pub(super) type BevelSink<'a> = (&'a str, &'a mut dyn FnMut(&Mesh, &Budget) -> Result<()>);
+pub(super) enum Output<'a> {
+    Load,
+    Json,
+    Fragment(&'a str, &'a mut dyn FnMut(&Mesh, &Budget) -> Result<()>),
+}
 
 pub(super) fn expand_for(
     document: &mut Value,
@@ -370,7 +367,7 @@ pub(super) fn expand_for(
     leaves: impl FnOnce(&mut Value, &Path, &BTreeSet<String>) -> Result<Expansion>,
     host_budget: impl Fn() -> u64,
     store: impl FnOnce() -> disk_cache::Store,
-    sink: Option<BevelSink<'_>>,
+    output: Output<'_>,
 ) -> Result<Expansion> {
     fn is_op(v: &Value) -> bool {
         matches!(
@@ -455,7 +452,7 @@ pub(super) fn expand_for(
         Modelling::Boolean(modelling::Boolean { inputs, .. }) => inputs.as_slice(),
         Modelling::Bevel(modelling::Bevel { input, .. }) => std::slice::from_ref(input),
     }).map(|input| input.name().to_owned()).collect();
-    let Expansion { mut files, columns, deferred } = leaves(document, base, &required)?;
+    let Expansion { mut files, mut columns, deferred } = leaves(document, base, &required)?;
     let mut scene =
         Scene::parse_value_with_source(document.clone(), &[], None, || Ok(document.clone()))?;
     scene.generated_buffer_words = columns.clone();
@@ -472,6 +469,7 @@ pub(super) fn expand_for(
     let mut meshes = BTreeMap::new();
     let mut identities = BTreeMap::new();
     let mut published = BTreeMap::new();
+    let mut packed_charge = Phase::default().reserve(&budget, "modelling columns")?;
     // Leaf operands: admitted (and identified) once, built only on a miss.
     let mut operands = BTreeMap::new();
     let mut imported = imported::Sources::new(&scene, base, &budget);
@@ -562,9 +560,10 @@ pub(super) fn expand_for(
             };
             let result = match &op {
                 Modelling::Boolean(modelling::Boolean { operation, .. }) => {
-                    let result = vork_std::modelling::boolean(
+                    let result = vork_std::modelling::boolean_in(
                         *operation,
                         inputs.iter().map(|operand| (operand, mesh(operand).clone())).collect(),
+                        room,
                     )?;
                     let resident = result.admit_resident(room)?;
                     (result, resident)
@@ -584,13 +583,18 @@ pub(super) fn expand_for(
             Ok((identity, result))
         })();
         let result = result.and_then(|(identity, mesh)| {
-            // A fragment consumer takes its requested mesh after all operands validate.
-            if sink.is_none() {
-                if bevel {
-                    published.insert(key.clone(), publication::serialize(&mesh.0, room)?);
-                } else {
-                    document["geometry"][key.as_str()] = mesh.0.geometry();
+            match output {
+                Output::Load => {
+                    let geometry = publication::pack(
+                        &mesh.0, identity, &mut document["buffers"], &mut columns, room, &mut packed_charge,
+                    )?;
+                    document["geometry"][key.as_str()] = geometry;
                 }
+                Output::Json if bevel => {
+                    published.insert(key.clone(), publication::serialize(&mesh.0, room)?);
+                }
+                Output::Json => document["geometry"][key.as_str()] = mesh.0.geometry(),
+                Output::Fragment(..) => {}
             }
             Ok((identity, mesh))
         });
@@ -661,7 +665,7 @@ pub(super) fn expand_for(
         }
     }
     ensure!(errors.is_empty(), "{}", errors.join("; "));
-    if let Some((key, finish)) = sink {
+    if let Output::Fragment(key, finish) = output {
         let (mesh, _) = meshes.get(key).context("missing requested bevel result")?;
         finish(mesh, &budget)?;
     }

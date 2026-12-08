@@ -4,7 +4,7 @@
 //! install names the record, the layer and the fallback, and the scene renders
 //! as authored. The warning is read from the scene's structure alone and says
 //! nothing about when: a warning that can be wrong is worse than none (see
-//! docs/design/rig-control-warnings.md).
+//! docs/design/rig.md#weight-fallback-warning).
 use super::*;
 use std::collections::HashMap;
 use vork_time::exact::{Germ, ieee};

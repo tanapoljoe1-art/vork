@@ -8,9 +8,7 @@ fn part(hash: &mut blake3::Hasher, bytes: &[u8]) {
 }
 
 pub fn compiler() -> PathBuf {
-    for name in ["VORK_SLANGC", "PATH"] {
-        println!("cargo:rerun-if-env-changed={name}");
-    }
+    println!("cargo:rerun-if-env-changed=VORK_SLANGC");
     let exe = std::env::var_os("VORK_SLANGC").map(PathBuf::from)
         .unwrap_or_else(|| format!("slangc{}", std::env::consts::EXE_SUFFIX).into());
     if exe.components().count() > 1 { return exe.canonicalize().expect("resolve VORK_SLANGC"); }

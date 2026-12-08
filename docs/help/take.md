@@ -8,8 +8,19 @@ vork take export FILE.vtake --output DIRECTORY
 <!-- /help-example -->
 
 Publish evaluates supported compute-driven triangle and point geometry,
-volumes and implicit fields over the scene's render clock. It captures rigid solver
-instance poses at every fixed simulation tick. Both use the same native take.
+volumes and implicit fields over the scene's render clock. Rigid takes keep the solver poses needed for each output frame and its shutter
+endpoints. A frame between ticks keeps both surrounding poses so certified
+interpolation can replay it. Use --ticks to keep every solver step for retiming
+or tick-level analysis. Every solver step still contributes diagnostics.
+
+Compact rigid columns keep a dense keyframe at least every 32 stored samples.
+Each changed row stores a 16-bit signed difference from the preceding sample for each
+32-bit component word, with a full-word escape for a difference outside the
+range. A column seek reads one dense keyframe and its indexed patches. A fresh
+keyframe bounds total patch bytes below one dense column and the patch count
+at 31. Unchanged rows add no patch records. All stored components
+replay bit for bit (zero position and rotation error). Playback holds the last
+pose and warns when a request falls in an omitted interval.
 Set render.duration to cover the motion you want to replay.
 Pass the renderable scene JSON to publish. For a sim builder reply, first save its
 scene member as a separate file beside the reply (vork help sim/rigid).
@@ -24,7 +35,7 @@ the end of the advance, and the affected islands and their member body IDs.
 Islands that spent their sweep budget record uncertified_seconds and limiting_elements. Body IDs follow the
 builder's body list, starting at zero. A limiting element may be a collider
 row beyond that list. Callback notices are in simulation_notices. The archive's last 16 bytes are the little-endian u64
-footer offset and the eight-byte VTAKE001 marker.
+footer offset and the eight-byte version marker (VTAKE002 for compact rigid takes, VTAKE001 for archives containing only dense columns from the original format).
 At the end, stderr prints one take publish summary line. For each rigid solver
 it gives the degraded seconds (time advanced after an island spent its sweep
 budget), the longest degraded run and its body, the share of uncertified

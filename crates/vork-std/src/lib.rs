@@ -2,6 +2,7 @@
 //!
 //! Language-independent JSON fragments from the same implementation as @voyager-so/vork.
 //! The embedded engine has no host bindings, filesystem or network access.
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
 pub mod scatter;
 pub mod terrain;
 pub mod modelling;
@@ -26,6 +27,16 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 pub const HELP: &str = include_str!("help.txt");
+
+/// Same per-shape vertex budget as the embedded SDK, including cap and seam duplicates.
+fn check_shape_vertices(existing: usize, groups: usize, vertices_per_group: usize) -> Result<()> {
+    const MAX_SHAPE_VERTICES: usize = 262_144;
+    anyhow::ensure!(
+        existing.saturating_add(groups.saturating_mul(vertices_per_group)) <= MAX_SHAPE_VERTICES,
+        "std geometry exceeds the limit of {MAX_SHAPE_VERTICES} vertices per shape; simplify the shape or split it into smaller parts"
+    );
+    Ok(())
+}
 
 // Native counterpart of validate.ts clampRadii: one proportional scale satisfies
 // all edge constraints. Callers validate finite, nonnegative radii first.

@@ -42,3 +42,5 @@ Retain the licence files in this directory when copying assets.
 - `forest_slope_1k.hdr`: [Forest Slope](https://polyhaven.com/a/forest_slope) by Andreas Mischok,
   Poly Haven, [CC0 1.0](https://polyhaven.com/license); unmodified 1024 × 512 equirectangular HDR
   used for the water example's reflected environment and illumination. No physical texel scale.
+
+

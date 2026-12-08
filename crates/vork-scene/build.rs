@@ -40,9 +40,45 @@ fn rigid_recipe(out: &Path) {
     fs::write(out.join("rigid_scratch.rs"), format!("match unit {{ {arms} _ => &[] }}")).unwrap();
 }
 
+/// Shared word layout for CPU receipt decoding and rigid compute kernels.
+fn rigid_receipt(out: &Path) {
+    const OFFSETS: &[(&str, u32)] = &[
+        // Status notice groups contain first tick, body A, body B and cumulative count.
+        ("FAIL_TICK", 0),
+        ("FAIL_BODY", 1),
+        ("FAIL_CODE", 2),
+        ("FAIL_REQUIRED", 3),
+        ("EXHAUSTED", 4),
+        ("EXHAUSTED_ROOT", 8),
+        ("UNCERTIFIED_SECONDS", 9),
+        ("STATUS_WORDS", 10),
+        // Work counters.
+        ("SWEEPS", 0),
+        ("MAX_SWEEPS", 1),
+        ("MAX_PAIRS", 2),
+        ("MAX_COLOURS", 3),
+        ("MAX_LOCAL_SWEEPS", 4),
+        ("IMPACT_VISITS", 5),
+        ("EXHAUSTED_SWEEPS", 6),
+        ("MERGES", 7),
+        ("IMPACT_PAIRS", 8),
+        ("WORK_WORDS", 9),
+    ];
+    let mut rust = String::new();
+    let mut slang = String::new();
+    for (name, offset) in OFFSETS {
+        writeln!(rust, "pub const {name}: usize = {offset};").unwrap();
+        writeln!(slang, "static const uint RIGID_{name} = {offset};").unwrap();
+    }
+    fs::write(out.join("rigid_receipt.rs"), rust).expect("write Rust receipt offsets");
+    fs::write(out.join("rigid_receipt.slang"), slang).expect("write Slang receipt offsets");
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(vork_switch_fixture)");
-    rigid_recipe(Path::new(&env::var("OUT_DIR").unwrap()));
+    let dir = Path::new(&env::var("OUT_DIR").unwrap()).to_path_buf();
+    rigid_recipe(&dir);
+    rigid_receipt(&dir);
     println!("cargo:rerun-if-changed=src/starter.json");
     let starter = fs::read_to_string("src/starter.json").expect("read starter scene");
     let starter = starter.replace("{VERSION}", &env::var("CARGO_PKG_VERSION").unwrap());
@@ -55,15 +91,6 @@ fn main() {
     if std::env::var("VORK_PRIVATE_TESTS").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=vork_private_tests");
     }
-    let receipt = "../../libraries/sim/rigid/receipt.slang";
-    println!("cargo:rerun-if-changed={receipt}");
-    let mut offsets = String::new();
-    for line in fs::read_to_string(receipt).unwrap().lines().filter(|line| !line.starts_with("//")) {
-        let field = line.strip_prefix("static const uint RIGID_").unwrap().strip_suffix(';').unwrap();
-        let (name, value) = field.split_once(" = ").unwrap();
-        writeln!(offsets, "pub const {name}: usize = {};", value.parse::<usize>().unwrap()).unwrap();
-    }
-    fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("rigid_receipt.rs"), offsets).unwrap();
     let source = "openpbr-params.md";
     println!("cargo:rerun-if-changed={source}");
     let text = fs::read_to_string(source).expect("read openpbr-params.md");
@@ -174,7 +201,6 @@ fn main() {
         count, 42,
         "41 OpenPBR parameters plus std cutoff, table has {count}"
     );
-    let dir = Path::new(&env::var("OUT_DIR").unwrap()).to_path_buf();
     fs::write(dir.join("openpbr.rs"), out).unwrap();
     fs::write(dir.join("openpbr_table.rs"), table).unwrap();
     // Renderer-only optical preparation; this is absent from the authored Slang ABI.
@@ -184,9 +210,9 @@ fn main() {
     defaults.push("0.0".into());
     // Renderer-only material semantics. The authored program ABI is generated
     // separately by vork-slang and contains only the public OpenPBR fields.
-    fields.push_str("    gltf_material:bool,\n");
-    defaults.push("false".into());
-    slang_fields.push_str("#ifndef VORK_NO_GLTF_TINT\n    public bool gltf_material;\n#endif\n");
+    fields.push_str("    gltf_flags:u32,\n");
+    defaults.push("0u".into());
+    slang_fields.push_str("#ifndef VORK_NO_GLTF_TINT\n    public uint gltf_flags;\n#endif\n");
     let closure = dir.join("closure.wgsl");
     let wgsl = format!(
         "// Generated from openpbr-params.md: OpenPBR Surface 1.1.1.\n\
@@ -201,7 +227,7 @@ fn main() {
          module closure;\n\
          public struct Closure {{\n{slang_fields}}};\n\
          // OpenPBR defaults; normals and tangents default to the unperturbed frame.\n\
-         public Closure closure_defaults(float3 normal, float3 tangent) {{\n    return Closure({}\n#ifndef VORK_UNIT_IOR\n,0.0\n#endif\n#ifndef VORK_NO_GLTF_TINT\n,false\n#endif\n);\n}}\n",
+         public Closure closure_defaults(float3 normal, float3 tangent) {{\n    return Closure({}\n#ifndef VORK_UNIT_IOR\n,0.0\n#endif\n#ifndef VORK_NO_GLTF_TINT\n,0u\n#endif\n);\n}}\n",
         slang_defaults.join(",")
     );
     fs::write(dir.join("closure.slang"), slang).unwrap();

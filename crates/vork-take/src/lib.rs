@@ -1,5 +1,6 @@
 //! Immutable take archives. Little-endian packed arrays precede a seekable footer index.
 pub mod interchange;
+mod rigid_delta;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,6 +13,8 @@ use tempfile::NamedTempFile;
 use vork_time::{Time, exact::Germ};
 
 const MAGIC: &[u8; 8] = b"VTAKE001";
+const COMPACT_MAGIC: &[u8; 8] = b"VTAKE002";
+const KEYFRAME_INTERVAL: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scalar {
@@ -109,17 +112,23 @@ pub struct RigidIsland {
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum RigidNotice {
     RigidSweepsExhausted { island: u32 },
-    /// Written by takes captured before the degrade policy, when a held island
-    /// could leave a prescribed collider's impact unresolved. Capture no longer
-    /// writes it; it stays readable so those takes still open.
-    RigidUnresolvedImpact { elements: [u32; 2], island: u32 },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Span {
     array: Array,
     offset: u64,
+    /// Ordered (offset, length) patches against the dense column at offset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    patches: Vec<(u64, u64)>,
 }
+
+struct PreviousColumn {
+    bytes: Vec<u8>,
+    span: Span,
+    patch_bytes: usize,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Sample {
     columns: Vec<Span>,
@@ -182,9 +191,15 @@ pub enum Hold {
 /// through the last sample. Outputs that hold their state cover one tick more.
 fn hold<T>(samples: &[T], clock: Option<&Clock>, at: &Germ, sample: impl Fn(&T) -> (Time, &Topology)) -> Hold {
     let time = |s: &T| sample(s).0;
-    let held = time(&samples[held_index(samples, at, time)]);
+    let lower = held_index(samples, at, time);
+    let held = time(&samples[lower]);
     let (last, topology) = sample(samples.last().expect("take outputs have samples"));
     let interpolates = matches!(topology, Topology::Instances { .. });
+    if interpolates && let Some(clock) = clock && let Some(next) = samples.get(lower + 1)
+        && at.compare_point(&held.exact()).is_gt() && time(next).exact() - held.exact() > clock.dt.exact()
+    {
+        return Hold::Unrecorded { held };
+    }
     let past_end = match clock {
         Some(_) if interpolates => at.compare_point(&last.exact()).is_gt(),
         Some(clock) => {
@@ -236,6 +251,8 @@ pub struct Writer {
     archive: NamedTempFile,
     index: Index,
     rollback_failed: bool,
+    /// Last committed state per output column. Rollback invalidates this cache.
+    keys: Option<BTreeMap<(String, String), PreviousColumn>>,
 }
 
 impl Writer {
@@ -265,7 +282,12 @@ impl Writer {
                 restart: None,
             },
             rollback_failed: false,
+            keys: None,
         })
+    }
+
+    pub fn compact_instances(&mut self) {
+        self.keys = Some(BTreeMap::new());
     }
 
     pub fn append(
@@ -275,8 +297,7 @@ impl Writer {
         topology: Topology,
         arrays: &[(Array, &[u8])],
     ) -> Result<()> {
-        let sample = self.write_sample(name, time, topology, arrays)?;
-        self.index.outputs.entry(name.to_owned()).or_default().push(sample);
+        self.interval(time, |interval| interval.append(name, topology, arrays))?;
         Ok(())
     }
 
@@ -300,11 +321,35 @@ impl Writer {
                 array.bytes()? == data.len() as u64,
                 "live count differs from payload"
             );
-            columns.push(Span {
-                array: array.clone(),
-                offset: self.archive.stream_position()?,
-            });
+            let offset = self.archive.stream_position()?;
+            let span = Span { array: array.clone(), patches: Vec::new(), offset };
+            if matches!(topology, Topology::Instances { .. }) && let Some(keys) = &mut self.keys {
+                let key = (name.to_owned(), array.semantic.clone());
+                let frame = self.index.outputs.get(name).map_or(0, Vec::len);
+                let stride = usize::from(array.components) * 4;
+                if !frame.is_multiple_of(KEYFRAME_INTERVAL) && array.count <= u32::MAX.into()
+                    && let Some(previous) = keys.get_mut(&key)
+                    && previous.span.array.components == array.components
+                    && previous.span.array.scalar == array.scalar
+                    && previous.bytes.len() == data.len()
+                {
+                    let patch = rigid_delta::encode(&previous.bytes, data, stride);
+                    // Bound the bytes a seek decodes, even for dense motion.
+                    if patch.is_empty() || patch.len() < data.len() - previous.patch_bytes {
+                        if !patch.is_empty() {
+                            self.archive.write_all(&patch)?;
+                            previous.span.patches.push((offset, patch.len() as u64));
+                            previous.patch_bytes += patch.len();
+                            previous.bytes.copy_from_slice(data);
+                        }
+                        columns.push(previous.span.clone());
+                        continue;
+                    }
+                }
+                keys.insert(key, PreviousColumn { bytes: data.to_vec(), span: span.clone(), patch_bytes: 0 });
+            }
             self.archive.write_all(data)?;
+            columns.push(span);
         }
         Ok(Sample { time, topology, columns })
     }
@@ -331,6 +376,7 @@ impl Writer {
             Err(error) => {
                 // The previous index is still intact. Drop the rejected bytes
                 // before writing the footer or starting another interval.
+                if let Some(keys) = &mut self.keys { keys.clear(); }
                 let rollback = self.archive.as_file().set_len(start)
                     .and_then(|()| self.archive.seek(SeekFrom::Start(start)));
                 self.rollback_failed = rollback.is_err();
@@ -368,8 +414,8 @@ impl Writer {
         &self.index.rigid_uncertified
     }
 
-    /// Declare that the output changes only at this clock's ticks and that every
-    /// tick from its first sample through its last is recorded.
+    /// Declare the solver clock. Adjacent rigid samples more than one tick apart
+    /// leave a gap where playback holds the lower pose.
     pub fn set_clock(&mut self, name: &str, clock: Clock) -> Result<()> {
         clock.check()?;
         self.index.clocks.insert(name.to_owned(), clock);
@@ -391,7 +437,12 @@ impl Writer {
             index_writer.flush()?;
         }
         self.archive.write_all(&offset.to_le_bytes())?;
-        self.archive.write_all(MAGIC)?;
+        let magic = if self.keys.is_some() { COMPACT_MAGIC } else { MAGIC };
+        self.archive.write_all(magic)?;
+        if self.keys.is_some() {
+            self.archive.seek(SeekFrom::Start(0))?;
+            self.archive.write_all(magic)?;
+        }
         self.archive.as_file().sync_all()?;
         self.archive.persist_noclobber(path).map_err(|error| {
             if error.error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -539,6 +590,12 @@ impl Reader {
         let lower = held_index(samples, at, |sample| sample.time);
         let Some(next) = samples.get(lower + 1) else { return Ok(None); };
         let left = samples[lower].time.exact();
+        if matches!(next.topology, Topology::Instances { .. })
+            && let Some(clock) = self.index.clocks.get(name)
+            && next.time.exact() - &left > clock.dt.exact()
+        {
+            return Ok(None);
+        }
         let elapsed = at.value() - &left;
         if elapsed <= Default::default() {
             return Ok(None);
@@ -599,6 +656,13 @@ impl SampleReader<'_> {
 fn read_span(archive: &impl ReadAt, span: &Span) -> Result<(Array, Vec<u8>)> {
     let mut data = vec![0; usize::try_from(span.array.bytes()?)?];
     archive.read_exact_at(&mut data, span.offset)?;
+    let stride = usize::from(span.array.components) * 4;
+    let mut changes = Vec::new();
+    for &(offset, length) in &span.patches {
+        changes.resize(usize::try_from(length)?, 0);
+        archive.read_exact_at(&mut changes, offset)?;
+        rigid_delta::apply(&mut data, &changes, stride)?;
+    }
     Ok((span.array.clone(), data))
 }
 
@@ -630,13 +694,13 @@ fn read_index(archive: &impl ReadAt, length: u64) -> Result<Index> {
     ensure!(length >= 24, "invalid take footer");
     let mut magic = [0; 8];
     archive.read_exact_at(&mut magic, 0)?;
-    ensure!(&magic == MAGIC, "unsupported take version");
+    ensure!(&magic == MAGIC || &magic == COMPACT_MAGIC, "unsupported take version");
     let footer = length - 16;
     let mut tail = [0; 16];
     archive.read_exact_at(&mut tail, footer)?;
     let offset = u64::from_le_bytes(tail[..8].try_into().unwrap());
     ensure!(
-        &tail[8..] == MAGIC && (8..footer).contains(&offset),
+        tail[8..] == magic && (8..footer).contains(&offset),
         "invalid take footer"
     );
     let mut bytes = vec![0; usize::try_from(footer - offset)?];
@@ -650,12 +714,19 @@ fn read_index(archive: &impl ReadAt, length: u64) -> Result<Index> {
             "invalid sample times"
         );
         for span in samples.iter().flat_map(|s| &s.columns) {
-            ensure!(
-                span.offset >= 8
-                    && span.offset <= offset
-                    && span.array.bytes()? <= offset - span.offset,
-                "array outside take payload"
-            );
+            let bytes = span.array.bytes()?;
+            ensure!(span.offset >= 8 && span.offset <= offset && bytes <= offset - span.offset,
+                "array outside take payload");
+            ensure!(span.patches.len() < KEYFRAME_INTERVAL
+                && (span.patches.is_empty() || &magic == COMPACT_MAGIC), "invalid take patch count");
+            let mut end = span.offset + bytes;
+            let mut remaining = bytes;
+            for &(start, length) in &span.patches {
+                ensure!(start >= end && start <= offset && length <= offset - start
+                    && length > 0 && length < remaining, "invalid take patch extent");
+                end = start + length;
+                remaining -= length;
+            }
         }
     }
     Ok(index)
@@ -718,6 +789,54 @@ mod tests {
 
     fn quarter(n: i64) -> Time {
         Time::new(n, 4).unwrap()
+    }
+
+    #[test]
+    fn compact_pose_seeks_reconstruct_exact_rows_across_keyframes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("poses.vtake");
+        let array = Array { components: 4, count: 128, scalar: Scalar::F32, semantic: "ROTATION".into() };
+        let mut writer = Writer::new(dir.path(), "g".into())?;
+        writer.compact_instances();
+        let poses = |frame: usize| {
+            let mut bytes = vec![0; 128 * 16];
+            bytes[frame * 16..frame * 16 + 4].copy_from_slice(&(-0.0f32).to_le_bytes());
+            bytes
+        };
+        for frame in 0..65 {
+            writer.append("pieces", quarter(frame as i64), Topology::Instances { certified: true },
+                &[(array.clone(), &poses(frame))])?;
+        }
+        writer.publish(&path)?;
+        assert!(path.metadata()?.len() < 65 * 128 * 16 / 2);
+        let reader = Reader::open_archive(&path)?;
+        for frame in (0..65).rev() {
+            let at = Germ::point(quarter(frame as i64).exact());
+            assert_eq!(reader.read_column("pieces", &at, "ROTATION")?.1, poses(frame));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn omitted_rigid_ticks_hold_and_report_the_gap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("gaps.vtake");
+        let mut writer = Writer::new(dir.path(), "g".into())?;
+        writer.set_clock("pieces", Clock { t0: Time::ZERO, dt: quarter(1) })?;
+        let id = Array { components: 1, count: 1, scalar: Scalar::U32, semantic: "id".into() };
+        for tick in [0, 1, 4] {
+            writer.append("pieces", quarter(tick), Topology::Instances { certified: true },
+                &[(id.clone(), &0u32.to_le_bytes())])?;
+        }
+        writer.publish(&path)?;
+        let reader = Reader::open_archive(&path)?;
+        let gap = Germ::point(quarter(2).exact());
+        assert_eq!(reader.hold("pieces", &gap)?, Hold::Unrecorded { held: quarter(1) });
+        assert!(reader.interval("pieces", &gap)?.is_none());
+        let midpoint = Germ::point(Time::new(1, 8)?.exact());
+        assert_eq!(reader.hold("pieces", &midpoint)?, Hold::Faithful);
+        assert_eq!(reader.interval("pieces", &midpoint)?, Some((quarter(1), 0.5)));
+        Ok(())
     }
 
     /// Five quarter ticks of "phi" and of rigid "bodies"; `clocked` outputs get a quarter clock.
@@ -832,10 +951,7 @@ mod tests {
             islands: vec![RigidIsland {
                 bodies: vec![1], id: 1, limiting_elements: vec![2], sweeps: 8, uncertified_seconds: Some(0.1),
             }],
-            notices: vec![
-                RigidNotice::RigidSweepsExhausted { island: 1 },
-                RigidNotice::RigidUnresolvedImpact { elements: [1, 2], island: 1 },
-            ],
+            notices: vec![RigidNotice::RigidSweepsExhausted { island: 1 }],
             outputs: vec!["الدخان".into()],
             solver: "مُحاكاة".into(),
             sweeps: 8,
@@ -857,11 +973,8 @@ mod tests {
         Ok(())
     }
 
-    /// A take published before the degrade policy carries `lost_seconds`,
-    /// `rigid_holds` and `rigid_unresolved_impact` in its index. It must still
-    /// open and serve its samples.
     #[test]
-    fn take_with_held_island_notices_still_opens() -> Result<()> {
+    fn take_rejects_obsolete_held_island_notice() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let current = dir.path().join("current.vtake");
         let mut writer = Writer::new(dir.path(), "held".into())?;
@@ -892,13 +1005,8 @@ mod tests {
         let path = dir.path().join("held.vtake");
         std::fs::write(&path, held)?;
 
-        let reader = Reader::open(&path, "held")?;
-        assert!(matches!(&reader.rigid_intervals()[0].notices[..], [
-            RigidNotice::RigidSweepsExhausted { island: 0 },
-            RigidNotice::RigidUnresolvedImpact { elements: [0, 3], island: 0 },
-        ]));
-        let (_, ids) = reader.read_column("crates", &Germ::point(Time::ZERO.exact()), "id")?;
-        assert_eq!(ids, 7u32.to_le_bytes());
+        let error = Reader::open(&path, "held").err().expect("obsolete notice should be rejected");
+        assert!(format!("{error:#}").contains("rigid_unresolved_impact"), "{error:#}");
         Ok(())
     }
 

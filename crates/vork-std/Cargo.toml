@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 vork-limits = { path = "../vork-limits" }
-vork-slang = { path = "../vork-slang" }
 vork-manifold = { path = "../../vendor/manifold" }
 num-bigint = "0.4"
 num-integer = "0.1"

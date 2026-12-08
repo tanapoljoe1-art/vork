@@ -236,7 +236,7 @@ pub unsafe fn install(
     }
     // Extension functions and markers belong to one device. Report the first live one.
     if STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some() {
-        std::eprintln!("vork gpu fault: another device is already reported; this one is not");
+        diagnostic!("vork gpu fault: another device is already reported; this one is not");
         return;
     }
     let fault = enabled
@@ -273,7 +273,7 @@ pub unsafe fn install(
             )
         })
         .collect();
-    std::eprintln!(
+    diagnostic!(
         "vork gpu fault: reporting armed (level {}): {}; vendor crash dump {}; address ranges {}",
         level(),
         listed.join(", "),
@@ -351,7 +351,7 @@ pub fn report() {
     }
     let guard = STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(state) = guard.as_ref() else {
-        std::eprintln!("vork gpu fault: device lost, but no device had fault reporting installed");
+        diagnostic!("vork gpu fault: device lost, but no device had fault reporting installed");
         return;
     };
     let dump = std::env::var_os("VORK_DEVICE_FAULT_DUMP")
@@ -584,7 +584,7 @@ pub fn report() {
     });
 
     for line in &lines {
-        std::eprintln!("vork gpu fault: {line}");
+        diagnostic!("vork gpu fault: {line}");
     }
     let path = dump.with_extension("txt");
     let mut body = lines.join("\n");
@@ -592,7 +592,7 @@ pub fn report() {
     body.push_str(&detail.join("\n"));
     body.push('\n');
     match std::fs::write(&path, body) {
-        Ok(()) => std::eprintln!("vork gpu fault: full report written to {}", path.display()),
-        Err(error) => std::eprintln!("vork gpu fault: full report not written: {error}"),
+        Ok(()) => diagnostic!("vork gpu fault: full report written to {}", path.display()),
+        Err(error) => diagnostic!("vork gpu fault: full report not written: {error}"),
     }
 }

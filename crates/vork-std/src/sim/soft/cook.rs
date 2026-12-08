@@ -26,14 +26,14 @@ const ORDERS: [[usize; 3]; 6] = [
     [2, 1, 0],
 ];
 
-const COVERAGE_RADIUS: f64 = 0.5 + 0.5 / GRID_SCALE;
+const SNAP_PADDING: f64 = 0.5 / GRID_SCALE;
 
-fn intersects(v: [DVec3; 3], centre: DVec3) -> bool {
+fn intersects(v: [DVec3; 3], centre: DVec3, half_extent: DVec3) -> bool {
     let v = v.map(|p| p - centre);
     let edges = [v[1] - v[0], v[2] - v[1], v[0] - v[2]];
     let separates = |axis: DVec3| {
         let d = v.map(|p| axis.dot(p));
-        let r = COVERAGE_RADIUS * axis.abs().element_sum();
+        let r = half_extent.dot(axis.abs());
         d.iter().all(|&x| x > r) || d.iter().all(|&x| x < -r)
     };
     // The caller already intersected the three axis-aligned intervals.
@@ -48,8 +48,8 @@ fn intersects(v: [DVec3; 3], centre: DVec3) -> bool {
 /// Rasterization snaps grid coordinates to 2^-20 of a cell. Rounding noise
 /// from the body's world placement (about 1e-15 of a cell) then cannot move a
 /// face that lies on a lattice plane off it, so occupancy and crossings are the
-/// same wherever the body sits. The grid spans at most 2^19 cells per axis,
-/// so coordinates stay below 2^39 and edge functions are exact i128.
+/// same wherever the body sits. At most 2^19 authored intervals and two
+/// bisections per axis keep snapped edge functions within exact i128 range.
 const GRID_SCALE: f64 = (1u64 << 20) as f64;
 type RowPoint = [i64; 2];
 
@@ -205,10 +205,62 @@ fn check_boundary(
 }
 
 struct VoxelGrid {
+    // Two bits per axis record the signs of incident triangle normals.
+    surface: Vec<u8>,
     occupied: BTreeSet<Cell>,
     planes: [Vec<usize>; 3],
     width: f64,
     source_topology: Vec<i128>,
+}
+
+impl VoxelGrid {
+    // Oppositely oriented sheets in the same vertex star can close a gap or
+    // form a pinched contact. Bisect the incident intervals along the axes
+    // where the sheets oppose. Extending these cuts through the lattice keeps
+    // all tetrahedral interfaces conforming.
+    fn refinement_planes(&self) -> Option<[Vec<usize>; 3]> {
+        let dims: Cell = std::array::from_fn(|i| self.planes[i].len() - 1);
+        let mut cuts = dims.map(|n| vec![false; n]);
+        for z in 0..=dims[2] {
+            for y in 0..=dims[1] {
+                for x in 0..=dims[0] {
+                    let vertex = [x, y, z];
+                    let mut mask = 0;
+                    for k in 0..8 {
+                        let c: Cell = std::array::from_fn(|i| vertex[i].wrapping_sub((k >> i) & 1));
+                        if (0..3).all(|i| c[i] < dims[i]) {
+                            mask |= self.surface[(c[2] * dims[1] + c[1]) * dims[0] + c[0]];
+                        }
+                    }
+                    for axis in 0..3 {
+                        if (mask >> (2 * axis)) & 3 == 3 {
+                            let v = vertex[axis];
+                            cuts[axis][v.saturating_sub(1)..(v + 1).min(dims[axis])].fill(true);
+                        }
+                    }
+                }
+            }
+        }
+        if !cuts.iter().flatten().any(|&cut| cut) {
+            return None;
+        }
+        let cells = (0..3).try_fold(1usize, |n, i| {
+            n.checked_mul(dims[i] + cuts[i].iter().filter(|&&cut| cut).count())
+        })?;
+        if cells > HOST_COOK_BYTES / BYTES_PER_VOXEL {
+            return None;
+        }
+        Some(std::array::from_fn(|i| {
+            let mut planes = vec![0];
+            for (k, w) in self.planes[i].windows(2).enumerate() {
+                if cuts[i][k] {
+                    planes.push(w[0] + w[1]);
+                }
+                planes.push(2 * w[1]);
+            }
+            planes
+        }))
+    }
 }
 
 // Allow for occupied-cell trees, lattice vertices, six tets per cell and
@@ -262,6 +314,19 @@ fn voxelize(
     (width, dims): (f64, Cell),
     winding_budget: usize,
 ) -> Result<VoxelGrid> {
+    let planes = dims.map(|n| (0..=n).collect());
+    voxelize_planes(points, faces, lower, width, planes, winding_budget)
+}
+
+fn voxelize_planes(
+    points: &[DVec3],
+    faces: &[[usize; 3]],
+    lower: DVec3,
+    width: f64,
+    planes: [Vec<usize>; 3],
+    winding_budget: usize,
+) -> Result<VoxelGrid> {
+    let dims: Cell = std::array::from_fn(|i| planes[i].len() - 1);
     // The last entry balances hits beyond the final cell centre. Every face
     // contributes to fixed bins, including on the finer topology-repair grids.
     let stride = dims[0].checked_add(1).context("winding row overflow")?;
@@ -282,8 +347,21 @@ fn voxelize(
     }
     let mut deltas = vec![0i64; bins];
     let grid: Vec<_> = points.iter().map(|&p| to_grid(p, lower, width)).collect();
-    let cell =
-        |p: DVec3| std::array::from_fn::<_, 3, _>(|i| (p[i].floor() as usize).min(dims[i] - 1));
+    let cell = |p: DVec3| {
+        std::array::from_fn::<_, 3, _>(|i| {
+            planes[i]
+                .partition_point(|&v| v as f64 <= p[i])
+                .saturating_sub(1)
+                .min(dims[i] - 1)
+        })
+    };
+    let centres: [Vec<f64>; 3] = std::array::from_fn(|i| {
+        planes[i]
+            .windows(2)
+            .map(|w| (w[0] + w[1]) as f64 * 0.5)
+            .collect()
+    });
+    let mut surface = vec![0u8; dims.iter().product()];
     let mut incidence = BTreeMap::<(usize, usize), (usize, i32)>::new();
     let mut occupied = BTreeSet::<Cell>::new();
     for ids in faces {
@@ -298,21 +376,33 @@ fn voxelize(
         // snap unit per axis, including at interpolated contact samples.
         // Expand the cell boxes by that bound so coverage includes every
         // cell the exact embedding can select. Winding still uses snapped rows.
-        let padding = DVec3::splat(COVERAGE_RADIUS - 0.5);
+        let padding = DVec3::splat(SNAP_PADDING);
+        let normal = (v[1] - v[0]).cross(v[2] - v[0]);
+        let mut directions = 0;
+        for axis in 0..3 {
+            if normal[axis] != 0.0 {
+                directions |= 1 << (2 * axis + usize::from(normal[axis] > 0.0));
+            }
+        }
         let lo = cell(v[0].min(v[1]).min(v[2]) - padding);
         let hi = cell(v[0].max(v[1]).max(v[2]) + padding);
         for z in lo[2]..=hi[2] {
             for y in lo[1]..=hi[1] {
-                let row = row_point(DVec3::new(0.0, y as f64 + 0.5, z as f64 + 0.5));
+                let row = row_point(DVec3::new(0.0, centres[1][y], centres[2][z]));
                 if let Some((hit, sign)) = crossing(v, q, row) {
-                    let x = ((hit - 0.5).ceil() as usize).min(dims[0]);
+                    let x = centres[0].partition_point(|&c| c < hit);
                     deltas[(z * dims[1] + y) * stride + x] += i64::from(sign);
                 }
                 for x in lo[0]..=hi[0] {
                     if intersects(
                         v,
-                        DVec3::new(x as f64 + 0.5, y as f64 + 0.5, z as f64 + 0.5),
+                        DVec3::new(centres[0][x], centres[1][y], centres[2][z]),
+                        DVec3::from_array(std::array::from_fn(|i| {
+                            let k = [x, y, z][i];
+                            (planes[i][k + 1] - planes[i][k]) as f64 * 0.5 + SNAP_PADDING
+                        })),
                     ) {
+                        surface[(z * dims[1] + y) * dims[0] + x] |= directions;
                         occupied.insert([x, y, z]);
                     }
                 }
@@ -340,7 +430,8 @@ fn voxelize(
     }
     Ok(VoxelGrid {
         occupied,
-        planes: dims.map(|n| (0..=n).collect()),
+        planes,
+        surface,
         width,
         source_topology: components(faces.iter().copied()),
     })
@@ -353,7 +444,6 @@ pub fn cook(points: &[DVec3], faces: &[[usize; 3]], resolution: usize) -> Result
 
 struct CookPlan {
     lower: DVec3,
-    extent: DVec3,
     resolution: usize,
     shape: (f64, Cell),
 }
@@ -386,27 +476,42 @@ impl CookPlan {
         let extent = upper - lower;
         ensure!(extent.min_element() > 0.0, "cooking source has zero extent");
         let shape = admitted_grid(extent, resolution)?;
-        Ok(Self { lower, extent, resolution, shape })
+        Ok(Self {
+            lower,
+            resolution,
+            shape,
+        })
     }
 
-    fn cook_samples(self, points: &[DVec3], faces: &[[usize; 3]], samples: &[DVec3]) -> Result<Volume> {
-        let Self { lower, extent, resolution, shape } = self;
+    fn cook_samples(
+        self,
+        points: &[DVec3],
+        faces: &[[usize; 3]],
+        samples: &[DVec3],
+    ) -> Result<Volume> {
+        let Self {
+            lower,
+            resolution,
+            shape,
+        } = self;
         let mut grid = voxelize(points, faces, lower, shape, HOST_COOK_BYTES)?;
         if let Err(original) = check_boundary(&grid.occupied, &grid.source_topology, resolution) {
-            let mut repaired = None;
-            for factor in [1, 2, 4] {
-                if factor > 1 {
-                    let fine = resolution
-                        .checked_mul(factor)
-                        .context("cooking resolution overflow")?;
-                    grid = voxelize(points, faces, lower, admitted_grid(extent, fine)?, HOST_COOK_BYTES)?;
+            let mut level = 0;
+            while !cook_grid::repair(&mut grid)? {
+                if level == 2 {
+                    return Err(original);
                 }
-                if cook_grid::adapt(&mut grid, factor)? {
-                    repaired = Some(grid);
-                    break;
+                let Some(planes) = grid.refinement_planes() else {
+                    return Err(original);
+                };
+                let width = grid.width * 0.5;
+                if width == 0.0 {
+                    return Err(original);
                 }
+                drop(grid);
+                grid = voxelize_planes(points, faces, lower, width, planes, HOST_COOK_BYTES)?;
+                level += 1;
             }
-            grid = repaired.with_context(|| format!("{original}; subdivision through four times the authored resolution could not preserve the boundary"))?;
         }
         let VoxelGrid {
             occupied,
@@ -713,6 +818,47 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("pinches")
+        );
+    }
+
+    #[test]
+    fn narrow_tunnel_cooks_without_a_uniform_fine_grid() -> Result<()> {
+        let ring: Vec<_> = block(3).into_iter().filter(|c| c[..2] != [1, 1]).collect();
+        let (mut points, faces) = cells_mesh(&ring, 1.0, DVec3::ZERO);
+        for p in &mut points {
+            for axis in 0..2 {
+                p[axis] = [0.0, 0.482, 0.518, 1.0][p[axis] as usize];
+            }
+            p.z /= 3.0;
+        }
+        let volume = cook(&points, &faces, 48)?;
+        for tet in &volume.elements {
+            let corners = tet.map(|i| volume.particles[i]);
+            // The central 1% square stays empty along the entire tunnel.
+            assert!((0..2).any(|axis| corners.iter().all(|p| p[axis] >= 0.505)
+                || corners.iter().all(|p| p[axis] <= 0.495)));
+        }
+        for (p, (element, weights)) in points.iter().zip(volume.embedding) {
+            let restored: DVec3 = volume.elements[element]
+                .into_iter()
+                .zip(weights)
+                .map(|(i, w)| volume.particles[i] * w)
+                .sum();
+            assert!(p.distance(restored) < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unresolved_cavity_reports_authored_topology() {
+        let mut points = cube(0.0, 1.0);
+        points.extend(cube(0.4999, 0.5001));
+        let mut faces = FACES.to_vec();
+        faces.extend(FACES.map(|[a, b, c]| [8 + a, 8 + c, 8 + b]));
+        let error = cook(&points, &faces, 48).err().unwrap().to_string();
+        assert!(
+            error.contains("voxel resolution 48 changes the cooking boundary"),
+            "{error}"
         );
     }
 

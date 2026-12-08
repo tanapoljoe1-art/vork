@@ -74,6 +74,7 @@ pub struct Scene {
 pub enum Texture {
     File(PathBuf),
     Packaged(String),
+    Unresolved(String),
 }
 
 impl Scene {
@@ -156,14 +157,23 @@ impl Scene {
             return Some(Texture::Packaged(path));
         }
         let file = self.stage.asset_path(prim, c"inputs:file")?;
-        let anchor = self.stage.asset_anchor(prim, c"inputs:file")?;
-        Some(Texture::File(normalize(
-            &self
-                .layers
-                .get(&Path::new(&anchor).canonicalize().ok()?)?
-                .parent()?
-                .join(file),
-        )))
+        let layer = self
+            .stage
+            .asset_anchor(prim, c"inputs:file")
+            .and_then(|anchor| Path::new(&anchor).canonicalize().ok())
+            .and_then(|anchor| self.layers.get(&anchor))
+            // A root package is itself in the layer map. Only loose layers
+            // have a host directory against which authored assets can resolve.
+            .filter(|layer| {
+                !layer
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("usdz"))
+            })
+            .and_then(|layer| layer.parent());
+        Some(match layer {
+            Some(directory) => Texture::File(normalize(&directory.join(file))),
+            None => Texture::Unresolved(file),
+        })
     }
 }
 
@@ -184,6 +194,22 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the installed OpenUSD reader"]
+    fn missing_package_images_keep_their_authored_names() -> Result<()> {
+        let scene = Scene::read(
+            Path::new("material.usdz"),
+            include_bytes!("../tests/material.usdz"),
+            |_| anyhow::bail!("package unexpectedly requested an external layer"),
+        )?;
+        for (prim, expected) in [("/Root/Image", "root.png"), ("/Child/Image", "child.png")] {
+            assert!(
+                matches!(scene.texture(scene.ids[prim]), Some(Texture::Unresolved(name)) if name == expected)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires the installed OpenUSD reader"]

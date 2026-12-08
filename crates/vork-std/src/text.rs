@@ -600,38 +600,52 @@ fn mesh_outlines(
         bridges.extend(shapes.into_iter().flatten());
         shapes = nonzero_shapes(&bridges, false);
     }
-    let shapes = shapes
-        .into_iter()
-        .map(|shape| {
-            shape
+    let mut placed_shapes = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let mut contours = Vec::with_capacity(shape.len());
+        for (i, source) in shape.into_iter().enumerate() {
+            let mut ring = source
                 .into_iter()
-                .enumerate()
-                .map(|(i, ring)| {
-                    let mut ring = ring
-                        .into_iter()
-                        .map(|[x, y]| {
-                            point(
-                                ((x - origin_x) * f64::from(scale)) as f32 + 0.,
-                                ((y + origin_y) * f64::from(scale)) as f32 + 0.,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    if (orientation::area_sign(&ring) > 0) != (i == 0) {
-                        ring.reverse();
-                    }
-                    ring
+                .map(|[x, y]| {
+                    point(
+                        ((x - origin_x) * f64::from(scale)) as f32 + 0.,
+                        ((y + origin_y) * f64::from(scale)) as f32 + 0.,
+                    )
                 })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
+                .collect::<Vec<_>>();
+            // Placement can round distinct boolean vertices to the same mesh point.
+            ring.dedup();
+            if ring.first() == ring.last() {
+                ring.pop();
+            }
+            let winding = if ring.len() < 3 {
+                0
+            } else {
+                orientation::area_sign(&ring)
+            };
+            if winding == 0 {
+                if i == 0 {
+                    break; // Holes belong only to a surviving exterior.
+                }
+                continue;
+            }
+            if (winding > 0) != (i == 0) {
+                ring.reverse();
+            }
+            contours.push(ring);
+        }
+        if !contours.is_empty() {
+            placed_shapes.push(contours);
+        }
+    }
     let depth = o.extrude + o.bevel_depth;
     ensure!(
         depth.is_finite(),
         "text extrusion and bevel sum must be finite"
     );
-    let radii = bevel_radii(&shapes, o.bevel_depth);
+    let radii = bevel_radii(&placed_shapes, o.bevel_depth)?;
     let mut mesh = Mesh::default();
-    for (contours, radius) in shapes.iter().zip(radii) {
+    for (contours, radius) in placed_shapes.iter().zip(radii) {
         mesh_shape(
             contours,
             scale * MERGE,
@@ -649,15 +663,15 @@ fn double(p: Point) -> DVec2 {
 }
 
 /// Unit outward normal and in-plane displacement per unit bevel radius at a corner.
-fn wall_frame(prev: Point, at: Point, next: Point) -> (DVec2, DVec2) {
-    let a = (double(at) - double(prev)).normalize();
-    let b = (double(next) - double(at)).normalize();
-    let normal = -(a + b).perp().normalize();
+fn wall_frame(prev: Point, at: Point, next: Point) -> Option<(DVec2, DVec2)> {
+    let a = (double(at) - double(prev)).try_normalize()?;
+    let b = (double(next) - double(at)).try_normalize()?;
+    let normal = -(a + b).perp().try_normalize()?;
     let miter = normal / normal.dot(-b.perp());
-    (normal, miter)
+    miter.is_finite().then_some((normal, miter))
 }
 
-fn frames(contour: &[Point]) -> impl Iterator<Item = (DVec2, DVec2)> + Clone + '_ {
+fn frames(contour: &[Point]) -> impl Iterator<Item = Option<(DVec2, DVec2)>> + Clone + '_ {
     (0..contour.len()).map(|i| {
         wall_frame(
             contour[(i + contour.len() - 1) % contour.len()],
@@ -807,9 +821,9 @@ fn visit_bevel_overlaps(edges: &[BevelEdge], query: &BevelEdge, visit: &mut impl
     visit_bevel_overlaps(right, query, visit);
 }
 
-fn bevel_radii(shapes: &[Vec<Vec<Point>>], requested: f32) -> Vec<f32> {
+fn bevel_radii(shapes: &[Vec<Vec<Point>>], requested: f32) -> Result<Vec<f32>> {
     if requested == 0. {
-        return vec![0.; shapes.len()];
+        return Ok(vec![0.; shapes.len()]);
     }
 
     let mut limits = vec![f64::from(requested); shapes.len()];
@@ -817,8 +831,10 @@ fn bevel_radii(shapes: &[Vec<Vec<Point>>], requested: f32) -> Vec<f32> {
     let mut edges = Vec::new();
     for (shape, contours) in shapes.iter().enumerate() {
         for ring in contours {
-            let corners = ring.iter().copied().map(double).zip(frames(ring).map(|(_, m)| m));
+            let corners = ring.iter().copied().map(double).zip(frames(ring));
             for ((a, u), (b, v)) in corners.clone().zip(corners.cycle().skip(1)) {
+                let (_, u) = u.context("degenerate text outline corner")?;
+                let (_, v) = v.context("degenerate text outline corner")?;
                 let length = (b - a).length();
                 let shrink = (u - v).dot((b - a) / length);
                 if shrink > 0. {
@@ -846,7 +862,7 @@ fn bevel_radii(shapes: &[Vec<Vec<Point>>], requested: f32) -> Vec<f32> {
             }
         });
     }
-    limits.into_iter().map(|r| r as f32).collect()
+    Ok(limits.into_iter().map(|r| r as f32).collect())
 }
 
 fn mesh_shape(
@@ -867,14 +883,12 @@ fn mesh_shape(
     let extent = f64::from((hi - lo).x.max((hi - lo).y));
     let caps = crate::extrude::fill_cap(contours, 2. * merge.max(f32::from_bits(2)), extent)
         .context("tessellate font outlines")?;
+    let sides = if depth > 0. { 2 } else { 1 };
+    crate::check_shape_vertices(mesh.p.len(), caps.vertices.len(), sides)?;
     let cap_base = mesh.p.len() as u32;
     let cap_len = caps.vertices.len() as u32;
     let cap_signs = [1., -1.];
-    for (side, &sign) in cap_signs
-        .iter()
-        .take(if depth > 0. { 2 } else { 1 })
-        .enumerate()
-    {
+    for (side, &sign) in cap_signs.iter().take(sides).enumerate() {
         let base = cap_base + side as u32 * cap_len;
         for p in &caps.vertices {
             mesh.vertex([p.x, p.y, sign * depth], [0., 0., sign]);
@@ -931,7 +945,10 @@ fn mesh_shape(
         Default::default()
     };
     for contour in contours {
-        let normals = frames(contour).collect::<Vec<_>>();
+        crate::check_shape_vertices(mesh.p.len(), contour.len(), rings.len())?;
+        let normals = frames(contour)
+            .collect::<Option<Vec<_>>>()
+            .context("degenerate text outline corner")?;
         let mut rows = Vec::new();
         if radius > 0. {
             rows.push(
@@ -1231,6 +1248,41 @@ pub(crate) mod tests {
             let mesh = mesh_outlines(&options, &[rings], 0.02, [0.; 2]).unwrap();
             assert_boolean_solid(mesh).unwrap();
         }
+    }
+
+    #[test]
+    fn text_mesh_discards_edges_collapsed_by_final_placement() {
+        // At 2^24 the f32 spacing is two. The short horizontal edge
+        // disappears, while the surrounding outline still encloses area.
+        let outline = vec![
+            point(0., 0.),
+            point(1., 0.),
+            point(8., -4.),
+            point(8., -12.),
+            point(0., -12.),
+        ];
+        let options = Options {
+            extrude: 2.,
+            ..Options::default()
+        };
+        let mesh = mesh_outlines(&options, &[vec![outline]], 1., [-16_777_216., 0.]).unwrap();
+        assert_boolean_solid(mesh).unwrap();
+    }
+
+    #[test]
+    fn placement_discards_collapsed_holes_and_components() {
+        let exterior = square_outline(0., 0., 32.);
+        let mut hole = square_outline(8., 8., 1.);
+        hole.reverse();
+        let glyphs = vec![vec![exterior, hole], vec![square_outline(40., 0., 1.)]];
+        let options = Options {
+            extrude: 2.,
+            ..Options::default()
+        };
+        let origin = [-16_777_216., 0.];
+        let mesh = mesh_outlines(&options, &glyphs, 1., origin).unwrap();
+        assert!(mesh.p.iter().all(|p| p[0] <= 16_777_248.));
+        assert_boolean_solid(mesh).unwrap();
     }
 
     #[test]

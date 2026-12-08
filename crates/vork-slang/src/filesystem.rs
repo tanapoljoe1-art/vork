@@ -67,13 +67,8 @@ impl RevisionFiles {
             r.borrow().as_ref().is_some_and(|files| files.get(&Query { op: 0, path }).is_some_and(Option::is_some))))
     }
     pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
-        if let Some(files) = vork_inputs::ExportBytes::current() { return files.read(path).map(|bytes| bytes.to_vec()); }
-        if REVISION.with(|r| r.borrow().is_none()) { return fs::read(path); }
         let query = Query { op: 0, path: std::path::absolute(path)? };
-        match REVISION.with(|r| r.borrow().as_ref().and_then(|files| files.get(&query).cloned())) {
-            Some(value) => value.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound)),
-            None => fs::read(path),
-        }
+        scoped_observation(&query).unwrap_or_else(|| fs::read(&query.path))
     }
 }
 pub struct RevisionScope(Option<std::sync::Arc<Observations>>);
@@ -81,20 +76,28 @@ impl Drop for RevisionScope {
     fn drop(&mut self) { REVISION.with(|r| r.replace(self.0.take())); }
 }
 
-pub(super) fn observe(query: &Query) -> Option<Vec<u8>> {
+// A recorded revision answer (including absence) belongs to the published
+// compiler inputs. Only unrecorded queries reach the current export.
+fn scoped_observation(query: &Query) -> Option<std::io::Result<Vec<u8>>> {
+    let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
     if let Some(value) = REVISION.with(|r| r.borrow().as_ref().and_then(|files| files.get(query).cloned())) {
-        return value;
+        return Some(value.ok_or_else(missing));
     }
-    if let Some(files) = vork_inputs::ExportBytes::current() {
-        return match query.op {
-            0 => files.read(&query.path).ok().map(|bytes| bytes.to_vec()),
-            1 => files.canonical(&query.path).map(|p| compiler_path(&p).into_bytes()),
-            2 => files.is_file(&query.path).map(|is_file| vec![u8::from(is_file)]),
-            _ => None,
-        };
+    let files = vork_inputs::ExportBytes::current()?;
+    Some(match query.op {
+        0 => files.read(&query.path).map(|bytes| bytes.to_vec()),
+        1 => files.canonical(&query.path).map(|p| compiler_path(&p).into_bytes()).ok_or_else(missing),
+        2 => files.is_file(&query.path).map(|is_file| vec![u8::from(is_file)]).ok_or_else(missing),
+        _ => Err(missing()),
+    })
+}
+
+pub(super) fn observe(query: &Query) -> Option<Vec<u8>> {
+    let query = Query { op: query.op, path: std::path::absolute(&query.path).ok()? };
+    match scoped_observation(&query) {
+        Some(result) => result.ok(),
+        None => observe_local(&query),
     }
-    if query.op == 0 { return RevisionFiles::read(&query.path).ok(); }
-    observe_local(query)
 }
 
 fn observe_local(query: &Query) -> Option<Vec<u8>> {
@@ -818,5 +821,37 @@ mod tests {
             compiler_path(Path::new(r"\\?\UNC\server\shot\palette.slang")),
             "//server/shot/palette.slang"
         );
+    }
+
+    #[test]
+    fn revision_and_export_resolve_the_same_compiler_input() {
+        let relative = Path::new("Cargo.toml");
+        let absolute = std::path::absolute(relative).unwrap();
+        let export = vork_inputs::ExportBytes::default();
+        let exported = export.read(relative).unwrap();
+        export.seal();
+        let _export = vork_inputs::Receipt::for_export(export).enter();
+        for observation in [Some(Some(b"published".to_vec())), Some(None), None] {
+            let mut files = Observations::new();
+            if let Some(value) = &observation {
+                files.insert(Query { op: 0, path: absolute.clone() }, value.clone());
+            }
+            let _revision = RevisionFiles::new(files).enter();
+            let expected = observation.unwrap_or_else(|| Some(exported.to_vec()));
+            for path in [relative, &absolute] {
+                let direct = RevisionFiles::read(path);
+                if expected.is_none() {
+                    assert_eq!(direct.as_ref().unwrap_err().kind(), std::io::ErrorKind::NotFound);
+                }
+                assert_eq!(direct.ok(), expected);
+                assert_eq!(observe(&Query { op: 0, path: path.into() }), expected);
+            }
+        }
+
+        // A sealed export rejects an unadmitted file even when it exists locally.
+        let unadmitted = Path::new("src/lib.rs");
+        assert!(unadmitted.is_file());
+        assert_eq!(RevisionFiles::read(unadmitted).unwrap_err().kind(), std::io::ErrorKind::Other);
+        assert_eq!(observe(&Query { op: 0, path: unadmitted.into() }), None);
     }
 }

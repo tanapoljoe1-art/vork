@@ -1,6 +1,6 @@
 import re
 import unittest
-from typing import get_args, get_type_hints, is_typeddict
+from typing import get_type_hints, is_typeddict
 import vork
 from vork import std, _render_arguments as render_arguments
 import vork.types as types
@@ -97,6 +97,9 @@ class GeneratedTypes(unittest.TestCase):
     def test_render_options_map_to_cli_flags(self):
         self.assertEqual(render_arguments('shot.json', 'a.png', at=0, set={'resolution': [64, 32]}),
                          ['render', 'shot.json', '--out', 'a.png', '--at', '0', '--set', 'resolution=[64,32]'])
+        for size in ('16x24', '16,24'):
+            self.assertEqual(render_arguments('shot.json', 'a.png', set={'resolution': size})[-2:],
+                             ['--set', 'resolution=' + size])
         self.assertEqual(render_arguments('shot.json', 'a.png', set={'camera': 'side view'}),
                          ['render', 'shot.json', '--out', 'a.png', '--set', 'camera="side view"'])
         for key in ['render.camera', 'render.background', 'render.resolution', 'settings.seed', 'exposure']:

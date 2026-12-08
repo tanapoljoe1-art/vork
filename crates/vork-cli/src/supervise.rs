@@ -204,6 +204,9 @@ pub fn render() -> Result<()> {
         drop(journal);
         std::process::exit(exit_code(status));
     }
+    if let Err(error) = crate::setup::start_catalogue(journal.path()) {
+        eprintln!("Could not start background shader setup: {error:#}");
+    }
     Ok(())
 }
 
@@ -303,6 +306,9 @@ impl SessionWorker {
                 + reply["result"]["object_index"]["bytes"].as_u64().unwrap_or(0))?;
             let mut pixels = vec![0; len];
             self.output.read_exact(&mut pixels).context("read worker pixels")?;
+            if let Err(error) = crate::setup::start_catalogue(self.journal.path()) {
+                eprintln!("Could not start background shader setup: {error:#}");
+            }
             return Ok((reply, pixels));
         }
         let status = self.child.wait().context("reap session worker")?;

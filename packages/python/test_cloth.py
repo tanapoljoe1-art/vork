@@ -80,6 +80,15 @@ class ClothTest(unittest.TestCase):
             )
         )
 
+    def test_self_contact_without_a_body_emits_no_body_hooks(self):
+        s = scene()
+        attach(s, "fabric")
+        for name, program in s["programs"].items():
+            with self.subTest(program=name):
+                source = program.get("source", "")
+                self.assertNotIn("cloth_body_generate", source)
+                self.assertNotIn("cloth_collider_update", source)
+
     def test_rest_positions_and_named_capacity_receipt(self):
         s = scene()
         positions = copy.deepcopy(s["buffers"]["p"]["data"])
@@ -155,23 +164,21 @@ class ClothTest(unittest.TestCase):
                     attach(s, "fabric", collider="collider")
                 self.assertEqual(s, before)
 
-    def test_soft_body_collider_refusal_names_the_collider(self):
-        s = scene()
-        s["simulation"] = dict(solvers=[
-            dict(library="sim/soft", options=dict(name="jelly")),
-        ])
-        s["geometry"]["jelly_boundary_mesh"] = dict(
-            attributes=dict(POSITION="jelly_boundary"),
-            status=dict(buffer="jelly_inversion"),
-        )
-        s["nodes"].append(dict(type="mesh", name="jelly_surface",
-                               geometry="jelly_boundary_mesh"))
-        before = copy.deepcopy(s)
-        with self.assertRaisesRegex(
-            ValueError, "collider 'jelly_surface' is a soft body.*native triangle mesh"
-        ):
-            attach(s, "fabric", collider="jelly_surface")
-        self.assertEqual(s, before)
+    def test_collider_ownership_is_checked_at_scene_admission(self):
+        for options in ({}, {"name": "jelly"}):
+            with self.subTest(options=options):
+                s = scene()
+                s["simulation"] = dict(dt="1/240", solvers=[
+                    dict(library="sim/soft", options=options),
+                ])
+                s["geometry"]["proxy"] = dict(
+                    attributes=dict(POSITION="p"),
+                    status=dict(buffer="jelly_inversion"),
+                )
+                s["nodes"].append(dict(type="mesh", name="proxy", geometry="proxy"))
+                attach(s, "fabric", collider="proxy")
+                self.assertTrue(any({"geometry": "proxy"} in m.get("inputs", {}).values()
+                                    for m in s["materials"].values()))
 
     def test_authored_predecessor_normals_survive(self):
         s = scene()

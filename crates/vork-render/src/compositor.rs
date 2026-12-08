@@ -569,3 +569,32 @@ mod coverage_plan_tests {
         assert_eq!(requested.visibility_samples(&settings,16),16);
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires real GPU and pinned Slang"]
+fn coverage_intrinsic_accepts_wgsl_whitespace() -> Result<()> {
+    let source = "struct Inputs {}; float4 composite(CompositeContext ctx, Inputs i) {
+        return float4(0., 0., 0.5, 1.);
+    }";
+    let scene = serde_json::json!({
+        "version": 2,
+        "render": {"resolution": [1, 1]},
+        "nodes": [{"type": "camera"}],
+        "composition": {"space": "3d", "compositor": [{"material": {"program": "read"}}]},
+        "programs": {"read": {"source": source}}
+    });
+    let renderer = Renderer::new()?;
+    let mut installed = renderer.install(vork_scene::v2::from_test_value(scene)?, Path::new("."))?;
+    let program = installed.compositor.values_mut().next().unwrap();
+    // Exercise the backend ABI directly, with legal whitespace at the call site.
+    program.compiled.wgsl.push_str(
+        "\nfn probe_coverage() -> vec2<u32> { return vork_compositor_coverage (0u, vec2<i32>(0), 0u); }"
+    );
+    let mut slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+    slot.submit_outputs(&installed, &renderer, 0., ReadbackOutputs {
+        float: FloatOutputs { color: true, ..Default::default() }, ..Default::default()
+    })?;
+    assert_eq!(slot.collect(&renderer)?.linear_rgba.unwrap(), [[0., 0., 0.5, 1.]]);
+    Ok(())
+}

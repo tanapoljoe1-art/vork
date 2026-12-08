@@ -19,11 +19,7 @@ GPU modules: #include "fluid/config.slang", "fluid/solver.slang",
 solver and reconstruction share the volume integral in "fluid/volume.slang".
 Includes share the program's generated buffer accessors. Each program declares
 struct Inputs {}; and #define FLUID_PASS fluid_bin_clear (its named pass), then
-includes the module, which defines compute and reaches only that pass. Wrappers
-without FLUID_PASS select the pass from an int stage input, as before 0.9; surface
-and film have one pass and run it. All read the module's one pass table
-(fluid/entry.slang): a pass name outside it does not compile, and vork refuses a
-stage outside it when it loads the scene.
+includes the module, which defines compute and reaches only that pass. Each module lists its supported names in FluidPass.
 
 Physical controls: extent (domain half-size, metres), scale (metres/solver unit),
 gravity (m/s², downward Y), surface_tension (N/m), density (kg/m³), particle_budget

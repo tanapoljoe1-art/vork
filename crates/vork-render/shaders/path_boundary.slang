@@ -36,8 +36,8 @@ PathBoundary path_boundary(uint object, Closure c, uint medium=0xffffffffu) {
 #ifdef VORK_UNIT_BOUNDARY_IOR
     b.ior=c.specular_ior;
 #else
-    b.ior=dielectric_bulk_ior(c.specular_ior,c.specular_weight,1.);
-    b.reference_ior=c.specular_ior;b.specular_weight=c.specular_weight;
+    b.specular_weight=optical_ior_weight(c);
+    b.reference_ior=c.specular_ior;b.ior=dielectric_bulk_ior(b.reference_ior,b.specular_weight,1.);
 #endif
     b.dispersion_scale=c.transmission_dispersion_scale;b.dispersion_abbe=c.transmission_dispersion_abbe_number;
     RgbMedium rgb={c.transmission_color,c.transmission_depth};
@@ -94,37 +94,31 @@ void boundary_memory_fence() {
 uint boundary_heap_groups() {return shader_errors[REG_SHADER_DIAGNOSTICS_WORDS];}
 uint boundary_node_at(uint node) {return REG_PATH_BOUNDARY_HEADER_WORDS+boundary_heap_groups()+(node-1u)*boundary_node_words;}
 // Raster interior lists claim individual bitmap bits.
-uint boundary_allocate<let width:uint=1u>() {
+uint boundary_allocate() {
     let groups=boundary_heap_groups();if(groups==0u) return 0u;
     uint first;InterlockedAdd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+1],1u,first);first%=groups;
     for(uint i=0u;i<groups;i++) {
         let group=(first+i)%groups;uint used;
         InterlockedOr(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+REG_PATH_BOUNDARY_HEADER_WORDS+group],0u,used);
         uint available=~used;
-        if(width==4u) available=(available & (available>>1u) & (available>>2u) & (available>>3u)) & 0x11111111u;
-        // Claim a candidate in one read-modify-write. On a partial claim only
-        // the bits that changed from zero belong to us. Release exactly those
-        // before trying the next aligned range. No existing owner is disturbed.
         for(uint candidate=0u;;candidate++) {
             if(available==0u) break;
-            if(loop_exhausted(candidate,REG_PATH_BOUNDARY_GROUP_NODES/width,REG_LOOP_SITE_BOUNDARY_BITMAP)) return 0u;
+            if(loop_exhausted(candidate,REG_PATH_BOUNDARY_GROUP_NODES,REG_LOOP_SITE_BOUNDARY_BITMAP)) return 0u;
             let bit=firstbitlow(available);
             available &= available-1u;
-            let mask=((1u<<width)-1u)<<bit;
+            let mask=1u<<bit;
             uint previous;
             InterlockedOr(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+REG_PATH_BOUNDARY_HEADER_WORDS+group],mask,previous);
             if((previous&mask)==0u) {boundary_memory_fence();return group*REG_PATH_BOUNDARY_GROUP_NODES+bit+1u;}
-            let acquired=mask & ~previous;
-            if(acquired!=0u) InterlockedAnd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+REG_PATH_BOUNDARY_HEADER_WORDS+group],~acquired);
         }
     }
     return 0u;
 }
-void boundary_free<let width:uint=1u>(uint node) {
+void boundary_free(uint node) {
     // Finish all accesses before another invocation can claim this slot.
     boundary_memory_fence();
     let slot=node-1u;
-    InterlockedAnd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+REG_PATH_BOUNDARY_HEADER_WORDS+slot/REG_PATH_BOUNDARY_GROUP_NODES],~(((1u<<width)-1u)<<(slot%REG_PATH_BOUNDARY_GROUP_NODES)));
+    InterlockedAnd(shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+REG_PATH_BOUNDARY_HEADER_WORDS+slot/REG_PATH_BOUNDARY_GROUP_NODES],~(1u<<(slot%REG_PATH_BOUNDARY_GROUP_NODES)));
 }
 struct BoundaryEntry {PathBoundary boundary;uint tag;float exit_distance;};
 // Each queued path has a contiguous row of `limit` descriptors in the arena.
@@ -139,13 +133,12 @@ struct PathOccupancy<let overlap:uint> {
     static const uint capacity=overlap==sparse_path_boundaries ? overlap : (can_spill ? REG_PATH_REGISTER_BOUNDARIES : overlap);
     static const uint inline_count = capacity == sparse_path_boundaries ? 0u : capacity;
     BoundaryEntry active[inline_count>0u ? inline_count : 1u];
-    static const uint page_size = 1u;
     uint count;uint spill;uint limit;
     uint node(uint index) {
         if(capacity==sparse_path_boundaries) return spill+index;
         var result=spill;
-        for(uint i=(count-1u)/page_size;i>index/page_size;i--) result=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(result)];
-        return result+index%page_size;
+        for(uint i=count-1u;i>index;i--) result=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(result)];
+        return result;
     }
     BoundaryEntry entry(uint index) {
         if(!can_spill || index<inline_count) {
@@ -234,9 +227,9 @@ struct PathOccupancy<let overlap:uint> {
             InterlockedMax(shader_errors[REG_PATH_INTERIOR_ROW_FULL_WORD],limit);
             return false;
         }
-        if(capacity!=sparse_path_boundaries && count>=inline_count && count%page_size==0u) {
+        if(capacity!=sparse_path_boundaries && count>=inline_count) {
             if(!can_spill) return false;
-            let allocated=boundary_allocate<page_size>();if(allocated==0u) return false;
+            let allocated=boundary_allocate();if(allocated==0u) return false;
             shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(allocated)]=spill;spill=allocated;
         }
         count++;set_entry(count-1u,e);return true;
@@ -298,8 +291,8 @@ struct PathOccupancy<let overlap:uint> {
         pop();
     }
     [mutating] void pop() {
-        if(capacity!=sparse_path_boundaries && can_spill && count>inline_count && (count-1u)%page_size==0u) {
-            let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free<page_size>(released);
+        if(capacity!=sparse_path_boundaries && can_spill && count>inline_count) {
+            let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free(released);
         }
         count--;
     }
@@ -321,13 +314,12 @@ struct PathOccupancy<let overlap:uint> {
     [mutating] void clear() {
         if(capacity!=sparse_path_boundaries && can_spill && spill!=0u) {
             let entries=count-min(count,inline_count);
-            let pages=entries/page_size+uint(entries%page_size!=0u);
             for(uint visits=0u;;visits++) {
                 if(spill==0u) break;
-                if(loop_exhausted(visits,pages,REG_LOOP_SITE_BOUNDARY_CLEAR)) break;
+                if(loop_exhausted(visits,entries,REG_LOOP_SITE_BOUNDARY_CLEAR)) break;
                 let released=spill;
                 spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];
-                boundary_free<page_size>(released);
+                boundary_free(released);
             }
         }
         count=0u;

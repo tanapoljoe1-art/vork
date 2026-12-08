@@ -80,7 +80,7 @@ impl Resources {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         let catcher_base=planes.saturating_sub(4 + if !capture {4} else {0});
         // Offline preparation compiled the portable stages during install. Only a draw records transport.
-        if !r.noop() && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies,None)?;}
+        if !r.noop() && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies)?;}
         let accumulation = buffer(
             "linear sample accumulation",
             if needs_source && (exposure_samples > 1 || !compositor.is_empty() || s.has_catchers || denoiser.is_some() || reconstruct) {
@@ -163,8 +163,9 @@ impl Resources {
             )?;
         }
         let [surface_bytes, caster_bytes] = view_desc.studio_workspace.unwrap_or([4, 4]);
-        let studio_depth = buffer("studio observations and receiver guides", surface_bytes, wgpu::BufferUsages::STORAGE);
-        let studio_casters = buffer("studio caster hierarchy", caster_bytes, wgpu::BufferUsages::STORAGE);
+        // Every view rebuilds these guides before reading them in the same resolve.
+        let studio_depth = s.transients.buffer(d, crate::graph::STUDIO_RECEIVERS, surface_bytes, wgpu::BufferUsages::STORAGE);
+        let studio_casters = s.transients.buffer(d, crate::graph::STUDIO_CASTERS, caster_bytes, wgpu::BufferUsages::STORAGE);
         let resolve_entries = vec![
                 entry(72, studio_casters.as_entire_binding()),
                 entry(71, studio_depth.as_entire_binding()),
@@ -265,9 +266,9 @@ pub(crate) fn studio_workspace(limits: &wgpu::Limits, [w, h]: [u32; 2], samples:
     let words = |block| u64::from(w.div_ceil(block)) * u64::from(h.div_ceil(block));
     let multisampled = samples > 1;
     let receiver = words(1).saturating_mul(if multisampled {16} else {4});
-    crate::gpu_memory::storage_binding(limits, "studio observations and receiver guides", receiver, "reduce resolution")?;
+    crate::gpu_memory::storage_binding(limits, crate::graph::STUDIO_RECEIVERS, receiver, "reduce resolution")?;
     let caster = 4 * (if multisampled {words(1)} else {0} + words(4) + words(32));
-    crate::gpu_memory::storage_binding(limits, "studio caster hierarchy", caster, "reduce resolution")?;
+    crate::gpu_memory::storage_binding(limits, crate::graph::STUDIO_CASTERS, caster, "reduce resolution")?;
     Ok([receiver, caster])
 }
 

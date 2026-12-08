@@ -101,6 +101,11 @@ pub(crate) struct PathStage {
     pub(crate) requires_medium: bool,
     /// Links the medium density callables.
     pub(crate) medium_calls: bool,
+    /// On ray-tracing pipelines, calls its per-chord medium leg as an engine
+    /// callable after the propagation and sensor units. A resume shader per
+    /// call site holds the rest of the chord loop; outside the loop the leg's
+    /// own call sites no longer multiply that loop.
+    pub(crate) medium_leg_unit: bool,
     /// A straight-ray medium segment stage: it can name the density body when
     /// one bounded carrier program is installed, and reuse a repeated
     /// homogeneous coefficient evaluation.
@@ -141,7 +146,7 @@ const fn stage(mode: u32, entry: &'static str, launch: Launch) -> PathStage {
     PathStage {
         mode, entry, launch, kind: Kind::Engine, flight: Flight::Straight, sensor: Sensor::None,
         material_table: false, surface_bank: false, film: false, direct: false, requires_medium: false,
-        medium_calls: false, straight_medium: false, hair: false, photon: false, inline_flight: false,
+        medium_calls: false, medium_leg_unit: false, straight_medium: false, hair: false, photon: false, inline_flight: false,
         staged_flight: false, volume_sources: false, lamp_hits: false, lit_direction: false, walk: false, starts_closest_queue: false,
         eye_only: false, controls: true, marker: mode, lit_marker: None, warm: 3, group: 6,
     }
@@ -154,7 +159,7 @@ const fn alias(mode: u32, program: u32, word: u32) -> PathStage {
 macro_rules! flags {
     ($($flag:ident),*) => { impl PathStage { $(const fn $flag(mut self) -> Self { self.$flag = true; self })* } };
 }
-flags!(material_table, surface_bank, film, direct, requires_medium, medium_calls, straight_medium, hair, photon,
+flags!(material_table, surface_bank, film, direct, requires_medium, medium_calls, medium_leg_unit, straight_medium, hair, photon,
     inline_flight, staged_flight, volume_sources, lamp_hits, lit_direction, walk, starts_closest_queue, eye_only);
 
 impl PathStage {
@@ -235,7 +240,7 @@ pub(crate) const STAGES: [PathStage; 53] = [
     stage(48, "walk_subsurface<StagedSubsurfaceSegments>(DispatchRaysIndex())", Queue(QUEUE_WALK)).flight(Only).walk().marker(17)
         .lit().warm(5),
     stage(49, "closest_hit<Programs,true>(DispatchRaysIndex())", Queue(QUEUE_CLOSEST)).flight(Only).material_table().medium_calls()
-        .starts_closest_queue().sensor(Sensor::Flight).warm(5),
+        .medium_leg_unit().starts_closest_queue().sensor(Sensor::Flight).warm(5),
     stage(50, "propagated_shadow<Programs>(DispatchRaysIndex())", Queue(QUEUE_CONNECTION)).flight(Only).material_table().medium_calls()
         .lit().warm(5),
     stage(51, "propagated_light<Programs,true>(DispatchRaysIndex())", Queue(QUEUE_CONNECTION)).flight(Only).material_table()

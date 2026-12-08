@@ -7,13 +7,6 @@ import tempfile
 from radv_receipts import contract, matching_receipts, module_identity, read_snapshot
 
 
-# The watch's original height-fog receipt uses the generic qualification
-# scene ID. Attribute this exact module even if it gets a newer receipt.
-KNOWN_PROGRAMS = {
-    "52b725e00f03d300289dc07fd4ff6e1a2da5a0b434334f77ee6e8815a722a39a": "std/height_fog stage-30 raygen",
-}
-
-
 def main(digest, entry):
     sha, identity = module_identity(digest, entry, sys.stdin.buffer.read())
     identity = f"{identity} SHA-256 {sha}"
@@ -31,7 +24,7 @@ def main(digest, entry):
         if admissions := os.environ.get("VORK_RADV_ADMISSIONS_DIR"):
             row = next(row for row in rows if row["id"] == rid)
             scene = row.get("scene_id")
-            program = row["settings"].get("program") or KNOWN_PROGRAMS.get(digest)
+            program = row["settings"].get("program") or os.environ.get("VORK_RADV_PROGRAM")
             label = identity
             if scene and scene != "vork-raygen/qualification":
                 label += f"; scene {scene}"

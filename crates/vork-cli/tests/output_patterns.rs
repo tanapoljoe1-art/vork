@@ -181,11 +181,16 @@ fn shorter_overwrite_and_benchmarks_do_not_claim_old_frames() {
     let preserved = snapshot(&[
         "000000.png", "000002.png", "000003.png",
         "000000.depth.png", "000001.depth.png", "000002.depth.png", "000003.depth.png",
-        "camera.json", "meta.json", "timings.json", "notes.txt",
+        "camera.json", "timings.json", "notes.txt",
     ]);
     render(&["--frame-start", "1", "--frame-end", "1"]);
     assert!(out.join("000001.png").exists());
-    // Each invocation leaves files it did not select, including old receipts.
+    assert!(!out.join("meta.json").exists());
+    for (name, indices) in [("000000-000000.meta.json", vec![0]), ("000002-000003.meta.json", vec![2,3])] {
+        let receipt: serde_json::Value = serde_json::from_slice(&read(name)).unwrap();
+        let covered: Vec<_> = receipt["frames"].as_array().unwrap().iter().map(|r| r["index"].as_u64().unwrap()).collect();
+        assert_eq!(covered, indices);
+    }
     assert_preserved(&preserved);
     // Every written render writes its own timing report; a chunk's sidecars name its frames.
     let timing: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("000001-000001.timings.json")).unwrap()).unwrap();
@@ -235,21 +240,27 @@ fn interrupted_overwrite_has_no_completion_record() {
     let mut changed: serde_json::Value = serde_json::from_slice(&std::fs::read(&scene).unwrap()).unwrap();
     changed["render"]["background"] = serde_json::json!([0.8, 0.1, 0.1]);
     std::fs::write(&scene, serde_json::to_vec(&changed).unwrap()).unwrap();
-    let replaced = || std::fs::read(out.join("000001.png"))
-        .is_ok_and(|bytes| !bytes.is_empty() && bytes != previous);
+    // An overwrite stages its new frames so a signal during rendering leaves the
+    // earlier publication complete. Wait for two staged files before interrupting.
+    let staged = || std::fs::read_dir(&out).unwrap().flatten().any(|entry| {
+        entry.file_name().to_string_lossy().starts_with(".vork-run-") &&
+            std::fs::read_dir(entry.path()).into_iter().flatten().flatten()
+                .filter(|f| f.file_name().to_string_lossy().starts_with("stage-")).count() >= 2
+    });
     let log = std::fs::File::create(dir.join("interrupted.log")).unwrap();
     let mut child = command().stdout(std::process::Stdio::null()).stderr(log).spawn().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while !replaced() && std::time::Instant::now() < deadline {
+    while !staged() && std::time::Instant::now() < deadline {
         if child.try_wait().unwrap().is_some() { break; }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    let wrote = replaced();
+    let wrote = staged();
     let signalled = Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
     assert!(signalled.success(), "{}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
     let status = child.wait().unwrap();
     assert!(wrote, "{}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
     assert_eq!(status.signal(), Some(2), "expected SIGINT: {}", std::fs::read_to_string(dir.join("interrupted.log")).unwrap());
+    assert_eq!(std::fs::read(out.join("000001.png")).unwrap(), previous);
     assert!(!out.join("meta.json").exists());
     assert!(!out.join("timings.json").exists());
     for (name, bytes) in chunk_files.into_iter().zip(chunk_receipts) {

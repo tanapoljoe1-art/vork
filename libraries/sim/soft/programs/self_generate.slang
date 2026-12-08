@@ -5,7 +5,6 @@ struct Inputs {float detection; float separation;};
 #define SELF_LEAVES (self_lo_count / 2u)
 #define CLOTH_SKIP_REFIT
 #define CLOTH_SKIP_SOLVE
-void cloth_body_generate(uint i){}
 #include "sim/soft/closest.slang"
 #include "sim/soft/self.slang"
 void compute(ComputeContext ctx, Inputs inputs) {

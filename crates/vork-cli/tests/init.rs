@@ -3,6 +3,28 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_vork")).current_dir(dir).args(args).output().unwrap()
 }
 #[test]
+fn sdk_help_leads_to_python_setup_from_default_starter() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("my-shot");
+    assert!(run(root.path(), &["init", "my-shot"]).status.success());
+    let help = run(&project, &["help", "sdk"]);
+    assert!(help.status.success());
+    let stdout = String::from_utf8(help.stdout).unwrap();
+    let command = stdout.split('`').skip(1).step_by(2)
+        .find_map(|snippet| snippet.strip_prefix("vork init "))
+        .expect("SDK help should give a starter command");
+    let mut args = vec!["init"];
+    args.extend(command.split_whitespace());
+    assert!(run(&project, &args).status.success());
+    let readme_path = stdout.split_whitespace()
+        .find_map(|word| word.trim_end_matches('.').strip_suffix("/README.md"))
+        .expect("SDK help should identify the generated README");
+    let readme = fs::read_to_string(project.join(readme_path).join("README.md")).unwrap();
+    assert!(readme.contains("python3 -m venv"));
+    assert!(readme.contains("py -m venv"));
+}
+
+#[test]
 fn offline_starter_and_authoring_variants_preserve_user_files() {
     let root = std::env::temp_dir().join(format!("vork-init-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();

@@ -141,6 +141,8 @@ with tempfile.TemporaryDirectory(prefix='vork-release-shaders-') as temporary:
           f'{len(list(a.output.glob("*.xz")))} portable entries', flush=True)
     admitted = sorted({path.read_text(encoding='utf-8') for path in admissions.iterdir()})
     if admitted:
-        print(f'V710 modules admitted with known AMD refusals ({len(admitted)}):', flush=True)
+        # Several preparation programs can request the same receipted module.
+        records = {line.rsplit('; record ', 1)[-1] for line in admitted}
+        print(f'V710 modules admitted with known AMD refusals ({len(records)}):', flush=True)
         for module in admitted:
             print(f'  {module}', flush=True)

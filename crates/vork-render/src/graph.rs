@@ -193,6 +193,9 @@ impl Builder {
 const VIEW_COLOUR: &str = "view colour";
 const CPU_READBACK: &str = "CPU readback";
 
+pub(crate) const STUDIO_RECEIVERS: &str = "studio observations and receiver guides";
+pub(crate) const STUDIO_CASTERS: &str = "studio caster hierarchy";
+
 const MSAA: &[&str] = &[
     "depth 4x",
     "ID 4x",
@@ -527,6 +530,11 @@ impl Graph {
                 }
             }
         }
+        // Both passes bind the same writable workspace. Individual views
+        // can record the bounds and trace dispatches at either site.
+        for d in b.0.iter_mut().filter(|d| matches!(d.pass, Pass::PostSource | Pass::Resolve)) {
+            d.reads.extend([STUDIO_RECEIVERS, STUDIO_CASTERS]);
+        }
         let contact = settings.map_or(plan.effects.studio_contact, |s| s.studio_contact_enabled())
             && outputs.is_none_or(|o| o.beauty);
         if contact {
@@ -658,6 +666,8 @@ struct PathFeedbackState {
     /// chunk was passed over because another launch covers its leaves.
     covered: u32,
     skipping: bool,
+    drained: bool,
+    queue_probe: QueueProbe,
     /// This frame has timed one whole image, so a block of contiguous leaves
     /// may be sized from it.
     image_timed: bool,
@@ -681,12 +691,55 @@ struct PathFeedbackState {
     since: Option<std::time::Instant>,
 }
 
+/// Learn a possible drain depth from a completed launch at an existing tile
+/// readback. A prediction saves work only after the current queue confirms it.
+struct QueueProbe {
+    round: usize,
+    expected_empty: bool,
+    observed_offset: Option<u64>,
+}
+
+impl Default for QueueProbe {
+    fn default() -> Self { Self { round: 2, expected_empty: false, observed_offset: None } }
+}
+
+impl QueueProbe {
+    fn should_confirm(&mut self, round: usize, offset: u64) -> bool {
+        if round != self.round { return false; }
+        if !self.expected_empty { self.observed_offset = Some(offset); }
+        self.expected_empty
+    }
+
+    fn observe(&mut self, empty: bool) {
+        self.expected_empty = empty;
+        if !empty { self.round = self.round.saturating_mul(2); }
+    }
+}
+
 /// Test only: path blocks of more rays than `max_rays` are refused as if
 /// their estimate exceeded the budget. Every launch records its rays and the
 /// camera slots its round 0 published, read at its round-1 probe.
 #[cfg(test)]
 #[derive(Default)]
-pub(crate) struct TestPathLaunches { pub max_rays: u32, pub rays: Vec<u32>, pub published: Vec<u32> }
+pub(crate) struct TestPathLaunches {
+    pub max_rays: u32,
+    pub rays: Vec<u32>,
+    pub published: Vec<u32>,
+    pub skipped_rounds: usize,
+    pub film: Option<wgpu::Texture>,
+    pub film_pixels: Vec<[[f32; 4]; 2]>,
+}
+
+#[cfg(test)]
+impl TestPathLaunches {
+    fn copy_film_pixel(&self, encoder: &mut wgpu::CommandEncoder, readback: &wgpu::Buffer, offset: u64) {
+        if let Some(film) = &self.film {
+            encoder.copy_texture_to_buffer(film.as_image_copy(), wgpu::TexelCopyBufferInfo {
+                buffer: readback, layout: wgpu::TexelCopyBufferLayout { offset, ..Default::default() }
+            }, wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 });
+        }
+    }
+}
 
 #[cfg(test)]
 fn test_admits(r: &crate::Renderer, rays: u32) -> bool {
@@ -812,7 +865,7 @@ fn charge_intervals(read: Vec<(u32, u32, Option<f64>)>, host_ms: f64) -> Vec<(u3
 
 impl PathFeedback {
     pub(crate) fn new(device: &wgpu::Device, bands: Vec<(wgpu::Buffer, u64)>, pool_address:u64, sample_batch: usize, tiles: crate::passes::path::TileBudget) -> Self {
-        let readback = Self::timing_readback(device, if tiles.grows { SPANS_BYTES + RESOLVE_PAIRS * 16 } else { 8 });
+        let readback = Self::timing_readback(device, if tiles.grows { SPANS_BYTES + RESOLVE_PAIRS * 16 } else if cfg!(test) { 48 } else { 8 });
         let resolve = tiles.grows.then(|| device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("live path interval timestamps"),
             size: RESOLVE_PAIRS * 256,
@@ -831,10 +884,30 @@ impl PathFeedback {
         })
     }
 
+    /// The closest queue is the only input carried into a new transport round.
+    fn queue_offset(&self, first: &Dispatch) -> u64 {
+        let [lo, hi, _] = first.groups;
+        ((u64::from(hi) << 32) | u64::from(lo)) - self.pool_address
+    }
+
+    fn queue_empty(&self, offset: u64, encoder: &mut wgpu::CommandEncoder,
+                   r: &crate::Renderer, segments: &mut crate::command_finish::Segments) -> Result<bool> {
+        let readback = self.readback.lock().unwrap();
+        encoder.copy_buffer_to_buffer(&self.bands[0].0, offset, &readback, 0, 4);
+        let (submission, _) = segments.interop(r, encoder, "check next path queue");
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, ..8, move |status| { let _ = tx.send(status); });
+        r.wait(submission)?;
+        rx.recv()??;
+        let empty = readback.get_mapped_range(..8)[..4] == [0; 4];
+        readback.unmap();
+        Ok(empty)
+    }
+
     /// Collect the completed launch intervals before choosing a larger tile.
     fn launch_costs(&self, encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
                     segments: &mut crate::command_finish::Segments,
-                    since: &mut Option<std::time::Instant>) -> Result<Vec<(u32, u32, f64)>> {
+                    state: &mut PathFeedbackState) -> Result<Vec<(u32, u32, f64)>> {
         // A measured recording does not grow: its intervals are not read.
         let mut intervals = segments.take_path_intervals();
         if self.resolve.is_none() && !self.tiles.host_timed { intervals.clear(); }
@@ -846,8 +919,14 @@ impl PathFeedback {
         // A first image of contiguous leaves closes a primary and a bounce
         // interval per leaf before its one readback.
         let mut readback = self.readback.lock().unwrap();
-        if self.resolve.is_some() && readback.size() < SPANS_BYTES + pairs_bytes {
-            *readback = Self::timing_readback(&r.device, SPANS_BYTES + pairs_bytes.next_power_of_two());
+        let probe_at = if self.resolve.is_some() { SPANS_BYTES + pairs_bytes } else { 0 };
+        let observation = state.queue_probe.observed_offset.take();
+        let required = probe_at + if observation.is_some() { 8 } else { 0 };
+        if readback.size() < required {
+            *readback = Self::timing_readback(&r.device, required.next_power_of_two());
+        }
+        if let Some(offset) = observation {
+            encoder.copy_buffer_to_buffer(&self.bands[0].0, offset, &readback, probe_at, 4);
         }
         if let Some(resolve) = &self.resolve {
             // Each staging slot is copied out before the next batch resolves
@@ -870,8 +949,11 @@ impl PathFeedback {
         r.wait(submission)?;
         receiver.recv()??;
         let now = std::time::Instant::now();
-        let host_ms = since.replace(now).map_or(f64::INFINITY, |since| (now - since).as_secs_f64() * 1000.);
+        let host_ms = state.since.replace(now).map_or(f64::INFINITY, |since| (now - since).as_secs_f64() * 1000.);
         let mapped = readback.get_mapped_range(..);
+        if observation.is_some() {
+            state.queue_probe.observe(mapped[probe_at as usize..probe_at as usize + 4] == [0; 4]);
+        }
         let period = r.queue.get_timestamp_period();
         if let Some((_, slots)) = &spans {
             let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&mapped[..SPANS_BYTES as usize]);
@@ -1765,7 +1847,7 @@ pub(crate) fn encode_view(
                     // from its measured cost.
                     segments.end_path_tile(r, encoder);
                     if segments.has_path_intervals() {
-                        let costs = feedback.launch_costs(encoder, r, segments, &mut state.since)?;
+                        let costs = feedback.launch_costs(encoder, r, segments, &mut state)?;
                         state.add_costs(costs, feedback.tiles.interleaved);
                     }
                     state.estimate(&feedback.tiles, tile_rays()).1 && test_admits(r, tile_rays())
@@ -1780,8 +1862,21 @@ pub(crate) fn encode_view(
                     segments.begin_path_tile(r, encoder, &feedback.tiles.cost, primary / f64::from(rays), rays);
                     #[cfg(test)]
                     if let Some(test) = &r.test_path_launches {
-                        test.lock().unwrap().rays.push(rays);
+                        let mut observation = test.lock().unwrap();
+                        observation.rays.push(rays);
+                        observation.copy_film_pixel(encoder, &feedback.readback.lock().unwrap(), 16);
                     }
+                }
+            }
+            if round == 0 && mode == 6 {
+                state.drained = false;
+                // A previous launch can predict where to look. Only this
+                // launch's own published width can authorize skipping work.
+                if starts_tile && index == 0 && f.sample_index == 0 {
+                    state.queue_probe = QueueProbe::default();
+                }
+                if transport && !state.skipping {
+                    state.queue_probe.observed_offset = None;
                 }
             }
             let closest = transport && !state.skipping && crate::passes::path::starts_closest_queue(mode)
@@ -1800,17 +1895,33 @@ pub(crate) fn encode_view(
                 let (buffer, header) = &feedback.bands[0];
                 let readback = feedback.readback.lock().unwrap();
                 encoder.copy_buffer_to_buffer(buffer, *header, &readback, 0, 4);
+                let mut observation = test.lock().unwrap();
+                observation.copy_film_pixel(encoder, &readback, 32);
                 let (submission, _) = segments.interop(r, encoder, "observe test camera width");
                 let (tx, rx) = std::sync::mpsc::channel();
                 readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = tx.send(status); });
                 r.wait(submission)?;
                 rx.recv()??;
                 let bytes = readback.get_mapped_range(..);
-                test.lock().unwrap().published.push(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+                observation.published.push(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+                if observation.film.is_some() {
+                    observation.film_pixels.push(bytemuck::pod_read_unaligned(&bytes[16..48]));
+                }
                 drop(bytes);
                 readback.unmap();
             }
-            if mode != 7 && (!transport || state.skipping) {
+            if closest && !state.drained {
+                let offset = feedback.queue_offset(first);
+                if state.queue_probe.should_confirm(round, offset) {
+                    state.drained = feedback.queue_empty(offset, encoder, r, segments)?;
+                    if !state.drained { state.queue_probe.observe(false); }
+                }
+            }
+            #[cfg(test)]
+            if closest && state.drained && let Some(test) = &r.test_path_launches {
+                test.lock().unwrap().skipped_rounds += 1;
+            }
+            if mode != 7 && (!transport || state.skipping || state.drained) {
                 if work.begin { timing::boundary(r, encoder, &f.queries, timing::query(work.span)); }
                 if work.end { timing::boundary(r, encoder, &f.queries, timing::query(work.span) + 1); }
             } else if work.span.starts_with("profile stage ") {
@@ -1823,7 +1934,7 @@ pub(crate) fn encode_view(
                 // Collect the first contiguous image before sample completion clears
                 // its intervals. Older Metal curve traversal also times each tile.
                 segments.end_path_tile(r, encoder);
-                let costs = feedback.launch_costs(encoder, r, segments, &mut state.since)?;
+                let costs = feedback.launch_costs(encoder, r, segments, &mut state)?;
                 state.complete_timed_tile(costs, &feedback.tiles);
             }
         }
@@ -1863,6 +1974,23 @@ pub(crate) fn encode_view(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn queue_drain_confirmation_needs_a_completed_empty_observation() {
+        let mut probe = super::QueueProbe::default();
+        assert!(!probe.should_confirm(2, 64));
+        assert_eq!(probe.observed_offset.take(), Some(64));
+        probe.observe(false);
+        assert!(!probe.should_confirm(2, 128));
+        assert!(!probe.should_confirm(4, 192));
+        assert_eq!(probe.observed_offset.take(), Some(192));
+        probe.observe(true);
+        assert!(probe.should_confirm(4, 256));
+        // A larger launch can continue past the depth that drained a leaf.
+        probe.observe(false);
+        assert!(!probe.should_confirm(8, 320));
+        assert_eq!(probe.observed_offset, Some(320));
+    }
+
     use super::*;
     #[test]
     #[ignore = "requires a GPU and pinned Slang"]
@@ -1885,8 +2013,8 @@ mod tests {
         REFUSE_NEXT_QUERY_PAGE.set(true);
         segments.time_path_interval(&r, &mut encoder, &budget, 8);
         assert!(!REFUSE_NEXT_QUERY_PAGE.get());
-        let mut since = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut since)?;
+        let mut observed = PathFeedbackState { since: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)), ..Default::default() };
+        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut observed)?;
         assert_eq!(costs.len(), 2);
         let mut state = PathFeedbackState::default();
         state.add_costs(costs, true);
@@ -2014,8 +2142,8 @@ mod tests {
         }
         segments.end_path_tile(&r, &mut encoder);
         // A host bound of a second: an unread pair would be charged nearly all of it.
-        let mut since = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
-        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut since)?;
+        let mut observed = PathFeedbackState { since: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)), ..Default::default() };
+        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut observed)?;
         assert_eq!(costs.len(), 20);
         assert!(costs.iter().all(|&(_, rays, ms)| rays == 32 && ms * 32. < 100.), "{costs:?}");
         let mut state = PathFeedbackState { covered: feedback.tiles.leaves, ..Default::default() };
@@ -2218,6 +2346,26 @@ mod tests {
         assert!(graph.reads("reflection guides"));
         assert!(graph.reads("reflection records"));
     }
+    #[test]
+    fn studio_workspace_is_live_only_across_its_resolve_bindings() {
+        let mut plan = crate::plan::ScenePlan {
+            effects: crate::plan::EffectPlan { studio_contact: true, ..Default::default() },
+            decoupled: true, exposure_samples: 1, visibility_samples: 1, screen_refraction: false,
+            draws: Vec::new(), casters: Default::default(), transparent: false,
+            deform: false, rays: false, cluster: false, samples: 1, aovs: false,
+        };
+        for compositor in [false, true] {
+            plan.effects.compositor = compositor;
+            let graph = Graph::new(&plan, true).unwrap();
+            let index = |pass| graph.order.iter().position(|step| step.pass == pass).unwrap() as u16;
+            let first = index(if compositor { Pass::PostSource } else { Pass::Resolve });
+            assert!(index(Pass::Shade) < first);
+            for label in [STUDIO_RECEIVERS, STUDIO_CASTERS] {
+                assert_eq!(graph.intervals.get(label), Some(&(first, index(Pass::Resolve))));
+            }
+        }
+    }
+
     #[test]
     fn output_dependencies_prune_scene_producers_and_keep_requested_controls() {
         let mut plan=crate::plan::ScenePlan {

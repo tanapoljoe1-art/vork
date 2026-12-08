@@ -842,6 +842,25 @@ pub(crate) fn texture_inputs_images(directory: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the installed OpenUSD reader"]
+fn missing_package_images_warn_for_each_authoring_layer() -> Result<()> {
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let path = Path::new("material.usdz");
+    let bytes = include_bytes!("../../../../vork-usd/tests/material.usdz");
+    let deps = dependencies(path, bytes, |_| anyhow::bail!("unexpected external layer"))?;
+    assert!(deps.optional_images.is_empty());
+    let asset = open(path, bytes, None, true, None)?;
+    assert_eq!(asset.images().count(), 0);
+    let notices = warnings.snapshot();
+    for (prim, image) in [("/Root/Image", "root.png"), ("/Child/Image", "child.png")] {
+        assert!(notices.iter().any(|notice| notice.requested["path"] == prim
+            && notice.requested["field"] == "inputs:file" && notice.dropped.contains(image)), "{notices:?}");
+    }
+    Ok(())
+}
+
 /// Audit 090b-8, 9 and 10: the diffuse texture keeps its scale and bias, an
 /// emissive texture is read, and each texture node keeps its wrap modes.
 #[test]
@@ -1404,6 +1423,24 @@ fn usd_skel_bar_bends_at_start_middle_and_end() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the installed OpenUSD reader"]
+fn usd_skel_checks_the_emitted_blend_shape_budget_once_per_mesh() -> Result<()> {
+    let source = include_str!("tests/skel_shape.usda");
+    for scheme in ["none", "catmullClark", "bilinear"] {
+        let stage = source.replace("subdivisionScheme = \"none\"", &format!(
+            "subdivisionScheme = \"{scheme}\"\n            custom uniform int vork:subdivisionLevel = 2"
+        ));
+        super::skel::EMITTED_SHAPE_BUDGET_CHECKS.set(0);
+        let asset = fixture("skel_shape.usda", stage.as_bytes())?;
+        let primitive = asset.meshes().next().unwrap().primitives().next().unwrap();
+        assert_eq!(primitive.indices().unwrap().count() > 36, scheme != "none", "{scheme}");
+        assert_eq!(primitive.morph_targets().len(), 1, "{scheme}");
+        assert_eq!(super::skel::EMITTED_SHAPE_BUDGET_CHECKS.get(), 1, "{scheme}");
+    }
+    Ok(())
+}
+
 /// #5022 step 4: a shape-only rig. The blend shape becomes a named morph
 /// target whose weight follows the animation's blendShapeWeights.
 #[test]
@@ -1440,6 +1477,19 @@ fn usd_skel_blend_shape_lifts_the_top_face() -> Result<()> {
         let expected = if row.as_u64().unwrap() >= 4 { [0.5, 0., 0.] } else { [0.; 3] };
         assert_eq!(normal, expected, "source point {row}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the installed OpenUSD reader"]
+fn usd_skel_sub_shape_query_reports_unavailable_targets() -> Result<()> {
+    let path = Path::new("skel_shape.usda");
+    let scene = Scene::read(path, include_bytes!("tests/skel_shape.usda"), |_| {
+        anyhow::bail!("unexpected external layer")
+    })?;
+    assert!(scene.stage.skinning_sub_shapes(scene.ids["/Root"]).is_err());
+    let mesh = scene.ids["/Root/SR/cube"];
+    assert!(!scene.stage.skinning_sub_shapes(mesh)?.is_empty());
     Ok(())
 }
 
@@ -1534,7 +1584,7 @@ fn usd_skel_point_instanced_rigs_bind_their_own_joints() -> Result<()> {
 /// for each stage and time of the reference (UsdSkelSkinningQuery, or
 /// BakeSkinning where blend shapes need it). Blender, MayaUSD and Reality
 /// Composer Pro exports and Pixar's UsdSkel test stages. Dual-quaternion
-/// stages are reported, not asserted: vork shows them linear.
+/// meshes are reported without asserting accuracy because vork shows them linear.
 /// Surface fixtures and their baked cages author an explicit subdivision level.
 #[test]
 #[ignore = "requires VORK_USDSKEL_DIR with assets/*.usda and ref/*.json from reference.py"]
@@ -1544,6 +1594,12 @@ fn usd_skel_matches_openusd_skinning() -> Result<()> {
         .unwrap_or_else(|_| {
             "rig,rig_subsurf,skinned,mirrored,shifted,instanced,blendshape,AnimatedMorphCube.usdc,lbs,blendshapes,blendshapesWithNormals,fox,cesiumman,dqs,hummingbird.usdz,chameleon.usdz,drummer.usdz".into()
         });
+    let failures = skinning_reference_failures(&root, &names)?;
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+fn skinning_reference_failures(root: &Path, names: &str) -> Result<Vec<String>> {
     let mut failures = Vec::new();
     for name in names.split(',') {
         let (stem, file) = match name.rsplit_once('.') {
@@ -1609,6 +1665,9 @@ fn usd_skel_matches_openusd_skinning() -> Result<()> {
             }
         }
         for (path, rows) in reference["meshes"].as_object().into_iter().flatten() {
+            let dual_quaternion = scene.ids.get(path).is_some_and(|&prim| {
+                matches!(scene.stage.skinning(prim), Ok(Some(skinning)) if skinning.method == 1)
+            });
             for ((code, row), posed) in codes.iter().zip(rows.as_array().unwrap()).zip(&posed) {
                 let Some(points) = posed.get(path) else {
                     eprintln!("{name} {path}: not drawn");
@@ -1625,13 +1684,50 @@ fn usd_skel_matches_openusd_skinning() -> Result<()> {
                     }
                 }
                 eprintln!("{name} {path} t={code}: worst {worst:.3e} m over {} points (extent {size:.2})", row.as_array().unwrap().len());
-                if worst > 1e-4 * size.max(1.) && name != "dqs" {
+                if worst > 1e-4 * size.max(1.) && !dual_quaternion {
                     failures.push(format!("{name} {path} t={code}: {worst}"));
                 }
             }
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(failures)
+}
+
+#[test]
+#[ignore = "requires the installed OpenUSD reader"]
+fn usd_skel_oracle_checks_linear_mesh_in_mixed_stage_under_any_name() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    let refs = root.path().join("ref");
+    std::fs::create_dir(&assets)?;
+    std::fs::create_dir(&refs)?;
+    std::fs::write(assets.join("bar.usda"), include_bytes!("tests/skel_bar.usda"))?;
+    let mixed = r#"#usda 1.0
+(
+    subLayers = [@bar.usda@]
+)
+over "Root" {
+    over "SR" {
+        def Mesh "twist" (
+            prepend references = </Root/SR/bar>
+        ) {
+            uniform token primvars:skel:skinningMethod = "dualQuaternion"
+        }
+    }
+}
+"#;
+    // Both meshes deliberately miss the reference by the same amount.
+    let reference = json!({"times": [0], "meshes": {
+        "/Root/SR/bar": [[[10, 0, 0]]],
+        "/Root/SR/twist": [[[10, 0, 0]]]
+    }});
+    for name in ["dqs", "renamed"] {
+        std::fs::write(assets.join(format!("{name}.usda")), mixed)?;
+        std::fs::write(refs.join(format!("{name}.json")), reference.to_string())?;
+        let failures = skinning_reference_failures(root.path(), name)?;
+        assert!(matches!(&failures[..], [one] if one.starts_with(&format!("{name} /Root/SR/bar "))),
+            "{failures:#?}");
+    }
     Ok(())
 }
 

@@ -3,7 +3,6 @@
 struct Inputs {
     uint pair_capacity;
     uint pair_lanes;
-    float contact_distance;
     uint same_pose;
     uint mesh_body_start;
 };

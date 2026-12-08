@@ -1,0 +1,394 @@
+sdf: Validate all spec children and spec types in crate files
+
+In PXR_PREFER_SAFETY_OVER_SPEED mode, Sdf_CrateDataImpl::_ValidateSpecChildren
+previously checked only primChildren on SdfSpecTypePrim specs and checked only
+that the child path existed in _data without checking its spec type.  A corrupt
+.usdc file with invalid, missing, duplicate, or wrong-typed children on the
+pseudo-root (/), on variants, on variant sets, or in propertyChildren /
+variantSetChildren / variantChildren opened cleanly and later returned a null
+SdfPrimSpecHandle / SdfVariantSetSpecHandle / SdfVariantSpecHandle from
+Sdf_Children::GetChild, aborting the process with TF_FATAL_ERROR when
+SdfLayer::GetCompositionAssetDependencies() or stage composition dereferenced
+it.
+
+Populate all _data entries first so child spec types can be inspected without a
+data race, then validate every spec's path/specType consistency and every
+children field (primChildren, propertyChildren, variantSetChildren,
+variantChildren) across pseudo-root, prim, variant, and variantSet specs.  Also
+reject empty paths produced while decoding crate path trees and guard
+INT32_MIN before std::abs on elementTokenIndex.
+---
+
+diff --git a/pxr/usd/sdf/crateData.cpp b/pxr/usd/sdf/crateData.cpp
+index 00eca81..b623e0e 100644
+--- a/pxr/usd/sdf/crateData.cpp
++++ b/pxr/usd/sdf/crateData.cpp
+@@ -818,58 +818,47 @@ private:
+         }
+ 
+         // Create all the specData entries and store pointers to them.
+-        auto createSpecData =
++        WorkParallelForTBBRange(
++            tbb::blocked_range<size_t>(0, specs.size()),
+             [this, crateFile, &liveFieldSets, &specs](
+-                tbb::blocked_range<size_t> const &r,
+-                auto&& validateChildrenFn) {
+-
++                tbb::blocked_range<size_t> const &r) {
+                 for (size_t i = r.begin(),
+                          end = r.end(); i != end; ++i) {
+-                    
++
+                     CrateFile::Spec const &spec = specs[i];
+                     _SpecData &specData = _data.find(
+                         crateFile->GetPath(spec.pathIndex)).value();
+-                    
++
+                     specData.specType = spec.specType;
+                     specData.fields =
+                         liveFieldSets.find(spec.fieldSetIndex)->second;
+-                    
+-                    std::forward<decltype(validateChildrenFn)>
+-                        (validateChildrenFn)(spec, specData);
+                 }
+-            };
+-
+-#ifndef PXR_PREFER_SAFETY_OVER_SPEED
+-        WorkParallelForTBBRange(
+-            tbb::blocked_range<size_t>(0, specs.size()),
+-            [&createSpecData](tbb::blocked_range<size_t> const& r) {
+-                createSpecData(r, [](auto&&...) {});
+             });
+-#else
+-        // In safety-over-speed mode we perform additional validation
+-        // on specs in worker threads. We need to collect runtime errors
+-        // emitted in those threads and transport them back to the
+-        // original thread.
++
++#ifdef PXR_PREFER_SAFETY_OVER_SPEED
++        // In safety-over-speed mode we perform additional validation on specs
++        // in worker threads after all spec types and fields are populated. We
++        // need to collect runtime errors emitted in those threads and transport
++        // them back to the original thread.
+         tbb::concurrent_vector<TfErrorTransport> errorTransports;
+ 
+         WorkParallelForTBBRange(
+             tbb::blocked_range<size_t>(0, specs.size()),
+-            [this, &createSpecData, &errorTransports](
++            [this, crateFile, &specs, &errorTransports](
+                 tbb::blocked_range<size_t> const& r) {
+ 
+                 // Reuse a TokenSet for duplicate checking in
+-                // _ValidateSpecChildren to avoid allocating memory
+-                // repeatedly.
++                // _ValidateSpec to avoid allocating memory repeatedly.
+                 TokenSet dupeTokenSet;
+                 TfErrorMark m;
+ 
+-                createSpecData(
+-                    r, 
+-                    [this, &dupeTokenSet](auto&&... args) {
+-                        _ValidateSpecChildren(
+-                            std::forward<decltype(args)>(args)..., 
+-                            &dupeTokenSet);
+-                    });
++                for (size_t i = r.begin(),
++                         end = r.end(); i != end; ++i) {
++                    CrateFile::Spec const &spec = specs[i];
++                    SdfPath const &path = crateFile->GetPath(spec.pathIndex);
++                    _SpecData const &specData = _data.find(path).value();
++                    _ValidateSpec(path, specData, &dupeTokenSet);
++                }
+ 
+                 if (!m.IsClean()) {
+                     TfErrorTransport transport = m.Transport();
+@@ -903,24 +892,71 @@ private:
+         return ret;
+     }
+ 
+-    inline bool _HasValidChildren(const SdfPath &path, 
++    inline static bool _IsValidPathForSpecType(
++        const SdfPath &path, SdfSpecType specType) {
++        if (!path.IsAbsolutePath()) {
++            return false;
++        }
++        switch (specType) {
++            case SdfSpecTypePseudoRoot:
++                return path == SdfPath::AbsoluteRootPath();
++            case SdfSpecTypePrim:
++                return path.IsPrimPath();
++            case SdfSpecTypeVariantSet:
++                return path.IsPrimVariantSelectionPath() &&
++                    path.GetVariantSelection().second.empty();
++            case SdfSpecTypeVariant:
++                return path.IsPrimVariantSelectionPath() &&
++                    !path.GetVariantSelection().second.empty();
++            case SdfSpecTypeAttribute:
++            case SdfSpecTypeRelationship:
++                return path.IsPropertyPath();
++            case SdfSpecTypeConnection:
++            case SdfSpecTypeRelationshipTarget:
++                return path.IsTargetPath();
++            case SdfSpecTypeMapper:
++                return path.IsMapperPath();
++            case SdfSpecTypeMapperArg:
++                return path.IsMapperArgPath();
++            case SdfSpecTypeExpression:
++                return path.IsExpressionPath();
++            default:
++                return false;
++        }
++    }
++
++    template <class IsValidNameFn, class ChildPathFn, class IsValidSpecTypeFn>
++    inline bool _HasValidChildren(const SdfPath &path,
+                                   const VtValue &val,
+-                                  TokenSet* dupeTokenSet) const {
++                                  TokenSet* dupeTokenSet,
++                                  IsValidNameFn&& isValidName,
++                                  ChildPathFn&& childPathFn,
++                                  IsValidSpecTypeFn&& isValidSpecType) const {
+         if (!val.IsHolding<TfTokenVector>()) {
+             return false;
+         }
+ 
+         enum class ErrorType { Invalid, Duplicate };
+-        ErrorType errorType;
++        ErrorType errorType = ErrorType::Invalid;
+         dupeTokenSet->clear();
+ 
+         const TfTokenVector& children = val.UncheckedGet<TfTokenVector>();
+         auto invalidChild = std::find_if(children.begin(), children.end(),
+             [&](const TfToken& childName) {
+-                // Check that the child has a valid identifier and that the
+-                // child path exists in the data.
+-                if (!SdfPath::IsValidIdentifier(childName) ||
+-                    _data.find(path.AppendChild(childName)) == _data.end()) {
++                // Check that the child has a valid identifier, its path exists
++                // in the data, and its spec type matches what the children view
++                // expects.
++                if (!isValidName(childName)) {
++                    errorType = ErrorType::Invalid;
++                    return true;
++                }
++                const SdfPath childPath = childPathFn(childName);
++                if (childPath.IsEmpty()) {
++                    errorType = ErrorType::Invalid;
++                    return true;
++                }
++                const auto it = _data.find(childPath);
++                if (it == _data.end() || !isValidSpecType(it->second.specType)) {
+                     errorType = ErrorType::Invalid;
+                     return true;
+                 }
+@@ -936,7 +972,7 @@ private:
+         if (ARCH_UNLIKELY(invalidChild != children.end())) {
+             TF_RUNTIME_ERROR(
+                 "%s child identifier '%s' found on parent '%s'",
+-                (errorType == ErrorType::Duplicate ? 
++                (errorType == ErrorType::Duplicate ?
+                     "Duplicate" : "Invalid"),
+                 invalidChild->GetText(), path.GetAsString().c_str());
+             return false;
+@@ -945,29 +981,122 @@ private:
+         return true;
+     }
+ 
+-    inline bool _ValidateSpecChildren(const CrateFile::Spec& spec, 
+-                                      const _SpecData &specData,
+-                                      TokenSet* dupeTokenSet) const {
+-        if (specData.specType == SdfSpecTypePrim) {
+-            // Check for invalid children in primChildren field
+-            _FieldValuePairVector const &fields = specData.fields.Get();
+-            auto field = std::find_if(fields.begin(), fields.end(),
+-                [](_FieldValuePair const &fieldValue) {
+-                    return fieldValue.first == SdfChildrenKeys->PrimChildren;
+-                });
+-            if (field != fields.end()) {
+-                SdfPath const &path = _crateFile->GetPath(spec.pathIndex);
+-                VtValue const &value = field->second;
+-                if (!_HasValidChildren(path, value, dupeTokenSet)) {
++    inline bool _ValidateSpec(const SdfPath &path,
++                              const _SpecData &specData,
++                              TokenSet* dupeTokenSet) const {
++        if (!_IsValidPathForSpecType(path, specData.specType)) {
++            TF_RUNTIME_ERROR(
++                "Invalid spec type %d for path '%s'",
++                static_cast<int>(specData.specType), path.GetAsString().c_str());
++            return false;
++        }
++
++        bool valid = true;
++        _FieldValuePairVector const &fields = specData.fields.Get();
++        for (_FieldValuePair const &fieldValue : fields) {
++            TfToken const &fieldKey = fieldValue.first;
++            VtValue const &value = fieldValue.second;
++
++            if (fieldKey == SdfChildrenKeys->PrimChildren) {
++                const bool allowedParent =
++                    specData.specType == SdfSpecTypePseudoRoot ||
++                    specData.specType == SdfSpecTypePrim ||
++                    specData.specType == SdfSpecTypeVariant;
++                if (!allowedParent ||
++                    !_HasValidChildren(
++                        path, value, dupeTokenSet,
++                        [](const TfToken& name) {
++                            return SdfPath::IsValidIdentifier(name.GetString());
++                        },
++                        [&path](const TfToken& name) {
++                            return path.AppendChild(name);
++                        },
++                        [](SdfSpecType t) {
++                            return t == SdfSpecTypePrim;
++                        })) {
+                     TF_RUNTIME_ERROR(
+-                        "Invalid children found in primChildren field for path "
+-                        "'%s'", path.GetAsString().c_str());
+-                    return false;
++                        "Invalid children found in %s field for path '%s'",
++                        fieldKey.GetText(), path.GetAsString().c_str());
++                    valid = false;
++                }
++            } else if (fieldKey == SdfChildrenKeys->PropertyChildren) {
++                const bool allowedParent =
++                    specData.specType == SdfSpecTypePrim ||
++                    specData.specType == SdfSpecTypeVariant;
++                if (!allowedParent ||
++                    !_HasValidChildren(
++                        path, value, dupeTokenSet,
++                        [](const TfToken& name) {
++                            return SdfPath::IsValidNamespacedIdentifier(
++                                name.GetString());
++                        },
++                        [&path](const TfToken& name) {
++                            return path.AppendProperty(name);
++                        },
++                        [](SdfSpecType t) {
++                            return t == SdfSpecTypeAttribute ||
++                                   t == SdfSpecTypeRelationship;
++                        })) {
++                    TF_RUNTIME_ERROR(
++                        "Invalid children found in %s field for path '%s'",
++                        fieldKey.GetText(), path.GetAsString().c_str());
++                    valid = false;
++                }
++            } else if (fieldKey == SdfChildrenKeys->VariantSetChildren) {
++                const bool allowedParent =
++                    specData.specType == SdfSpecTypePrim ||
++                    specData.specType == SdfSpecTypeVariant;
++                if (!allowedParent ||
++                    !_HasValidChildren(
++                        path, value, dupeTokenSet,
++                        [](const TfToken& name) {
++                            return !name.IsEmpty() &&
++                                   SdfSchema::IsValidVariantIdentifier(
++                                       name.GetString());
++                        },
++                        [&path](const TfToken& name) {
++                            return path.AppendVariantSelection(
++                                name.GetString(), std::string());
++                        },
++                        [](SdfSpecType t) {
++                            return t == SdfSpecTypeVariantSet;
++                        })) {
++                    TF_RUNTIME_ERROR(
++                        "Invalid children found in %s field for path '%s'",
++                        fieldKey.GetText(), path.GetAsString().c_str());
++                    valid = false;
++                }
++            } else if (fieldKey == SdfChildrenKeys->VariantChildren) {
++                const bool allowedParent =
++                    specData.specType == SdfSpecTypeVariantSet;
++                const std::string variantSetName =
++                    allowedParent ? path.GetVariantSelection().first : std::string();
++                const SdfPath parentPath =
++                    allowedParent ? path.GetParentPath() : SdfPath();
++                if (!allowedParent ||
++                    !_HasValidChildren(
++                        path, value, dupeTokenSet,
++                        [](const TfToken& name) {
++                            return !name.IsEmpty() &&
++                                   SdfSchema::IsValidVariantIdentifier(
++                                       name.GetString());
++                        },
++                        [&parentPath, &variantSetName](const TfToken& name) {
++                            return parentPath.AppendVariantSelection(
++                                variantSetName, name.GetString());
++                        },
++                        [](SdfSpecType t) {
++                            return t == SdfSpecTypeVariant;
++                        })) {
++                    TF_RUNTIME_ERROR(
++                        "Invalid children found in %s field for path '%s'",
++                        fieldKey.GetText(), path.GetAsString().c_str());
++                    valid = false;
+                 }
+             }
+         }
+ 
+-        return true;
++        return valid;
+     }
+ 
+     inline std::vector<double> const &
+diff --git a/pxr/usd/sdf/crateFile.cpp b/pxr/usd/sdf/crateFile.cpp
+index 5dea372..fb79904 100644
+--- a/pxr/usd/sdf/crateFile.cpp
++++ b/pxr/usd/sdf/crateFile.cpp
+@@ -3981,10 +3981,19 @@ CrateFile::_ReadPathsImpl(Reader reader,
+             } // SafetyOverSpeed
+ 
+             auto const &elemToken = _tokens[h.elementTokenIndex.value];
+-            _paths[h.index.value] =
++            SdfPath childPath =
+                 h.bits & _PathItemHeader::IsPrimPropertyPathBit ?
+                 parentPath.AppendProperty(elemToken) :
+                 parentPath.AppendElementToken(elemToken);
++            if constexpr (SafetyOverSpeed) {
++                if (childPath.IsEmpty()) {
++                    TF_RUNTIME_ERROR(
++                        "Corrupt path element token '%s' under <%s> in crate file",
++                        elemToken.GetText(), parentPath.GetText());
++                    return;
++                }
++            } // SafetyOverSpeed
++            _paths[h.index.value] = std::move(childPath);
+         }
+ 
+         // If we have either a child or a sibling but not both, then just
+@@ -4070,11 +4079,12 @@ CrateFile::_ReadCompressedPaths(Reader reader,
+     // _tokens.
+     if constexpr (SafetyOverSpeed) {
+         for (const int32_t elementTokenIndex: elementTokenIndexes) {
+-            if (static_cast<size_t>(
++            if (elementTokenIndex == std::numeric_limits<int32_t>::min() ||
++                static_cast<size_t>(
+                     std::abs(elementTokenIndex)) >= _tokens.size()) {
+                 TF_RUNTIME_ERROR("Corrupt path element token index in crate "
+                                  "file (%d >= %zu)",
+-                                 std::abs(elementTokenIndex), _tokens.size());
++                                 elementTokenIndex, _tokens.size());
+                 return;
+             }
+         }
+@@ -4158,10 +4168,19 @@ CrateFile::_BuildDecompressedPathsImpl(
+             bool isPrimPropertyPath = tokenIndex < 0;
+             tokenIndex = std::abs(tokenIndex);
+             auto const &elemToken = _tokens[tokenIndex];
+-            _paths[pathIndexes[thisIndex]] =
++            SdfPath childPath =
+                 isPrimPropertyPath ?
+                 parentPath.AppendProperty(elemToken) :
+                 parentPath.AppendElementToken(elemToken);
++            if constexpr (SafetyOverSpeed) {
++                if (childPath.IsEmpty()) {
++                    TF_RUNTIME_ERROR(
++                        "Corrupt path element token '%s' under <%s> in crate file",
++                        elemToken.GetText(), parentPath.GetText());
++                    return;
++                }
++            } // SafetyOverSpeed
++            _paths[pathIndexes[thisIndex]] = std::move(childPath);
+         }
+ 
+         // If we have either a child or a sibling but not both, then just

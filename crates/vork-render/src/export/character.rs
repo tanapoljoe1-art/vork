@@ -47,7 +47,7 @@ pub(super) fn bake(
         .position(|a| a.owner == root)
         .context("missing imported skeleton")?;
     let src = &cpu.imports[asset];
-    let mut doc = serde_json::to_value(src.document.as_json())?;
+    let mut doc = source_document(&src.document)?;
     let mut offsets = Vec::new();
     for buffer in &src.buffers {
         offsets.push(w.bin.append(buffer.0.len(), |file| Ok(file.write_all(&buffer.0)?))?);
@@ -61,16 +61,31 @@ pub(super) fn bake(
         view["buffer"] = json!(0);
     }
     let source_path = base.join(file);
-    for image in src.document.images() {
-        if matches!(image.source(), gltf::image::Source::Uri { .. }) {
-            let (bytes, _) =
-                crate::materials::encoded_image(&image, &src.buffers, source_path.parent())?;
-            let mime = image::guess_format(&bytes)?.to_mime_type();
+    let usage = import::ImageUse::ExportDependencies;
+    let images = import::ImageIndices::for_document(&src.document, usage);
+    for image in src.document.images().filter(|image| images.slot(image.index()).is_some()) {
+        if let gltf::image::Source::Uri { uri, mime_type } = image.source() {
+            let parent = source_path.parent().unwrap_or(Path::new("."));
+            let sidecar;
+            let embedded;
+            let bytes = if let Some(path) = import::external(uri, parent)? {
+                sidecar = inputs.read_regular(&path)
+                    .with_context(|| format!("reading glTF image {}", path.display()))?;
+                sidecar.as_ref()
+            } else {
+                embedded = crate::materials::encoded_image(&image, &src.buffers, Some(parent))?.0;
+                embedded.as_ref()
+            };
+            let mime = image::guess_format(bytes).ok().map(|format| format.to_mime_type())
+                .or(mime_type).context("unrecognized glTF image format")?;
             let output = &mut doc["images"][image.index()];
             output.as_object_mut().unwrap().remove("uri");
             output["mimeType"] = json!(mime);
-            output["bufferView"] = json!(w.view(&bytes, None)?);
+            output["bufferView"] = json!(w.view(bytes, None)?);
         }
+    }
+    if src.document.extensions_used().any(|name| usage.ignores_alternate(name)) {
+        remap_export_images(&mut doc, &images)?;
     }
     drop(scope);
     let absolute_base = std::path::absolute(if base.as_os_str().is_empty() { Path::new(".") } else { base })?;
@@ -269,6 +284,62 @@ pub(super) fn bake(
         report,
         false,
     )
+}
+
+fn remap_export_images(doc: &mut Value, images: &import::ImageIndices) -> Result<()> {
+    let usage = import::ImageUse::ExportDependencies;
+    if let Some(entries) = doc.get_mut("images").and_then(Value::as_array_mut) {
+        let mut index = 0;
+        entries.retain(|_| {
+            let keep = images.slot(index).is_some();
+            index += 1;
+            keep
+        });
+    }
+    let remap = |source: &mut Value| -> Result<()> {
+        let index = source
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| images.slot(i))
+            .context("invalid retained glTF texture image source")?;
+        *source = json!(index);
+        Ok(())
+    };
+    if let Some(thumbnail) = doc.pointer_mut("/extensions/VRMC_vrm/meta/thumbnailImage") {
+        remap(thumbnail)?;
+    }
+    for texture in doc
+        .get_mut("textures")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(source) = texture.get_mut("source") {
+            remap(source)?;
+        }
+        if let Some(extensions) = texture.get_mut("extensions").and_then(Value::as_object_mut) {
+            extensions.retain(|name, _| !usage.ignores_alternate(name));
+            if let Some(avif) = extensions.get_mut("EXT_texture_avif") {
+                remap(&mut avif["source"])?;
+            }
+            if extensions.is_empty() {
+                texture.as_object_mut().unwrap().remove("extensions");
+            }
+        }
+    }
+    for key in ["extensionsUsed", "extensionsRequired"] {
+        if let Some(names) = doc.get_mut(key).and_then(Value::as_array_mut) {
+            names.retain(|name| {
+                !name
+                    .as_str()
+                    .is_some_and(|name| usage.ignores_alternate(name))
+            });
+            if names.is_empty() {
+                doc.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

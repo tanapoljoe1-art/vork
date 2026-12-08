@@ -7,6 +7,124 @@ use serde_json::{Value, json};
 pub(crate) use shading::bind_surface;
 use shading::{Textures, shading};
 use std::{collections::{HashMap, HashSet}, path::Path};
+use vork_limits::host::{Budget, Phase, Reservation};
+
+/// Base per-allocator limit for loading small FBX files; larger files scale
+/// with input size up to half of the available host budget.
+const LOAD_MEMORY_FLOOR: usize = 256 << 20;
+const LOAD_MEMORY_SCALE: usize = 64;
+/// Per-allocator cap for FBX smooth-mesh subdivision and animation baking,
+/// bounded further by half of the available host budget.
+const SUBDIVIDE_MEMORY_LIMIT: usize = 256 << 20;
+
+fn allocator_opts(memory_limit: usize) -> ufbx::AllocatorOpts {
+    debug_assert!(memory_limit > 0, "ufbx treats a zero memory_limit as SIZE_MAX");
+    ufbx::AllocatorOpts {
+        memory_limit: memory_limit.max(1),
+        ..Default::default()
+    }
+}
+
+fn half_host_budget(host_budget: u64) -> usize {
+    usize::try_from(host_budget / 2).unwrap_or(usize::MAX)
+}
+
+fn load_memory_limit(input_bytes: usize, host_budget: u64) -> Option<usize> {
+    let half = half_host_budget(host_budget);
+    (half > 0).then(|| half.min(input_bytes.saturating_mul(LOAD_MEMORY_SCALE).max(LOAD_MEMORY_FLOOR)))
+}
+
+fn subdivide_budget_bytes(host_budget: u64) -> usize {
+    SUBDIVIDE_MEMORY_LIMIT.min(half_host_budget(host_budget))
+}
+
+/// Exact lower bounds on `ufbx::subdivide_mesh` temp and result allocations
+/// from topological quad growth alone, before invoking `ufbx`.
+fn subdivide_floor(mesh: &ufbx::Mesh, levels: u32) -> Result<(usize, usize), String> {
+    let growth = levels
+        .checked_sub(1)
+        .and_then(|exp| 4u64.checked_pow(exp));
+    let faces = growth.and_then(|g| u64::try_from(mesh.num_indices).ok()?.checked_mul(g));
+    let quad_indices = faces.and_then(|f| f.checked_mul(4));
+    let tri_corners = faces.and_then(|f| f.checked_mul(6));
+    let (Some(faces), Some(quad_indices), Some(tri_corners)) = (faces, quad_indices, tri_corners) else {
+        return Err(format!("subdivision level {levels} exceeds the u32 mesh index limit"));
+    };
+    if quad_indices > u64::from(u32::MAX) || tri_corners > u64::from(u32::MAX) {
+        return Err(format!("subdivision level {levels} exceeds the u32 mesh index limit"));
+    }
+
+    let uv_sets = mesh.uv_sets.iter().filter(|set| set.vertex_uv.exists).count() as u64;
+    let color_sets = mesh.color_sets.iter().filter(|set| set.vertex_color.exists).count() as u64;
+    let index_streams = 2u64
+        .saturating_add(uv_sets)
+        .saturating_add(color_sets)
+        .saturating_add(u64::from(mesh.vertex_crease.exists));
+    let per_face_bytes = (size_of::<ufbx::Face>() as u64)
+        .saturating_add(if !mesh.material_parts.is_empty() { size_of::<u32>() as u64 } else { 0 })
+        .saturating_add(if !mesh.face_material.is_empty() { size_of::<u32>() as u64 } else { 0 })
+        .saturating_add(if !mesh.face_group.is_empty() { size_of::<u32>() as u64 } else { 0 })
+        .saturating_add(u64::from(!mesh.face_smoothing.is_empty()))
+        .saturating_add(u64::from(!mesh.face_hole.is_empty()))
+        .saturating_add(if !mesh.edges.is_empty() { size_of::<ufbx::Edge>() as u64 } else { 0 });
+
+    let result_min = faces
+        .saturating_mul(per_face_bytes)
+        .saturating_add(quad_indices.saturating_mul(index_streams).saturating_mul(size_of::<u32>() as u64));
+    // Normal generation at the final level always allocates a full topology table in temp.
+    let temp_min = quad_indices.saturating_mul(size_of::<ufbx::TopoEdge>() as u64);
+
+    let to_usize = |bytes: u64| {
+        usize::try_from(bytes)
+            .map_err(|_| format!("subdivision level {levels} exceeds addressable host memory"))
+    };
+    Ok((to_usize(temp_min)?, to_usize(result_min)?))
+}
+
+fn subdivide_mesh<'a>(
+    mesh: &ufbx::Mesh,
+    budget: &'a Budget,
+) -> Result<(ufbx::MeshRoot, Reservation<'a>), String> {
+    let levels = mesh.subdivision_render_levels;
+    let (temp_min, result_min) = subdivide_floor(mesh, levels)?;
+    let available = budget.available();
+    let needed = temp_min.max(result_min);
+    if available == 0 || needed > available {
+        return Err(format!(
+            "subdivision level {levels} needs at least {needed} bytes with {available} bytes available"
+        ));
+    }
+    let surface = ufbx::subdivide_mesh(
+        mesh,
+        levels as usize,
+        ufbx::SubdivideOpts {
+            temp_allocator: allocator_opts(available),
+            result_allocator: allocator_opts(available),
+            evaluate_source_vertices: !mesh.blend_deformers.is_empty() || !mesh.skin_deformers.is_empty(),
+            evaluate_skin_weights: !mesh.skin_deformers.is_empty(),
+            boundary: mesh.subdivision_boundary,
+            uv_boundary: mesh.subdivision_uv_boundary,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| {
+        if e.type_ == ufbx::ErrorType::MemoryLimit {
+            format!("subdivision level {levels} exceeded the {available} byte memory limit")
+        } else {
+            format!("{e:?}")
+        }
+    })?;
+    let used = surface
+        .subdivision_result
+        .as_ref()
+        .map_or(0, |result| result.result_memory_used);
+    let mut phase = Phase::default();
+    phase
+        .array::<u8>(used)
+        .and_then(|_| phase.reserve(budget, "FBX subdivision"))
+        .map_err(|e| e.to_string())
+        .map(|reservation| (surface, reservation))
+}
 
 pub(crate) fn is_file(path: &Path) -> bool {
     path.extension()
@@ -196,8 +314,14 @@ impl Geometry {
             if !control_points.is_empty() {
                 streams.push(ufbx::VertexStream::new(&mut control_points));
             }
+            let index_limit = usize::try_from(crate::subdivision::host_budget()).unwrap_or(usize::MAX);
+            ensure!(
+                index_limit > 0,
+                "index FBX mesh {}: host memory budget exhausted",
+                mesh.element.name
+            );
             let unique =
-                ufbx::generate_indices(&mut streams, &mut triangles, Default::default())
+                ufbx::generate_indices(&mut streams, &mut triangles, allocator_opts(index_limit))
                     .map_err(|e| anyhow::anyhow!("index FBX mesh {}: {e:?}", mesh.element.name))?;
             let offset = self.bytes.len();
             for index in &triangles {
@@ -275,9 +399,32 @@ pub(super) fn open(bytes: &[u8], file: &Path) -> Result<gltf::Gltf> {
 }
 
 fn load(bytes: &[u8], file: &Path, dependencies_only: bool, animation: bool) -> Result<ufbx::SceneRoot> {
+    let limit = load_memory_limit(bytes.len(), crate::subdivision::host_budget()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} /: host memory budget exhausted while loading FBX.",
+            file.display()
+        )
+    })?;
+    load_with_limit(bytes, file, dependencies_only, animation, limit)
+}
+
+fn load_with_limit(
+    bytes: &[u8],
+    file: &Path,
+    dependencies_only: bool,
+    animation: bool,
+    memory_limit: usize,
+) -> Result<ufbx::SceneRoot> {
+    ensure!(
+        memory_limit > 0,
+        "{} /: host memory budget exhausted while loading FBX.",
+        file.display()
+    );
     ufbx::load_memory(
         bytes,
         ufbx::LoadOpts {
+            temp_allocator: allocator_opts(memory_limit),
+            result_allocator: allocator_opts(memory_limit),
             target_axes: ufbx::axes_right_handed_y_up(),
             target_unit_meters: 1.,
             space_conversion: ufbx::SpaceConversion::ModifyGeometry,
@@ -291,10 +438,17 @@ fn load(bytes: &[u8], file: &Path, dependencies_only: bool, animation: bool) -> 
         },
     )
     .map_err(|e| {
-        anyhow::anyhow!(
-            "{} /: {e:?}. Repair the file or re-export as FBX.",
-            file.display()
-        )
+        if e.type_ == ufbx::ErrorType::MemoryLimit {
+            anyhow::anyhow!(
+                "{} /: FBX load exceeded the {memory_limit} byte memory limit ({e:?}). Split or simplify the FBX asset.",
+                file.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "{} /: {e:?}. Repair the file or re-export as FBX.",
+                file.display()
+            )
+        }
     })
 }
 
@@ -363,6 +517,7 @@ pub(crate) fn open_resolved(
     let mut bindings = Vec::new();
     let mut morph_sources = Vec::new();
     let mut cache = HashMap::new();
+    let subdivide_budget = Budget::new(subdivide_budget_bytes(crate::subdivision::host_budget()));
     let mut subdivided = HashMap::new();
     let mut authored_names = None;
     let mut sheared_channels = HashMap::new();
@@ -483,35 +638,26 @@ pub(crate) fn open_resolved(
                     bake.to_cols_array().map(f64::to_bits),
                     slots.clone(),
                 );
-                let smooth = mesh.subdivision_render_levels > 0
+                let smooth = mesh.num_indices > 0
+                    && mesh.subdivision_render_levels > 0
                     && matches!(
                         mesh.subdivision_display_mode,
                         ufbx::SubdivisionDisplayMode::Smooth
                             | ufbx::SubdivisionDisplayMode::HullAndSmooth
                     );
                 let surface = if smooth {
-                    let result = subdivided.entry(mesh.element.typed_id).or_insert_with(|| {
-                        ufbx::subdivide_mesh(
-                            mesh,
-                            mesh.subdivision_render_levels as usize,
-                            ufbx::SubdivideOpts {
-                                evaluate_source_vertices: !mesh.blend_deformers.is_empty() || !mesh.skin_deformers.is_empty(),
-                                evaluate_skin_weights: !mesh.skin_deformers.is_empty(),
-                                boundary: mesh.subdivision_boundary,
-                                uv_boundary: mesh.subdivision_uv_boundary,
-                                ..Default::default()
-                            },
-                        )
-                    });
+                    let result = subdivided
+                        .entry(mesh.element.typed_id)
+                        .or_insert_with(|| subdivide_mesh(mesh, &subdivide_budget));
                     match result {
-                        Ok(surface) => &**surface,
+                        Ok((surface, _)) => &**surface,
                         Err(reason) => {
                             loss(
                                 file,
                                 &path,
                                 "subdivision",
                                 &format!(
-                                    "Showing the control cage ({reason:?}). Apply subdivision in the source tool."
+                                    "Showing the control cage ({reason}). Apply subdivision in the source tool."
                                 ),
                             );
                             mesh

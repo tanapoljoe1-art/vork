@@ -13,7 +13,7 @@ use std::{
     time::SystemTime,
 };
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
@@ -21,7 +21,7 @@ struct Index {
     seeds: std::collections::BTreeMap<String, SeedAsset>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedAsset {
@@ -31,10 +31,12 @@ pub struct SeedAsset {
 
 #[cfg(target_os = "linux")]
 pub const SEED_PLATFORM: &str = "linux-x64";
+#[cfg(windows)]
+pub const SEED_PLATFORM: &str = "windows-x64";
 #[cfg(target_os = "macos")]
 pub const SEED_PLATFORM: &str = "darwin-arm64";
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub fn pipeline_seed_asset(bytes: &[u8], key: &str) -> anyhow::Result<SeedAsset> {
     use anyhow::{Context, ensure};
     let mut index: Index = serde_json::from_slice(bytes)?;
@@ -103,7 +105,7 @@ pub(crate) fn probe_seed_families<T>(
     admit(PipelineFamily::General).or_else(|| admit(PipelineFamily::QueuedPath))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn pending_seed_download(
     device: &wgpu::Device,
     adapter: &wgpu::AdapterInfo,
@@ -137,7 +139,7 @@ pub(crate) fn has_pipeline_seed_candidate(adapter: &wgpu::Adapter, fetch: bool) 
     let Some((directory, from_download_cache)) = seed_directory(shaders, &key_hex) else { return local(); };
     if from_download_cache {
         let index = shaders.join("pipeline-seed-index.json");
-        downloaded_seed_candidate(&directory, &index, &key_hex, fetch) || local()
+        (fetch && cloud_seed_base().is_some()) || downloaded_seed_candidate(&directory, &index, &key_hex, fetch) || local()
     } else {
         downloaded_seed_files(&directory, &key_hex).iter().any(|file| file.is_file()) || local()
     }
@@ -869,9 +871,35 @@ pub fn downloaded_seed_files(dir: &Path, key: &str) -> [PathBuf; 2] {
         .map(|family| dir.join(blob_name(key, family)).with_extension("vorkseed"))
 }
 
-fn has_complete_seed_pair(dir: &Path, key: &str) -> bool {
+pub fn has_complete_seed_pair(dir: &Path, key: &str) -> bool {
     let [general, queued] = downloaded_seed_files(dir, key);
-    general.is_file() && (queued.is_file() || (cfg!(target_os = "macos") && dir.join("general-only").is_file()))
+    snapshot_has_declared_size(&general).unwrap_or(false)
+        && match snapshot_has_declared_size(&queued) {
+            Ok(complete) => complete,
+            Err(e) => e.kind() == io::ErrorKind::NotFound && cfg!(target_os = "macos")
+                && dir.join("general-only").is_file(),
+        }
+}
+
+// Check for short restores without reading the native payload on every probe.
+// Admission separately authenticates the snapshot before consuming its entries.
+fn snapshot_has_declared_size(path: &Path) -> io::Result<bool> {
+    if !fs::metadata(path)?.is_file() {
+        return Ok(false);
+    }
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut prefix = [0; 36];
+    file.read_exact(&mut prefix)?;
+    let len = u32::from_le_bytes(prefix[32..].try_into().unwrap()) as usize;
+    if len > MAX_MANIFEST_BYTES || size < 36 + len as u64 {
+        return Ok(false);
+    }
+    let mut header = vec![0; len];
+    file.read_exact(&mut header)?;
+    let manifest: Manifest = serde_json::from_slice(&header)?;
+    Ok(manifest.version == 3 && manifest.entries.len() >= 2 &&
+        manifest.entries.iter().try_fold(36 + len as u64, |total, (_, bytes)| total.checked_add(*bytes as u64)) == Some(size))
 }
 
 pub(super) fn downloaded_seed_directories(dir: &Path) -> impl Iterator<Item = (SystemTime, u64, PathBuf)> {
@@ -947,9 +975,34 @@ fn seed_directory_for_blob(blob: &Path) -> Option<PathBuf> {
     (!from_download_cache || has_complete_seed_pair(&dir, key)).then_some(dir)
 }
 
+/// Scope downloaded native code to the exact installed binary, including source builds.
+pub fn cloud_seed_build() -> Option<&'static str> {
+    static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| {
+        let mut binary = fs::File::open(std::env::current_exe().ok()?).ok()?;
+        let mut hash = blake3::Hasher::new();
+        std::io::copy(&mut binary, &mut hash).ok()?;
+        Some(hash.finalize().to_hex().to_string())
+    }).as_deref()
+}
+
+pub fn cloud_seed_base() -> Option<String> {
+    let base = std::env::var("VORK_NATIVE_CACHE_URL").unwrap_or_else(|_| {
+        format!("https://github.com/voyager-so/vork/releases/download/v{}", env!("CARGO_PKG_VERSION"))
+    });
+    (!base.is_empty()).then_some(base)
+}
+
 fn seed_directory(shaders: &Path, _key: &str) -> Option<(PathBuf, bool)> {
     let imported = shaders.join("pipeline-seeds");
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if std::env::var_os("VORK_NATIVE_CACHE_URL").is_none() && has_complete_seed_pair(&imported, _key) {
+        return Some((imported, false));
+    }
+    if super::disk_cache_enabled() && cloud_seed_base().is_some() {
+        let build = cloud_seed_build()?;
+        return Some((super::cache_root().join("pipeline-seeds").join(format!("{_key}-{build}")), true));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if shaders.join("pipeline-seed-index.json").is_file()
         && !has_complete_seed_pair(&imported, _key)
     {
@@ -1021,6 +1074,8 @@ impl DonorRecord {
 
 // SHA-256 of all remaining bytes, LE u32 JSON length, UTF-8 manifest, raw store entries.
 // The outer digest binds the ledger to this particular snapshot of the driver blob.
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
 fn seed_members(
     data: &[u8],
     blob: &str,
@@ -1032,7 +1087,7 @@ fn seed_members(
     }
     let (len, rest) = payload.split_at_checked(4)?;
     let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-    if len > 1024 * 1024 {
+    if len > MAX_MANIFEST_BYTES {
         return None;
     }
     let (header, mut rest) = rest.split_at_checked(len)?;
@@ -1608,7 +1663,12 @@ mod tests {
         fs::create_dir(&queued).unwrap();
         assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, false));
         fs::remove_dir(&queued).unwrap();
-        fs::write(queued, []).unwrap();
+        fs::write(&queued, []).unwrap();
+        assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, false));
+        let complete = snapshot(&[("ledger", &[0; 32]), ("blob", b"native")]);
+        for file in downloaded_seed_files(temp.path(), &unknown) {
+            fs::write(file, &complete).unwrap();
+        }
         assert!(downloaded_seed_candidate(temp.path(), &index, &unknown, false));
     }
 

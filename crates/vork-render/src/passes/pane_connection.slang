@@ -44,7 +44,7 @@ float3 pane_transmittance(float3 origin,float3 launch) {
         if(any(tri.c[0].NORMAL!=tri.c[1].NORMAL) || any(tri.c[0].NORMAL!=tri.c[2].NORMAL)) return 0.;
         let n=transport_valid_interface_normal(c.geometry_normal,h.face,-direction);
         if(length(cross(n,h.face))>1e-6 || dot(n,direction)>=0.) return 0.;
-        let ior=dielectric_bulk_ior(c.specular_ior,c.specular_weight,1.);
+        let ior=dielectric_ior(c);
         if(k==0u) {
             // The ordinary null connection already owns index-matched glass.
             if(ior==1. && (c.transmission_depth<=0. || all(c.transmission_color==1.))) return 0.;
@@ -58,7 +58,10 @@ float3 pane_transmittance(float3 origin,float3 launch) {
         let outgoing=refract(direction,n,1./relative);
         if(!any(outgoing)) return 0.;
         let sampled=prepare_for_wavelength(RgbClosure(c));
-        weight*=(1.-fresnel(-dot(n,direction),relative))*surface_transmission_tint(sampled.value);
+        let cosine=-dot(n,direction);
+        let reflection=dielectric_specular_only(c) ? gltf_dielectric_fresnel(sampled.value,cosine,relative)
+            : float3(fresnel(cosine,relative));
+        weight*=(1.-reflection)*surface_transmission_tint(sampled.value);
         direction=k==0u ? normalize(outgoing) : launch;
         origin=path_origin(h,h.v.world,surface_position_error(hit.object,h.v.world),direction);
     }

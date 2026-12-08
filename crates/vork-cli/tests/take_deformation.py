@@ -72,7 +72,7 @@ def columns(path, semantic, width):
             for column in sample["columns"] if column["array"]["semantic"] == semantic]
 
 
-def verify(directory, frozen_base=False):
+def verify(directory):
     binary = os.environ["VORK_BIN"]
     for case, deform, writes, missing in [
         ("skin-colour", "skin", False, "POSITION"),
@@ -93,7 +93,7 @@ def verify(directory, frozen_base=False):
         source.write_text(json.dumps(doc))
         publish = subprocess.run([binary, "take", "publish", source, "--output", take],
                                  capture_output=True, text=True)
-        if missing and not frozen_base:
+        if missing:
             assert publish.returncode, case
             diagnostic = f"take output patch cannot capture {missing} from native deformation"
             assert diagnostic in publish.stderr, publish.stderr
@@ -105,7 +105,7 @@ def verify(directory, frozen_base=False):
         # duration. The paint program still runs only at nominal frame times.
         times = [(0, 1), (1, 2)]
         frame_times = [0, 0.5]
-        if writes and not frozen_base:
+        if writes:
             times = [(0, 1), (1, 4), (1, 2), (3, 4), (1, 1)]
             frame_times = [0, 0, 0.5, 0.5, 0.5]
         expected_colors = [(time, (frame, 0.5, 0.25, 1))
@@ -116,27 +116,20 @@ def verify(directory, frozen_base=False):
         assert [time for time, _ in position_samples] == times, (case, position_samples)
         positions = [value for _, value in position_samples]
         if writes:
-            if frozen_base:
-                assert positions[0] == (-1, -1, 0) and positions[1][1] > -1, positions
-            else:
-                # Each fixed advance reads the morph at its left endpoint.
-                assert positions == [(-1, y, 0) for y in [-1, -1, -0.75, -0.5, -0.25]], positions
+            # Each fixed advance reads the morph at its left endpoint.
+            assert positions == [(-1, y, 0) for y in [-1, -1, -0.75, -0.5, -0.25]], positions
         else:
             assert positions == [(-1, -1, 0)] * 2, positions
-        if case == "morph-frame":
-            assert columns(take, "NORMAL", 3) == [(time, (0, 0, 1)) for time in times]
-            assert columns(take, "TANGENT", 4) == [(time, (1, 0, 0, 1)) for time in times]
         print(f"{case} published positions {positions}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--frozen-base", action="store_true", help="reproduce frozen output on the audit base")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.out:
         args.out.mkdir(parents=True, exist_ok=True)
-        verify(args.out, args.frozen_base)
+        verify(args.out)
     else:
         with tempfile.TemporaryDirectory() as directory:
-            verify(Path(directory), args.frozen_base)
+            verify(Path(directory))

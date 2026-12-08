@@ -727,14 +727,6 @@ pub struct Buffer {
 }
 impl Buffer {
     pub fn raw_buffer(&self) -> vk::Buffer { self.raw }
-    /// Properties of the memory type selected for an allocator-owned buffer.
-    /// Imported memory has no allocator metadata and returns `None`.
-    pub fn memory_properties(&self) -> Option<vk::MemoryPropertyFlags> {
-        match &*self.allocation.as_ref()?.lock() {
-            BufferMemoryBacking::Managed(allocation) => Some(allocation.memory_properties()),
-            BufferMemoryBacking::VulkanMemory { .. } => None,
-        }
-    }
     /// # Safety
     ///
     /// - `vk_buffer`'s memory must be managed by the caller

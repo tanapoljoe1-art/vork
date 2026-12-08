@@ -92,7 +92,6 @@ impl Environment {
         r: &Renderer,
         scene_inputs: bool,
         materials: &[crate::materials::Material],
-        path_specular_aa: bool,
     ) -> wgpu::TextureView {
         if !scene_inputs {
             return scattering_texture(r, wgpu::Extent3d::default()).create_view(&Default::default());
@@ -107,7 +106,7 @@ impl Environment {
         };
         let film = materials
             .iter()
-            .any(|material| material.coated_glass_return.active(path_specular_aa));
+            .any(|material| material.coated_glass_return);
         let cache = if film { &r.coated_scattering_fits } else { &r.scattering_fits };
         cache.get_or_init(|| {
             let size = crate::constants::LTC_SIZE;

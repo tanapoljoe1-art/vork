@@ -194,6 +194,10 @@ pub enum SimCallback { SmokeSource, SmokeModifier, SmokeForce, RigidForce }
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
+    /// Writable single-u32 binding whose element zero is published by publish_stop.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[schemars(extend("x-source" = "vork simulation contract", "x-help-path" = "program.stop_output", "x-help" = "binding alias for publish_stop(uint value); fixed single-u32 simulation output"))]
+    pub stop_output: Option<String>,
     /// Resolved bundled compute entry, used by the scheduler for endpoint sampling and diagnostics.
     #[serde(skip)]
     pub bundled_compute: Option<String>,

@@ -10,17 +10,9 @@ Requires Python 3.11+. Install the SDK from PyPI:
 pip install vork
 ```
 
-The SDK contains no renderer. For `std()` and `render()`, install it separately:
-
-```sh
-npm install -g @voyager-so/vork
-```
-
-Keep npm's optional dependencies enabled and use matching SDK and renderer versions.
-Or use the [curl installer or platform archive](https://github.com/voyager-so/vork#install).
-The renderer must be on PATH, or set `VORK_BIN` to the vork executable.
-When using a development renderer, take the SDK from the same source commit.
-Types and scene writing work without the renderer.
+The PyPI release installs the `vork` command. On first use it downloads the matching
+release archive and verifies its SHA-256. Run `vork --version` to install the renderer
+before working offline. Use `VORK_BIN` to point the SDK at a development renderer.
 
 `from vork import Scene, std, write_scene`
 exposes the scene type, the shared CLI engines and scene writing:

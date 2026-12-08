@@ -224,7 +224,7 @@ impl QueueCompletion {
                 let buffer = unsafe { buffer.as_ref() };
                 static TRACE_TIMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 if *TRACE_TIMES.get_or_init(|| std::env::var_os("VORK_PATH_DISPATCH_TIMES").is_some()) {
-                    std::eprintln!("Metal buffer {serial} {:?} gpu_ms={:.3} error={:?}", buffer.label(),
+                    diagnostic!("Metal buffer {serial} {:?} gpu_ms={:.3} error={:?}", buffer.label(),
                         (buffer.GPUEndTime() - buffer.GPUStartTime()) * 1000., buffer.error());
                 }
                 let failed = failure(buffer).map(|reason| {

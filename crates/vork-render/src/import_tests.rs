@@ -339,6 +339,32 @@
     }
 
     #[test]
+    fn required_volume_preserves_thickness_and_declaration() -> Result<()> {
+        let extensions = ["KHR_materials_transmission", "KHR_materials_volume"];
+        let mut asset = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "extensionsUsed": extensions,
+            "materials": [{"extensions": {
+                "KHR_materials_volume": {"thicknessFactor": 0.5},
+                "KHR_materials_transmission": {"transmissionFactor": 1}
+            }}]
+        });
+        for required in [false, true] {
+            if required {
+                asset["extensionsRequired"] = serde_json::json!(extensions);
+            }
+            let gltf = super::from_slice(&serde_json::to_vec(&asset)?)?;
+            let material = gltf.materials().next().unwrap();
+            assert_eq!(material.volume().unwrap().thickness_factor(), 0.5);
+            assert_eq!(material.transmission().unwrap().transmission_factor(), 1.0);
+            if required {
+                assert!(gltf.extensions_required().eq(extensions));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn gltf_required_extensions_precede_schema_errors_in_gltf_and_glb() -> Result<()> {
         use serde_json::json;
         let required = ["KHR_draco_mesh_compression", "KHR_texture_basisu", "EXT_texture_webp",
@@ -536,6 +562,17 @@ fn changed_mesh_page_uses_reserved_vulkan_memory_at_zero_headroom() -> anyhow::R
     assert_eq!(changed[0][0], original[0][0]);
     assert_eq!(changed[0][2], original[0][2]);
     assert_eq!(changed[1], original[1]);
+
+    // A small page can use reserved memory, but a page larger than the
+    // entire worker allowance must be refused before allocating any stream.
+    crate::set_gpu_memory_budget(NonZeroU32::new(1).unwrap());
+    let (mut pages, ..) = mixed_point_pages(true)?;
+    pages.pages[0].vertices.resize(1 << 20, 0);
+    let capacity = crate::points::ExpandedBudget::default().device_room(u64::MAX);
+    let error = next.upload_geometry_pages(pages, None, &device, &errors, false, capacity).unwrap_err();
+    assert!(error.to_string().contains("static geometry pages"), "{error:#}");
+    assert!(error.is::<crate::gpu_memory::DeviceLimit>(), "{error:#}");
+    assert_eq!(reserved(), before);
     Ok(())
 }
 
@@ -582,6 +619,47 @@ fn unchanged_point_page_reinstall_reserves_only_new_streams() -> anyhow::Result<
         false, mesh + cloud)?;
     for (new, old) in replaced.iter().flatten().zip(original.iter().flatten()) {
         assert_ne!(new, old);
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_budget_refuses_static_mesh_pages_and_shared_point_objects() -> anyhow::Result<()> {
+    // Each invocation needs its own process-wide worker allowance.
+    const CHILD: &str = "VORK_GEOMETRY_INSTALL_BUDGET_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let cache = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1").env("VORK_CACHE_DIR", cache.path()).status()?;
+        anyhow::ensure!(status.success(), "budgeted scene install failed: {status}");
+        return Ok(());
+    }
+
+    crate::set_gpu_memory_budget(std::num::NonZeroU32::new(1).unwrap());
+    let renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
+        crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
+    let dir = tempfile::tempdir()?;
+    let count = 90_000usize;
+    let positions: Vec<_> = (0..count).map(|i| [i as f32, (i % 2) as f32, 0.]).collect();
+    std::fs::write(dir.path().join("positions.bin"), bytemuck::cast_slice(&positions))?;
+    let indices: Vec<_> = (0..count as u32).collect();
+    std::fs::write(dir.path().join("indices.bin"), bytemuck::cast_slice(&indices))?;
+    std::fs::write(dir.path().join("widths.bin"), bytemuck::cast_slice(&vec![0.1f32; count]))?;
+    for (geometry, stage) in [
+        (serde_json::json!({"attributes":{"POSITION":"p"}, "indices":"i"}), "static geometry pages"),
+        (serde_json::json!({"attributes":{"POSITION":"p"}, "widths":"w", "topology":"points"}), "object storage"),
+    ] {
+        let mut scene: vork_scene::Scene = serde_json::from_value(serde_json::json!({
+            "version":2, "render":{"resolution":[64,64]}, "geometry":{"g":geometry}, "materials":{"m":{}},
+            "buffers":{"p":{"file":"positions.bin","type":"vec3"}, "i":{"file":"indices.bin","type":"u32"},
+                       "w":{"file":"widths.bin","type":"f32"}},
+            "nodes":[{"type":"camera","translation":[0,0,5]},
+                     {"type":"mesh","name":"geometry","geometry":"g","materials":["m"]}]
+        }))?;
+        scene.render.settings = vork_scene::Settings::for_test_profile("std/final", Default::default());
+        let error = renderer.install(scene, dir.path()).err().expect("scene exceeded worker budget");
+        assert!(error.is::<crate::gpu_memory::DeviceLimit>() && error.to_string().contains(stage), "{error:#}");
     }
     Ok(())
 }

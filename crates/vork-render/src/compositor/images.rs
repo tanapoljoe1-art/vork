@@ -1,4 +1,5 @@
 use super::*;
+use vork_slang::registry::COV_RANKS;
 /// Where a graph's entries read what is not the graph's own: a world's channels, AOVs and installed images,
 /// or a canvas's image files. A canvas has no world channels; its scene refuses them
 /// (`vork_scene` `validate_canvas`).
@@ -215,11 +216,11 @@ pub(super) fn pass(
             let (_, targets)=sources.world(channel)?;
             let coverage=targets.coverage.as_ref().context("raster coverage producer missing")?;
             if new {buffer(&mut layout,&mut bindings,binding,&coverage.buffer,Storage {read_only:true});}
-            use vork_slang::registry::{COV_HEADER_SCALE,COV_PAIR_WORDS,COV_RANKS,COV_PAIR_WEIGHT,COV_PAIR_ID};
+            use vork_slang::registry::{COV_HEADER_SCALE,COV_PAIR_WORDS,COV_PAIR_WEIGHT,COV_PAIR_ID};
             let scale_word = coverage.header + COV_HEADER_SCALE as u32;
             let load=if channel=="object_index_coverage" {
                 let base=coverage.ranks.context("ranked object coverage missing")?;
-                ranked_reads.push_str(&format!("case {slot}u:{{let at={base}u+{COV_PAIR_WORDS}u*({COV_RANKS}u*index+rank);return CoveragePair({name}[at+{COV_PAIR_ID}u],bitcast<f32>({name}[at+{COV_PAIR_WEIGHT}u])*bitcast<f32>({name}[{scale_word}u]));}}"));
+                ranked_reads.push_str(&format!("case {slot}u:{{let at={base}u+{COV_PAIR_WORDS}u*({COV_RANKS}u*index+rank);return vec2({name}[at+{COV_PAIR_ID}u],bitcast<u32>(bitcast<f32>({name}[at+{COV_PAIR_WEIGHT}u])*bitcast<f32>({name}[{scale_word}u])));}}"));
                 "return vec4(0.);".into()
             } else {
                 let base=coverage.masks.get(channel).context("scalar coverage plane missing")?;
@@ -373,12 +374,15 @@ pub(super) fn pass(
         Sources::World(..) | Sources::Canvas { group_picture: false, .. } => "",
         Sources::Canvas { group_picture: true, .. } => "let extent=composite_extent(slot);let center=floor(uv*extent);if all(uv==(center+.5)/extent){return composite_channel_load(slot,vec2<i32>(center));}",
     };
-    let coverage_access=if program.compiled.wgsl.contains("vork_compositor_coverage(") {
-        format!("struct CoveragePair {{ id:u32, coverage:f32 }}\nfn compositor_coverage(image:u32,pixel:vec2<i32>,rank:u32)->CoveragePair{{if rank>=4u{{return CoveragePair(0u,0.);}}let q=vec2<u32>(clamp(pixel,vec2(0),vec2<i32>(image_sizes[1].xy)-1));let index=q.y*image_sizes[1].x+q.x;switch image{{{ranked_reads}default:{{return CoveragePair(0u,0.);}}}}}}fn vork_compositor_coverage(slot:u32,pixel:vec2<i32>,rank:u32)->vec2<u32>{{let pair=compositor_coverage(slot,pixel,rank);return vec2(pair.id,bitcast<u32>(pair.coverage));}}")
-
-    } else {String::new()};
     let shader = format!(
-        "struct CompositeFrame{{words:array<vec4<f32>,{frame_words}>}};\n{}\n@group(0) @binding(0) var<storage,read> words:array<u32,{input_words}>;@group(0) @binding(1) var<storage,read> source:array<vec4<f32>>;@group(0) @binding(3) var<uniform> frame:CompositeFrame;{destination}{declarations}{coverage_access}{material}fn composite_load(p:vec2<i32>)->vec4<f32>{{let q=vec2<u32>(clamp(p,vec2(0),vec2<i32>(image_sizes[1].zw)-1));{color_read}}}fn composite_channel_load(slot:u32,p:vec2<i32>)->vec4<f32>{{let q=clamp(p,vec2(0),vec2<i32>(image_sizes[1].xy)-1);switch slot{{case 0u:{{{colour}}}{loads}default:{{return vec4(0.);}}}}}}fn composite_extent(slot:u32)->vec2<f32>{{switch slot{{case 0u:{{return vec2<f32>(image_sizes[1].zw);}}{extents}default:{{return vec2(1.);}}}}}}fn vork_compositor_size(slot:u32)->vec2<f32>{{return composite_extent(slot);}}fn vork_compositor_load(slot:u32,p:vec2<i32>)->vec4<f32>{{return composite_channel_load(slot,p);}}fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{{exact_center}let p=uv*composite_extent(slot)-.5;let q=vec2<i32>(floor(p));let f=fract(p);return mix(mix(composite_channel_load(slot,q),composite_channel_load(slot,q+vec2(1,0)),f.x),mix(composite_channel_load(slot,q+vec2(0,1)),composite_channel_load(slot,q+vec2(1,1)),f.x),f.y);}}{context}@compute @workgroup_size({},{})fn main(@builtin(global_invocation_id)gid:vec3<u32>,@builtin(workgroup_id)group:vec3<u32>,@builtin(local_invocation_id)local:vec3<u32>){{{call}}}",
+        "struct CompositeFrame{{words:array<vec4<f32>,{frame_words}>}};\n{}\n@group(0) @binding(0) var<storage,read> words:array<u32,{input_words}>;@group(0) @binding(1) var<storage,read> source:array<vec4<f32>>;@group(0) @binding(3) var<uniform> frame:CompositeFrame;{destination}{declarations}{material}fn composite_load(p:vec2<i32>)->vec4<f32>{{let q=vec2<u32>(clamp(p,vec2(0),vec2<i32>(image_sizes[1].zw)-1));{color_read}}}fn composite_channel_load(slot:u32,p:vec2<i32>)->vec4<f32>{{let q=clamp(p,vec2(0),vec2<i32>(image_sizes[1].xy)-1);switch slot{{case 0u:{{{colour}}}{loads}default:{{return vec4(0.);}}}}}}fn composite_extent(slot:u32)->vec2<f32>{{switch slot{{case 0u:{{return vec2<f32>(image_sizes[1].zw);}}{extents}default:{{return vec2(1.);}}}}}}fn vork_compositor_size(slot:u32)->vec2<f32>{{return composite_extent(slot);}}fn vork_compositor_load(slot:u32,p:vec2<i32>)->vec4<f32>{{return composite_channel_load(slot,p);}}
+fn vork_compositor_coverage(slot:u32,pixel:vec2<i32>,rank:u32)->vec2<u32>{{
+    if rank>={COV_RANKS}u{{return vec2(0u);}}
+    let q=vec2<u32>(clamp(pixel,vec2(0),vec2<i32>(image_sizes[1].xy)-1));
+    let index=q.y*image_sizes[1].x+q.x;
+    switch slot{{{ranked_reads}default:{{return vec2(0u);}}}}
+}}
+fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>{{{exact_center}let p=uv*composite_extent(slot)-.5;let q=vec2<i32>(floor(p));let f=fract(p);return mix(mix(composite_channel_load(slot,q),composite_channel_load(slot,q+vec2(1,0)),f.x),mix(composite_channel_load(slot,q+vec2(0,1)),composite_channel_load(slot,q+vec2(1,1)),f.x),f.y);}}{context}@compute @workgroup_size({},{})fn main(@builtin(global_invocation_id)gid:vec3<u32>,@builtin(workgroup_id)group:vec3<u32>,@builtin(local_invocation_id)local:vec3<u32>){{{call}}}",
         code,
         group[0],
         group[1]

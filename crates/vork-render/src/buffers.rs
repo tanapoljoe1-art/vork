@@ -690,7 +690,7 @@ pub(crate) fn geometry_v2(
     );
     if matches!(source.topology, ::vork_scene::v2::Topology::Triangles) {
         let room = vork_limits::host::Budget::new(usize::MAX);
-        return triangle_geometry(scene, geometry_name, attributes, names, &room).map(|(geometry, _)| geometry);
+        return triangle_geometry(scene, geometry_name, attributes, names, true, &room).map(|(geometry, _)| geometry);
     }
     let positions = positions.floats::<3>()?;
     if matches!(source.topology, ::vork_scene::v2::Topology::Points) {
@@ -815,17 +815,15 @@ pub(crate) fn apply_point_attributes(
 pub(crate) fn groups(
     source: &::vork_scene::v2::Geometry,
     count: usize,
-    slots: usize,
 ) -> Result<Vec<(std::ops::Range<usize>, usize)>> {
     let mut groups = Vec::with_capacity(source.material_ranges.len().max(1));
-    visit_groups(source, count, slots, |range, slot| groups.push((range, slot)))?;
+    visit_groups(source, count, |range, slot| groups.push((range, slot)))?;
     Ok(groups)
 }
 
 pub(crate) fn visit_groups(
     source: &::vork_scene::v2::Geometry,
     count: usize,
-    slots: usize,
     mut visit: impl FnMut(std::ops::Range<usize>, usize),
 ) -> Result<()> {
     if source.material_ranges.is_empty() {
@@ -842,8 +840,6 @@ pub(crate) fn visit_groups(
         let end = start.checked_add(group.count as usize)
             .context("geometry material_ranges range overflow")?;
         ensure!(end <= count, "geometry material_ranges entry requires an in-range index range");
-        ensure!((group.material_index as usize) < slots,
-            "geometry material_ranges material_index exceeds the mesh's {slots} materials");
         visit(start..end, group.material_index as usize);
     }
     Ok(())
@@ -1401,7 +1397,7 @@ impl ProgramBuffers {
         // Status is a retained consumer even when no compute program writes it.
         names.extend(scene.geometry.values().filter_map(|g|g.status.as_ref()).map(|s|s.buffer.clone()));
         for g in scene.geometry.values().filter(|g| crate::computed_geometry::dynamic(scene,g)) {
-            names.extend(g.attributes.values().chain(g.widths.iter()).chain(g.count.iter()).chain(g.ids.iter()).cloned());
+            names.extend(g.buffer_dependencies().cloned());
         }
         fn instances(scene: &Scene, nodes: &[Node], names: &mut std::collections::BTreeSet<String>) {
             for node in nodes {

@@ -9,10 +9,18 @@ mkdir "$2"
 work=$(cd "$2" && pwd)
 shift 2
 sweep=
+replay=()
 selectors=()
-for arg in "$@"; do
+while (($#)); do
+    arg=$1
+    shift
     if [[ $arg == --sweep ]]; then
         sweep=1
+    elif [[ $arg == --vork-commit ]]; then
+        replay+=("$arg" "${1:?--vork-commit requires a commit}")
+        shift
+    elif [[ $arg == --vork-commit=* ]]; then
+        replay+=("$arg")
     else
         selectors+=("$arg")
     fi
@@ -49,4 +57,4 @@ export DO_NOT_TRACK=1
 if [[ -n "$sweep" ]]; then
     set -- --sweep "$@"
 fi
-exec uv run --no-project --python 3.12 python -u run.py prepared evidence "$@"
+exec uv run --no-project --python 3.12 python -u run.py prepared evidence "$@" ${replay[@]+"${replay[@]}"}

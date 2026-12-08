@@ -7,12 +7,19 @@ if (!Object.hasOwn(require('./package.json').optionalDependencies, native)) {
   console.error(`vork: unsupported platform ${target}`);
   process.exit(1);
 }
+try {
+  require.resolve(`${native}/package.json`);
+} catch (error) {
+  console.error(error.code === 'MODULE_NOT_FOUND'
+    ? 'vork: native package missing. Reinstall @voyager-so/vork with optional dependencies enabled (--include=optional).'
+    : error.message);
+  process.exit(1);
+}
 let binary;
 try {
   binary = require(`${native}/install.cjs`)();
 } catch (error) {
-  console.error(error.message);
-  console.error('vork: native package missing. Reinstall @voyager-so/vork with optional dependencies enabled (--include=optional).');
+  console.error(`Could not prepare ${native}: ${String(error.message ?? error).trimEnd()}. Run vork --version before making the install read-only.`);
   process.exit(1);
 }
 const args = process.argv.slice(2);

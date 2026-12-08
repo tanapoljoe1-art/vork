@@ -38,3 +38,33 @@ fn twelve_through_apertures_preserve_wall_volume_and_cutter_provenance() {
         .collect();
     assert_eq!(cutters.len(), 12);
 }
+
+fn cut_with_no_headroom() -> (Solid, vork_limits::host::Budget) {
+    let solids = [cuboid([0.; 3], [2.; 3]), cuboid([1.; 3], [3.; 3])];
+    (
+        Solid::combine(&solids, Operation::Difference).unwrap(),
+        vork_limits::host::Budget::new(0),
+    )
+}
+
+#[test]
+fn regularization_respects_host_headroom() {
+    let (cut, room) = cut_with_no_headroom();
+    let error = cut
+        .exact_in(&room)
+        .err()
+        .expect("regularization needs workspace");
+    assert!(error.what.contains("0 bytes available"), "{error}");
+    assert_eq!(room.available(), 0);
+}
+
+#[test]
+fn packing_respects_host_headroom() {
+    let (cut, room) = cut_with_no_headroom();
+    let exact = cut.exact().unwrap();
+    let error = vork_manifold::pack_in(exact, &room)
+        .err()
+        .expect("packing needs workspace");
+    assert!(error.what.contains("0 bytes available"), "{error}");
+    assert_eq!(room.available(), 0);
+}

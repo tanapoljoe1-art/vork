@@ -276,6 +276,11 @@ impl Default for Worker {
 }
 impl Worker {
     pub fn new() -> Self { Self { exposure_generation: 0, has_prefix: false, progressive_slot: None, loss: Default::default(), renderer: None, open: None, installs: 0, template: None } }
+    #[doc(hidden)]
+    pub fn native_catalogue_cache(&self) -> Option<&Path> {
+        self.renderer.as_ref()?.native_catalogue_cache()
+    }
+
     pub fn delivery_scene(&self) -> Option<super::DeliveryScene> {
         self.open.as_ref().map(|open| super::DeliveryScene::for_read_ahead(
             &open.decoded.scene, open.decoded.default_camera().is_err()))
@@ -895,7 +900,7 @@ impl Worker {
             && let Some(Installed { kept: Kept::World(world, _), .. }) = &open.installed
             && world.medium_certified_times.is_some()
         {
-            shot.validate_retained_medium(world, scene, delivery, &call, target, self.renderer.as_deref().expect("installed device"))?;
+            shot.validate_retained_medium(world, scene, delivery, &call, target)?;
         }
         let camera = &call.overrides.camera;
         let camera_validated = !edited && camera.is_some();
@@ -1754,7 +1759,7 @@ impl InstalledScene {
             if animation_changed
                 && let Some(motion) = MotionEdit::plan(installed, before, next)? {
                 return Ok(ValueEdit::Write(Updates { rebind: None, topology: None, motion: Some(motion), nodes: Vec::new(),
-                    bindings: Vec::new(), optics: Vec::new(), poses: Vec::new(), camera_exterior: None, source: None, enclosure: true }));
+                    bindings: Vec::new(), optics: Vec::new(), poses: Vec::new(), camera_exterior: None, source: None, enclosure: false }));
             }
             return Ok(ValueEdit::Reinstall("edit changes the scene beyond material and static node values"));
         };
@@ -1902,6 +1907,10 @@ impl InstalledScene {
         Ok(Ok(Some(crate::passes::path::camera_exterior(&self.camera_solids,balls.as_deref()))))
     }
 
+    fn geometry_changed(updates: &Updates) -> bool {
+        updates.topology.is_some() || updates.motion.as_ref().is_some_and(|motion| !motion.camera_only)
+    }
+
     /// Refresh diagnostics from the same resolved scene as the proposed writes.
     pub(crate) fn edit_notices(updates: &Updates, next: &Scene, notices: &mut crate::warnings::Notices) {
         use crate::warnings::WarningSource;
@@ -1912,8 +1921,13 @@ impl InstalledScene {
         }
         // The decoded triangles used for the install proof are released, so
         // an edit that can change it discards it until the next installation.
-        if updates.topology.is_some() || updates.motion.is_some() || updates.enclosure {
+        if Self::geometry_changed(updates) || updates.enclosure {
             notices.replace_warnings(&WarningSource::SealedLights, Vec::new);
+        }
+        // Direct-lamp power edits affect enclosure proofs alone.
+        if Self::geometry_changed(updates)
+            || (updates.enclosure && (updates.source.is_some() || !updates.bindings.is_empty())) {
+            notices.replace_warnings(&WarningSource::EmissiveBounce, Vec::new);
         }
         if !updates.nodes.is_empty() {
             notices.replace_warnings(&WarningSource::LightVisibility, || crate::lights::visibility_warnings(&next.nodes));
@@ -1923,9 +1937,7 @@ impl InstalledScene {
     /// Write planned value changes into the installation (`plan` proved them).
     pub(crate) fn write_values(&mut self, updates: Updates, next: &Scene, uploads: &crate::upload::Uploads) {
         Self::edit_notices(&updates, next, &mut self.warnings);
-        if updates.topology.is_some() || updates.motion.as_ref().is_some_and(|motion| !motion.camera_only)
-            || updates.enclosure
-        {
+        if Self::geometry_changed(&updates) || updates.enclosure {
             self.sealed_glass.clear();
         }
         if let Some(edit) = updates.topology { edit.publish(self, next, uploads); return; }
@@ -2626,16 +2638,19 @@ mod tests {
             // The wall's faces and the cutter's reveal faces are two slots.
             "nodes":[{"type":"camera","translation":[0,0,6]},{"type":"mesh","name":"part","geometry":"cut","materials":["m","m"]}]}))?)?;
         let fresh = || -> Result<blake3::Hash> {
-            Ok(crate::identity::digest(&decode(&std::fs::read(&path)?, &path)?)?)
+            let scene = decode(&std::fs::read(&path)?, &path)?;
+            Ok(crate::identity::digest::<vork_scene::v2::SceneFields>(&scene)?)
         };
         cutter(1.)?;
         let mut worker = Worker::new();
         worker.open(Source::File(&path))?;
-        assert_eq!(worker.open.as_ref().unwrap().decoded.digest, fresh()?);
+        let initial = fresh()?;
+        assert_eq!(worker.open.as_ref().unwrap().decoded.digest, initial);
         // Replace only the cutter's positions: the document bytes are unchanged.
         cutter(2.)?;
         worker.open(Source::File(&path))?;
         let reopened = worker.open.as_ref().unwrap().decoded.digest;
+        assert_ne!(reopened, initial);
         assert_eq!(reopened, fresh()?, "the reopened boolean must be the fresh one, not the kept expansion");
         Ok(())
     }

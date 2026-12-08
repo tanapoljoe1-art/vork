@@ -17,7 +17,7 @@ PAIR_ROWS = {
 }
 
 
-def run_stage(work, recipe, stage, data, inputs, output, count):
+def run_stage(work, recipe, stage, data, inputs, output, count, configure=None):
     bindings = recipe["materials"][stage]["inputs"] | {"pair_capacity": 4} | inputs
     buffers = {}
     for name in (value["buffer"] for value in bindings.values() if isinstance(value, dict)):
@@ -67,6 +67,8 @@ def run_stage(work, recipe, stage, data, inputs, output, count):
         scene["materials"]["reorder"] = {"program": "reorder", "inputs": {
             name: {"buffer": name} for name in ("cached_count", "cached_b", "cached_patch_kind")}}
         sample_index = 1
+    if configure:
+        sample_index = configure(scene)
     path, take = work / f"{stage}-{output}.json", work / f"{stage}-{output}.vtake"
     path.write_text(json.dumps(scene))
     subprocess.run([os.environ["VORK_BIN"], "take", "publish", str(path), "--output", str(take)],

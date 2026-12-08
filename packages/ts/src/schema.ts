@@ -262,7 +262,6 @@ export type AovType = "value" | "color";
 export type Time = number | string;
 export type MotionBlurPosition = "start" | "center" | "end";
 export type Auto = "auto";
-export type Choice = number | Auto;
 /**
  * RGB encodings with pinned primaries and white points.
  */
@@ -610,6 +609,10 @@ export interface FileProgram {
   sim_callback?: SimCallback | null;
   source?: null;
   source_origin?: null;
+  /**
+   * Writable single-u32 binding whose element zero is published by publish_stop.
+   */
+  stop_output?: string | null;
 }
 export interface SourceProgram {
   dispatch?: ComputeDispatch | null;
@@ -619,6 +622,10 @@ export interface SourceProgram {
   sim_callback?: SimCallback | null;
   source: string;
   source_origin?: string | null;
+  /**
+   * Writable single-u32 binding whose element zero is published by publish_stop.
+   */
+  stop_output?: string | null;
 }
 export interface NamedProgram {
   dispatch?: ComputeDispatch | null;
@@ -628,6 +635,10 @@ export interface NamedProgram {
   sim_callback?: SimCallback | null;
   source?: null;
   source_origin?: null;
+  /**
+   * Writable single-u32 binding whose element zero is published by publish_stop.
+   */
+  stop_output?: string | null;
 }
 export interface CompositeNode {
   material: NameOr;
@@ -849,7 +860,7 @@ export interface TerrainErode {
    */
   repose?: number;
   /**
-   * Number of erosion steps. Zero skips erosion.
+   * Number of erosion steps, up to 4096. Zero skips erosion.
    */
   steps: number;
 }
@@ -1971,8 +1982,6 @@ export interface Secondary {
 }
 export interface Lobe {
   bounces?: number;
-  rays_per_pixel?: Choice;
-  resolution_scale?: number | Auto;
 }
 /**
  * A render-call destination. Raw destinations bypass the view and have no default display.

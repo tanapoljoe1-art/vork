@@ -224,6 +224,9 @@ impl ExpandedBudget {
     }
 
     pub(crate) fn device_room(&self, capacity: u64) -> u64 {
+        // This is a bound on total stream bytes. Block-growth headroom alone
+        // excludes reusable space inside blocks the allocator already owns.
+        let capacity = capacity.min(wgpu::hal::worker_memory::limit().unwrap_or(u64::MAX));
         capacity.saturating_sub(self.device)
     }
 

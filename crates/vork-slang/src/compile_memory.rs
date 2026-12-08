@@ -66,8 +66,7 @@ impl State {
             })
     }
 
-    fn fits_optional_path(&self, available: u64) -> bool {
-        let bytes = PATH_DRIVER_WORKING_SET;
+    fn fits_optional_path(&self, bytes: u64, available: u64) -> bool {
         self.path_workers < MAX_BACKGROUND_PATH_WORKERS
             && bytes <= available.saturating_sub(host_memory_reserve(available))
             && self.fits(bytes, false, Some(available))
@@ -263,14 +262,14 @@ pub enum PathAdmission {
     KeepGeneric,
 }
 
-pub fn try_path_driver() -> PathAdmission {
+pub fn try_path_driver(working_set: u64) -> PathAdmission {
     let admission = admission();
     let Ok(mut state) = admission.state.try_lock() else { return PathAdmission::Retry };
     let Some(sample) = admission.monitor.as_ref().and_then(Monitor::sample) else {
         return PathAdmission::KeepGeneric;
     };
     let available = sample.available;
-    if !state.fits_optional_path(available) {
+    if !state.fits_optional_path(working_set, available) {
         // Competing compiler work can retire before the next exposure. When
         // the scene alone leaves too little room, finish on the generic stage.
         return if state.path_workers == 0 && state.running.is_empty() && state.waiting_alone == 0 {
@@ -282,7 +281,7 @@ pub fn try_path_driver() -> PathAdmission {
     let mut permit = register(
         admission,
         &mut state,
-        PATH_DRIVER_WORKING_SET,
+        working_set,
         false,
         Some(available),
     );
@@ -581,9 +580,11 @@ mod tests {
     #[test]
     fn optional_path_workers_require_headroom_even_when_alone() {
         let mut state = State::default();
-        assert!(!state.fits_optional_path(6 * GIB));
+        assert!(!state.fits_optional_path(PATH_DRIVER_WORKING_SET, 6 * GIB));
+        assert!(state.fits_optional_path(PATH_DRIVER_WORKING_SET, 12 * GIB));
+        assert!(!state.fits_optional_path(12 * GIB, 12 * GIB));
         for id in 0..4 {
-            assert!(state.fits_optional_path(64 * GIB));
+            assert!(state.fits_optional_path(PATH_DRIVER_WORKING_SET, 64 * GIB));
             state.path_workers += 1;
             state.running.insert(
                 id,
@@ -595,9 +596,9 @@ mod tests {
                     stopped: None,
                 },
             );
-            assert!(!state.fits_optional_path(12 * GIB));
+            assert!(!state.fits_optional_path(PATH_DRIVER_WORKING_SET, 12 * GIB));
         }
-        assert!(!state.fits_optional_path(64 * GIB));
+        assert!(!state.fits_optional_path(PATH_DRIVER_WORKING_SET, 64 * GIB));
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub(crate) const IN_PLACE_OPTICS: [&str; 6] =
 /// A camera given by a session render request: world placement (Y-up, metres,
 /// looking along local -Z) and the `std/camera` inputs of a camera node's material,
 /// with that program's names, units, validation and defaults.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(serde::Serialize, Clone, Debug, serde::Deserialize)]
 pub struct View {
     #[serde(default)]
     pub translation: [f32; 3],

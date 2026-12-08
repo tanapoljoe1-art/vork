@@ -370,6 +370,7 @@ pub fn aligned_dash_intervals(
             out.push((a, b.min(total)));
         }
     };
+    let mut total_steps = 0usize;
     for (s, e) in spans {
         let len = e - s;
         if len <= 0. {
@@ -384,12 +385,21 @@ pub fn aligned_dash_intervals(
         }
         let mut pos = s - pattern[0] * k / 2.0;
         let mut j = 0usize;
+        if !repeats.is_finite() || repeats > super::tessellator::MAX_DASH_STEPS as f64 {
+            return Err(super::tessellator::dash_work_error());
+        }
         let steps = (repeats as usize)
             .checked_mul(pattern.len())
             .and_then(|v| v.checked_add(pattern.len()))
-            .ok_or("stroke-dasharray corner intervals exceed the host address range")?;
+            .ok_or_else(super::tessellator::dash_work_error)?;
+        total_steps = total_steps
+            .checked_add(steps)
+            .ok_or_else(super::tessellator::dash_work_error)?;
+        if total_steps > super::tessellator::MAX_DASH_STEPS {
+            return Err(super::tessellator::dash_work_error());
+        }
         super::memory::check(
-            steps
+            total_steps
                 .div_ceil(2)
                 .saturating_mul(std::mem::size_of::<(f64, f64)>()),
         )?;

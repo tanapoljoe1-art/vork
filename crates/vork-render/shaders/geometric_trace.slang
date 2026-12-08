@@ -9,7 +9,11 @@ import curve_query;
 #endif
 import point_sphere;
 import point_disc;
+#ifdef VORK_COMPUTE_TRACE_TABLES
+import compute_trace_tables;
+#else
 import material;
+#endif
 import frame;
 import vork_constants;
 import loop_bound;

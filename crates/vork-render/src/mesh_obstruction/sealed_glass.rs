@@ -548,6 +548,10 @@ fn collect_emitters(
         else {
             continue;
         };
+        // A local emitter can enter or turn on inside the shell after installation.
+        if nodes[id].dynamic && !matches!(shape, LightShape::Sun) {
+            return None;
+        }
         if !present(id)
             || !powered(shape, *energy, *color)
             || crate::buffers::node_visibility_mask(nodes, id) & LIGHT_EVENTS == 0
@@ -583,6 +587,9 @@ fn collect_emitters(
         for row in draw.instances.clone().map(|row| row as usize) {
             let root = &roots[row];
             let object = &objects[row];
+            if nodes[root.node].dynamic {
+                return None;
+            }
             if !present(root.node) || object.metadata[1] & LIGHT_EVENTS == 0 {
                 continue;
             }

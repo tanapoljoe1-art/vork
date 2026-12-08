@@ -202,6 +202,7 @@
 //!
 //! [wiki-debug]: https://github.com/gfx-rs/wgpu/wiki/Debugging-wgpu-Applications
 
+#![cfg_attr(not(test), deny(clippy::print_stderr))]
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![allow(
@@ -248,6 +249,15 @@ extern crate wgpu_types as wgt;
 extern crate std;
 #[cfg(all(feature = "macci-capture", not(any(dx12, gles_with_std, metal, vulkan))))]
 extern crate std;
+
+#[cfg(any(metal, vulkan))]
+// Diagnostics are best effort when a pipe consumer has disconnected.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
 
 #[cfg(any(metal, feature = "macci-capture"))]
 mod metal_shader;

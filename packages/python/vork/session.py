@@ -3,7 +3,8 @@ import json
 import os
 import subprocess
 import threading
-from typing import Any, Mapping, Optional, Sequence, Union
+from functools import partial
+from typing import Any, Callable, Mapping, Optional, Sequence, Union
 
 from ._call_keys import CALL_KEYS as _CALL_KEYS
 from ._engine import engine as _engine
@@ -46,7 +47,7 @@ class Session:
         self._lock = threading.Lock()
         self._next = 1
         self._closed = False
-        self._terminal_error: Optional[str] = None
+        self._terminal_error: Optional[Callable[[], RuntimeError]] = None
 
     def __enter__(self):
         return self
@@ -82,8 +83,11 @@ class Session:
                profile: Optional[str] = None, set: Optional[dict] = None,
                channels: Optional[Sequence[str]] = None, provisional: bool = False) -> dict:
         """Render the open document with today's render options. provisional=True returns the
-        first picture available (one sample, no denoise), labelled; render again for the final."""
+        first picture available (one sample, no denoise), labelled; render again for the final.
+        Use file destinations for this SDK. The raw session protocol also supports binary replies."""
         body: dict[str, Any] = {'op': 'render', 'out': [p if isinstance(p, dict) else str(p) for p in ([out] if isinstance(out, (str, dict)) else out)]}
+        if any(isinstance(destination, dict) and 'reply' in destination for destination in body['out']):
+            raise TypeError('Python Session.render requires file destinations. Use the raw session protocol for binary replies.')
         for key, value in (set or {}).items():
             if key in ('set.camera', 'render.camera'):
                 raise TypeError(f"unknown render-call field: {key}; use set={{'camera': 'NAME'}}")
@@ -134,7 +138,7 @@ class Session:
     def _request(self, **body: Any) -> dict:
         with self._lock:
             if self._terminal_error is not None:
-                raise SessionError('device', self._terminal_error)
+                raise self._terminal_error()
             if self._closed:
                 raise RuntimeError('vork session is closed')
             return self._exchange(**body)
@@ -151,11 +155,14 @@ class Session:
             line = ''
         if not line:
             code = self._process.poll()
-            raise RuntimeError(f"vork session ended (exit {code}) before replying to {body['op']}")
+            message = f"vork session ended (exit {code}) before replying to {body['op']}"
+            self._terminal_error = partial(RuntimeError, message)
+            raise self._terminal_error()
         reply = json.loads(line)
         if reply.get('id') != request_id:
             raise RuntimeError(f"vork session replied out of order (expected {request_id}, got {reply.get('id')})")
         if reply.get('ok') is not True:
-            self._terminal_error = reply.get('terminal_error')
+            if reply.get('terminal_error') is not None:
+                self._terminal_error = partial(SessionError, 'device', reply['terminal_error'])
             raise SessionError(str(reply.get('kind')), str(reply.get('error')))
         return reply

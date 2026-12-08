@@ -121,6 +121,39 @@ fn layout(width: usize) -> (usize, usize, usize, usize, usize, usize) {
     if width == 1 { (64, 270400, 33856, 2144, 8, 96) } else { (96, 532544, 66624, 6272, 16, 128) }
 }
 
+/// Coarse scalar ranges for a live field packed by encode. Include the
+/// background and a one-cell halo around each interpolation footprint.
+pub(crate) fn emission_ranges(words: &[u32], dims: Coord) -> Vec<u32> {
+    let width = crate::volume_emission::tile_width(dims);
+    let counts = dims.map(|n| n.div_ceil(width));
+    let mut pairs = vec![[0.0f32; 2]; counts.into_iter().product::<u32>() as usize];
+    let first = (672 + words[672 / 4] as usize) / 4;
+    let (_, _, _, stride, _, offset) = layout(1);
+    for leaf in words[first..].chunks_exact(stride / 4).take(words[704 / 4] as usize) {
+        let values = &leaf[offset / 4..offset / 4 + 512];
+        let mut low = 0.0f32;
+        let mut high = 0.0f32;
+        for &bits in values {
+            let v = f32::from_bits(bits);
+            low = low.min(v);
+            high = high.max(v);
+        }
+        if low == high { continue; }
+        let span = |axis: usize| leaf[axis].saturating_sub(1) / width
+            ..=(leaf[axis] + 8).min(dims[axis] - 1) / width;
+        for z in span(2) {
+            for y in span(1) {
+                for x in span(0) {
+                    let pair = &mut pairs[(x + counts[0] * (y + counts[1] * z)) as usize];
+                    pair[0] = pair[0].min(low);
+                    pair[1] = pair[1].max(high);
+                }
+            }
+        }
+    }
+    pairs.into_iter().flatten().map(f32::to_bits).collect()
+}
+
 /// Byte offsets of the upper, lower and leaf nodes, and the grid's size.
 fn node_offsets(width: usize, uppers: usize, lowers: usize, leaves: usize) -> [usize; 4] {
     let (root_size, upper_size, lower_size, leaf_size, _, _) = layout(width);
@@ -278,6 +311,18 @@ pub(crate) fn encode(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn emission_guide_includes_sparse_leaf_halo_and_partial_edge() -> anyhow::Result<()> {
+        let dims = [32, 3, 2];
+        let mut values = vec![0; 512];
+        values[0] = 7f32.to_bits();
+        let grid = super::encode("heat", dims, 1, &[2], &values, [-1.; 3], [1.; 3])?;
+        let ranges = super::emission_ranges(&grid, dims);
+        let highs: Vec<_> = ranges.chunks_exact(2).map(|p| f32::from_bits(p[1])).collect();
+        assert_eq!(highs, [0., 0., 0., 7., 7., 7., 7., 0.]);
+        Ok(())
+    }
+
     /// The full-occupancy size is the encoded size with every tile present,
     /// including partial boundary tiles and more than one upper node.
     #[test]

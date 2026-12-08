@@ -12,7 +12,7 @@ use std::{
 
 /// Blender ImageFormatSettings.color_depth for PNG colour: 8 or 16 bits per component.
 /// Both carry the same exposure and display transform; control channels keep their own depths.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PngDepth {
     #[default]
     Eight,
@@ -28,7 +28,7 @@ impl std::str::FromStr for PngDepth {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
 pub enum Output {
     Aov(String),
     Color,

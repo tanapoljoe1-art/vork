@@ -34,7 +34,7 @@ void fluid_film_publish(ComputeContext ctx) {
 }
 
 // Including this module defines the program's entry (fluid/entry.slang).
-// Its one pass also runs when a wrapper names none (wrappers before 0.9).
-#define FLUID_PASSES(PASS) \
- PASS(0, fluid_film_publish)
+enum FluidPass {
+    fluid_film_publish,
+};
 #include "fluid/entry.slang"

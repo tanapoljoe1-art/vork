@@ -189,7 +189,14 @@ impl Deformers {
             });
         let mut shapes = Vec::new();
         if skinning.sub_shapes > 0 {
-            let subs = stage.skinning_sub_shapes(prim).unwrap_or_default();
+            let subs = match stage.skinning_sub_shapes(prim) {
+                Ok(subs) => subs,
+                Err(error) => {
+                    loss(input.file, path, "skel:blendShapeTargets",
+                        &format!("Showing the mesh without blend shapes: {error:#}."));
+                    return Self { influences, shapes };
+                }
+            };
             let count = subs.iter().filter(|s| s.kind() != SubShapeKind::Null).count();
             if !shapes_fit(input, prim, count, 0, points) {
                 return Self { influences, shapes };
@@ -264,6 +271,8 @@ impl Deformers {
     /// Drop the blend shapes, naming it, when each one's `points` rows and
     /// `corners` emitted corners exceed the mesh animation budget.
     pub(super) fn fit_shapes(&mut self, input: &MeshInput<'_>, prim: usize, corners: usize, points: usize) {
+        #[cfg(test)]
+        EMITTED_SHAPE_BUDGET_CHECKS.set(EMITTED_SHAPE_BUDGET_CHECKS.get() + 1);
         if !self.shapes.is_empty() && !shapes_fit(input, prim, self.shapes.len(), corners, points) {
             self.shapes.clear();
         }
@@ -303,6 +312,11 @@ impl Deformers {
             shape.normals = None;
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static EMITTED_SHAPE_BUDGET_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether `count` blend shapes fit the mesh animation budget; names the loss
@@ -497,7 +511,14 @@ impl stage::Lowering<'_> {
         if times.is_empty() || (times.len() == 1 && base >= 0.) {
             return Ok((start, None));
         }
-        let kinks = kinks(&stage.skinning_sub_shapes(prim).unwrap_or_default());
+        let kinks = match stage.skinning_sub_shapes(prim) {
+            Ok(subs) => kinks(&subs),
+            Err(error) => {
+                loss(file, path, "blendShapeWeights",
+                    &format!("Sampling only at authored weight times: {error:#}. Inbetween crossings may be missed."));
+                Vec::new()
+            }
+        };
         let limit = JOINT_SAMPLE_BUDGET / size_of::<f32>() / shapes.len();
         let sampled = (|| {
             let keyed = crossing_keys(&times, &kinks, limit, |t| {

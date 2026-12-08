@@ -373,10 +373,6 @@ def _build(
         + "}\n"
     )
     solver = '#include "sim/soft/solver.slang"\n'
-    contact = (
-        contact
-        or "void cloth_body_generate(uint i){}\nvoid cloth_collider_update(uint lane,Inputs inputs,bool initial){}\n"
-    )
     metadata = [k for k, v in buffers.items() if v["type"] == "u32" and k not in ["indices", "contact_status", "contact_start", "contact_count"]]
     for k in metadata:
         buffers[k]["type"] = "f32"
@@ -395,7 +391,7 @@ def _build(
             ("#define CLOTH_COUNT_ONLY\n" if name.startswith("count_") else "")
             + config
             + solver
-            + contact
+            + (contact or "")
             + '#include "sim/soft/self.slang"\n'
             + "\nvoid compute(ComputeContext ctx,Inputs inputs){"
             + entry
@@ -622,17 +618,6 @@ def attach(
             )
         body_node, _ = _node(scene, collider)
         body_shape = _geometry(scene, body_node)
-        # sim/soft marks its boundary and visual meshes with the solver's status buffer.
-        status_buffer = (body_shape.get("status") or {}).get("buffer")
-        if any(
-            solver.get("library") == "sim/soft"
-            and status_buffer == f"{solver['options']['name']}_inversion"
-            for solver in (existing or {}).get("solvers", [])
-        ):
-            raise ValueError(
-                f"cloth {node!r}: collider {collider!r} is a soft body. "
-                "Use a separate native triangle mesh as a collision proxy."
-            )
         bp = _data(
             scene,
             body_shape.get("attributes", {}).get("POSITION"),

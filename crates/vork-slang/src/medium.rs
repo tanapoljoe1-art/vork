@@ -311,6 +311,12 @@ impl MediumBoundsEvaluator {
         effects::medium_emission_bound(&self.module,&self.entry,words,ranges,position,world,times)
     }
 
+    /// Importance only: unresolved RGB modulation may have unit luminance.
+    pub fn emission_guide(&self, words:&[Option<u32>], ranges:&BTreeMap<usize,MediumInputRange>,
+        position:[[f32;2];3], world:Option<[[f32;2];3]>, times:[f32;2]) -> Result<f32> {
+        effects::medium_emission_guide(&self.module,&self.entry,words,ranges,position,world,times)
+    }
+
     pub fn proves_vacuum(
         &self, words: &[Option<u32>], ranges: &BTreeMap<usize, MediumInputRange>,
         position: [[f32; 2]; 3], world: Option<[[f32; 2]; 3]>, times: [f32; 2],
@@ -687,6 +693,27 @@ mod identity_and_grid_tests {
 #[cfg(test)]
 mod dense_certificate_tests {
     use super::*;
+    #[test]
+    #[ignore="requires pinned Slang"]
+    fn blackbody_guide_preserves_temperature_dependent_intensity() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let source = "import std.color; import std.grid; struct Inputs { FloatGrid heat; }; MediumCoefficients medium(MediumContext c,Inputs i) { MediumCoefficients m={}; float t=293.+max(0.,sample_grid(i.heat,c.position)); float ratio=t/1500.; m.emission=(smoothstep(800.,1200.,t)*ratio*ratio*ratio*ratio)*blackbody(t); return m; }";
+        let program = Compiler::discover().compile_medium(&abi, source, Path::new("blackbody-guide.slang"), "thermal")?;
+        let eval = program.bounds_evaluator(&abi)?;
+        let slot = program.inputs.words;
+        let mut words = program.inputs.pack(&BTreeMap::from([("heat".into(), serde_json::json!({"grid":"heat"}))]), |_,_| Ok(slot as u32))?;
+        words.extend([u32::MAX, 16, 16, 16, 0, 2500f32.to_bits()]);
+        let words = words.into_iter().map(Some).collect::<Vec<_>>();
+        let tile = [[-1., 0.]; 3];
+        let guide = |high| {
+            let ranges = BTreeMap::from([(slot, MediumInputRange::GridTile { position:tile, values:[0.,high] })]);
+            eval.emission_guide(&words, &ranges, tile, None, [0.,0.])
+        };
+        assert_eq!(guide(0.)?, 0.);
+        assert!(guide(2000.)? > guide(1200.)? && guide(1200.)? > 0.);
+        Ok(())
+    }
+
     #[test]
     #[ignore="requires pinned Slang"]
     fn warped_grid_lookup_keeps_global_emission_support()->Result<()> {

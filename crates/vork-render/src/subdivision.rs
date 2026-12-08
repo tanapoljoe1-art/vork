@@ -674,7 +674,12 @@ fn prepare_in<'a>(
     let Some(cache) = cache else {
         let static_output = cage_charge.is_some();
         let baked = bake(buffers, source, geometry, indices, admit, consumer, output, cage_charge)?;
-        return Ok(if static_output { baked.geometry } else { baked.into_geometry() });
+        return Ok(if static_output {
+            baked.geometry
+        } else {
+            input_charge.transfer(output);
+            baked.into_geometry()
+        });
     };
     let path = {
         let mut key = blake3::Hasher::new();
@@ -695,7 +700,7 @@ fn prepare_in<'a>(
                 key.update(&word.to_le_bytes());
             }
         }
-        cache.path("subdivision", 10, key.finalize())
+        cache.path("subdivision", 11, key.finalize())
     };
     if let Some(bytes) = disk_cache::read_mapped(&path) {
         // A tight budget can still fit the live bake even if the cached
@@ -705,6 +710,7 @@ fn prepare_in<'a>(
         }
     }
     let baked = bake(buffers, source, geometry, indices, admit, consumer, output, cage_charge)?;
+    input_charge.transfer(output);
     let _ = cache::write(&path, &baked, room);
     Ok(baked.into_geometry())
 }
@@ -789,10 +795,12 @@ fn bake<'a>(
     let input_faces = source.face_vertex_counts.as_ref().map(|faces| {
         reservation.fill(streams.faces, |i| faces[i]).map(|v| v.retain(&mut plan_charge))
     }).transpose()?;
-    let mut channels = channels.into_iter();
+    let mut channel_storage = plan_charge.take_vec(channels)?;
+    let mut channels = channel_storage.drain();
     let [uv0, uv1] = [0, 1].map(|set| {
         if geometry.uv_sets & (1 << set) != 0 { channels.next() } else { None }
     });
+    let uv1 = uv1.map(|values| plan_charge.take_vec(values)).transpose()?;
     let uv = match uv0 {
         Some(values) => values,
         None => reservation.fill(streams.uv, |row| plan.evaluate_row(row, |i| geometry.vertices[i].TEXCOORD_0))?.retain(&mut plan_charge),
@@ -822,7 +830,7 @@ fn bake<'a>(
         if let Some(owner) = cage_charge.as_deref_mut() { drop(owner.take_vec(previous)?); }
 
     }
-    if let Some(owner) = cage_charge {
+    if let Some(owner) = cage_charge.as_deref_mut() {
         let mut entries = owner.take_vec(attributes.into_entries())?;
         for (name, _) in &mut entries[..] {
             let bytes = owner.take_vec(std::mem::take(name).into_bytes())?;
@@ -839,7 +847,7 @@ fn bake<'a>(
     }
     let mut bounds = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for (i, vertex) in vertices.iter_mut().enumerate() {
-        vertex.NORMAL = t[plan.normal_vertex(i)].normalize_or_zero().normalize_or_zero().to_array();
+        vertex.NORMAL = t[plan.normal_vertex(i)].normalize_or_zero().to_array();
         let position = Vec3::from(vertex.POSITION);
         bounds = (bounds.0.min(position), bounds.1.max(position));
     }
@@ -886,6 +894,11 @@ fn bake<'a>(
         }
     }
     refinement.tangent_faces = tangent_faces.retain(&mut plan_charge);
+    // Static geometry drops the refinement on return. Render geometry keeps
+    // it live through cache publication and subsequent deformation.
+    if cage_charge.is_none() {
+        plan_charge.transfer(output);
+    }
     Ok(Baked { refinement, geometry: result })
 }
 
@@ -1255,6 +1268,55 @@ mod tests {
                 assert_eq!(split, with_uv, "{builder}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn baked_normals_match_undeformed_pose() -> Result<()> {
+        let (_dir, scene, buffers, cage) = decode_cage(serde_json::json!({
+            "attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[2,0,0],[0,3,1],[1,0,4]]}},
+            "indices":{"type":"u32","data":[0,1,2,0,3,1,0,2,3,1,3,2]},
+            "subdivision":{"render_levels":1}
+        }), &[])?;
+        let baked = prepare_within(Consumer::Host(u64::MAX), None, &buffers, &scene.geometry["cage"], cage)?;
+        let refinement = baked.refinement.as_ref().context("refined cage")?;
+        let (_, normals) = refinement.evaluate(&refinement.positions);
+        for (vertex, normal) in baked.vertices.iter().zip(normals) {
+            assert_eq!(vertex.NORMAL, normal);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_publication_accounts_for_live_bake_refinement() -> Result<()> {
+        let indices = [0,1,2,0,3,1,0,2,3,1,3,2];
+        let (_, scene, buffers, cage) = decode_cage(serde_json::json!({
+            "attributes":{"POSITION":{"type":"vec3","data":[[1,1,1],[1,-1,-1],[-1,1,-1],[-1,-1,1]]}},
+            "indices":{"type":"u32","data":indices},
+            "subdivision":{"render_levels":2,"use_limit_surface":false}
+        }), &[])?;
+        let source = &scene.geometry["cage"];
+        let limit = 1 << 20;
+        let room = Budget::new(limit);
+        let admit = bake_admission(&room, CageSizes::of(&buffers, source, &cage));
+        let mut output = Phase::default().reserve(&room, "test output")?;
+        let baked = bake(&buffers, source, cage, indices.as_slice().into(), &admit,
+            Consumer::Host(limit as u64), &mut output, None)?;
+        let geometry = &baked.geometry;
+        let mesh_bytes = std::mem::size_of_val(&geometry.vertices[..])
+            + std::mem::size_of_val(&geometry.indices[..])
+            + std::mem::size_of_val(&geometry.primitive_ids[..]);
+        let mut encoded = Vec::new();
+        cache::encode(&baked, &mut encoded)?;
+        let mut other = Phase::default().reserve(&room, "other live data")?;
+        other.acquire_bytes("other live data", limit - mesh_bytes - encoded.len())?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bake");
+        let error = cache::write(&path, &baked, &room).expect_err("live refinement must consume headroom");
+        assert!(matches!(error.downcast_ref::<vork_limits::host::Error>(),
+            Some(vork_limits::host::Error::Capacity { .. })));
+        drop(other);
+        cache::write(&path, &baked, &room)?;
         Ok(())
     }
 

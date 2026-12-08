@@ -6,7 +6,7 @@ import dielectric_interface;
 import closure;
 import bsdf_microfacet;
 import bsdf_film;
-float3 surface_directional_albedo(Closure c, float3 view, bool sheet=false, bool unit_fresnel=false) {
+float3 integrate_surface_albedo<let long_film:bool>(Closure c, float3 view, bool sheet, bool unit_fresnel) {
     var dielectric=c;dielectric.base_metalness=0.;
     let frame_=microfacet_frame(c);let a=microfacet_alpha(c);
     let v=mul(view,frame_);let no=max(v.z,.0001);
@@ -30,8 +30,12 @@ float3 surface_directional_albedo(Closure c, float3 view, bool sheet=false, bool
             let cosine=max(dot(v,h),0.);
             let f=c.specular_color*(unit_fresnel ? 1. : fresnel(cosine,dielectric_ior(c)));
             float3 reflected;
-            if (sheet) {
-                reflected=c.specular_color*dielectric_reflectance(c,cosine,true);
+            if (long_film) {
+                FilmSpectrum unused={};
+                let film=film_layer<false,true>(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness,unused,true);
+                reflected=lerp(f,film*c.specular_color,c.thin_film_weight);
+            } else if (sheet) {
+                reflected=dielectric_reflection_tint(c)*dielectric_reflectance(c,cosine,true);
             } else {reflected=unit_fresnel ? f : surface_reflection(dielectric,cosine);}
             result+=reflected*(4.*no*light.z*microfacet_visibility(c,view,world_light))/g1;
         }
@@ -39,17 +43,32 @@ float3 surface_directional_albedo(Closure c, float3 view, bool sheet=false, bool
     return clamp(result/float(REG_SURFACE_ALBEDO_SAMPLES),float3(0.),float3(1.));
 }
 
+float3 surface_directional_albedo(Closure c, float3 view, bool sheet=false, bool unit_fresnel=false) {
+#if defined(VORK_QUEUED_PATH) && !defined(VORK_NO_FILM) && !defined(VORK_METAL)
+    // Duplicating this loop increases warm Surface cost on Metal.
+    // The shortest propagating optical path is at grazing incidence. When
+    // even that exceeds the direct integral's reach, every quadrature point
+    // uses the same Fourier series on an opaque dielectric interface.
+    if (!unit_fresnel && !sheet && !dielectric_specular_only(c)
+        && !(c.geometry_thin_walled && c.transmission_weight>0.) && film_coverage(c)>0.) {
+        let min_path=2000.*c.thin_film_thickness*sqrt(max(c.thin_film_ior*c.thin_film_ior-1.,0.));
+        if (min_path>FILM_DIRECT_MAX_NM) return integrate_surface_albedo<true>(c,view,sheet,unit_fresnel);
+    }
+#endif
+    return integrate_surface_albedo<false>(c,view,sheet,unit_fresnel);
+}
+
 // Scaled-primary-lobe multiscattering: sum the repeated Fresnel/escape
 // geometric series (Kulla & Conty 2017), as in Cycles Principled GGX.
 float3 transport_metal_fresnel_average(Closure c) {
-    let f0=c.base_weight*c.base_color;let b=metal_edge_correction(f0,c.specular_color);
+    let f0=c.base_weight*c.base_color;let tint=metal_specular_color(c);let b=metal_edge_correction(f0,tint);
     if (any(b>float3(0.))) {
         // F82 clamps each angular value. Integrating the signed polynomial and
         // then clamping its mean loses positive grazing reflection in dark tints.
         var average=float3(0.);
         for (uint i=0u;i<REG_BRDF_ALBEDO_SIZE;i++) {
             let mu=(float(i)+.5)/float(REG_BRDF_ALBEDO_SIZE);
-            average+=2.*mu*reflection_fresnel(c.base_color,c.base_weight,1.,1.,c.specular_color,mu,c.specular_ior)/float(REG_BRDF_ALBEDO_SIZE);
+            average+=2.*mu*reflection_fresnel(c.base_color,c.base_weight,1.,1.,tint,mu,c.specular_ior)/float(REG_BRDF_ALBEDO_SIZE);
         }
         return clamp(average,float3(0.),float3(1.));
     }
@@ -77,8 +96,7 @@ float3 compensated_surface_reflection(Closure c,float3 view,float cosine,float3 
         if(c.base_metalness==1.) {f+=compensation*f;}
         else {
             var metal=c;metal.base_metalness=1.;
-            let conductor=reflection_fresnel(c.base_color,c.base_weight,1.,c.specular_weight,c.specular_color,cosine,c.specular_ior);
-            f+=c.base_metalness*compensation*film_reflection(metal,cosine,conductor);
+            f+=c.base_metalness*compensation*surface_reflection(metal,cosine);
         }
     }
     return f;

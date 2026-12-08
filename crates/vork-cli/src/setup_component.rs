@@ -19,20 +19,21 @@ pub(crate) fn download(agent: &ureq::Agent, base: &str, name: &str, limit: u64) 
         return read_download(file, display_url.as_str(), name, limit);
     }
     // A remote mirror can carry credentials anywhere in its base URL.
-    let display_url = format!("{}/{name}", parsed.origin().ascii_serialization());
+    let source = format!("{name} (mirror origin {})", parsed.origin().ascii_serialization());
     let mut response = match agent.get(&url).call() {
         Ok(response) => response,
         // Transport error strings can include request or redirect URLs.
-        Err(ureq::Error::StatusCode(404)) => bail!("{display_url} was not found (HTTP 404)"),
-        Err(ureq::Error::StatusCode(status)) => bail!("download {display_url}: HTTP {status}"),
-        Err(ureq::Error::Timeout(stage)) => bail!("download {display_url}: timeout ({stage})"),
-        Err(ureq::Error::Io(error)) => bail!("download {display_url}: {}", error.kind()),
-        Err(ureq::Error::HostNotFound) => bail!("download {display_url}: host not found"),
-        Err(_) => bail!("download {display_url}: HTTP request failed"),
+        Err(ureq::Error::StatusCode(404)) => return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound, format!("{source} was not found (HTTP 404)")).into()),
+        Err(ureq::Error::StatusCode(status)) => bail!("download {source}: HTTP {status}"),
+        Err(ureq::Error::Timeout(stage)) => bail!("download {source}: timeout ({stage})"),
+        Err(ureq::Error::Io(error)) => bail!("download {source}: {}", error.kind()),
+        Err(ureq::Error::HostNotFound) => bail!("download {source}: host not found"),
+        Err(_) => bail!("download {source}: HTTP request failed"),
     };
     read_download(
         response.body_mut().as_reader(),
-        &display_url,
+        &source,
         name,
         limit,
     )
@@ -49,7 +50,13 @@ fn read_download(reader: impl Read, url: &str, name: &str, limit: u64) -> Result
     reader
         .take(limit + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| anyhow::anyhow!("read {url}: {}", error.kind()))?;
+        .map_err(|error| {
+            let kind = error.kind();
+            match ureq::Error::from(error) {
+                ureq::Error::Timeout(stage) => anyhow::anyhow!("read {url}: timeout ({stage})"),
+                _ => anyhow::anyhow!("read {url}: {kind}"),
+            }
+        })?;
     ensure!(
         bytes.len() as u64 <= limit,
         "{name} exceeds its download size limit of {limit} bytes"
@@ -187,7 +194,37 @@ mod tests {
     }
 
     #[test]
-    fn missing_checksums_name_the_url_and_vork_version() -> Result<()> {
+    fn stalled_body_reports_timeout() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            for line in BufReader::new(&socket).lines() {
+                if line?.is_empty() {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\na")?;
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+            Ok(())
+        });
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_recv_body(Some(Duration::from_millis(100)))
+            .build()
+            .into();
+        let result = download(&agent, &base, "SHA256SUMS", 1024);
+        drop(done);
+        server.join().unwrap()?;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("timeout"), "{message}");
+        Ok(())
+    }
+
+    #[test]
+    fn missing_checksums_identify_asset_origin_and_version() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let base = format!("http://{}", listener.local_addr()?);
         let server = std::thread::spawn(move || -> std::io::Result<()> {
@@ -209,9 +246,10 @@ mod tests {
             .into();
         let message = format!(
             "{:#}",
-            download_checksums(&agent, &base, VERSION).unwrap_err()
+            download_checksums(&agent, &format!("{base}/release/v1"), VERSION).unwrap_err()
         );
-        assert!(message.contains(&format!("{base}/SHA256SUMS")), "{message}");
+        assert!(message.contains(&format!("SHA256SUMS (mirror origin {base})")), "{message}");
+        assert!(!message.contains(&format!("{base}/SHA256SUMS")), "{message}");
         assert!(message.contains("HTTP 404"), "{message}");
         assert!(message.contains(VERSION), "{message}");
         server.join().unwrap()?;

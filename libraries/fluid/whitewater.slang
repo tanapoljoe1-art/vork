@@ -182,18 +182,18 @@ void fluid_white_publish(ComputeContext ctx) {
 }
 
 // Including this module defines the program's entry (fluid/entry.slang).
-// Stage numbers are the ones wrappers written for 0.4.0 to 0.8.0 select.
-#define FLUID_PASSES(PASS) \
- PASS(0, fluid_white_init) \
- PASS(1, fluid_white_normals) \
- PASS(2, fluid_white_step) \
- PASS(3, fluid_white_free) \
- PASS(4, fluid_white_birth) \
- PASS(5, fluid_white_sources) \
- PASS(6, fluid_white_source_prefix) \
- PASS(7, fluid_white_source_scan) \
- PASS(8, fluid_white_free_scan) \
- PASS(10, fluid_white_live) \
- PASS(11, fluid_white_count) \
- PASS(12, fluid_white_publish)
+enum FluidPass {
+    fluid_white_init,
+    fluid_white_normals,
+    fluid_white_step,
+    fluid_white_free,
+    fluid_white_birth,
+    fluid_white_sources,
+    fluid_white_source_prefix,
+    fluid_white_source_scan,
+    fluid_white_free_scan,
+    fluid_white_live,
+    fluid_white_count,
+    fluid_white_publish,
+};
 #include "fluid/entry.slang"

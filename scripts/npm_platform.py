@@ -15,6 +15,8 @@ def pack_platform(native, meta, output):
     engine_meta = dict(meta, name=meta['name'] + '-engine', license='SEE LICENSE IN LICENSE')
     shutil.copyfile(native / 'runtime/LICENSE', engine / 'LICENSE')
     shutil.copyfile(Path(__file__).with_name('npm-runtime.cjs'), native / 'install.cjs')
+    installer = 'install.ps1' if meta['os'] == ['win32'] else 'install.sh'
+    shutil.copyfile(Path(__file__).resolve().parents[1] / installer, native / installer)
     base_meta = dict(meta, dependencies={engine_meta['name']: meta['version']},
                      scripts={'postinstall': 'node install.cjs'})
     for directory, metadata in [(engine, engine_meta), (native, base_meta)]:

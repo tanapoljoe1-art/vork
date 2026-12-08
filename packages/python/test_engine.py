@@ -43,21 +43,27 @@ def npm_installation(binary, root, *, global_install=False, nested=False):
     return launcher, native
 
 
-class SimulationBuilderDiagnostics(unittest.TestCase):
+class CommandDiagnostics(unittest.TestCase):
     def test_successful_builders_forward_stderr(self):
-        from vork.sim import _builder
+        import vork
 
-        for name in ("rigid", "smoke"):
+        scene = {}
+        cases = [
+            ('rigid', lambda: vork.sim.rigid(scene), '{"scene":{"version":2},"result":{}}', {}),
+            ('smoke', lambda: vork.sim.smoke(scene), '{"scene":{"version":2},"result":{}}', {}),
+            ('terrain', lambda: vork.geo.terrain({}, 'hill', height=[[0]], spacing=1), '{}', {'added': {}}),
+            ('sky', lambda: vork.std('sky'), '42', 42),
+        ]
+        for name, call, stdout, expected in cases:
             with self.subTest(builder=name):
                 warning = f"{name} warning\n"
-                reply = SimpleNamespace(returncode=0, stderr=warning,
-                                        stdout='{"scene":{"version":2},"result":{}}')
+                reply = SimpleNamespace(returncode=0, stderr=warning, stdout=stdout)
                 stderr = io.StringIO()
-                scene = {}
-                with patch.object(_builder, "run_engine", return_value=reply), redirect_stderr(stderr):
-                    self.assertEqual(_builder.build(name, scene, {}), {})
-                self.assertEqual(scene, {"version": 2})
+                with patch('vork._engine.engine', return_value='vork'), \
+                        patch('subprocess.run', return_value=reply), redirect_stderr(stderr):
+                    self.assertEqual(call(), expected)
                 self.assertEqual(stderr.getvalue(), warning)
+        self.assertEqual(scene, {"version": 2})
 
 
 @unittest.skipIf(os.name == 'nt', 'POSIX executable fixtures')
@@ -287,3 +293,14 @@ class NpmResolution(unittest.TestCase):
             with self.subTest(error=error), patch('vork._engine.shutil.which', return_value='node.exe'), patch('vork._engine.subprocess.run', side_effect=error):
                 with self.assertRaisesRegex(RuntimeError, 'Cannot resolve npm vork renderer'):
                     _npm_engine('vork.CMD')
+
+
+class ReleaseCache(unittest.TestCase):
+    def test_windows_local_appdata_fallback(self):
+        from vork._cli import _cache_root
+        with patch('sys.platform', 'win32'), patch.dict(os.environ):
+            os.environ.pop('LOCALAPPDATA', None)
+            expected = Path.home() / 'AppData/Local'
+            self.assertEqual(_cache_root(), expected)
+            os.environ['LOCALAPPDATA'] = ''
+            self.assertEqual(_cache_root(), expected)

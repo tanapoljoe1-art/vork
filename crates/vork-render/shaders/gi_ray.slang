@@ -22,6 +22,7 @@ import openpbr_core;
 import frame;
 import vork_ray_sampling;
 import loop_bound;
+import gi_emitter_walk;
 import vork_sampling;
 import vork_ray_alpha;
 import openpbr_inputs;
@@ -108,28 +109,7 @@ int2 gi_guide_cell(uint2 pixel,uint tap,int2 size) {
     let maximum=((size-1)/2)*2;
     return clamp(int2((pixel/2u)*2u)+(int2(int(tap%3u),int(tap/3u))-1)*4,int2(0),maximum);
 }
-struct GiLightChoice {
-    LightTreePick pick;
-    bool selected;
-};
-LightTreePick gi_guide_pick<V:IVariant>(uint2 pixel,float3 position,uint count,inout GiLightChoice choice) {
-    if(!choice.selected) {
-        if(V.has_multiple_analytic_lights && count>1u) {
-            let u=sample_2d(gi_pixel_key(pixel)^uint2(0x4a39b70du,0x12fad5c9u),0u,1u,REG_SAMPLING_STREAM_MEDIUM_LIGHT);
-            choice.pick=light_tree_pick(gi_light_nodes,2u*count-1u,position,u);
-        } else {
-            choice.pick.identity=gi_light_nodes[0].source.y;
-            choice.pick.probability=1.;
-        }
-        choice.selected=true;
-    }
-    return choice.pick;
-}
-bool gi_spread_source(LightValues source) {
-    return source.position.w==3. && source.emitter_v.w!=0. &&
-        (source.emitter_v.w<0. || spread_cone_solid_angle(source)<REG_PI);
-}
-GiProposal gi_proposal(uint2 pixel,float3 position,float3 normal,LightValues source) {
+GiProposal gi_proposal(uint2 pixel,float3 position,float3 normal) {
     GiProposal result={};uint w,h;output.GetDimensions(w,h);let size=int2(w,h);
     for(uint i=0u;i<9u;i++) {
         let q=gi_guide_cell(pixel,i,size);
@@ -139,65 +119,28 @@ GiProposal gi_proposal(uint2 pixel,float3 position,float3 normal,LightValues sou
         result.weight[i]=guide.w*max(dot(normal,result.axis[i]),0.)/max(distance2,0.01);
         result.total+=result.weight[i];
     }
-    if(source.position.w>0.) {
-        let delta=source.position.xyz-position;let distance2=dot(delta,delta);
-        let narrow_spot=source.position.w==2.;
-#ifdef VORK_NO_AREA_SPREAD
-        let narrow_area=false;
-#else
-        let narrow_area=source.position.w==3. && source.emitter_v.w!=0.;
-#endif
-        if(narrow_spot || narrow_area) {
-            // The bounce patch is where the emitted rays land. Its directions
-            // have a measured angular extent, and rays toward the lamp itself
-            // spend guide probability away from that patch.
-            if(result.total>0.) {
-                result.spread=gi_spread_source(source);
-                var mean=float3(0.);
-                for(uint i=0u;i<9u;i++) mean+=result.axis[i]*(result.weight[i]/result.total);
-                // A uniform cap of height h has mean cosine 1 - h/2.
-                result.cap_height=2.*(1.-saturate(length(mean)));
-            }
-        } else if(source.position.w>0. && distance2>0. && any(source.radiance.rgb>float3(0.))) {
-            result.axis[9]=delta*rsqrt(distance2);
-            result.weight[9]=max(result.total,1.e-20)*max(dot(normal,result.axis[9]),0.);
-            result.total+=result.weight[9];
-        }
+    if(result.total>0.) {
+        var mean=float3(0.);
+        for(uint i=0u;i<9u;i++) mean+=result.axis[i]*(result.weight[i]/result.total);
+        // A uniform cap of height h has mean cosine 1 - h/2.
+        result.cap_height=2.*(1.-saturate(length(mean)));
     }
     return result;
 }
-float gi_unoccluded_signal<V:IVariant>(uint identity,float3 position,float3 normal) {
-    let source=emitter_center_li<V>(specialized_light<V>(lights[identity]),identity,position);
-    let density=source.delta ? 1. : source.pdf;
-    return density>0. ? dot(source.radiance,float3(.2126,.7152,.0722))*max(dot(normal,source.direction),0.)*
-        frame.radiance.w/(REG_PI*density) : 0.;
-}
-// A guide-concentration heuristic allocates work; it is not an energy estimate.
-// Ordinary broad bounce uses reconstruction. Rare intense patches receive rays.
-bool gi_needs_samples<V:IVariant>(uint2 pixel,float3 position,float3 normal,uint count,inout GiLightChoice choice) {
+// Compare the brightest measured continuation with the cosine pilot mean.
+// Both observations precede beauty, so allocation cannot select beauty noise.
+bool gi_needs_samples(uint2 pixel,float3 position,float3 normal,uint base_rays) {
     uint w,h;output.GetDimensions(w,h);let size=int2(w,h);
-    var mean=0.;var peak=0.;
+    var mean=0.;var second=0.;var peak=0.;
     for(uint i=0u;i<9u;i++) {
         let q=gi_guide_cell(pixel,i,size);
-        mean+=gi_guide[gi_receiver_index(uint2(q),w)].x;
+        let observation=gi_guide[gi_receiver_index(uint2(q),w)];
+        mean+=observation.x;
+        second+=observation.w;
         let budget=gi_guide[gi_pilot_index(uint2(q),uint2(w,h))+1u].point();
         peak=max(peak,gi_budget_score(budget,position,normal));
     }
-    // The final signal is at least the pilot mean. Once that alone rules out
-    // concentration, world/light proxies cannot change the budget decision.
-    if(peak<=REG_GI_CONCENTRATION*max(mean/9.,1.e-12)) return false;
-    let world_signal=max(dot(world_radiance(normal)*frame.radiance.w,float3(.2126,.7152,.0722)),0.);
-    var direct_signal=0.;
-    // Up to the discovery budget, exact cheap proxies avoid lottery-driven
-    // oversampling of ordinary broad bounce. Many-source views retain the tree.
-    if(!V.has_multiple_analytic_lights || count<=REG_GI_PILOT_RAYS) {
-        for(uint i=0u;i<analytic_light_count<V>(frame);i++) direct_signal+=gi_unoccluded_signal<V>(i,position,normal);
-    } else {
-        let pick=gi_guide_pick<V>(pixel,position,count,choice);
-        if(pick.probability>0.) direct_signal=gi_unoccluded_signal<V>(pick.identity,position,normal)/pick.probability;
-    }
-    let signal=max(mean/9.,world_signal+direct_signal);
-    return peak>REG_GI_CONCENTRATION*max(signal,1.e-12);
+    return gi_pilot_needs_samples(mean/9.,second/9.,peak,base_rays);
 }
 // Raster geometry buffers ray hits read in place (rt::hit_record, rt::hits_layout).
 #if (defined(VORK_METAL) && defined(VORK_HIT_ATTRIBUTE_TABLE)) || defined(VORK_PACKED_SECONDARY_HITS)
@@ -268,7 +211,7 @@ bool gi_mesh_emitter_hit<P:IProgram>(float3 from,float3 normal,float3 geometric,
 }
 
 // The domain cone proposes a direction; only the exact field root emits.
-bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,float minimum,uint crossing,out GiEmitterHit pending) {
+bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel,uint index,uint count,inout GiEmitterWalk walk,out GiEmitterHit pending) {
     pending={};
     let table=gi_fields();if(table.w==0u) return false;
     let uv=sample_2d(pixel,index,count,REG_SAMPLING_STREAM_PROBE_EMITTER);
@@ -278,10 +221,8 @@ bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel
     float density;let direction=field_emitter_direction<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected,from,uv,density);
     let cosine=max(dot(normal,direction),0.);let pdf=density/float(table.w);
     if(pdf<=0. || cosine<=0. || dot(geometric,direction)<0.) return false;
-    let root=field_intersection<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,selected.object,from,direction,minimum,REG_FP32_MAX);
-    if(!root.found) return false;
-    let limit=field_root_limit(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor);
-    if(loop_exhausted(crossing,limit,REG_LOOP_SITE_EMITTER_FIELD)) return false;
+    let root=field_intersection<GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,selected.object,from,direction,walk.minimum,REG_FP32_MAX);
+    if(!walk.visit_root(GiGeometry(ray_alpha,ray_hit_buffers),selected.descriptor,root.found)) return false;
     pending.hit.field=true;
     pending.hit.field_hit=root;
     pending.hit.object=selected.object;
@@ -292,23 +233,26 @@ bool gi_field_emitter_hit(float3 from,float3 normal,float3 geometric,uint2 pixel
 }
 
 uint2 gi_environment_size() {return uint2(gi_sources.w&65535u,gi_sources.w>>16u);}
-float gi_direction_pdf(GiProposal guide,float3 normal,float3 direction,bool environment,uint sampled_cap=~0u) {
+float gi_direction_pdf(GiProposal guide,float3 normal,float3 direction,float environment_weight,uint sampled_cap=~0u) {
     let local_pdf=gi_proposal_pdf(guide,normal,direction,sampled_cap);
-    if(!environment) return local_pdf;
+    if(environment_weight==0.) return local_pdf;
     let local=normalize(mul(float4(direction,0.),frame.environment_rotation).xyz);
     let environment_pdf=environment_proposal_pdf(gi_environment_distribution,gi_environment_size(),local);
-    return .5*(local_pdf+environment_pdf);
+    return lerp(local_pdf,environment_pdf,environment_weight);
 }
-float3 gi_connect_emitter<P:IProgram>(GiEmitterHit pending,HitSurface source,float3 from,float3 normal,float3 geometric,float3 error,GiProposal guide,float3 emitted,bool world_proposal) {
-    let start=ray_origin(from,geometric,pending.direction,error);
-    let point=pending.hit.field ? source.v.world : pending.point;
-    let end=surface_ray_origin(point,surface_position_error(pending.hit.object,point),source.face,-pending.direction);
+bool gi_visible_endpoint<P:IProgram>(float3 from,float3 geometric,float3 error,float3 direction,float3 point,uint object,float3 face) {
+    let start=ray_origin(from,geometric,direction,error);
+    let end=surface_ray_origin(point,surface_position_error(object,point),face,-direction);
     let delta=end-start;let extent=length(delta);
-    if(extent<=0.) return float3(0.);
+    if(extent<=0.) return false;
     RayDesc ray;ray.Origin=start;ray.Direction=delta/extent;ray.TMin=0.;ray.TMax=extent;
-    if(diffuse_ray_occluded<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,ray,REG_RAY_DIFFUSE,float2(0.))) return float3(0.);
+    return !diffuse_ray_occluded<P,GiGeometry>(GiGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,ray,REG_RAY_DIFFUSE,float2(0.));
+}
+float3 gi_connect_emitter<P:IProgram>(GiEmitterHit pending,HitSurface source,float3 from,float3 normal,float3 geometric,float3 error,GiProposal guide,float3 emitted,float environment_weight) {
+    let point=pending.hit.field ? source.v.world : pending.point;
+    if(!gi_visible_endpoint<P>(from,geometric,error,pending.direction,point,pending.hit.object,source.face)) return float3(0.);
     let cosine_pdf=pending.cosine/REG_PI;
-    let balance=gi_mis(pending.pdf,gi_direction_pdf(guide,normal,pending.direction,world_proposal));
+    let balance=gi_mis(pending.pdf,gi_direction_pdf(guide,normal,pending.direction,environment_weight));
     return emitted*(cosine_pdf/pending.pdf)*balance*frame.radiance.w;
 }
 
@@ -331,12 +275,11 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     gid.y+=gi_source_data.batch.y;
     if (any(gid.xy>=image_size(output))) {return;}
     let begin=gi_source_data.batch.x;
-    // Dispatch mode: 0 = beauty, 1 = pilots, 2 = spread beauty.
+    // Dispatch mode: 0 = beauty, 1 = pilots.
     // Compare the uniform mode word directly rather than masking bits:
     // AMD proprietary LLPC 2.0.342 miscompiles `(batch.w & 1u) != 0u` when the
     // boolean stays live across gi_pixel, corrupting batch bounds on V710.
     let pilot=gi_source_data.batch.w==1u;
-    let scene_spread=gi_source_data.batch.w==2u;
     // Four discovery rays per 2x2 query tile; beauty and reconstruction stay at
     // their original receiver resolution. Every guide record is initialized.
     if(pilot && ((gid.x|gid.y)&1u)!=0u) {
@@ -357,32 +300,32 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     }
     if(begin>=rays) return;
     GiQuery prepared;
-    GiLightChoice guide_light={};
-    uint source_count=0u;
-    if(!pilot) source_count=analytic_tree_sources<V>(gi_light_nodes[0].links.w);
     if(begin==0u) {
     let surface=ao_surface(receivers,normals,gid.xy,int(frame.ao.w),frame.view);
     if(!pilot && surface.depth<1.) {cell_receivers[gid.xy]=float4(surface.position,asfloat(surface.key));}
     let active=surface.depth<1. && gi_consumed(gid.xy);
     if(active && !pilot) {
         let maximum=uint(frame.ao.z);
-        var narrow_spread=false;
-        if(scene_spread && source_count>0u) {
-            let pick=gi_guide_pick<V>(gid.xy,surface.position,source_count,guide_light);
-            narrow_spread=gi_spread_source(specialized_light<V>(lights[pick.identity]));
-        }
-        // A small lit patch can have a low pilot mean even when it supplies
-        // most of the bounce. Keep enough observations to resolve its guide.
-        var concentrated=narrow_spread;
-        if(!concentrated) concentrated=gi_needs_samples<V>(gid.xy,surface.position,surface.normal,source_count,guide_light);
-        let budget=concentrated ? maximum : max(maximum/REG_GI_ADAPTIVE_RATIO,1u);
+        let base=max(maximum/REG_GI_ADAPTIVE_RATIO,1u);
+        let concentrated=gi_needs_samples(gid.xy,surface.position,surface.normal,base*max(frame.sampling.w,1u));
+        let budget=concentrated ? maximum : base;
         rays=budget*max(frame.sampling.w,1u);
     }
     let ng=active ? screen_geometric_normal(receivers,surface.pixel,surface.position,surface.normal) : surface.normal;
     let position_error=active ? surface_position_error(ao_receiver_object(surface.key),surface.position) : float3(0.);
     prepared.accumulation=float4(0.);
     let receives_world=ao_receiver_world(surface.key);
-    prepared.position_world=float4(surface.position,receives_world ? 1. : 0.);
+    var environment_weight=0.;
+#ifndef VORK_PROBES
+    if(active && !pilot && receives_world && gi_sources.w!=0u && frame.environment.x>0.) {
+        // Compare cosine-weighted sky energy on the two sides of the receiver.
+        // The local proposal retains at least half the draws for secondary hits.
+        let front=env_diffuse.SampleLevel(env_sampler,environment_uv(surface.normal,frame.environment_rotation),0.).rgb;
+        let back=env_diffuse.SampleLevel(env_sampler,environment_uv(-surface.normal,frame.environment_rotation),0.).rgb;
+        environment_weight=diffuse_environment_probability(front,back,frame.environment_color.rgb);
+    }
+#endif
+    prepared.position_world=float4(surface.position,environment_weight);
     prepared.normal_view=float4(surface.normal,surface.view_depth);
     prepared.geometric_active=float4(ng,active ? 1. : 0.);
     prepared.error=float4(position_error,float(rays));
@@ -414,7 +357,8 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     // map, beauty estimates the complete visible diffuse world on escapes.
     let full_world=!pilot && gi_sources.w!=0u && frame.environment.x>0.;
 #endif
-    let world_proposal=full_world && prepared.position_world.w!=0.;
+    let environment_weight=full_world ? prepared.position_world.w : 0.;
+    let world_proposal=environment_weight>0.;
     let view_depth=prepared.normal_view.w;
     let ng=prepared.geometric_active.xyz;let position_error=prepared.error.xyz;
     let count=rays*uint(max(frame.temporal.y,1.));let first=uint(frame.temporal.x)*rays;
@@ -427,14 +371,9 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     // work decision is retained in rays before any beauty values are observed.
     GiProposal guide={};
     if(!pilot && rays>max(uint(frame.ao.z)/REG_GI_ADAPTIVE_RATIO,1u)*max(frame.sampling.w,1u)) {
-        LightValues guide_source={};
-        if(source_count>0u) {
-            let pick=gi_guide_pick<V>(gid.xy,position,source_count,guide_light);
-            guide_source=specialized_light<V>(lights[pick.identity]);
-        }
-        guide=gi_proposal(gid.xy,position,n,guide_source);
+        guide=gi_proposal(gid.xy,position,n);
     }
-    var learned=float4(0.);var budget=float4(0.);var moments=prepared.moments;var pilot_stats=float2(0.);
+    var learned=float4(0.);var budget=float4(0.);var moments=prepared.moments;var pilot_stats=float3(0.);
     // Pilot and beauty streams must be independent for conditional unbiasedness.
     let sample_pixel=pilot ? gi_pixel_key(gid.xy)^uint2(0x91e10da5u,0x6c8e9cf5u) : gi_pixel_key(gid.xy);
     incident=prepared.accumulation.xyz;hits=prepared.accumulation.w;
@@ -447,8 +386,6 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
         bool light_pilot=false;
         bool has_hit=false;
         float3 hit_world=float3(0.);
-        float minimum=0.;
-        uint field_crossings=0u;
         // Mesh connection, field connection (possibly several roots), then
         // continuation. Keep one material site irrespective of the hit source.
 #ifdef VORK_NO_IMPLICIT
@@ -456,16 +393,9 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
 #else
         let field_emitters=true;
 #endif
-        uint phase=pilot ? 2u : V.has_mesh_emitters ? 0u : field_emitters ? 1u : 2u;
-        uint phase_steps=0u;
-        [loop] while(phase<3u) {
-            // Keep this guard on every back edge. The descriptor guard still
-            // counts only returned field roots.
-            if(phase_steps>=phase_limit) {
-                loop_report(REG_LOOP_SITE_EMITTER_FIELD);
-                break;
-            }
-            phase_steps++;
+        var walk=GiEmitterWalk.begin(pilot,V.has_mesh_emitters,field_emitters);
+        uint phase;
+        [loop] while(walk.next(phase_limit,field_emitters,phase)) {
             GiEmitterHit emitter={};
             DielectricHit closest={};
             float3 shading_direction=float3(0.);
@@ -477,48 +407,43 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
             let connection=(V.has_mesh_emitters || field_emitters) && phase<2u;
             if(connection) {
                 if(V.has_mesh_emitters && phase==0u) {
-                    phase=field_emitters ? 1u : 2u;
                     if(!gi_mesh_emitter_hit<P>(position,n,ng,sample_pixel,first+k,count,emitter)) continue;
                 } else {
-                    if(!gi_field_emitter_hit(position,n,ng,sample_pixel,first+k,count,minimum,field_crossings,emitter)) {
-                        phase=2u;continue;
+                    if(!gi_field_emitter_hit(position,n,ng,sample_pixel,first+k,count,walk,emitter)) {
+                        walk.phase=2u;continue;
                     }
-                    field_crossings++;
                 }
                 closest=emitter.hit;
                 shading_direction=emitter.direction;
             } else {
-                phase=3u;
                 footprint=float2(2.)/float2(image_size(receivers));
                 let u=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_RAY_GI);
                 let strategy=sample_2d(sample_pixel,first+k,count,REG_SAMPLING_STREAM_PROBE_TRIANGLE);
                 uint sampled_cap=~0u;
                 float3 direction;
                 float density;
-                if(world_proposal && strategy.x<.5) {
+                if(strategy.x<environment_weight) {
                     float environment_pdf;
                     let local=environment_proposal_sample(gi_environment_distribution,gi_environment_size(),u,environment_pdf);
                     direction=normalize(mul(frame.environment_rotation,float4(local,0.)).xyz);
-                    density=.5*(gi_proposal_pdf(guide,n,direction)+environment_pdf);
+                    density=lerp(gi_proposal_pdf(guide,n,direction),environment_pdf,environment_weight);
                 } else {
-                    var local_strategy=world_proposal ? float2(2.*strategy.x-1.,strategy.y) : strategy;
+                    var local_strategy=world_proposal ? float2((strategy.x-environment_weight)/(1.-environment_weight),strategy.y) : strategy;
                     var local_u=u;
-                    if(guide.spread && !world_proposal) {
-                        // Each component gets its own full lattice. Selecting a
-                        // subset of the shared lattice can leave holes in the
-                        // narrow cap, even with a fixed number of guided rays.
-                        let ray_index=first+k;
-                        let cosine=ray_index%GI_SPREAD_GROUP_SIZE==0u;
-                        let group=ray_index/GI_SPREAD_GROUP_SIZE;
-                        let component_index=cosine ? group : ray_index-group-1u;
-                        let cosine_count=count/GI_SPREAD_GROUP_SIZE;
-                        let component_count=cosine ? cosine_count : count-cosine_count;
+                    if(!world_proposal && guide.total>0. && rays%4u==0u) {
+                        // Separate cosine and cap lattices cover each component's full domain.
+                        let index=first+k;
+                        let period=gi_guide_mix(guide)>.5 ? 4u : 2u;
+                        let cosine=index%period==0u;
+                        let group=index/period;
+                        let component_index=cosine ? group : index-group-1u;
+                        let component_count=cosine ? count/period : count-count/period;
                         local_u=sample_2d(sample_pixel,component_index,component_count,REG_SAMPLING_STREAM_RAY_GI);
                         local_strategy=float2(cosine ? 1. : 0.,
                             sample_2d(sample_pixel,component_index,component_count,REG_SAMPLING_STREAM_PROBE_TRIANGLE).y);
                     }
                     direction=gi_proposal_direction(guide,n,local_u,local_strategy,sampled_cap);
-                    density=gi_direction_pdf(guide,n,direction,world_proposal,sampled_cap);
+                    density=gi_direction_pdf(guide,n,direction,environment_weight,sampled_cap);
                 }
                 var direction_weight=density>0. ? max(dot(n,direction),0.)/(REG_PI*density) : 0.;
                 var light_origin=float3(0.);
@@ -638,12 +563,9 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
             h.s=surface_at<V,P>(h.v,h.entering,-shading_direction,h.k,lobe);
             if(!h.entering) h.face=-h.face;
             if(connection && closest.field) {
-                if(h.s.discarded || h.s.closure.geometry_opacity<=0.) {
-                    let t=closest.field_hit.t;
-                    minimum=t+REG_FP32_GAMMA7*max(1.,abs(t));
-                    continue;
-                }
-                phase=2u;
+                let rejected=h.s.discarded || h.s.closure.geometry_opacity<=0.;
+                walk.shade_root(closest.field_hit.t,rejected);
+                if(rejected) continue;
                 if(!material_covers_side<V>(h.v,h.entering)) continue;
             }
             if(connection && h.s.discarded) continue;
@@ -651,10 +573,12 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
             if(connection) {
                 let radiance=closest.field ? emitted*h.s.closure.geometry_opacity : emitted;
                 if(closest.field ? any(radiance>float3(0.)) : any(radiance!=float3(0.)))
-                    incident+=gi_connect_emitter<P>(emitter,h,position,n,ng,position_error,guide,radiance,world_proposal);
+                    incident+=gi_connect_emitter<P>(emitter,h,position,n,ng,position_error,guide,radiance,environment_weight);
                 continue;
             }
 
+            if(light_pilot && (dot(n,shading_direction)<=0. ||
+                !gi_visible_endpoint<P>(position,ng,position_error,shading_direction,hit_world,closest.object,h.face))) break;
             let radiance=light_hit_radiance<V,SecondaryShadows<V,P>,P,SecondaryHitWorld<P>>(h,sample_pixel,first+k,REG_RAY_DIFFUSE,emitted,false,false,gi_hit_light<V>(h.v.world,sample_pixel,first+k,count,pilot,P.lit && P.lit_material(h.v)),gi_visible_world<P>(sample_pixel,first+k,count));
             float source_pdf=0.;
             if((V.has_mesh_emitters || field_emitters) && any(emitted!=float3(0.))) {
@@ -674,13 +598,14 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
         }
         let value=dot(incident-before,float3(.2126,.7152,.0722));
         if(!pilot) moments+=float4((incident-before)*(incident-before),(hits-before_hits)*(hits-before_hits));
-        if(pilot && !light_pilot) pilot_stats+=float2(value,1.);
+        if(pilot && !light_pilot) pilot_stats+=float3(value,1.,value*value);
         if(pilot && has_hit) gi_record_pilot(learned,budget,hit_world,value,covered_emission);
     }
     if(pilot) {
         let size=image_size(output);
         let winner=gi_pilot_index(gid.xy,size);
         gi_guide[gi_receiver_index(gid.xy,size.x)].x=pilot_stats.x/max(pilot_stats.y,1.);
+        gi_guide[gi_receiver_index(gid.xy,size.x)].w=pilot_stats.z/max(pilot_stats.y,1.);
         gi_guide[winner]=gi_guide_record(learned);
         gi_guide[winner+1u]=gi_guide_record(budget);
         return;
@@ -695,8 +620,7 @@ void gi_pixel<V:IVariant,P:IProgram>(uint3 gid) {
     let visibility_mean=hits/total;
     let receiver=gi_receiver_index(gid.xy,image_size(output).x);
     gi_guide[receiver].y=full_world ? 0. : max(0.,moments.w/total-visibility_mean*visibility_mean)/max(total-1.,1.);
-    gi_guide[receiver].z=total;
-    gi_guide[receiver].w=guide.spread ? 1. : 0.;
+    gi_guide[receiver].z=(demand_mask.Load(int3(gid.xy,0)) & 2u)!=0u ? total : -total;
 }
 [shader("compute")]
 [numthreads(REG_COMPUTE_TILE,REG_COMPUTE_TILE,1)]

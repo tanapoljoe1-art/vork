@@ -540,7 +540,7 @@ pub(super) fn majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],rang
 
 pub(super) enum MediumBound {
     Extinction, ShellExtinction([f64;2]),
-    Emission,
+    Emission, EmissionGuide,
 }
 
 pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2],coefficient:MediumBound)->Result<f32> {
@@ -557,12 +557,15 @@ pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u
         let (lo,hi)=bounds(&enclosure(inner*inner-error,outer*outer+error)).context("unrepresentable shell")?;
         Value::ShellPosition {axes:position,squared:[lo.max(0.),hi]}
     } else {coordinates(position)};
-    let (value,state)=evaluate_mode(module,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),None,true,false,None,None,None,false,ranges);
+    let guide = matches!(coefficient, MediumBound::EmissionGuide).then_some(Live {
+        volume_guide:true, emission_guide:false, unit_alpha_words:None, texels:false, wavelength:true, query_bounds:true,
+    });
+    let (value,state)=evaluate_mode(module,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),guide,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
     for channel in 0..3 {
         let (sigma,name)=match coefficient {
             MediumBound::Extinction | MediumBound::ShellExtinction(_) => (binary(naga::BinaryOperator::Add,value.part(0).part(channel),value.part(1).part(channel)), "extinction"),
-            MediumBound::Emission => (value.part(2).part(channel), "emission"),
+            MediumBound::Emission | MediumBound::EmissionGuide => (value.part(2).part(channel), "emission"),
         };
         let (_,upper)=bounds(&sigma).filter(|(_,hi)|hi.is_finite()).with_context(|| {
             let failures=state.proof_failures.lock().unwrap().iter().cloned().collect::<Vec<_>>();

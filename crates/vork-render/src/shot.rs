@@ -44,7 +44,7 @@ impl StopSignal for std::sync::atomic::AtomicBool {
 }
 
 /// Half-open range in one declared, fixed-seed exposure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SampleWindow {
     pub first: usize,
     pub end: usize,
@@ -183,6 +183,13 @@ pub(crate) struct RetainedState {
     canvas: Option<Box<crate::canvas::Kept>>,
 }
 
+#[derive(Clone, Copy)]
+enum SequenceRecovery<'a> {
+    Off,
+    Command,
+    Repair(&'a crate::output_run::resume::Lease),
+}
+
 struct SessionCall<'a> {
     decoded: worker::SessionInput<'a>,
     pages: crate::install::StaticResources,
@@ -190,6 +197,11 @@ struct SessionCall<'a> {
 }
 
 impl RenderedShot {
+    #[doc(hidden)]
+    pub fn native_catalogue_cache(&self) -> Option<&Path> {
+        self._renderer.as_ref()?.native_catalogue_cache()
+    }
+
     pub(crate) fn into_retained_state(self) -> Option<RetainedState> {
         let Self { _encoders, mut _slots, mut _scene, _canvas, _renderer, delivery, .. } = self;
         drop(_encoders);
@@ -253,6 +265,11 @@ pub fn exit_process(code: i32) -> ! {
 /// After a terminal loss the archive may be in a driver call. Reap the decoder
 /// children, but never acquire the archive lock or run driver exit handlers.
 pub fn exit_gpu_lost() -> ! {
+    if let Some(path) = std::env::var_os("VORK_DEVICE_LOSS_RECEIPT")
+        && let Err(error) = std::fs::write(path, b"{\"kind\":\"device_lost\"}\n")
+    {
+        diagnostic!("could not record terminal GPU loss: {error}");
+    }
     crate::footage::stop_decoders_for_exit();
     vork_slang::progress::finish_events();
     immediate_exit(4)
@@ -826,7 +843,7 @@ impl Shot {
 
     fn validate_retained_medium(&self, world: &InstalledScene, scene: &Scene,
         delivery: &DeliveryPlan, resolved: &ResolvedCall,
-        target: crate::output_device::Target, renderer: &Renderer) -> Result<()> {
+        target: crate::output_device::Target) -> Result<()> {
         let call = &resolved.overrides;
         let paths: Vec<_> = self.out.iter().map(|destination| destination.file.clone()).collect();
         if paths.iter().any(|path| Destination::of(path) == Destination::Audio) { return Ok(()); }
@@ -842,11 +859,57 @@ impl Shot {
         let settings = &resolved.settings;
         if !matches!(settings.integrator, vork_scene::Integrator::Path(_)) { return Ok(()); }
         if world.render().settings.pinhole_instant != settings.pinhole_instant { return Ok(()); }
-        let budget = crate::denoise::default_budget(renderer, settings);
         let outputs = Outputs::new(resolve_outputs(self.outputs.clone(), &scene.render.aovs));
         let picture = delivery.picture(&paths, &outputs, self.replies(), self.gpu_only, target.png_depth(self.png_depth));
-        world.validate_medium_exposures(delivery.medium_requests(&picture, self.gpu_only), budget, self.sample_window)
+        world.validate_medium_exposures(delivery.medium_requests(&picture, self.gpu_only), settings.samples, self.sample_window)
             .map_err(scene_error)
+    }
+
+    fn sequence_key(&self, profile: &serde_json::Value, overrides: &vork_scene::CallOverrides,
+        channels: &[Output], frames: &std::ops::RangeInclusive<u32>) -> Result<String> {
+        // Keep native path bytes: sequence destinations need not be UTF-8.
+        let destinations: Vec<_> = self.out.iter().map(|d| (
+            d.file.as_os_str().as_encoded_bytes(), d.display, d.peak_luminance,
+            d.reference_white, d.color_space,
+        )).collect();
+        let request = (
+            self.scene.as_os_str().as_encoded_bytes(), destinations, channels, frames, profile,
+            overrides, self.resolution, &self.view, self.sample_window,
+            (self.build_version, self.exr_codec, self.png_depth, self.no_audio, self.diagnostics, self.provisional),
+        );
+        Ok(blake3::hash(&serde_json::to_vec(&request)?).to_hex().to_string())
+    }
+
+    fn render_missing(&self, repair: crate::output_run::resume::Repair, wall: Instant) -> Result<RenderedShot> {
+        let mut result = RenderedShot {
+            report: serde_json::json!({"warnings": [], "sidecars": [], "interrupted": false}),
+            installation: Installation::None, _encoders: Vec::new(), _slots: Vec::new(),
+            _scene: None, _canvas: None, _renderer: None, delivery: String::new(),
+        };
+        let mut count = 0u64;
+        let mut sidecars = Vec::new();
+        let mut warnings = Vec::new();
+        for span in repair.missing.chunk_by(|a, b| a.checked_add(1) == Some(*b)) {
+            let mut shot = self.clone();
+            if !repair.whole_selection(span) {
+                shot.frame_start = Some(span[0] as usize);
+                shot.frame_end = Some(*span.last().unwrap() as usize);
+            }
+            let loss = crate::failure::SessionLoss::default();
+            let rendered = shot.render_under(None, loss.clone(), crate::warnings::Collector::for_receipt(), SequenceRecovery::Repair(&repair.lease));
+            result = crate::failure::after_gpu(&loss, rendered)?;
+            count += result.report["frames"].as_u64().context("missing repaired frame count")?;
+            sidecars.extend(result.report["sidecars"].as_array().into_iter().flatten().cloned());
+            warnings.extend(result.report["warnings"].as_array().into_iter().flatten().cloned());
+            if result.report["interrupted"] == true { break; }
+        }
+        if repair.missing.is_empty() { sidecars = repair.completed_sidecars()?; }
+        if result.report["interrupted"] != true { repair.finish()?; }
+        result.report["frames"] = count.into();
+        result.report["wall_ms"] = (wall.elapsed().as_secs_f64() * 1000.).into();
+        result.report["sidecars"] = sidecars.into();
+        result.report["warnings"] = warnings.into();
+        Ok(result)
     }
 
     fn requests_export(&self) -> bool {
@@ -862,7 +925,9 @@ impl Shot {
             None => std::fs::read(path).map(Arc::from),
         })
             .map_err(|error| error.context(FailureKind::Usage))?);
-        self.render_with_warnings(crate::warnings::Collector::for_receipt())
+        let loss = crate::failure::SessionLoss::default();
+        let result = self.render_under(None, loss.clone(), crate::warnings::Collector::for_receipt(), SequenceRecovery::Command);
+        crate::failure::after_gpu(&loss, result)
     }
 
     pub fn render(self) -> Result<RenderedShot> {
@@ -879,9 +944,14 @@ impl Shot {
 
     fn render_independent(self, renderer: Option<Arc<Renderer>>, loss: crate::failure::SessionLoss,
         warnings: crate::warnings::Collector) -> Result<RenderedShot> {
+        self.render_under(renderer, loss, warnings, SequenceRecovery::Off)
+    }
+
+    fn render_under(self, renderer: Option<Arc<Renderer>>, loss: crate::failure::SessionLoss,
+        warnings: crate::warnings::Collector, recovery: SequenceRecovery<'_>) -> Result<RenderedShot> {
         let call = self.resolve_call()?;
         let retained = renderer.map(|renderer| RetainedState { renderer, installed: None, canvas: None, progressive_slot: None });
-        std::thread::scope(|scope| self.render_scoped_with(scope, call, None, retained, loss, warnings))
+        std::thread::scope(|scope| self.render_scoped_with(scope, call, None, retained, loss, warnings, recovery))
     }
 
     /// Render the exact expansion against which the worker established identity,
@@ -889,15 +959,18 @@ impl Shot {
     fn render_session(self, call: ResolvedCall, session: SessionCall<'_>, retained: Option<RetainedState>,
         loss: crate::failure::SessionLoss) -> Result<RenderedShot> {
         std::thread::scope(|scope| self.render_scoped_with(scope, call, Some(session), retained, loss,
-            crate::warnings::Collector::for_receipt()))
+            crate::warnings::Collector::for_receipt(), SequenceRecovery::Off))
     }
 
     fn render_scoped_with<'scope>(self, scope: &'scope std::thread::Scope<'scope, '_>, call: ResolvedCall,
         session: Option<SessionCall<'_>>, retained: Option<RetainedState>, loss: crate::failure::SessionLoss,
-        warnings: crate::warnings::Collector) -> Result<RenderedShot> {
+        warnings: crate::warnings::Collector, recovery: SequenceRecovery<'_>) -> Result<RenderedShot> {
         let _warning_scope = warnings.enter();
         let wall = Instant::now();
         let kept = session.is_some();
+        let retry = (matches!(recovery, SequenceRecovery::Command) && !kept && self.at.is_none() && !self.no_write && !self.gpu_only
+            && self.document.is_none() && self.edit.is_none() && self.build_version.is_some()
+            && !self.out.is_empty() && self.out.iter().all(|d| crate::output_run::numbered_sequence(&d.file))).then(|| self.clone());
         let (mut decoded, pages, mut opened) = match session {
             Some(SessionCall { decoded, pages, opened }) => (Some(decoded), Some(pages), opened),
             None => (None, None, Default::default()),
@@ -1037,8 +1110,7 @@ impl Shot {
                         if audio_only {
                             export_identity::capture_sound(&mut scene, base, bytes)
                         } else {
-                            export_identity::resolve_programs(&scene, base, inputs)?;
-                            crate::capture_export_inputs(&mut scene, base, bytes, files.as_ref().context("complete export closure")?)
+                            export_identity::resolve_programs(&scene, base, inputs)
                         }
                     };
                     capture().context("cannot establish export identity").map_err(scene_error)?;
@@ -1064,7 +1136,7 @@ impl Shot {
         crate::output_device::admit(&scene, &destinations, target).map_err(scene_error)?;
         // No output may replace a file the scene reads: the authored file, not a
         // session's private revision of it.
-        let inputs = if no_write { Default::default() } else {
+        let mut inputs = if no_write { Default::default() } else {
             let retained = retained_canvas_files.as_deref().filter(|_| reused_canvas_admission)
                 .into_iter().flatten().map(|(path, _)| path.as_path());
             let dependencies = files.iter().flatten().map(PathBuf::as_path).chain(retained);
@@ -1075,6 +1147,17 @@ impl Shot {
         let delivery_plan = plan_delivery(&DeliveryScene::from_scene(&scene), &out, &outputs, at.as_ref(),
             frame_start, frame_end, reply_pixels.is_some() || reply_ids.is_some(), png_depth)?;
         let DeliveryPlan { first: first_frame, last: last_frame, ref still, implicit_still, exr_rate, fps } = delivery_plan;
+        if let SequenceRecovery::Repair(lease) = recovery { inputs.lease = Some(lease.clone()); }
+        if let Some(retry) = retry {
+            let channels = resolve_outputs(outputs.clone(), &scene.render.aovs);
+            let range = first_frame as u32..=last_frame as u32;
+            let command = retry.sequence_key(&profile_record, &overrides, &channels, &range)?;
+            inputs.request = Some(crate::output_run::resume::Request::new(command));
+            let selection = crate::output_run::Selection::of(false, frame_start.is_some() || frame_end.is_some());
+            if let Some(repair) = crate::output_run::resume::restore(&out, range, selection, &channels, &inputs)? {
+                return retry.render_missing(repair, wall);
+            }
+        }
         let suppress_camera_cuts = selects_camera && has_camera_cuts(&scene);
         let picture_identity = if let Some(inputs) = export_inputs.as_ref().filter(|_| !audio_only) {
             let proof = || export_identity::picture(&scene, base,
@@ -1682,6 +1765,10 @@ impl Shot {
                     }
                     output_release_ms[i] = release_start.elapsed().as_secs_f64() * 1000.;
                     let frame_outputs = picture.frame_outputs(gpu_only);
+                    slot.retain_simulation_checkpoint = kept
+                        || next_submit + 1 < frames
+                        || still_pass
+                        || sample_window.is_some_and(|window| window.end < window.budget);
                     if let Err(error) = slot.submit_indexed_outputs(&installed, &renderer, output_index(next_submit), frame_request(next_submit), frame_outputs) {
                         if !can_recover || renderer.failed_gpu_denoiser.get().is_none() { return Err(device(error)); }
                         can_recover = false;
@@ -1802,6 +1889,11 @@ impl Shot {
                     "MP4 requires an opaque final image; transparency requires .mov (ProRes 4444)");
             }
             let encode_push_ms = push_encoders(&mut encoders, slot, frame, &submission)?;
+            if !slot.retain_simulation_checkpoint {
+                if let Some(compute) = &installed.compute {
+                    compute.release_resident_checkpoints();
+                }
+            }
             if diagnostics && (frame == 0 || frame + 1 == frames) {
                 if let Some(memory) = renderer.device.generate_allocator_report() {
                     memory_frames.push(serde_json::json!({"frame": output_index(frame),
@@ -1850,6 +1942,7 @@ impl Shot {
             let still_frame = still.index as usize;
             let pixels = loop {
                 slots[0].write_color = false;
+                slots[0].retain_simulation_checkpoint = kept;
                 match expose_until_accepted(&renderer, &mut installed, &mut slots, 0, still.index,
                     &still.request, readback, |growths, ms| { redos += growths; redo_ms += ms; }) {
                     Ok(pixels) => break pixels,
@@ -1862,6 +1955,11 @@ impl Shot {
                 }
             };
             vork_slang::progress::completed(1);
+            if !kept {
+                if let Some(compute) = &installed.compute {
+                    compute.release_resident_checkpoints();
+                }
+            }
             let count = observe(&pixels, still.index, &still.request);
             selected_picture = Some(collected(&installed, &pixels, still.index, &still.request, count)?);
             for writer in &png_outputs {
@@ -2550,6 +2648,38 @@ mod refusal_tests {
 #[cfg(test)]
 mod sidecar_tests {
     use super::*;
+
+    #[test]
+    fn sequence_recovery_matches_the_shot_across_processes() -> Result<()> {
+        let mut shot = Shot::default();
+        let key = |shot: &Shot| {
+            let overrides = vork_scene::CallOverrides::resolve(shot.settings.clone())?;
+            shot.sequence_key(&serde_json::Value::Null, &overrides, &[Output::Color], &(1..=2))
+        };
+        let original = key(&shot)?;
+        const PARENT_KEY: &str = "VORK_TEST_SEQUENCE_PARENT_KEY";
+        if let Some(parent) = std::env::var_os(PARENT_KEY) {
+            assert_eq!(parent, original.as_str());
+            return Ok(());
+        }
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "shot::sidecar_tests::sequence_recovery_matches_the_shot_across_processes", "--test-threads=1"])
+            .env(PARENT_KEY, &original)
+            .status()?;
+        assert!(child.success());
+        shot.png_depth = crate::PngDepth::Sixteen;
+        assert_ne!(original, key(&shot)?);
+        shot.png_depth = crate::PngDepth::Eight;
+        shot.settings.insert("camera".into(), "Closeup".into());
+        assert_ne!(original, key(&shot)?);
+        shot.settings.remove("camera");
+        assert_eq!(original, key(&shot)?);
+        shot.settings.insert("fps".into(), 24.into());
+        let fps_key = key(&shot)?;
+        shot.settings.insert("fps".into(), "24/1".into());
+        assert_eq!(fps_key, key(&shot)?);
+        Ok(())
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

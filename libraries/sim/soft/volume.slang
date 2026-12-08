@@ -1,22 +1,4 @@
-// Separate the trace of the Gram matrix from its deviator before taking a
-// difference of energies. A uniform stretch has exactly zero shear energy.
-float soft_iso_constraint(float3 f0, float3 f1, float3 f2, float j,
-                          out float3 diagonal, out float3 offDiagonal) {
-    float a=dot(f0,f0), b=dot(f1,f1), c=dot(f2,f2);
-    float mean=(a+b+c)/3;
-    diagonal=float3((a-b)+(a-c),(b-a)+(b-c),(c-a)+(c-b))/3;
-    offDiagonal=float3(dot(f0,f1),dot(f0,f2),dot(f1,f2));
-    float3 d=diagonal/mean, e=offDiagonal/mean;
-    // D = F^T F/mean - I is traceless. det(I+D) = 1-u.
-    float detD=d.x*d.y*d.z+2*e.x*e.y*e.z
-        -d.x*e.z*e.z-d.y*e.y*e.y-d.z*e.x*e.x;
-    float u=0.5*dot(d,d)+dot(e,e)-detD;
-    if (u<0.25) {
-        float r=pow(1-u,1.0/3.0);
-        return sqrt(max(0.0,3*u/(r*(1+r+r*r))));
-    }
-    return sqrt(max(0.0,pow(j,-2.0/3.0)*(a+b+c)-3));
-}
+#include "sim/soft/iso_constraint.slang"
 // Rows of Dm^-1 are the rest gradients of the last three tet shape functions.
 // Tet colours share the particle position and inverse mass columns with cloth.
 // The multipliers have one row per tet for each of the two scalar energies.
@@ -56,6 +38,34 @@ void soft_project_tet(uint k, float h, float dampingTime, bool volume) {
     float3 d3=g0*b3.x+g1*b3.y+g2*b3.z;
     float3 d0=-d1-d2-d3;
     float4 w=float4(mass_load(id.x),mass_load(id.y),mass_load(id.z),mass_load(id.w));
+    float inverseMass=dot(w,float4(dot(d0,d0),dot(d1,d1),dot(d2,d2),dot(d3,d3)));
+    if (recover) {
+        float3 b0=-b1-b2-b3;
+        float4 restNorm2=float4(dot(b0,b0),dot(b1,b1),dot(b2,b2),dot(b3,b3));
+        // Compare with the denominator at rest, in the same mass and length units.
+        float restMass=dot(w,restNorm2);
+        if (!isfinite(inverseMass) || !(inverseMass>1.e-7*restMass)) { attempt_error_atomic_max(0,k+1); return; }
+        float dl=-constraint/inverseMass;
+        float3 gradients[4]={d0,d1,d2,d3};
+        // Limit each displacement to the smallest rest altitude. Check all
+        // four before writing so a rejected attempt leaves no partial shift.
+        float maxRestNorm2=max(max(restNorm2.x,restNorm2.y),max(restNorm2.z,restNorm2.w));
+        float3 shifts[4];
+        for(uint i=0;i<4;++i) {
+            shifts[i]=w[i]*gradients[i]*dl;
+            if (!(dot(shifts[i],shifts[i])*maxRestNorm2 <= 1)) {
+                attempt_error_atomic_max(0,k+1);
+                return;
+            }
+        }
+        moving_atomic_max(0,1);
+        for(uint i=0;i<4;++i) {
+            float3 shift=shifts[i];
+            p_store(id[i],p_load(id[i])+shift);
+            split_shift_store(id[i],split_shift_load(id[i])+shift);
+        }
+        return;
+    }
     float oldConstraint = constraint;
     if (dampingTime > 0) {
         float3 origin = old_load(id.x);
@@ -67,18 +77,6 @@ void soft_project_tet(uint k, float h, float dampingTime, bool volume) {
         if (!(oldJ > 0)) { attempt_error_atomic_max(0,k+1); return; }
         float3 oldD,oldE;
         oldConstraint = volume ? oldJ-1 : soft_iso_constraint(u,v,w0,oldJ,oldD,oldE);
-    }
-    float inverseMass=dot(w,float4(dot(d0,d0),dot(d1,d1),dot(d2,d2),dot(d3,d3)));
-    if (recover) {
-        if (!(inverseMass>0)) { attempt_error_atomic_max(0,k+1); return; }
-        float dl=-constraint/inverseMass;
-        float3 gradients[4]={d0,d1,d2,d3};
-        for(uint i=0;i<4;++i) {
-            float3 shift=w[i]*gradients[i]*dl;
-            p_store(id[i],p_load(id[i])+shift);
-            split_shift_store(id[i],split_shift_load(id[i])+shift);
-        }
-        return;
     }
     // PhysX passes its imported volume coefficient straight to a Kelvin-Voigt
     // term. For stress proportional to C + tau*dC/dt, gamma = tau/h.
@@ -94,6 +92,9 @@ void soft_project_tet(uint k, float h, float dampingTime, bool volume) {
     float bound=sqrt(dot(h0,h0)+dot(h1,h1)+dot(h2,h2));
     if (!isfinite(bound)) { attempt_error_atomic_max(0,k+1); return; }
     float fraction=bound>0.9 ? 0.9/bound : 1.0;
+    // The damped XPBD residual produces this relative deformation update.
+    // Below one float epsilon it is beneath the precision of the shape solve.
+    if (bound > 1.1920929e-7) moving_atomic_max(0,1);
     if (volume) lambda.x+=fraction*dl; else lambda.y+=fraction*dl;
     tet_lambda_store(k,lambda);
     p_store(id.x,x0+fraction*v0);

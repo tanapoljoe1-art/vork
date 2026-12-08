@@ -11,6 +11,9 @@ pub(crate) struct Channel {
     pub name: String,
     pub words: Vec<u32>,
     pub range: (f32, f32),
+    // Only live scalar channels use the encoder's contiguous float leaf layout.
+    pub live_scalar_dims: Option<[u32; 3]>,
+    pub emission_ranges: std::sync::OnceLock<Vec<u32>>,
 }
 
 /// Whether a sparse carrier (live tiles or a recorded take) publishes the
@@ -178,6 +181,8 @@ impl Staged<'_> {
             let range = crate::vdb::grid_range(&packed, kind.width() as u32)?;
             Ok(Some(Channel {
                 name: name.clone(),
+                live_scalar_dims: (kind.width() == 1).then_some(grid.dimensions),
+                emission_ranges: Default::default(),
                 words: packed,
                 range,
             }))

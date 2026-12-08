@@ -289,7 +289,7 @@ pub(crate) const PRECOMPILED_ATTRIBUTE_SLOTS: usize = 8;
 pub(crate) const SCENE_SHADING_VARIANTS: usize = 16;
 /// Environment lighting quadrature: 2K lat-long resolves Blender's default solar disc before the existing HDR convolution. Larger bound images raise it.
 pub(crate) const ENVIRONMENT_PROGRAM_SIZE: [u32; 2] = [2048, 1024];
-/// GPU ABI for PathMoment: RGBA mean, luminance variance, count, squared weights and tail density.
+/// GPU ABI for PathMoment: RGBA mean, summed RGB variance, count, squared weights and tail density.
 pub(crate) const PATH_MOMENT_BYTES: u64 = 32;
 
 /// IES angular-image sampling resolution: half-degree horizontal and vertical bins.
@@ -332,7 +332,6 @@ pub(crate) const FOOTAGE_DECODE_FRAMES: usize = 2;
 // Raster transport policy.
 /// Resolution of the retained physical-fibre capture field.
 pub const FIBRE_CAPTURE_RESOLUTION: u32 = 2048;
-pub const RASTER_TRANSMISSION_BOUNCES: u32 = 12;
 
 /// Maximum adaptive diffuse rays per visibility sample; independent pilots choose
 /// this or one eighth of this budget before beauty sampling.

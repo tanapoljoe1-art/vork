@@ -180,12 +180,32 @@
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn relative_asset_uris_resolve_under_unc_bases() -> Result<()> {
+        for base in [r"\\server\share\scene", r"\\wsl.localhost\Ubuntu\scene"] {
+            let base = Path::new(base);
+            for (uri, relative) in [("scene.bin", "scene.bin"), ("textures/Blue%20Sky.png", "textures/Blue Sky.png")] {
+                assert_eq!(external(uri, base)?, Some(base.join(relative)));
+            }
+        }
+        for uri in ["//remote/share/x.png", r"\\remote\share\x.png", "%5C%5Cremote%5Cshare%5Cx.png"] {
+            assert!(external(uri, Path::new(r"C:\scene")).is_err(), "{uri}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn local_file_urls_resolve_for_admission_live_reads_and_captured_buffers() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("Blue Sky #1%.bin");
         std::fs::write(&path, [1, 2, 3])?;
         let uri = file_uri(&path)?;
+        assert!(external("file://remote.invalid/share/image.png", directory.path()).is_err());
+        #[cfg(windows)]
+        for uri in ["file:%5C%5Cremote.invalid%5Cshare%5Cimage.png", "file:////remote.invalid/share/image.png"] {
+            assert!(external(uri, directory.path()).is_err(), "{uri}");
+        }
         let localhost = uri.as_str().replacen("file:///", "file://localhost/", 1);
         let captured = vork_inputs::ExportBytes::default();
         let mut inputs = crate::asset_revision::SourceFiles::default();

@@ -239,6 +239,7 @@ impl PilotCost {
 }
 
 pub(crate) struct Measurements {
+    started: std::time::Instant,
     label: &'static str,
     sets: Vec<Queries>,
     full: bool,
@@ -247,9 +248,24 @@ pub(crate) struct Measurements {
     frame_span: Option<FrameSpan>,
 }
 
+fn bounded_interval_ms(begin: u64, end: u64, period: f32, host_ms: f64) -> Option<f64> {
+    timing::elapsed_ms(begin, end, period).filter(|ms| *ms <= host_ms + f64::from(period) / 1e6)
+}
+
+fn bounded_span(ticks: &[u64], period: f32, host_ms: f64) -> Option<(u64, u64)> {
+    let mut begin = u64::MAX;
+    let mut end = 0;
+    for pair in ticks.chunks_exact(2) {
+        bounded_interval_ms(pair[0], pair[1], period, host_ms)?;
+        begin = begin.min(pair[0]);
+        end = end.max(pair[1]);
+    }
+    bounded_interval_ms(begin, end, period, host_ms).map(|_| (begin, end))
+}
+
 impl Measurements {
     pub(crate) fn new(label: &'static str) -> Self {
-        Self { label, sets: Vec::new(), full: false, counts: None, count_bytes: 0, frame_span: None }
+        Self { started: std::time::Instant::now(), label, sets: Vec::new(), full: false, counts: None, count_bytes: 0, frame_span: None }
     }
 
     /// Metal can run an independent timestamp marker before a preceding
@@ -353,20 +369,17 @@ impl Measurements {
             let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(timestamps);
             let counts: Vec<u32> = bytemuck::pod_collect_to_vec(counts);
             let counts: &[u32] = &counts;
-            if let Some(send) = span {
-                let mut begin = u64::MAX;
-                let mut end = 0;
-                let valid = ticks.chunks_exact(2).all(|pair| {
-                    begin = begin.min(pair[0]);
-                    end = end.max(pair[1]);
-                    timing::elapsed_ms(pair[0], pair[1], period).is_some()
-                });
-                if valid && end >= begin { let _ = send.send((begin, end)); }
+            // Recording starts before these queries execute and mapping completes after.
+            // Reject corrupt positive deltas before they can resize subsequent frames.
+            let host_ms = self.started.elapsed().as_secs_f64() * 1000.;
+            let elapsed = |pair: &[u64]| bounded_interval_ms(pair[0], pair[1], period, host_ms);
+            if let Some(send) = span && let Some(range) = bounded_span(&ticks, period, host_ms) {
+                let _ = send.send(range);
             }
             let mut costs = Vec::new();
             let mut pilot = PilotCost::default();
             for (pair, (budget, dispatch)) in ticks.chunks_exact(2).zip(groups) {
-                let ms = timing::elapsed_ms(pair[0], pair[1], period);
+                let ms = elapsed(pair);
                 let groups = dispatch.resolve(counts);
                 if trace && let Some(ms) = ms {
                     let _ = writeln!(std::io::stderr(), "raster dispatch: {} groups={groups} gpu_ms={ms:.6}", self.label);
@@ -408,6 +421,7 @@ impl Probe {
         let first = writes.beginning_of_pass_write_index.unwrap();
         encoder.resolve_query_set(writes.query_set, first..first+2, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, 16);
+        let started = std::time::Instant::now();
         let (submission, _) = segments.interop(r, encoder, "after submission timing pilot");
         let (send, recv) = mpsc::channel();
         self.read.map_async(wgpu::MapMode::Read, .., move |status| { let _ = send.send(status); });
@@ -415,7 +429,8 @@ impl Probe {
         recv.recv()??;
         let bytes = self.read.get_mapped_range(..);
         let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes);
-        let ms = timing::elapsed_ms(ticks[0], ticks[1], r.queue.get_timestamp_period());
+        let host_ms = started.elapsed().as_secs_f64() * 1000.;
+        let ms = bounded_interval_ms(ticks[0], ticks[1], r.queue.get_timestamp_period(), host_ms);
         drop(bytes);
         self.read.unmap();
         Ok(ms.filter(|ms| *ms > 0.))
@@ -542,6 +557,21 @@ pub(crate) fn end_dispatch(pass: &mut wgpu::ComputePass<'_>, writes: &wgpu::Comp
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_span_requires_a_shared_plausible_clock_range() {
+        assert_eq!(super::bounded_span(&[300, 400, 100, 200], 10., 1.), Some((100, 400)));
+        let offset = 376035966081878800;
+        assert_eq!(super::bounded_span(&[100, 200, offset, offset + 100], 10., 2519.), None);
+        assert_eq!(super::bounded_span(&[100, 400, 300, 200], 10., 1.), None);
+    }
+
+    #[test]
+    fn dispatch_feedback_requires_a_physically_possible_interval() {
+        assert_eq!(super::bounded_interval_ms(100, 200, 10., 0.002), Some(0.001));
+        assert_eq!(super::bounded_interval_ms(100, 376035966081878800, 10., 2519.), None);
+        assert_eq!(super::bounded_interval_ms(200, 100, 10., 1.), None);
+    }
+
     use super::*;
 
     #[test]

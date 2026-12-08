@@ -32,6 +32,8 @@
 import vork_constants;
 #ifdef VORK_LOOP_ERROR_BINDING
 [[vk::binding(VORK_LOOP_ERROR_BINDING,0)]] public RWStructuredBuffer<uint> loop_errors : register(VORK_LOOP_ERROR_REGISTER);
+#elif defined(VORK_COMPUTE_TRACE_TABLES)
+import compute_trace_tables;
 #else
 import material_bindings;
 #endif

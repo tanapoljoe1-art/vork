@@ -2,7 +2,9 @@
 // components are remaining units, attempted units, last failed tet+1, units per nominal tick.
 struct Inputs {};
 void compute(ComputeContext ctx, Inputs inputs) {
-    batches_store(0,0);
+    iteration_store(0,0);
+    moving_store(0,0);
+    attempts_store(0,0);
     const uint units = 1u << 23;
     step_clock_store(0, uint4(units, units, 0, units));
     attempt_error_store(0, 0);

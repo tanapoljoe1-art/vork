@@ -90,7 +90,7 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         if (prior != missingPair) seen = cached_deferred_load(prior);
     }
     deferred_store(pair,seen);
-    bool restart = local_reset_load(body)==1;
+    bool restart = local_reset_load(body)!=0;
     if (work_counts_load(RIGID_SWEEPS)!=0 && inverse_mass_load(a)>0. && inverse_mass_load(b)>0. &&
         parent_load(a)!=parent_load(b)) {
         contact_count_store(pair,0);
@@ -141,7 +141,7 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
     // interval. Cast if its projected travel exceeds the contact tolerance.
     bool rotating = angularClosing * horizon > inputs.slop;
     // The sweep that spends the island's budget finishes the tick without a
-    // certificate (docs/design/rigid-degrade.md). Nothing waits for its time
+    // certificate (docs/design/sim-rigid.md#sweep-budget-exhaustion). Nothing waits for its time
     // of impact then: every pair beyond the contact shell gets a speculative
     // row below, and pairs inside it keep their contact rows.
     bool last = local_sweeps_load(root) + 1 >= inputs.sweep_cap;
@@ -231,7 +231,7 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         if (bounce > 0.) target = max(bounce,target);
         target_speed_store(slot, refine ? min(0.,target) : target);
         // A prescribed body has infinite mass: its row always demands its full
-        // surface speed (docs/design/rigid-degrade.md). Where it has overrun an
+        // surface speed (docs/design/sim-rigid.md#sweep-budget-exhaustion). Where it has overrun an
         // established contact, the stored impulse belongs to a push that
         // failed; recovery restarts from zero instead of warm starting it.
         bool overrun = gap < -2.*inputs.slop && old != missingPair && priorContacts(restart,old) != 0 &&

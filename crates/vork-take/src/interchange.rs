@@ -39,6 +39,10 @@ fn executable() -> Result<OsString> {
 }
 
 impl Entry {
+    fn path(&self, directory: &Path) -> PathBuf {
+        directory.join(format!("{:08}", self.file))
+    }
+
     fn run(
         &self,
         directory: &Path,
@@ -48,7 +52,7 @@ impl Entry {
         let mode = if input.is_some() { "encode" } else { "decode" };
         let mut child = Command::new(executable()?)
             .arg(mode)
-            .arg(directory.join(format!("{:08}", self.file)))
+            .arg(self.path(directory))
             .stdin(Stdio::piped())
             .stdout(if input.is_some() {
                 Stdio::null()
@@ -129,6 +133,15 @@ pub fn export(source: &Path, destination: &Path) -> Result<()> {
     drop(index);
     std::fs::rename(temporary.path(), destination)?;
     Ok(())
+}
+
+/// Files named by an interchange take, including the manifest itself.
+pub fn input_paths(base: &Path) -> Result<Vec<PathBuf>> {
+    let index_path = base.join("index.json");
+    let index: Manifest = serde_json::from_reader(std::io::BufReader::new(File::open(&index_path)?))?;
+    let mut files = vec![index_path];
+    files.extend(index.outputs.values().flatten().map(|entry| entry.path(base)));
+    Ok(files)
 }
 
 pub struct Interchange {

@@ -4,8 +4,8 @@ Supply named geometry with POSITION and optional index buffers. With --scene, re
 Density is the expected number of points per square metre. Minimum spacing reduces realized density. Seed selects the repeatable sample.
 
 instance accepts a geometry name, a static asset node name, or a weighted list, for example [{"instance":"pine","weight":3},{"instance":"birch"}].
-Weights default to 1. The list emits a u32 variant column with the zero-based prototype index for each placement. Asset copies keep the node's local transform and subtree. Animation targeting the prototype or a node in its subtree is unsupported.
-Asset placements use transform nodes and also emit placement buffers. Put the source asset under an inactive parent to keep it out of the render.
+Weights default to 1. For geometry prototypes, the list emits a u32 variant column with the zero-based prototype index for each placement. Asset copies keep the node's local transform and subtree. Animation targeting the prototype or a node in its subtree is unsupported.
+Each asset prototype has one instanced parent whose placement buffers position copies of its subtree. Zero-scale asset copies are skipped and leave their spacing available. Put the source asset under an inactive parent to keep it out of the render.
 
 rotation accepts {"yaw":true,"align":"normal","up":[0,1,0],"tilt":0.2}. Yaw is in radians and true samples a full turn (0 to 2π). An ordered [min,max] sets a narrower range.
 Alignment maps prototype +Y to the interpolated vertex normal (or the face normal when NORMAL is absent) for "normal", or to up for "up" (default). The up vector defaults to +Y.
@@ -14,7 +14,7 @@ scale accepts a uniform number or an ordered [min,max] range and writes XYZ fact
 density_mask and scale_mask each accept an f32 buffer name or an inline {"type":"f32","data":[...]} buffer with one weight in [0,1] per vertex. Both forms also support file-backed buffer views and dense buffers with dims.
 The interpolated density weight controls acceptance. The interpolated scale weight multiplies the sampled scale (1 when scale is omitted).
 
-All prototypes and placement controls use the same seeded positions. Rotation, scale, scale_mask and prototype choices leave the sampled positions unchanged. Raising density preserves existing placements and their rotation, scale and variant. A single geometry with default controls emits only TRANSLATION.
+All prototypes and placement controls draw from the same seeded candidate positions. Raising density preserves existing placements and their rotation, scale and variant. A single geometry with default controls emits only TRANSLATION.
 The CLI emits a scene fragment. SDK calls add its resources to scene and return their names.
 
 <!-- help-example builder -->

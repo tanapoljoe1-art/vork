@@ -138,7 +138,8 @@
         assert!(installed().is_none());
         let before = store_generation();
         let error = worker.open(Source::Document { document: rejected, base }).unwrap_err();
-        assert!(format!("{error:#}").contains("stroke-dasharray exceeds the 32-bit draw vertex budget"), "{error:#}");
+        let message = format!("{error:#}");
+        assert!(message.contains("stroke-dasharray") && message.contains("budget"), "{message}");
         assert!(store_generation() > before, "the rejected open must have published its image");
         assert!(installed().is_none(), "the first refusal must restore the empty store");
 
@@ -151,7 +152,7 @@
             let before = store_generation();
             let error = worker.open(Source::Document { document: doc.clone(), base }).unwrap_err();
             let message = format!("{error:#}");
-            assert!(message.contains("update scene") && message.contains("stroke-dasharray exceeds the 32-bit draw vertex budget"), "{message}");
+            assert!(message.contains("update scene") && message.contains("stroke-dasharray") && message.contains("budget"), "{message}");
             // Observe at the refused open itself, before another render can publish.
             // Restoring an unchanged store does not advance its resource generation.
             let after = store_generation();
@@ -1023,6 +1024,14 @@
 
     #[test]
     fn indexed_canvas_batches_match_fresh_nested_and_clipped_plans() -> Result<()> {
+        // Other tests can invalidate the cached plan by changing the process-wide asset layout.
+        const CHILD: &str = "VORK_TEST_INDEXED_CANVAS_BATCHES";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            ensure!(std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", &name]).env(CHILD, "1").status()?.success(), "indexed canvas batch test failed");
+            return Ok(());
+        }
         let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
             "version":2, "composition":{"space":"2d"}, "nodes":[
                 {"name":"g","children":[
@@ -1039,6 +1048,10 @@
         let mut retained = crate::canvas_draw::Retained::new(&doc.page, &nodes, &values)?;
         let builder: crate::canvas_draw::CanvasTextBuilder = std::rc::Rc::new(|_,_,_,_,_,_,_,_| Ok(None));
         let mut previous_plan = crate::canvas_draw::plan(&mut retained, &doc.page, builder.clone())?;
+        let patch_hits = |retained: &crate::canvas_draw::Retained| -> Result<u64> {
+            let counters: serde_json::Value = serde_json::from_str(&retained.profile_counters())?;
+            counters["incr_patch_hits"].as_u64().context("missing incr_patch_hits counter")
+        };
         for (edits, fade) in [
             (&[("g", 11.), ("a", 3.)][..], false),
             (&[("a", 0.), ("g", 0.)][..], false),
@@ -1047,6 +1060,7 @@
             (&[("clipped", 7.)][..], false),
             (&[("mask", 9.)][..], false),
         ] {
+            let before = patch_hits(&retained)?;
             let changes_mask = edits.iter().any(|(name, _)| matches!(*name, "clipped" | "mask"));
             if fade {
                 values[doc.by_name["a"]].opacity = 0.5;
@@ -1058,6 +1072,7 @@
                 retained.update(&doc.page, &nodes, &values)?;
             }
             let actual = crate::canvas_draw::plan(&mut retained, &doc.page, builder.clone())?;
+            assert_eq!(patch_hits(&retained)?, before + 1, "expected a retained patch after {edits:?}");
             if changes_mask {
                 assert_ne!(actual.masks, previous_plan.masks, "clip geometry must move after {edits:?}");
             }

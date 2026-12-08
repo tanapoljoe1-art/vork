@@ -53,7 +53,8 @@ fn consume<T>(items: impl IntoIterator<Item=T>) {
 pub fn gltf(path: &Path) -> Result<()> {
     let gltf::Gltf { document, blob } = crate::import::open(path)?;
     let buffers = crate::import::buffers(&document, None, blob)?;
-    for image in document.images() {
+    let images = crate::import::ImageIndices::for_document(&document, crate::import::ImageUse::Render);
+    for image in document.images().filter(|image| images.slot(image.index()).is_some()) {
         let source = image.source();
         let encoded = crate::materials::encoded_image(&image, &buffers, None)?.0;
         crate::materials::image_metadata(&source, &encoded, MAX_SIDE)?;

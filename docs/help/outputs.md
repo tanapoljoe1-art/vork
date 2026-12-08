@@ -49,21 +49,33 @@ film, opaque black on opaque film. Channel selection never changes combined.
 
 meta.json is version 3: frame times are numeric evaluation seconds; fps is a
 number or rational string. camera.json remains version 2.
-A render removes no file. The output you name is replaced. Every other name it
+A render replaces the output you name and retires superseded sequence receipts. Every other name it
 writes is checked before rendering and again as it is replaced: meta.json only
 when it is vork's receipt for this output, and any other file (frame, depth, AOV,
 camera.json, timings.json) only when a vork record lists its current SHA-256.
 Anything else refuses the render, naming the files: move them aside or choose
 another output. Every other file stays, including frames, chunk records and sidecars of
 earlier runs beyond this run's selection, and the leftovers of a failed run.
-Trust a file only when a meta.json lists it in files with a matching SHA-256.
+Trust a frame when one meta.json lists all its recorded channel files under files
+and each file matches that receipt's SHA-256.
 The rule: renders share a folder unless two would write the same frame, channel or
 sidecar, which is refused ("another vork process is writing"); a --frame-start/--frame-end chunk
-of a frame folder or EXR sequence writes only its own frames and FIRST-LAST sidecars,
+of a frame folder or EXR sequence writes its own frames and FIRST-LAST sidecars,
 so disjoint chunks of one clip render at once into one sequence.
-Files appear after each is written. Require success and the run's fresh meta.json
+New sequences publish frames as they are written. When a render overlaps a completed
+sequence, vork stages the replacement frames until publication. Each untouched
+contiguous range keeps its original profile and frame digests in a FIRST-LAST.meta.json.
+The superseded receipt is retired. Require success and the run's fresh meta.json
 (a chunk's FIRST-LAST.meta.json) to confirm it finished; a chunked clip is
 finished when its chunks' records cover it. Sidecars describe only this invocation.
+
+After a stopped sequence render, check the expected range with
+`vork status frames/ --frame-start 0 --frame-end 95`. The JSON `incomplete`
+array lists indices without a receipt matching every numbered image file it
+records for that frame. A frame with channels from two generations can be
+incomplete even when each channel has a recorded digest. Repeat the interrupted
+command to finish the replacement. Vork reuses its staged images when the command
+and scene inputs still match and renders the incomplete frames.
 
 --png-depth 8|16: PNG colour bits per component; default 8. Requires PNG colour
 output for 16. Both depths use the same exposure and display transform. Standard

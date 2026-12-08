@@ -75,7 +75,7 @@ pub(super) fn refuse_node_bindings(scene: &serde_json::Value) -> Result<()> {
 pub struct Render {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "render.camera", "x-help" = "camera-node-name|null; null = the only authored camera, else first imported; a camera cut track may select"))]
     pub camera: Option<String>,
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "render.root", "x-help" = "node-name|null; only this subtree draws and is lit; objects outside still cast shadows; null = whole scene"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "render.root", "x-help" = "node-name|null; raster draws and lights this subtree; outside objects still cast shadows; path renders the whole scene with a warning; null = whole scene"))]
     pub root: Option<String>,
     /// Shader AOV declarations; color outputs contain scene-linear RGB.
     #[schemars(extend("x-source" = "Blender ViewLayer.aovs", "x-help-path" = "render.aovs", "x-help" = "[{name,type:value|color}]; output with --channels all or aov:<name>"))]
@@ -143,8 +143,6 @@ pub struct Settings {
     pub center_lighting: bool,
     /// Draw path-only look features approximately in raster views.
     pub approximate_path_looks: bool,
-    #[serde(skip)]
-    pub staged_refraction: bool,
     pub object_grey: bool,
     #[serde(skip)]
     pub studio_clay: Option<StudioRig>,
@@ -211,13 +209,12 @@ impl Settings {
             center_lighting: false,
             approximate_path_looks: false,
             direct_only: false,
-            staged_refraction: false,
             object_grey: false,
             studio_clay: None, clay_albedo: 0.5,
             pinhole_instant: false,
             base_color_emission: false,
             max_direct_lights: None,
-            filtering: RasterFiltering::SpatialGather,
+            filtering: RasterFiltering::WholeImageOidn,
             fallback: None,
             reconstruct: false,
             seed: 0,
@@ -251,7 +248,7 @@ impl<'de> Deserialize<'de> for Settings {
         let base_color_emission = flag("base_color_emission")?;
         let reconstruct = flag("reconstruct")?;
         let max_direct_lights = field(&mut map, "max_direct_lights").map(Option::<u32>::deserialize).transpose().map_err(D::Error::custom)?.flatten();
-        let filtering = field(&mut map, "filtering").map(RasterFiltering::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(RasterFiltering::WholeImageOidn);
+        let filtering = field(&mut map, "filtering").map(RasterFiltering::deserialize).transpose().map_err(D::Error::custom)?;
         let seed = field(&mut map, "seed").map(u32::deserialize).transpose().map_err(D::Error::custom)?.unwrap_or(0);
         let samples = field(&mut map, "samples").map(u32::deserialize).transpose().map_err(D::Error::custom)?;
         map.entry("integrator").or_insert_with(|| "raster".into());
@@ -261,9 +258,10 @@ impl<'de> Deserialize<'de> for Settings {
         let defaults = Self::with_integrator(integrator);
         Ok(Self {
             explicit_denoise: Some(defaults.integrator.denoiser().is_some()),
-            staged_refraction: defaults.staged_refraction,
             approximate_field_boundaries: false,
-            center_lighting, approximate_path_looks, direct_only, object_grey, studio_clay: None, clay_albedo: 0.5, pinhole_instant, base_color_emission, max_direct_lights, filtering, fallback: None,
+            center_lighting, approximate_path_looks, direct_only, object_grey, studio_clay: None, clay_albedo: 0.5, pinhole_instant, base_color_emission, max_direct_lights,
+            filtering: filtering.unwrap_or(defaults.filtering),
+            fallback: None,
             reconstruct,
             seed,
             samples: samples.unwrap_or(defaults.samples),
@@ -416,6 +414,8 @@ pub struct RasterIntegrator {
     /// Solid glass exits and opaque receivers use real geometry where supported.
 
     pub refraction: Refraction,
+    /// Boundary event budget for solid screen-space transmission.
+    pub transmission_bounces: u8,
 
     pub probes: Option<Probes>,
 
@@ -436,11 +436,16 @@ impl Default for PathIntegrator {
         Self { quality: picks.quality, subsurface_method: picks.subsurface.transport(), denoiser: Some(Denoiser::default()) }
     }
 }
+impl RasterIntegrator {
+    pub const MAX_TRANSMISSION_BOUNCES: u8 = 12;
+}
+
 impl Default for RasterIntegrator {
     fn default() -> Self { Self {
             fast_gi: None,
             reflections: Reflections::default(),
             refraction: Refraction::default(),
+            transmission_bounces: Self::MAX_TRANSMISSION_BOUNCES,
             probes: None,
             shadow_method: ShadowMethod::default(),
             subsurface_method: None,

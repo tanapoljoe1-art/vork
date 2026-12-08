@@ -1,0 +1,7 @@
+[
+  {"path": "examples/first-scene.json", "frame": 0, "resolution": [320, 180], "profile": "examples/quickstart/preview.profile.json"},
+  {"path": "examples/quickstart/camera-move.json", "frame": 5, "resolution": [320, 180], "profile": "examples/quickstart/preview.profile.json"},
+  {"path": "examples/quickstart/lower-third.json", "frame": 5, "resolution": [320, 180], "profile": null},
+  {"path": "examples/quickstart/rigid-drop.json", "frame": 5, "resolution": [320, 180], "profile": "examples/quickstart/preview.profile.json"},
+  {"path": "examples/quickstart/striped-surface.json", "frame": 0, "resolution": [320, 180], "profile": "examples/quickstart/preview.profile.json"}
+]

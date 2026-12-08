@@ -43,19 +43,12 @@ pub(super) fn full_schema() -> schemars::Schema {
     settings["if"] = serde_json::json!({"not":{"required":["base"]}});
     settings["then"] = serde_json::json!({"required":["primary"]});
     let defs = schema.get_mut("$defs").unwrap();
-    for (block, field, minimum, maximum) in [
-        ("Sampling", "samples", 1., 4096.), ("Lobe", "resolution_scale", 0., 1.)
-    ] {
-        let choices = &mut defs[block]["properties"][field];
-        // Keep each field's limits local; other numeric-or-auto fields have different bounds.
-        if let Some(reference) = choices["$ref"].as_str() {
-            let target = reference.trim_start_matches("#/$defs/").to_owned();
-            let mut choice = defs[&target].clone();
-            let numeric = &mut choice["anyOf"][0];
-            numeric[if field == "resolution_scale" {"exclusiveMinimum"} else {"minimum"}] = minimum.into();
-            numeric["maximum"] = maximum.into();
-            defs[block]["properties"][field] = choice;
-        }
+    // Sampling limits apply only to this use of the shared numeric-or-auto type.
+    if let Some(reference) = defs["Sampling"]["properties"]["samples"]["$ref"].as_str() {
+        let mut choice = defs[reference.trim_start_matches("#/$defs/")].clone();
+        choice["anyOf"][0]["minimum"] = 1.0.into();
+        choice["anyOf"][0]["maximum"] = 4096.0.into();
+        defs["Sampling"]["properties"]["samples"] = choice;
     }
     settings.as_object_mut().unwrap().remove("$schema");
     schema.get_mut("$defs").unwrap()["Profile"] = settings;

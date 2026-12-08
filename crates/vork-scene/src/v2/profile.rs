@@ -67,7 +67,7 @@ pub struct PathQuality {
     #[serde(deserialize_with = "super::numeric")]
     #[schemars(range(min = 0.0))]
     pub light_sampling_threshold: f32,
-    /// Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve straight-through transmission on smooth thin glass.
+    /// Widen unresolved glossy highlights at the first camera hit to reduce animation shimmer. Preserve solid refraction and straight-through transmission on smooth thin glass.
     pub specular_antialiasing: bool,
     pub animated_seed: bool,
     pub film_filter: PathFilmFilter,
@@ -149,7 +149,7 @@ use recipe::overlay;
 
 /// The complete render-call field whitelist. Scene documents and tracks are
 /// decoded without these values and are never rewritten by an override walker.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct CallOverrides {
     pub settings: serde_json::Map<String, serde_json::Value>,
     pub resolution: Option<[u32;2]>,
@@ -278,7 +278,6 @@ pub fn test_settings(base: &Settings, overrides: &serde_json::Map<String, serde_
     // A provider override on the same integrator retains its profile's internal policy.
     if !overrides.contains_key("integrator") {
         settings.approximate_field_boundaries = base.approximate_field_boundaries;
-        settings.staged_refraction = base.staged_refraction;
         settings.studio_clay = base.studio_clay;
         settings.clay_albedo = base.clay_albedo;
     }
@@ -374,6 +373,21 @@ mod tests {
             settings.samples = budget;
             assert_eq!(scene.apply_settings(settings).is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn settings_constructors_use_the_shipping_raster_filter() {
+        let base = Settings::default();
+        let overrides = serde_json::json!({"integrator": "raster"});
+        let forced = test_settings(&base, overrides.as_object().unwrap()).unwrap();
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        let shipping = Profile::load("std/final").unwrap().resolve(&Default::default()).unwrap();
+        assert_eq!(forced.filtering, shipping.filtering);
+        assert_eq!(base.filtering, shipping.filtering);
+        assert_eq!(parsed.filtering, shipping.filtering);
+
+        let explicit: Settings = serde_json::from_str(r#"{"filtering":"spatial_gather"}"#).unwrap();
+        assert_eq!(explicit.filtering, RasterFiltering::SpatialGather);
     }
 
     #[test]
@@ -482,7 +496,7 @@ mod tests {
             if let Some(raster) = base.integrator.raster() {
                 assert_eq!(raster.fast_gi.as_ref().map(|gi| gi.method), (!is_previs).then_some(FastGiMethod::Auto));
                 assert_eq!(raster.reflections, if is_previs { Reflections::Environment } else { Reflections::Auto });
-                assert_eq!(raster.refraction, if is_previs { Refraction::Environment } else { Refraction::Auto });
+                assert_eq!(raster.refraction, if is_previs { Refraction::Environment } else { Refraction::Screen });
                 assert_eq!(raster.shadow_method, ShadowMethod::Auto);
                 assert!(raster.probes.is_none());
             }
@@ -641,48 +655,66 @@ mod tests {
     }
 
     #[test]
-    fn raster_rejects_unsupported_secondary_launch_values() {
-        for lobe in ["diffuse", "glossy", "transmission"] {
-            for (field, value) in [
-                ("resolution_scale", serde_json::json!(0.5)),
-                ("rays_per_pixel", serde_json::json!(2)),
-            ] {
-                let file = serde_json::json!({
-                    "version": 5, "base": "std/final", "secondary": { (lobe): { (field): value } }
-                });
-                let key = format!("secondary.{lobe}.{field}");
-                let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap())
-                    .expect_err(&format!("{key} was accepted"))
-                    .to_string();
-                assert!(error.contains(&key) && error.contains("use auto"), "{error}");
+    fn unimplemented_lobe_fields_are_absent_from_schema_and_rejected() {
+        let schema = crate::v2::schema().to_value();
+        let properties = schema["$defs"]["Lobe"]["properties"].as_object().unwrap();
+        for (field, value) in [
+            ("resolution_scale", serde_json::json!(0.5)),
+            ("resolution_scale", serde_json::json!("auto")),
+            ("rays_per_pixel", serde_json::json!(1)),
+            ("rays_per_pixel", serde_json::json!(0)),
+        ] {
+            assert!(!properties.contains_key(field), "{field} is published");
+            for base in ["std/path", "std/final"] {
+                for lobe in ["diffuse", "glossy", "transmission"] {
+                    let file = serde_json::json!({
+                        "version": 5, "base": base, "secondary": { (lobe): { (field): value } }
+                    });
+                    let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap())
+                        .unwrap_err().to_string();
+                    assert!(error.contains(&format!("secondary.{lobe}.{field}")), "{error}");
+                }
             }
         }
+    }
 
-        for patch in [
-            serde_json::json!({"diffuse":{"resolution_scale":0.0}}),
-            serde_json::json!({"diffuse":{"resolution_scale":1.1}}),
-            serde_json::json!({"diffuse":{"rays_per_pixel":-1}}),
-        ] {
-            let file = serde_json::json!({"version":5,"base":"std/final","secondary":patch});
-            assert!(Profile::parse("custom", &serde_json::to_vec(&file).unwrap()).is_err());
+    #[test]
+    fn every_shipped_profile_file_parses() {
+        let profiles = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../libraries/std/profiles");
+        for entry in std::fs::read_dir(profiles).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                Profile::parse(&path.to_string_lossy(), &std::fs::read(&path).unwrap())
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+            }
         }
+    }
 
-        let file = br#"{"version":5,"base":"std/final","secondary":{"diffuse":{"resolution_scale":"auto","rays_per_pixel":0},"glossy":{"rays_per_pixel":0},"transmission":{"rays_per_pixel":0}}}"#;
-        let profile = Profile::parse("custom", file).unwrap();
-        let settings = profile.resolve(&Default::default()).unwrap();
-        let raster = settings.integrator.raster().unwrap();
-        assert!(raster.fast_gi.is_none());
-        assert_eq!(raster.reflections, Reflections::Environment);
-        assert_eq!(raster.refraction, Refraction::Environment);
+    #[test]
+    fn raster_transmission_obeys_total_and_lobe_depths() {
+        for depth in 0..=12 {
+            for (total, transmission) in [(12, depth), (depth, 12)] {
+                let file = serde_json::json!({
+                    "version": 5, "base": "std/final",
+                    "secondary": {"bounces": total, "transmission": {"bounces": transmission}}
+                });
+                let profile = Profile::parse("custom", &serde_json::to_vec(&file).unwrap()).unwrap();
+                let settings = profile.resolve(&Default::default()).unwrap();
+                let raster = settings.integrator.raster().unwrap();
+                assert_eq!(raster.transmission_bounces, depth);
+                assert_eq!(raster.refraction == Refraction::Environment, depth == 0);
+            }
+        }
     }
 
     #[test]
     fn legacy_raster_providers_refuse_unimplemented_bounce_limits() {
         for (secondary, field) in [
-            (serde_json::json!({"bounces": 2}), "bounces"),
+            (serde_json::json!({"bounces": 13}), "bounces"),
             (serde_json::json!({"diffuse": {"bounces": 2}}), "diffuse.bounces"),
             (serde_json::json!({"glossy": {"bounces": 2}}), "glossy.bounces"),
-            (serde_json::json!({"transmission": {"bounces": 11}}), "transmission.bounces"),
+            (serde_json::json!({"transmission": {"bounces": 13}}), "transmission.bounces"),
         ] {
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "version": 1, "base": "std/final", "secondary": secondary
@@ -850,7 +882,7 @@ mod tests {
         assert_eq!(resolved, explicit_final);
         // Bare Rust defaults are a separate API contract, not the default profile.
         assert_eq!(Settings::default().integrator.raster().unwrap().refraction, Refraction::Environment);
-        assert_eq!(resolved.integrator.raster().unwrap().refraction, Refraction::Auto);
+        assert_eq!(resolved.integrator.raster().unwrap().refraction, Refraction::Screen);
         let bare=Settings::default();
         assert!(!bare.approximate_field_boundaries);
         assert!(bare.integrator.raster().unwrap().fast_gi.is_none());

@@ -1,4 +1,0 @@
-slang/bin/slangc.exe
-slang/bin/slang-compiler.dll
-slang/bin/slang-glsl-module.dll
-slang/bin/slang-glslang.dll

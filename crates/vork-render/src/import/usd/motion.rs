@@ -212,10 +212,10 @@ fn refine(
             rotation.as_dquat(),
             translation.as_dvec3(),
         );
-        if !exact.abs_diff_eq(
-            predicted,
-            1e-4 * f64::from(scale.abs().max_element().max(1.)),
-        ) {
+        let position_tolerance = 1e-4 * f64::from(scale.abs().max_element().max(1.));
+        if !reconstructs_basis(exact, predicted, 1e-4)
+            || !exact.w_axis.abs_diff_eq(predicted.w_axis, position_tolerance)
+        {
             return Ok(depth < 8
                 && time > left.0
                 && time < right.0
@@ -294,13 +294,20 @@ pub(super) fn singular_pose(matrix: DMat4, node: &mut Value) {
 }
 
 /// How far a single-precision rotation-scale block may lie from orthogonal
-/// before it counts as shear, per unit of its largest scale. USD authors
+/// before it counts as shear, per unit of basis column length. USD authors
 /// rotations as float (UsdSkel `quatf[] rotations`, `xformOp:orient`), and
 /// OpenUSD builds the matrix in float: `GfMatrix3f(GfQuatf)` rounds each entry
 /// to within about 4 ulps, and a normalised quatf is unit only to about 2 ulps,
 /// so every float-authored rotation sits a few ulps off orthogonal. The TRS
 /// emitted here is single precision too and cannot carry less.
 const SINGLE_PRECISION_ROTATION: f64 = 8. * f32::EPSILON as f64;
+
+fn reconstructs_basis(source: DMat4, rebuilt: DMat4, tolerance: f64) -> bool {
+    source.row(3) == glam::DVec4::W && (0..3).all(|i| {
+        let column = source.col(i).truncate();
+        column.abs_diff_eq(rebuilt.col(i).truncate(), tolerance * column.length())
+    })
+}
 
 fn trs(matrix: DMat4) -> Option<Trs> {
     if !matrix.is_finite() {
@@ -332,7 +339,7 @@ fn trs(matrix: DMat4) -> Option<Trs> {
         (scale, rotation, matrix.w_axis.truncate())
     };
     let rebuilt = DMat4::from_scale_rotation_translation(scale, rotation, translation);
-    if !matrix.abs_diff_eq(rebuilt, SINGLE_PRECISION_ROTATION * scale.abs().max(DVec3::ONE).max_element()) {
+    if !reconstructs_basis(matrix, rebuilt, SINGLE_PRECISION_ROTATION) {
         return None;
     }
     let scale = scale.as_vec3();
@@ -348,6 +355,16 @@ fn trs(matrix: DMat4) -> Option<Trs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anisotropic_scale_does_not_hide_shear() {
+        let mut matrix = DMat4::from_scale(DVec3::new(1e7, 1., 1.));
+        assert!(trs(matrix).is_some());
+        let endpoints = matrix;
+        matrix.z_axis.y = 0.25;
+        assert!(trs(matrix).is_none());
+        assert!(!refine((0., endpoints), (1., endpoints), &|_| Ok(matrix), &mut Vec::new(), 0).unwrap());
+    }
 
     /// Float-authored rotations decompose; a sheared block still refuses.
     #[test]

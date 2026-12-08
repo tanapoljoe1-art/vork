@@ -53,7 +53,7 @@ float3 coat_base_darkening(Closure c,float exit_fresnel) {
     let amount=c.coat_weight*c.coat_darkening;
     if (amount<=0.) {return float3(1.);}
     let dielectric=(1.-c.transmission_weight)*substrate_color(c);
-    let albedo=lerp(dielectric,c.specular_weight*c.base_weight*c.base_color,c.base_metalness);
+    let albedo=lerp(dielectric,metal_specular_weight(c)*c.base_weight*c.base_color,c.base_metalness);
     let reflectance=clamp(fresnel(1.,dielectric_ior(c)),0.,1.);
     let opaque=lerp(1.,c.specular_roughness,reflectance);
     let roughness=lerp(lerp(opaque,c.specular_roughness,c.transmission_weight),c.specular_roughness,c.base_metalness);
@@ -200,9 +200,9 @@ float3 transport_probabilities(Closure c, float3 view, out float coat_probabilit
     // the ~4% interface of ordinary paint/plastic. Metals retain full support
     // for the colored F82 lobe. The existing rough-transmission support floor
     // below is separate from this reflection-energy estimate.
-    let dielectric=reflected*max(dot(c.specular_color,REG_LUMINANCE),0.);
+    let dielectric=reflected*max(dot(dielectric_reflection_tint(c),REG_LUMINANCE),0.);
     let coat=c.coat_weight>0. ? c.coat_weight*fresnel(max(dot(c.geometry_coat_normal,view),0.),c.coat_ior) : 0.;
-    let reflection=max(lerp(dielectric,c.specular_weight,c.base_metalness),0.)+select(tir,transmission,0.);
+    let reflection=max(lerp(dielectric,metal_specular_weight(c),c.base_metalness),0.)+select(tir,transmission,0.);
     let refractive=select(tir,0.,transmission*(1.-f));
     let total=diffuse+reflection+refractive;
     coat_probability=coat/max(total+coat,1e-20);
@@ -216,7 +216,7 @@ float3 transport_probabilities(Closure c, float3 view) {
 // Couple the unescaped flux on both sides with a separable reciprocal lobe.
 // Optical phase space has measure n^2 cos(theta) dOmega. Consequently the
 // opposite hemisphere contributes eta^2 times its mean deficit to the split.
-struct GlassReturn { float probability; float reflect_probability; float3 normalization; };
+struct GlassReturn { float probability; float reflect_probability; float3 sheet_reflectance; float3 normalization; };
 float glass_deficit(Closure c,float3 direction,float eta) {
     if (c.specular_roughness_anisotropy>0.) {
         return brushed_directional_deficit(mul(direction,microfacet_frame(c)),c.specular_roughness,
@@ -487,7 +487,13 @@ GlassReturn glass_return(Closure c,float3 view) {
     if (same<=0. || budget<=0.) return result;
     result.probability=min(budget,.99);
     if (c.geometry_thin_walled) {
-        result.reflect_probability=sheet_reflectance(fresnel(2./3.,eta));
+        if (dielectric_specular_only(c)) {
+            result.sheet_reflectance=dielectric_reflectance(c,2./3.,true);
+            result.reflect_probability=dot(result.sheet_reflectance,REG_LUMINANCE);
+        } else {
+            result.reflect_probability=sheet_reflectance(fresnel(2./3.,eta));
+            result.sheet_reflectance=result.reflect_probability;
+        }
         result.normalization=budget/same;
     } else {
         let total=same+eta*eta*other;
@@ -552,7 +558,7 @@ bool transport_shared_interface(Closure c) {
 float transport_interface_reflection(Closure c,float3 view,float3 h,int emitter_side) {
     if (emitter_side!=0) {return emitter_side>0 ? 1. : 0.;}
     let f=dot(dielectric_reflectance(c,max(dot(view,h),0.),c.geometry_thin_walled),REG_LUMINANCE);
-    let reflection=max(lerp(f*max(dot(c.specular_color,REG_LUMINANCE),0.),c.specular_weight,c.base_metalness),0.);
+    let reflection=max(lerp(f*max(dot(dielectric_reflection_tint(c),REG_LUMINANCE),0.),metal_specular_weight(c),c.base_metalness),0.);
     let transmission=max(c.transmission_weight*(1.-c.base_metalness)*(1.-f),0.);
     return reflection+transmission>0. ? reflection/(reflection+transmission) : 0.;
 }
@@ -630,19 +636,21 @@ TransmissionResponse transport_transmission(Closure c, float3 view, float3 direc
     if (c.geometry_thin_walled) {f=ggx_sheet_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),c.specular_roughness,dielectric_ior(c),microfacet_distribution(c,h),result.pdf);}
     else {f=ggx_transmission(dot(n,view),dot(n,direction),dot(n,h),dot(view,h),dot(direction,h),c.specular_roughness,dielectric_ior(c),microfacet_distribution(c,h),result.pdf);}
     var transmission_scale=float3(1.);
+    bool modified_fresnel=dielectric_specular_only(c);
+#ifndef VORK_NO_FILM
+    modified_fresnel=modified_fresnel || film_coverage(c)>0.;
+#endif
     if (c.specular_roughness_anisotropy>0.) {
         let a=specular_alpha(c.specular_roughness);
         f*=microfacet_visibility(c,view,direction)/max(smith_visibility(max(dot(n,view),.0001),abs(dot(n,direction)),a,1e-20),1e-30);
     }
-#ifndef VORK_NO_FILM
-    if (film_coverage(c)>0.) {
+    if (modified_fresnel) {
         let cosine=abs(dot(view,h));
         let base_f=fresnel(cosine,dielectric_ior(c));
         let original_f=c.geometry_thin_walled ? sheet_reflectance(base_f) : base_f;
         let film_f=dielectric_reflectance(c,cosine,c.geometry_thin_walled);
         transmission_scale=(1.-film_f)/max(1.-original_f,1e-20);
     }
-#endif
     if (result.pdf>0.) {
         result.pdf*=transport_visible_scale(c,view)*abs(dot(view,h))/dot(n,h);
     }
@@ -689,8 +697,8 @@ float3 transport_eval_mask(Closure c, float3 view, float3 direction, uint mask, 
             } else
 #endif
             {exit_deficit=glass_deficit(base_c,direction,reverse_eta);}
-            let split=c.geometry_thin_walled ? (reflected ? prepared.glass.reflect_probability : 1.-prepared.glass.reflect_probability) : 1.;
-            let tint=reflected ? c.specular_color : surface_transmission_tint(base_c);
+            let split=c.geometry_thin_walled ? (reflected ? prepared.glass.sheet_reflectance : 1.-prepared.glass.sheet_reflectance) : float3(1.);
+            let tint=reflected ? dielectric_reflection_tint(c) : surface_transmission_tint(base_c);
             // In radiance mode eta^-2 cancels the transmission phase-space factor.
             multiple=l.throughput*coat_scale(l,c,direction,!reflected)*tint*(prepared.glass.normalization*exit_deficit*split*abs(ni)/REG_PI);
         }
@@ -754,7 +762,7 @@ bool transport_null_boundary(Closure c,float incident_ior,uint material,uint inc
 }
 // A null event preserves the preceding scattering vertex and its source MIS.
 // It cannot also own a new finite-source endpoint at this interface.
-bool transport_null_event(Closure c,float incident_ior,BsdfSample sample,uint material=~0u,uint incident_owner=~0u) {
+bool transport_null_event(Closure c,float incident_ior,BsdfSample sample,uint material,uint incident_owner) {
     return transport_null_boundary(c,incident_ior,material,incident_owner) && sample.event==REG_RAY_TRANSMISSION && sample.pdf==0.;
 }
 float3 transport_null_transmittance<V:IVariant=Unspecialized>(Closure c,float3 view,DielectricSegment incident,float3 smooth_normal,float3 geometric,uint material=~0u) {
@@ -837,17 +845,6 @@ BsdfSample transport_sample<let null_only:bool=false>(Closure c, float3 view, fl
             result.direction=reflect(-view,h);result.event=REG_RAY_SPECULAR;
         } else if (p.z>0.) {
             let eta=1./dielectric_ior(base);
-            if (!null_only && transport_rough_transmission(base)) {
-                let h=transport_visible_normal(base,view,random.xy);
-                if (dot(view,h)<=0.) {return result;}
-                result.direction=transport_transmission_direction(base,view,h);result.event=REG_RAY_TRANSMISSION;
-                if (dot(result.direction,result.direction)==0. || dot(n,result.direction)>=0.) {return result;}
-                if (prepared.glass.probability>0.) {continuous=true;return result;}
-                let response=transport_transmission(base,view,result.direction,layers<Unspecialized>(c,view,prepared.coat_albedo));
-                result.pdf=(1.-q)*p.z*response.pdf;
-                if (result.pdf>0.) {result.weight=response.value/result.pdf;}
-                return result;
-            }
             var direction=refract(-view,n,eta);
             if (base.geometry_thin_walled) {direction=-view;}
             // TIR is assigned to the reflection distribution above, never added

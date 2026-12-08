@@ -413,7 +413,6 @@ fn rasterize_svg_bytes(data: &[u8]) -> Option<RgbaImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fixtures::oracle_fonts_root;
 
     #[test]
     fn emoji_filename_strips_vs16_and_zero_pads() {

@@ -711,57 +711,9 @@ fn geometry(mut o: Options) -> Result<serde_json::Value> {
             &[(o.depth, &[0, 0]), (profile_limit.max(0.), &[0])],
         )[0];
     }
-    let cap_contours: Vec<Vec<Point>> = contours
-        .iter()
-        .zip(&miters)
-        .map(|(c, m)| {
-            c.iter()
-                .zip(m)
-                .map(|(p, m)| {
-                    if o.bevel_depth > 0. {
-                        *p - *m * o.bevel_depth
-                    } else {
-                        *p
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    // Keep representable narrow gaps open instead of merging them in the sweep.
-    let tolerance = if o.bevel_depth == 0. {
-        merge.min((separation / 8.) as f32)
-    } else {
-        merge
-    };
-    let caps = fill_cap(&cap_contours, 2. * tolerance.max(f32::from_bits(2)), extent)?;
+    // Each contour point needs at least one wall column. Admit that lower bound
+    // before triangulation, then account for actual caps and split columns below.
     let z = o.depth / 2.;
-    let mut mesh = Mesh::default();
-    // Caps span the outline's bounds: u along +X (mirrored on the back, as seen from behind),
-    // v down from the top.
-    for sign in [1f32, -1.] {
-        let base = mesh.p.len() as u32;
-        for p in &caps.vertices {
-            let u = ((f64::from(p.x) - f64::from(lo.x)) / sx) as f32;
-            mesh.vertex_uv(
-                [p.x, p.y, sign * z],
-                [0., 0., sign],
-                [
-                    if sign > 0. { u } else { 1. - u },
-                    ((f64::from(hi.y) - f64::from(p.y)) / sy) as f32,
-                ],
-            );
-        }
-        for t in caps.indices.chunks_exact(3) {
-            let (b, c) = if sign > 0. {
-                (t[1], t[2])
-            } else {
-                (t[2], t[1])
-            };
-            mesh.i.extend([base + t[0], base + b, base + c]);
-        }
-    }
-    // Walls: u by length along each contour from its first point, v from front (0) to back (1).
-    let smooth = SMOOTH_ANGLE_DEGREES.to_radians().cos();
     // (inset, z, outward normal component, cap normal component), front to back.
     let mut rings = Vec::new();
     if o.bevel_depth > 0. {
@@ -795,6 +747,58 @@ fn geometry(mut o: Options) -> Result<serde_json::Value> {
     } else {
         rings.extend([(0., z, 1., 0.), (0., -z, 1., 0.)]);
     }
+    crate::check_shape_vertices(0, contours.iter().map(Vec::len).sum(), rings.len())?;
+    let cap_contours: Vec<Vec<Point>> = contours
+        .iter()
+        .zip(&miters)
+        .map(|(c, m)| {
+            c.iter()
+                .zip(m)
+                .map(|(p, m)| {
+                    if o.bevel_depth > 0. {
+                        *p - *m * o.bevel_depth
+                    } else {
+                        *p
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    // Keep representable narrow gaps open instead of merging them in the sweep.
+    let tolerance = if o.bevel_depth == 0. {
+        merge.min((separation / 8.) as f32)
+    } else {
+        merge
+    };
+    let caps = fill_cap(&cap_contours, 2. * tolerance.max(f32::from_bits(2)), extent)?;
+    crate::check_shape_vertices(0, caps.vertices.len(), 2)?;
+    let mut mesh = Mesh::default();
+    // Caps span the outline's bounds: u along +X (mirrored on the back, as seen from behind),
+    // v down from the top.
+    for sign in [1f32, -1.] {
+        let base = mesh.p.len() as u32;
+        for p in &caps.vertices {
+            let u = ((f64::from(p.x) - f64::from(lo.x)) / sx) as f32;
+            mesh.vertex_uv(
+                [p.x, p.y, sign * z],
+                [0., 0., sign],
+                [
+                    if sign > 0. { u } else { 1. - u },
+                    ((f64::from(hi.y) - f64::from(p.y)) / sy) as f32,
+                ],
+            );
+        }
+        for t in caps.indices.chunks_exact(3) {
+            let (b, c) = if sign > 0. {
+                (t[1], t[2])
+            } else {
+                (t[2], t[1])
+            };
+            mesh.i.extend([base + t[0], base + b, base + c]);
+        }
+    }
+    // Walls: u by length along each contour from its first point, v from front (0) to back (1).
+    let smooth = SMOOTH_ANGLE_DEGREES.to_radians().cos();
     let rows = rings.len() as u32;
     for (contour, miter) in contours.iter().zip(&miters) {
         let n = contour.len();
@@ -806,6 +810,10 @@ fn geometry(mut o: Options) -> Result<serde_json::Value> {
         let normal: Vec<_> = (0..n)
             .map(|i| right(contour[i], contour[(i + 1) % n]))
             .collect();
+        // Every corner has one column, with a second at the UV seam or a sharp turn.
+        let split = (1..n).filter(|&i| normal[i - 1].dot(normal[i]) < smooth).count();
+        let columns = n + 1 + split;
+        crate::check_shape_vertices(mesh.p.len(), columns, rings.len())?;
         let mut column = |i: usize, normal: Vector, u: f32| {
             let front = mesh.p.len() as u32;
             for &(inset, height, nxy, nz) in &rings {

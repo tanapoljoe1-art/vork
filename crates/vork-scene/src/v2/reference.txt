@@ -38,7 +38,7 @@ geo/terrain.cliffs.seed: Nonnegative integer seed for the cliff block pattern. (
 geo/terrain.erode: Hydraulic and thermal erosion settings. Omit to skip erosion. (default omitted)
 geo/terrain.erode.rain: Nonnegative rain depth per step in metres. Zero runs thermal erosion only. (required)
 geo/terrain.erode.repose: Thermal angle of repose in radians, greater than zero and less than π/2. (default 0.5934119456780721)
-geo/terrain.erode.steps: Number of erosion steps. Zero skips erosion. (required)
+geo/terrain.erode.steps: Number of erosion steps, up to 4096. Zero skips erosion. (required)
 geo/terrain.height: Rectangular grid of heights in metres, at least 2 × 2, with rows along Z and columns along X. (required)
 geo/terrain.height_mask: Heights in metres at which the smooth height mask is zero and one. Omit to skip the mask. (default omitted)
 geo/terrain.name: Name prefix for the generated mesh. Use a nonblank name without `.` or `/`. (required)
@@ -302,6 +302,7 @@ program.schedule: install|frame|simulation; frame uses output FPS; simulation us
 program.sim_callback: smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder; JSON shape: "smoke_source"|"smoke_modifier"|"smoke_force"|"rigid_force"|null
 program.source: Slang source; XOR file; import vork; JSON shape: string|null
 program.source_origin: virtual filename|null; inline source only; resolves local imports; JSON shape: string|null
+program.stop_output: binding alias for publish_stop(uint value); fixed single-u32 simulation output; JSON shape: string|null
 render.aovs: [{name,type:value|color}]; output with --channels all or aov:<name>; default []; JSON shape: Aov object[]
 render.aovs.name: name; EXR channels <name>.X or <name>.R/G/B; JSON shape: string
 render.aovs.type: value|color; JSON shape: "value"|"color"
@@ -313,7 +314,7 @@ render.motion_blur: MotionBlur|null; non-null enables; shutter in frames; defaul
 render.motion_blur.position: start|center|end; default center; JSON shape: "start"|"center"|"end"
 render.motion_blur.shutter: number; frames; default 0.5; JSON shape: number
 render.resolution: uvec2; default [1920,1080]; JSON shape: [integer, integer]
-render.root: node-name|null; only this subtree draws and is lit; objects outside still cast shadows; null = whole scene; default null; JSON shape: string|null
+render.root: node-name|null; raster draws and lights this subtree; outside objects still cast shadows; path renders the whole scene with a warning; null = whole scene; default null; JSON shape: string|null
 run.content: string; JSON shape: string
 run.fill: "none"|CSS colour|CSS gradient|{image, fit}|{material}; default the node's; JSON shape: "none"|string|ImagePaint object|MaterialPaint object|null
 run.font: file-path|file-path[]; default the node's; bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; JSON shape: string|string[]|null

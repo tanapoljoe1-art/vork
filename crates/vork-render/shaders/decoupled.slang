@@ -154,6 +154,9 @@ bool slot_evaluations() {
 static uint2 pixel_key;
 static uint2 composition_pixel=uint2(0u);
 uint visibility_samples() {return single_sample ? 1u : frame.sampling.w;}
+uint metadata_words() {
+    return visibility_samples()==1u ? REG_CAMERA_SINGLE_METADATA_WORDS : REG_CAMERA_EVALUATION_METADATA_WORDS;
+}
 
 // Shading: one thread per pixel, one evaluation per slot. Groups 0-2 are the
 // forward pass's (scene globals, material table, shadow reads), group 3 the hit
@@ -419,7 +422,7 @@ HitSurface slot_surface<V:IVariant,P:IProgram,let decode_table:bool=true>(Surfac
         var root=field_crossing<CameraGeometry>(geometry,descriptor,st.t.object,st.primitive,origin,direction,camera_near_distance(origin,direction),REG_FP32_MAX);
         // A curved silhouette can cover samples but miss their centroid.
         // Start refraction at an actual covered crossing in that case.
-        let refracting=camera_config.screen==2u && transparent_slot(at);
+        let refracting=camera_config.screen!=0u && transparent_slot(at);
         if(refracting && !root.found && shading_sample==0xffffffffu) {
             for(uint word=0u;word<shading_masks && !root.found;word++) {
                 var bits=coverage_word(at,word);
@@ -514,9 +517,9 @@ uint single_coverage(uint at,out float2 centroid,out float2 lens) {
 // A slot's covered samples and the sum of their lattice offsets.
 #ifdef VORK_COMPOSE_STORED
 uint retained_coverage(uint at, SlotLayout layout, out float2 centroid, out float2 lens) {
-    if(direct_evaluations()) {return single_coverage(at,centroid,lens);}
+    if(visibility_samples()==1u) {return single_coverage(at,centroid,lens);}
     // Classification already computed these moments for every occupied slot.
-    let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
+    let record=layout.record(at,direct_keys)*metadata_words();
     centroid=asfloat(uint2(evaluation_metadata[record+3u],evaluation_metadata[record+4u]));
     lens=asfloat(uint2(evaluation_metadata[record+5u],evaluation_metadata[record+6u]));
     shading_footprint=asfloat(uint3(evaluation_metadata[record+7u],evaluation_metadata[record+8u],evaluation_metadata[record+9u]));
@@ -568,7 +571,9 @@ uint slot_coverage(uint at, SlotLayout layout, out float2 centroid, out float2 l
     return count;
 }
 void retain_slot_coverage(uint metadata,uint count,float2 centroid,float2 lens) {
-    evaluation_metadata[metadata+2u]=count;evaluation_metadata[metadata+3u]=asuint(centroid.x);evaluation_metadata[metadata+4u]=asuint(centroid.y);
+    evaluation_metadata[metadata+2u]=count;
+    if(visibility_samples()==1u) {return;}
+    evaluation_metadata[metadata+3u]=asuint(centroid.x);evaluation_metadata[metadata+4u]=asuint(centroid.y);
     evaluation_metadata[metadata+5u]=asuint(lens.x);evaluation_metadata[metadata+6u]=asuint(lens.y);
     evaluation_metadata[metadata+7u]=asuint(shading_footprint.x);evaluation_metadata[metadata+8u]=asuint(shading_footprint.y);evaluation_metadata[metadata+9u]=asuint(shading_footprint.z);
 }
@@ -576,8 +581,8 @@ void retain_slot_coverage(uint metadata,uint count,float2 centroid,float2 lens) 
 uint evaluation_index(uint at,uint sample) {
     if(direct_evaluations()) {uint w,h;hdr.GetDimensions(w,h);return composition_pixel.y*w+composition_pixel.x;}
     uint w,h;hdr.GetDimensions(w,h);let layout=SlotLayout(w*h,visibility_samples(),camera_config.packet_pixels,camera_config.packet_first_pixel);
-    if(slot_evaluations()) {return evaluation_metadata[layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS+1u];}
-    let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;let base=evaluation_metadata[record];
+    if(slot_evaluations()) {return evaluation_metadata[layout.record(at,direct_keys)*metadata_words()+1u];}
+    let record=layout.record(at,direct_keys)*metadata_words();let base=evaluation_metadata[record];
     if((evaluation_metadata[record+1u]&1u)==0u) {return base;}
     var rank=0u;for(uint word=0u;word<sample/32u;word++) {rank+=countbits(coverage_word(at,word));}
     return base+rank+countbits(coverage_word(at,sample/32u)&((1u<<(sample%32u))-1u));
@@ -598,13 +603,13 @@ bool per_sample(uint at) {
     return false;
 #else
     if(direct_evaluations() || slot_evaluations()) {return false;}
-    uint w,h;hdr.GetDimensions(w,h);return (evaluation_metadata[SlotLayout(w*h,visibility_samples(),camera_config.packet_pixels,camera_config.packet_first_pixel).record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS+1u]&1u)!=0u;
+    uint w,h;hdr.GetDimensions(w,h);return (evaluation_metadata[SlotLayout(w*h,visibility_samples(),camera_config.packet_pixels,camera_config.packet_first_pixel).record(at,direct_keys)*metadata_words()+1u]&1u)!=0u;
 #endif
 }
 // Colour and reflection records must reject the same fully suppressed slots.
 bool composited_transparent(uint at,SlotLayout layout) {
     if(!transparent_slot(at)) {return false;}
-    if((evaluation_metadata[layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS+1u]&2u)!=0u) {return false;}
+    if((evaluation_metadata[layout.record(at,direct_keys)*metadata_words()+1u]&2u)!=0u) {return false;}
     return true;
 }
 
@@ -724,7 +729,7 @@ void add_ranked_id(uint header, uint id, float weight) {
         uint index;
         InterlockedAdd(composition_weights[composition_weights[header+COV_HEADER_ALLOCATOR]],1u,index);
         if(index>=composition_weights[header+COV_HEADER_CAPACITY]) {
-            InterlockedMax(shader_errors[0],VORK_RANKED_COVERAGE);
+            InterlockedMax(shader_errors[0],REG_COVERAGE_ID_POOL_EXHAUSTED);
             return;
         }
         node=index+1u;
@@ -1215,7 +1220,7 @@ float3 slot_transmitted<V:IVariant,P:IProgram>(Varying v,Surface s,Coordinates k
             refraction_camera_ray(sample_v.position.xy,size,shading_sample==0xffffffffu ? shading_mean_lens : sample_lens(shading_sample),camera_origin,camera_direction);
             color+=refraction_transport<V,P,SlotRefractionReceiver,VORK_REFRACTION_BOUNDARIES>(sample_v,sample_s,k,camera_origin,read_refraction_occupancy<V,P>(shading_pixel,size.x,shading_sample==0xffffffffu ? 0u : shading_sample,camera_origin,float2(2.)/float2(size)),shading_face,float2(2.)/float2(size),shading_pixel,lighting_sample(),null_ambient,null_diffuse);
 #else
-            color+=transmission_radiance<V,SlotTransmission,P>(sample_v,sample_s,shading_face,camera_config.screen==2u);
+            color+=transmission_radiance<V,SlotTransmission,P>(sample_v,sample_s,shading_face,camera_config.screen!=0u);
 #endif
         }
     }
@@ -1236,7 +1241,7 @@ struct SlotTransmission : ITransmission {
     }
     static float3 background(float2 uv) {return camera_background_at(uv*float2(size()),size(),float2(0.)).rgb;}
     static SolidExit solid_exit(uint object,float3 origin,float3 direction,float eta) {
-        if (camera_config.screen==2u && field_primitive(slot_key(shading_key).y)) {
+        if (camera_config.screen!=0u && field_primitive(slot_key(shading_key).y)) {
             let descriptor=draw_table[slot_draw(shading_key)*REG_RAY_SLOT_WORDS+1u];
             let minimum=REG_FP32_GAMMA7*max(1.,length(origin));
             let root=field_intersection<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),descriptor,object,origin,direction,minimum,REG_FP32_MAX);
@@ -1443,7 +1448,7 @@ struct CountTableEvaluations : ISlotVisitor {
         let bin=evaluation_bin(at);
         let table=table_index(bin);
         if(table>=2u) {return;}
-        let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
+        let record=layout.record(at,direct_keys)*metadata_words();
         let policy=evaluation_metadata[record+1u];
         if((policy&2u)==0u) {table_count[table]+=(policy&1u)!=0u ? evaluation_metadata[record+2u] : 1u;}
     }
@@ -1452,7 +1457,7 @@ struct ClassifyEvaluation : ISlotVisitor {
     SlotLayout layout; uint pixel; bool scatter;
     __init(SlotLayout layout,uint pixel,bool scatter) {this.layout=layout;this.pixel=pixel;this.scatter=scatter;}
     [mutating] void visit(uint at) {
-        let material=material_record(slot_object(at));let bin=evaluation_bin(at);let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
+        let material=material_record(slot_object(at));let bin=evaluation_bin(at);let record=layout.record(at,direct_keys)*metadata_words();
         if(scatter) {
             if((evaluation_metadata[record+1u]&2u)!=0u) {return;}
             let per=(evaluation_metadata[record+1u]&1u)!=0u;
@@ -1494,7 +1499,7 @@ struct ClassifyEvaluation : ISlotVisitor {
         // root normal, so apply it before allocating per-sample rear work.
 #if !defined(VORK_NO_IMPLICIT)
         let field_key=slot_key(at).y;
-        let staged_solid=camera_config.screen==2u
+        let staged_solid=camera_config.screen!=0u
             && (material_byte<Unspecialized>(material,MATERIAL_THIN)&15u)==0u
             && material_value(material,MATERIAL_THIN_WORD)<=.5;
         if(((camera_config.lit!=0u && (camera_config.flags&16u)!=0u) || staged_solid) && transparent_slot(at)
@@ -1571,9 +1576,9 @@ struct IndexEvaluationSlots : ISlotVisitor {
         if(scatter) {
             let record=layout.record(at,direct_keys);
             if(record>=layout.pixels*REG_VISIBILITY_SLOTS) {
-                evaluation_metadata[record*REG_CAMERA_EVALUATION_METADATA_WORDS]=pixel;
+                evaluation_metadata[record*metadata_words()]=pixel;
             }
-            evaluation_metadata[record*REG_CAMERA_EVALUATION_METADATA_WORDS+1u]=cursor-camera_config.materials*REG_CAMERA_BIN_WORDS;
+            evaluation_metadata[record*metadata_words()+1u]=cursor-camera_config.materials*REG_CAMERA_BIN_WORDS;
             evaluation_bins[cursor++]=record;
         }
     }
@@ -1841,7 +1846,7 @@ void evaluate_material<V:IVariant,P:IProgram,let decode_table:bool=true,Q:IProgr
     let record=indexed_slots ? evaluation_bins[camera_config.materials*REG_CAMERA_BIN_WORDS+gid.x] : 0u;
     var entry=0u;
     if(!direct && !indexed_slots) {entry=camera_config.materials*REG_CAMERA_BIN_WORDS+(evaluation_bins[material*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_BASE]+gid.x)*4u;}
-    let index=indexed_slots ? (record<dense ? record/REG_VISIBILITY_SLOTS+(camera_config.packet_pixels==0u ? 0u : camera_config.band*w) : evaluation_metadata[record*REG_CAMERA_EVALUATION_METADATA_WORDS]) : (direct ? gid.x : evaluation_bins[entry]);
+    let index=indexed_slots ? (record<dense ? record/REG_VISIBILITY_SLOTS+(camera_config.packet_pixels==0u ? 0u : camera_config.band*w) : evaluation_metadata[record*metadata_words()]) : (direct ? gid.x : evaluation_bins[entry]);
     let pixel=uint2(index%w,index/w);
     if(direct_keys) {pixel_key=visibility_keys.Load(int4(pixel,0,0));}
     if(direct && pixel_key.x==0u) {return;}
@@ -1853,7 +1858,7 @@ void evaluate_material<V:IVariant,P:IProgram,let decode_table:bool=true,Q:IProgr
     let output=indexed_slots ? gid.x : (direct ? index : evaluation_bins[entry+3u]);
     if(output>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {return;}
     shading_masks=layout.masks;shading_lens=float2(0.);
-    let metadata=(indexed_slots ? record : layout.record(at,direct_keys))*REG_CAMERA_EVALUATION_METADATA_WORDS;
+    let metadata=(indexed_slots ? record : layout.record(at,direct_keys))*metadata_words();
     float2 centroid;
     if(indexed_slots) {
         float2 lens;shading_count=slot_coverage(at,layout,centroid,lens);
@@ -1861,9 +1866,9 @@ void evaluate_material<V:IVariant,P:IProgram,let decode_table:bool=true,Q:IProgr
         retain_slot_coverage(metadata,shading_count,centroid,lens);
     } else {
         shading_count=direct ? 1u : evaluation_metadata[metadata+2u];
-        centroid=direct ? visibility_lattice(0u)-.5 : asfloat(uint2(evaluation_metadata[metadata+3u],evaluation_metadata[metadata+4u]));
-        shading_mean_lens=direct ? sample_lens(0u) : asfloat(uint2(evaluation_metadata[metadata+5u],evaluation_metadata[metadata+6u]))/float(shading_count);
-        shading_footprint=direct ? float3(0.) : asfloat(uint3(evaluation_metadata[metadata+7u],evaluation_metadata[metadata+8u],evaluation_metadata[metadata+9u]));
+        centroid=visibility_samples()==1u ? visibility_lattice(0u)-.5 : asfloat(uint2(evaluation_metadata[metadata+3u],evaluation_metadata[metadata+4u]));
+        shading_mean_lens=visibility_samples()==1u ? sample_lens(0u) : asfloat(uint2(evaluation_metadata[metadata+5u],evaluation_metadata[metadata+6u]))/float(shading_count);
+        shading_footprint=visibility_samples()==1u ? float3(0.) : asfloat(uint3(evaluation_metadata[metadata+7u],evaluation_metadata[metadata+8u],evaluation_metadata[metadata+9u]));
     }
 
     var stored=StoredEvaluation<V>(output,at,index,sample,centroid);
@@ -1950,7 +1955,7 @@ void indirect_material<V:IVariant,P:IProgram>(uint3 gid) {
     else {
         bits=coverage_word(at,word);
         let layout=SlotLayout(w*h,visibility_samples(),camera_config.packet_pixels,camera_config.packet_first_pixel);
-        count=evaluation_metadata[layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS+2u];
+        count=evaluation_metadata[layout.record(at,direct_keys)*metadata_words()+2u];
     }
     bits&=(0xffffffffu>>(32u-ray_batch))<<(ray_first%32u);
     if(bits!=0u) {uint ignored;InterlockedAdd(evaluation_allocator[REG_CAMERA_COVERED_SAMPLES],countbits(bits),ignored);}
@@ -1967,10 +1972,10 @@ void indirect_material<V:IVariant,P:IProgram>(uint3 gid) {
         // A nonlinear hook sees the completed integral exactly once. Earlier
         // mask passes only accumulate incident light; they never run a hook.
         if(ray_first+ray_batch>=visibility_samples()) {
-            let layout=SlotLayout(w*h,visibility_samples(),camera_config.packet_pixels,camera_config.packet_first_pixel);let metadata=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
+            let layout=SlotLayout(w*h,visibility_samples(),camera_config.packet_pixels,camera_config.packet_first_pixel);let metadata=layout.record(at,direct_keys)*metadata_words();
             shading_masks=layout.masks;shading_count=evaluation_allocator[first+22u];shading_lens=float2(0.);
-            shading_mean_lens=sample==0xffffffffu ? asfloat(uint2(evaluation_metadata[metadata+5u],evaluation_metadata[metadata+6u]))/float(max(shading_count,1u)) : float2(0.);
-            shading_footprint=sample==0xffffffffu ? asfloat(uint3(evaluation_metadata[metadata+7u],evaluation_metadata[metadata+8u],evaluation_metadata[metadata+9u])) : float3(0.);
+            shading_mean_lens=visibility_samples()==1u ? sample_lens(0u) : sample==0xffffffffu ? asfloat(uint2(evaluation_metadata[metadata+5u],evaluation_metadata[metadata+6u]))/float(max(shading_count,1u)) : float2(0.);
+            shading_footprint=visibility_samples()>1u && sample==0xffffffffu ? asfloat(uint3(evaluation_metadata[metadata+7u],evaluation_metadata[metadata+8u],evaluation_metadata[metadata+9u])) : float3(0.);
             let centroid=asfloat(uint2(evaluation_allocator[first+20u],evaluation_allocator[first+21u]));
             camera_indirect_override=true;camera_indirect_irradiance=incident;
             var returned=ReturnedEvaluation();

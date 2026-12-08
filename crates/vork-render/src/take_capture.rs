@@ -46,13 +46,22 @@ impl Renderer {
         scene_path: &std::path::Path,
         output: &std::path::Path,
     ) -> Result<TakePublishResult> {
+        self.publish_take_with_ticks(scene_path, output, false)
+    }
+
+    pub fn publish_take_with_ticks(
+        &self,
+        scene_path: &std::path::Path,
+        output: &std::path::Path,
+        ticks: bool,
+    ) -> Result<TakePublishResult> {
         vork_take::Writer::check_destination(output)?;
         let mut scene = crate::load_scene_document(scene_path)?;
         let profile = vork_scene::Profile::load("std/path")?;
         scene.apply_settings(profile.resolve(&Default::default())?)?;
         let base = scene_path.parent().unwrap_or(std::path::Path::new("."));
         self.install_with_options(scene, base, crate::InstallOptions::for_take())?
-            .publish_take(self, output)
+            .publish_take(self, output, ticks)
     }
 }
 
@@ -207,7 +216,7 @@ impl PendingField {
 
 impl InstalledScene {
     /// Publish the displayed implicit fields over the installed output clock.
-    fn publish_take(&mut self, renderer: &Renderer, path: &std::path::Path) -> Result<TakePublishResult> {
+    fn publish_take(&mut self, renderer: &Renderer, path: &std::path::Path, every_tick: bool) -> Result<TakePublishResult> {
         use vork_take::{Array, Scalar, Topology, Writer};
         let fields: std::collections::BTreeSet<_> = self
             .draws
@@ -332,6 +341,7 @@ impl InstalledScene {
         }
         let rigid = self.take_instances.as_ref();
         if let Some(capture) = rigid {
+            writer.compact_instances();
             for output in &capture.outputs {
                 ensure!(!fields.contains(&output.name) && !streams.contains_key(&output.name),
                     "take output {} has both evaluated mesh and rigid instance columns", output.name);
@@ -339,6 +349,7 @@ impl InstalledScene {
         }
         let sim = self.scene.simulation.as_ref();
         let mut ticks = std::collections::BTreeSet::new();
+        let mut rigid_ticks = std::collections::BTreeSet::new();
         let mut last_tick = 0;
         let request = |time: vork_time::Time| {
             vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact()))
@@ -356,6 +367,14 @@ impl InstalledScene {
             };
             if tick_time(last_tick)?.exact() < end {
                 last_tick += 1;
+            }
+            if rigid.is_some() && !every_tick {
+                rigid_ticks.extend([0, last_tick]);
+                for &time in &times {
+                    let tick = crate::compute::simulation_tick(sim, request(time))?;
+                    rigid_ticks.insert(tick);
+                    if tick_time(tick)? < time { rigid_ticks.insert(tick + 1); }
+                }
             }
             for tick in 0..=last_tick {
                 ticks.insert(tick_time(tick)?);
@@ -400,14 +419,15 @@ impl InstalledScene {
         for &time in times.union(&ticks) {
             let tick = sim.map(|sim| crate::compute::simulation_tick(sim, request(time))).transpose()?;
             let canonical = ticks.contains(&time);
-            // Every output keeps every solver tick, so an output that changes only at
-            // ticks matches the live scene at any shutter or frame rate.
+            let keep_rigid = canonical && (every_tick || tick.is_some_and(|tick| rigid_ticks.contains(&tick)));
+            // Non-rigid geometry keeps its original solver and render sampling.
             let keep_geometry = canonical || times.contains(&time);
             let mut rigid_intervals = Vec::new();
             let interval = writer.interval(time, |interval| {
                 if let Some(capture) = rigid.filter(|_| canonical) {
+                    let tick = tick.context("rigid take has no simulation clock")?;
                     rigid_intervals = capture.capture(renderer, self.compute.as_ref(), time,
-                        tick.context("rigid take has no simulation clock")?, interval, &mut rigid_report)?;
+                        tick, keep_rigid, interval, &mut rigid_report)?;
                 }
                 for (index, geometry) in &volumes {
                     let node = &self.nodes[*index].node.name;
@@ -458,7 +478,7 @@ impl InstalledScene {
                     return Err(error);
                 }
             };
-            if wrote_samples && writer.output_count() == output_count {
+            if wrote_samples && (rigid.is_none() || keep_rigid) && writer.output_count() == output_count {
                 prefix_end = Some(time.as_f64());
             }
             if canonical {
@@ -838,6 +858,7 @@ impl RigidCapture {
         compute: Option<&crate::compute::Compute>,
         time: vork_time::Time,
         tick: u32,
+        store: bool,
         interval: &mut vork_take::Interval<'_>,
         report: &mut RigidReport,
     ) -> Result<Vec<vork_take::RigidInterval>> {
@@ -855,7 +876,7 @@ impl RigidCapture {
         renderer.wait(Some(submission))?;
         ready.recv()??;
         let mapped = self.staging.get_mapped_range(..);
-        let result = self.write_samples(&mapped, tick, interval, report);
+        let result = self.write_samples(&mapped, tick, store, interval, report);
         drop(mapped);
         self.staging.unmap();
         result
@@ -865,6 +886,7 @@ impl RigidCapture {
         &self,
         mapped: &[u8],
         tick: u32,
+        store: bool,
         interval: &mut vork_take::Interval<'_>,
         report: &mut RigidReport,
     ) -> Result<Vec<vork_take::RigidInterval>> {
@@ -895,7 +917,7 @@ impl RigidCapture {
             let arrays: Vec<_> = output.columns.iter().map(|(array, range)| {
                 (array.clone(), &mapped[range.clone()])
             }).collect();
-            check_sample(interval, &output.name, topology, &arrays, true)
+            check_sample(interval, &output.name, topology, &arrays, store)
                 .with_context(|| format!("output {:?}", output.name))?;
         }
         Ok(intervals)

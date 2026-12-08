@@ -1,5 +1,15 @@
 //! Dense publication adapter for the grid-independent emission proposal.
 use super::*;
+pub(super) type SparseProposals = std::collections::BTreeMap<(u32, Vec<u32>), Vec<[u32; 2]>>;
+
+fn publish_emission(r: &Renderer, table: &wgpu::Buffer, destination: u32, entries: &[[u32; 2]]) {
+    let start = u64::from(destination) * 4;
+    if !entries.is_empty() {
+        r.queue.write_buffer(table, start + 20, bytemuck::cast_slice(entries));
+    }
+    r.queue.write_buffer(table, start, bytemuck::bytes_of(&(entries.len() as u32)));
+}
+
 pub(crate) enum TilePayload {
     Emission(Vec<[u32;2]>),
     Extinction(Vec<u32>),
@@ -166,6 +176,8 @@ impl TiledFields {
         table: &wgpu::Buffer,
         ranges: &[u32],
         values: &std::collections::BTreeMap<&str, [u32; 2]>,
+        sparse: Option<&std::collections::BTreeMap<String, crate::sparse_volume::Channel>>,
+        sparse_proposals: &mut SparseProposals,
     ) {
         for emitter in &self.emitters {
             // The bounds, input envelopes and transform domain define the
@@ -173,9 +185,19 @@ impl TiledFields {
             // while each still writes to its own frame's material table.
             let mut signature = Vec::new();
             let mut local = Vec::new();
+            let mut sparse_guide = false;
             for (name, slot) in &emitter.grids {
                 let global = values[name.as_str()];
                 signature.extend(global);
+                if !emitter.extinction && let Some(channel) = sparse.and_then(|fields| fields.get(name))
+                    && channel.live_scalar_dims == Some(emitter.dims) {
+                    let tiles = channel.emission_ranges.get_or_init(||
+                        crate::vdb::tiles::emission_ranges(&channel.words, emitter.dims));
+                    signature.extend_from_slice(tiles);
+                    local.push((*slot, tiles.as_slice()));
+                    sparse_guide = true;
+                    continue;
+                }
                 // A temporal descriptor samples both generations at displaced positions.
                 // Only the global union certifies both reads.
                 if emitter.temporal_slots.contains(slot) {
@@ -192,6 +214,11 @@ impl TiledFields {
                     local.push((*slot, tile_ranges));
                 }
             }
+            let sparse_key = sparse_guide.then(|| (emitter.destination, signature.clone()));
+            if let Some(entries) = sparse_key.as_ref().and_then(|key| sparse_proposals.get(key)) {
+                publish_emission(r, table, emitter.destination, entries);
+                continue;
+            }
             let mut cache = emitter.cache.lock().unwrap();
             if !cache.as_ref().is_some_and(|(old, _)| *old == signature) {
                 let mut words = emitter.words.clone();
@@ -206,7 +233,7 @@ impl TiledFields {
                 let distribution = if emitter.extinction {
                     Ok(TilePayload::Extinction(dense_majorants(emitter, &words, &local, world)))
                 } else {
-                    dense_emission(emitter, &words, &local, world).map(TilePayload::Emission)
+                    dense_emission(emitter, &words, &local, world, sparse_guide).map(TilePayload::Emission)
                 };
                 // An unprovable emitter retains segment sampling. Clearing the count
                 // also invalidates an earlier generation after a seek or input edit.
@@ -228,12 +255,10 @@ impl TiledFields {
                 Ok(TilePayload::Emission(entries)) => entries.as_slice(),
                 Err(_) => &[],
             };
-            if !entries.is_empty() {
-                r.queue
-                    .write_buffer(table, start + 20, bytemuck::cast_slice(entries));
+            publish_emission(r, table, emitter.destination, entries);
+            if let Some(key) = sparse_key {
+                sparse_proposals.insert(key, entries.to_vec());
             }
-            r.queue
-                .write_buffer(table, start, bytemuck::bytes_of(&(entries.len() as u32)));
         }
     }
 }
@@ -243,17 +268,21 @@ fn dense_emission(
     words: &[Option<u32>],
     local: &[(usize, &[u32])],
     world: Option<[[f32; 2]; 3]>,
+    sparse_guide: bool,
 ) -> Result<Vec<[u32; 2]>> {
     // Tile proofs refine the optional carrier-wide emission certificate.
-    let bound = emitter.evaluator.emission_bound(
+    if emitter.evaluator.emission_bound(
         words, &emitter.ranges, [[-1., 1.]; 3], world, emitter.times,
-    )?;
-    if bound == 0. {
+    ).is_ok_and(|bound| bound == 0.) {
         return Ok(Vec::new());
     }
     let dims = emitter.dims;
     let width = crate::volume_emission::tile_width(dims);
     let mut certified_ranges = emitter.ranges.clone();
+    // The lower snapshot guides advected fields. A uniform component keeps
+    // support for light newly visible at the other shutter endpoint.
+    let mut weights = Vec::new();
+    let mut approximate = sparse_guide;
     crate::volume_emission::dense_tile_distribution(dims, width, |key, origin, end| {
         let pos = std::array::from_fn(|i| {
             [
@@ -275,7 +304,22 @@ fn dense_emission(
                 },
             );
         }
-        emitter.evaluator.emission_bound(words, &certified_ranges, pos, world, emitter.times)
+        let certified = (!sparse_guide).then(|| emitter.evaluator.emission_bound(
+            words, &certified_ranges, pos, world, emitter.times,
+        )).and_then(Result::ok);
+        let weight = certified.unwrap_or_else(|| {
+            approximate = true;
+            emitter.evaluator.emission_guide(words, &certified_ranges, pos, world, emitter.times)
+                .unwrap_or(1.)
+        });
+        weights.push(weight);
+        Ok(weight)
+    }).and_then(|proposal| {
+        if !approximate { return Ok(proposal); }
+        let peak = weights.iter().copied().fold(0.0f32, f32::max);
+        crate::volume_emission::dense_tile_distribution(dims, width, |key, _, _| {
+            Ok(if peak == 0. { 1. } else { weights[key as usize] / peak + 0.001 })
+        })
     })
 }
 
@@ -334,6 +378,55 @@ fn dense_majorants(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn coarse_emission_error_still_certifies_tiles() -> Result<()> {
+        let abi = crate::programs::abi();
+        let source = r#"
+            struct Inputs {};
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                MediumCoefficients m;
+                float x = c.position.x;
+                m.emission = float3(1. / (0.5 + x * (x + 0.125)));
+                return m;
+            }
+        "#;
+        let program = vork_slang::Compiler::discover().compile_medium(
+            &abi, source, std::path::Path::new("tile-emission.slang"), "tileemission",
+        )?;
+        let mut emitter = TileCertificate {
+            extinction: false,
+            material: "tile-emission".into(),
+            evaluator: program.bounds_evaluator(&abi)?.into(),
+            dims: [2, 1, 1],
+            times: [0., 0.],
+            destination: 0,
+            world: None,
+            words: Vec::new(),
+            ranges: Default::default(),
+            grids: Vec::new(),
+            temporal_slots: Default::default(),
+            report_failure: std::sync::Once::new(),
+            cache: Default::default(),
+        };
+        // Across zero, interval multiplication admits a negative lower bound
+        // for x*(x+0.125). Each half of the carrier proves the denominator positive.
+        assert!(emitter.evaluator.emission_bound(
+            &[], &emitter.ranges, [[-1., 1.]; 3], None, emitter.times,
+        ).is_err());
+        let entries = dense_emission(&emitter, &[], &[], None, false)?;
+        let &[[0, split], [1, end]] = entries.as_slice() else {
+            panic!("expected both emitting tiles, got {entries:?}");
+        };
+        let split = f32::from_bits(split);
+        assert!(0. < split && split < 1.);
+        assert_eq!(f32::from_bits(end), 1.);
+        emitter.dims = [1; 3];
+        assert_eq!(dense_emission(&emitter, &[], &[], None, false)?, [[0, 1f32.to_bits()]]);
+        assert_eq!(dense_emission(&emitter, &[], &[], None, true)?, [[0, 1f32.to_bits()]]);
+        Ok(())
+    }
 
     #[test]
     fn tile_union_includes_neighbors_on_faces_and_partial_end_tiles() {

@@ -425,8 +425,9 @@ impl Stage {
             (self.api.skinning_influences)(self.handle.as_ptr(), i, points, out, n)
         })
     }
-    pub fn skinning_sub_shapes(&self, i: usize) -> Option<Vec<SubShape>> {
-        skel_array(|out, n| unsafe { (self.api.skinning_sub_shapes)(self.handle.as_ptr(), i, out, n) })
+    pub fn skinning_sub_shapes(&self, i: usize) -> Result<Vec<SubShape>> {
+        read_array(|out, n| unsafe { (self.api.skinning_sub_shapes)(self.handle.as_ptr(), i, out, n) })?
+            .context("native USD sub-shape query failed")
     }
     /// Point (`normals` false) or normal offsets of one sub-shape, as triples.
     pub fn skinning_offsets(&self, i: usize, sub_shape: usize, normals: bool) -> Option<Vec<f32>> {

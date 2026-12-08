@@ -2217,9 +2217,9 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2918,9 +2918,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",
@@ -2929,6 +2929,15 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
 ]
 
 [[package]]
@@ -3339,6 +3348,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
 name = "transpose"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3560,7 +3608,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vork-audio"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "hound",
@@ -3572,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "vork-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3601,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "vork-encode"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "ash",
@@ -3618,7 +3666,7 @@ dependencies = [
 
 [[package]]
 name = "vork-inputs"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "blake3",
  "libc",
@@ -3629,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "vork-json"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3637,7 +3685,7 @@ dependencies = [
 
 [[package]]
 name = "vork-limits"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "vork-manifold"
@@ -3651,7 +3699,7 @@ dependencies = [
 
 [[package]]
 name = "vork-media"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "cc",
@@ -3666,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "vork-mesh"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "glam",
@@ -3679,7 +3727,7 @@ dependencies = [
 
 [[package]]
 name = "vork-render"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "ash",
@@ -3721,6 +3769,7 @@ dependencies = [
  "svgtypes",
  "tempfile",
  "texture2ddecoder",
+ "toml",
  "ufbx",
  "url",
  "urlencoding",
@@ -3746,7 +3795,7 @@ dependencies = [
 
 [[package]]
 name = "vork-scene"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -3764,7 +3813,7 @@ dependencies = [
 
 [[package]]
 name = "vork-slang"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3783,7 +3832,7 @@ dependencies = [
 
 [[package]]
 name = "vork-splat"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3792,7 +3841,7 @@ dependencies = [
 
 [[package]]
 name = "vork-std"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3828,7 +3877,7 @@ dependencies = [
 
 [[package]]
 name = "vork-take"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -3839,7 +3888,7 @@ dependencies = [
 
 [[package]]
 name = "vork-time"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -3853,7 +3902,7 @@ dependencies = [
 
 [[package]]
 name = "vork-usd"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "anyhow",
  "glam",
@@ -4357,6 +4406,12 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "writeable"

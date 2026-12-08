@@ -383,23 +383,44 @@ pub(crate) fn views_for_camera(scene: &v2::Scene, nodes: &[EvalNode], animation:
     views
 }
 
-/// Keep each stock camera’s calibrated input binding for later session looks.
-pub(crate) fn retain_stock_views(scene: &v2::Scene, views: &mut BTreeMap<String, Vec<[u32; 2]>>, nodes: &[EvalNode], render: &v2::Render) {
-    // Preparing an unused camera marks it dynamic. Restrict this to leaves so
-    // it cannot also change the installed geometry of its descendants.
-    let is_leaf = |index: usize, node: &EvalNode| {
-        let NodeKind::Camera { material, focus_object: None } = &node.node.kind else { return false };
-        material.as_ref().is_none_or(|name| scene.materials.get(name).is_some_and(|m| m.program == "std/camera"))
-            && nodes.get(index + 1).is_none_or(|next| next.parent != Some(index))
-    };
-    let selected = nodes.iter().enumerate().find(|(_, node)| matches!(node.node.kind, NodeKind::Camera { .. })
-        && render.camera.as_ref().is_none_or(|name| *name == node.node.name));
-    if !selected.is_some_and(|(index, node)| is_leaf(index, node)) { return; }
-    for (index, node) in nodes.iter().enumerate() {
-        if !is_leaf(index, node) { continue; }
-        let resolutions = views.entry(node.node.name.clone()).or_default();
-        if !resolutions.contains(&render.resolution) { resolutions.push(render.resolution); }
+/// Only retain cameras whose static optics can use the same transport without
+/// additional admission diagnostics. Other cameras get normal admission when selected.
+pub(crate) fn retain_stock_views(r: &Renderer, scene: &v2::Scene, views: &mut BTreeMap<String, Vec<[u32; 2]>>, nodes: &[EvalNode], render: &v2::Render) -> Result<()> {
+    if views.len() != 1 { return Ok(()); }
+    let selected = views.keys().next().unwrap();
+    let candidates: Vec<_> = nodes.iter().enumerate().filter_map(|(index, node)| {
+        let NodeKind::Camera { material, focus_object: None } = &node.node.kind else { return None };
+        if nodes.get(index + 1).is_some_and(|next| next.parent == Some(index)) { return None; }
+        let binding = material.as_ref().and_then(|name| scene.materials.get(name));
+        if material.is_some() && !binding.is_some_and(|m| m.program == "std/camera") { return None; }
+        Some((&node.node.name, material.as_ref(), binding))
+    }).collect();
+    if candidates.len() < 2 || !candidates.iter().any(|(name, _, _)| *name == selected) { return Ok(()); }
+
+    let abi = programs::abi();
+    let (program, _) = compile_camera(r, &abi, vork_slang::module_source("std/camera").unwrap(), Path::new("std/camera.slang"))?;
+    let animated = materials::animated_inputs(scene)?;
+    let aspect = render.resolution[0] as f32 / render.resolution[1] as f32;
+    let mut eligible = Vec::new();
+    for (name, material, binding) in candidates {
+        if material.is_some_and(|m| animated.contains_key(m)) { continue; }
+        let Ok(words) = camera_words(&program, binding) else { continue };
+        let Ok(Some(certificate)) = program.calibration(&abi, &words, aspect, -1., 0.)
+            .and_then(|value| value.map_or(Ok(None), validate_certificate)) else { continue };
+        if render.settings.integrator.is_path() || certificate[2][0] == 0. {
+            eligible.push(name);
+        }
     }
+    if eligible.contains(&selected) {
+        for name in eligible { views.entry(name.clone()).or_insert_with(|| vec![render.resolution]); }
+    }
+    Ok(())
+}
+
+fn camera_words(program: &vork_slang::CameraProgram, material: Option<&v2::Material>) -> Result<Vec<u32>> {
+    let values = material.into_iter().flat_map(|m| &m.inputs)
+        .map(|(k,v)| Ok((k.clone(),serde_json::to_value(v)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    program.inputs.pack(&values, |name,_| bail!("camera input {name} must be numeric"))
 }
 
 pub(crate) fn install(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode], base: &Path, views: &BTreeMap<String,Vec<[u32;2]>>) -> Result<Vec<Instance>> {
@@ -460,8 +481,7 @@ fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode]
             (source.to_owned(),PathBuf::from(format!("{}.slang",material.program)))
         } else {programs::program_source(base,&material.program,scene.programs.get(&material.program).context("unknown camera program")?)?};
         let (program, install_identity) = compile_camera(r, &abi, &source, &origin)?;
-        let values=material.inputs.iter().map(|(k,v)|Ok((k.clone(),serde_json::to_value(v)?))).collect::<Result<BTreeMap<_,_>>>()?;
-        let words=program.inputs.pack(&values,|name,_|bail!("camera input {name} must be numeric"))?;
+        let words=camera_words(&program, Some(material))?;
         let varying=program.inputs.varying_words(&words,dynamic.get(&name).unwrap_or(&BTreeSet::new()));
         let spectral=program.needs_spectral(&abi,&varying)?;
         let unit_weight=program.unit_weight(&abi,&varying)?;

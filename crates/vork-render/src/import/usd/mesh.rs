@@ -1014,7 +1014,9 @@ impl MeshInput<'_> {
                 motion = None;
             }
         }
-        if let Some(deformers) = deformers.as_mut() {
+        if let Some(deformers) = deformers.as_mut()
+            && !is_refined
+        {
             // As for the point clip, a consumer may expand the corners.
             let corners = groups.values().map(|group| group.indices.len()).sum::<usize>();
             deformers.fit_shapes(self, prim, corners, points.len());

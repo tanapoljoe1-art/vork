@@ -35,7 +35,7 @@ pub(super) fn dependencies(
     let optional_images = (0..scene.stage.len())
         .filter_map(|i| match scene.texture(i)? {
             vork_usd::Texture::File(path) => Some(path),
-            vork_usd::Texture::Packaged(_) => None,
+            vork_usd::Texture::Packaged(_) | vork_usd::Texture::Unresolved(_) => None,
         })
         .collect();
     Ok(super::Dependencies {

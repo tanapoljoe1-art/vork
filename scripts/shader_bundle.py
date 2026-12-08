@@ -808,6 +808,10 @@ def native_seed_index(package, version, platform="linux-x64"):
     if len(members) != 1 or member.name != SEED_INDEX or not member.isfile() or member.size > 1024 * 1024:
         raise ValueError('invalid seed index member')
     raw = package.extractfile(member).read()
+    return hashlib.sha256(raw).hexdigest(), parse_native_seed_index(raw, version, platform)
+
+
+def parse_native_seed_index(raw, version, platform):
     index = json.loads(raw)
     if not isinstance(index, dict) or index.get('version') != 1 or not isinstance(index.get('seeds'), dict):
         raise ValueError('invalid seed index')
@@ -816,7 +820,7 @@ def native_seed_index(package, version, platform="linux-x64"):
         if (not re.fullmatch('[0-9a-f]{64}', key) or not isinstance(row, dict) or row.get('name') != name
                 or not isinstance(row.get('sha256'), str) or not re.fullmatch('[0-9a-f]{64}', row['sha256'])):
             raise ValueError('invalid seed index entry')
-    return hashlib.sha256(raw).hexdigest(), index['seeds']
+    return index['seeds']
 
 
 def native_release_inventory(package, assets, version, platform="linux-x64"):

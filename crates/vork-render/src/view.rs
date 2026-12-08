@@ -135,7 +135,7 @@ impl ViewState {
         passes::path::record(s, r, &lights.uniform, &lights.lights, &lights.analytic_light_tree,
             &lights.cluster_config, &lights.cluster_lights, objects, rays, materials,
             &targets.resolved, &targets.aov_values, targets, &targets.catcher, &view.post.pixels,
-            plan.catcher_base, (view.post.invalid_bitmap.start / 4) as u32, &mut work, desc, plan.outputs,None)?;
+            plan.catcher_base, (view.post.invalid_bitmap.start / 4) as u32, &mut work, desc, plan.outputs)?;
         let steps = view.graph.record(false, work)?;
         view.steps.splice(index..index, steps.into_iter().filter(|step| step.pass == crate::graph::Pass::Path));
         Ok(())
@@ -1009,6 +1009,48 @@ fn light_grid(
 mod path_guide_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn photon_launch_preserves_camera_film() -> Result<()> {
+        let mut renderer = crate::test_renderer()?;
+        renderer.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches {
+            max_rays: u32::MAX, ..Default::default()
+        }));
+        for energy in [0, 1] {
+            let (positions, indices) = crate::modelling::box_columns([2.; 3]);
+            let mut scene: vork_scene::Scene = vork_scene::v2::from_test_value(json!({
+                "version":2, "render":{"resolution":[8,8], "background":"environment",
+                    "settings":{"integrator":"path","samples":1,"denoiser":null}},
+                "programs":{"world":{"source":"struct Inputs {}; float3 environment(EnvironmentContext c, Inputs i) { return float3(2., 3.+c.direction.y, 4.); }"}},
+                "materials":{"world":{"program":"world"},"glass":{"inputs":{"transmission_weight":1,"specular_roughness":0}}},
+                "geometry":{"box":{"attributes":{"POSITION":{"type":"vec3","data":positions}},"indices":{"type":"u32","data":indices}}},
+                "nodes":[{"type":"camera"},
+                    {"type":"mesh","geometry":"box","translation":[0,0,-4],"materials":["glass"]},
+                    {"type":"light","shape":"environment","material":"world"},
+                    {"type":"light","shape":"sun","energy":energy}]
+            }))?;
+            let vork_scene::v2::Integrator::Path(path) = &mut scene.render.settings.integrator else { unreachable!() };
+            path.quality.caustics.photon = true;
+            let scene = renderer.install(scene, Path::new("."))?;
+            let mut slot = scene.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+            let film = slot.view.path_recording.as_ref().context("path recording")?.targets.resolved.texture().clone();
+            let observation = renderer.test_path_launches.as_ref().unwrap();
+            observation.lock().unwrap().film = Some(film);
+            slot.submit_outputs(&scene, &renderer, 0., ReadbackOutputs {
+                float: FloatOutputs { color: true, ..FloatOutputs::NONE }, ..Default::default()
+            })?;
+            slot.collect(&renderer)?;
+            let mut launches = observation.lock().unwrap();
+            eprintln!("sun energy {energy}, primary widths {:?}, film {:?}", launches.published, launches.film_pixels);
+            let [before, after] = launches.film_pixels[0];
+            assert_eq!(before, after, "light pass wrote the camera environment");
+            assert_eq!(launches.published, [if energy == 0 {0} else {64}, 64], "primary widths for light and eye passes");
+            launches.published.clear();
+            launches.film_pixels.clear();
+        }
+        Ok(())
+    }
 
     fn render_guides(renderer: &Renderer, document: &serde_json::Value, time: f32) -> Result<Vec<[f32; 4]>> {
         let scene = crate::test_scene(document.clone(), Path::new("."))?;

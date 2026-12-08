@@ -1,7 +1,10 @@
 //! Error-only diagnostics: successful scene decoding does not generate or walk a schema.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Spelling hints are optional for long names. Check byte length before scoring a name or its parts.
+pub const MAX_SUGGESTION_BYTES: usize = 128;
 
 /// Edits between names, counting a swapped adjacent pair ("grb"/"rgb") as one.
 pub fn distance(a: &str, b: &str) -> usize {
@@ -140,7 +143,13 @@ pub fn unknown<'a>(kind: &str, name: &str, valid: impl IntoIterator<Item = &'a s
         return format!("unknown {kind} {name:?}; use {hint}{}",
             if kind == "program" { "; see `vork help upgrade`" } else { "" });
     }
+    if name.len() > MAX_SUGGESTION_BYTES {
+        return format!("unknown {kind} {name:?}");
+    }
     fn path_distance(a: &str, b: &str) -> usize {
+        if b.len() > MAX_SUGGESTION_BYTES {
+            return usize::MAX;
+        }
         if !a.contains('.') && !b.contains('.') {
             return distance(a, b);
         }
@@ -194,6 +203,20 @@ pub fn unknown<'a>(kind: &str, name: &str, valid: impl IntoIterator<Item = &'a s
         }
         Some(_) => format!("unknown {kind} {name:?}; {label}: {shown}"),
         None => format!("unknown {kind} {name:?}; no valid names are declared"),
+    }
+}
+
+#[cfg(test)]
+mod spelling_tests {
+    use super::unknown;
+
+    #[test]
+    fn long_resource_names_skip_spelling_hints() {
+        let prefix = "part.".repeat(80);
+        let declared = format!("{prefix}mesh");
+        let missing = format!("{prefix}mesg");
+        assert_eq!(unknown("geometry", &missing, [declared.as_str()]), format!("unknown geometry {missing:?}"));
+        assert!(unknown("geometry", "mehs", [declared.as_str(), "mesh"]).contains("did you mean \"mesh\"?"));
     }
 }
 
@@ -278,59 +301,6 @@ pub(super) fn decode_error(bytes: &[u8], original: serde_json::Error) -> anyhow:
         }
     }
     original.into()
-}
-
-/// Check the scene schedule before a builder reads its clock or loads colliders.
-/// A builder that does not load the existing scene can fill in missing fields.
-pub fn check_simulation(value: &Value, require_complete: bool) -> Result<()> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let object = value.as_object().context("simulation: expected an object")?;
-    if let Ok(sim) = serde_json::from_value::<super::Simulation>(value.clone())
-        && sim.t0.as_f32().is_finite() && super::Simulation::valid_dt(&sim.dt)
-    {
-        return Ok(());
-    }
-
-    let root = super::schema::full_schema().to_value();
-    let schema = &root["$defs"]["Simulation"];
-    let fields = schema["properties"].as_object().expect("Simulation schema properties");
-    let required = schema["required"].as_array().expect("Simulation required fields");
-    let mut errors = Vec::new();
-    for (name, field) in fields {
-        let path = format!("simulation.{name}");
-        let expected = field["x-help"].as_str().expect("Simulation field help");
-        let Some(value) = object.get(name) else {
-            if require_complete && required.iter().any(|key| key == name.as_str()) {
-                errors.push(anyhow::anyhow!("{path}: missing; expected {expected}"));
-            }
-            continue;
-        };
-        let valid = match name.as_str() {
-            "t0" | "dt" => serde_json::from_value::<vork_time::Clock>(value.clone()).is_ok_and(|clock|
-                if name == "dt" { super::Simulation::valid_dt(&clock) } else { clock.as_f32().is_finite() }),
-            "seed" => serde_json::from_value::<u32>(value.clone()).is_ok(),
-            _ => {
-                if let Err(error) = inspect(value, field, &root, &path) {
-                    errors.push(error);
-                } else if name == "repeats"
-                    && let Err(error) = serde_json::from_value::<Vec<super::SimulationRepeat>>(value.clone())
-                {
-                    // The schema walk does not check the integer ranges inside repeat blocks.
-                    errors.push(anyhow::anyhow!("{path}: {error}"));
-                }
-                continue;
-            }
-        };
-        if !valid {
-            errors.push(anyhow::anyhow!("{path}: expected {expected}"));
-        }
-    }
-    for name in object.keys().filter(|name| !fields.contains_key(*name)) {
-        errors.push(anyhow::anyhow!("simulation: {}", unknown("field", name, fields.keys().map(String::as_str))));
-    }
-    joined(errors)
 }
 
 pub(super) fn profile_error(bytes: &[u8], original: serde_json::Error) -> anyhow::Error {

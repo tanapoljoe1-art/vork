@@ -2911,11 +2911,7 @@ impl super::Adapter {
         let allocation_budget_threshold = self.instance.memory_budget_thresholds.for_resource_creation
             .filter(|_| enabled_extensions.contains(&ext::memory_budget::NAME)
                 && self.instance.get_physical_device_properties.is_some());
-        let allocator_device = if crate::worker_memory::limit().is_some() || allocation_budget_threshold.is_some() {
-            super::allocation_budget::allocator_device(&shared.raw)
-        } else {
-            shared.raw.clone()
-        };
+        let allocator_device = super::allocation_budget::allocator_device(&shared.raw);
         let mem_allocator =
             gpu_allocator::vulkan::Allocator::new(&gpu_allocator::vulkan::AllocatorCreateDesc {
                 instance: self.instance.raw.clone(),

@@ -890,3 +890,173 @@ fn animating_only_morph_weights_keeps_a_sheared_mesh_node_exact() -> Result<()> 
     assert!(crate::animation::fk::gltf_local(&part).exact.is_some());
     Ok(())
 }
+
+fn subdiv_quad_fixture(levels: i64, empty: bool) -> String {
+    let geometry = if empty {
+        format!(
+            r#"  Geometry: 42,"Geometry::Empty","Mesh" {{
+    Smoothness: 2
+    RenderDivisionLevels: {levels}
+  }}"#
+        )
+    } else {
+        format!(
+            r#"  Geometry: 42,"Geometry::Quad","Mesh" {{
+    Smoothness: 2
+    RenderDivisionLevels: {levels}
+    Vertices: *12 {{ a: 0,0,0,100,0,0,100,100,0,0,100,0 }}
+    PolygonVertexIndex: *4 {{ a: 0,1,2,-4 }}
+  }}"#
+        )
+    };
+    format!(
+        r#"; FBX 7.4.0 project file
+Objects: {{
+{geometry}
+  Model: 73,"Model::Part","Mesh" {{ }}
+}}
+Connections: {{
+  C: "OO",42,73
+  C: "OO",73,0
+}}
+"#
+    )
+}
+
+#[test]
+fn oversized_subdivision_falls_back_to_control_cage_with_warning() -> Result<()> {
+    // Issue #5713: level 12 on a single quad, overflow levels, and negative
+    // levels (which ufbx reads into u32) must fall back to the control cage
+    // within bounded time and memory instead of hanging or exhausting RAM.
+    for levels in [12_i64, 100, -1] {
+        let file = subdiv_quad_fixture(levels, false);
+        let warnings = crate::warnings::Collector::quiet();
+        let _scope = warnings.enter();
+        let asset = open(file.as_bytes(), Path::new("subdiv.fbx"))?;
+        let primitive = asset
+            .document
+            .meshes()
+            .next()
+            .context("quad mesh")?
+            .primitives()
+            .next()
+            .context("quad primitive")?;
+        assert_eq!(
+            primitive.indices().context("quad indices")?.count(),
+            6,
+            "level {levels} should fall back to the 2-triangle control cage"
+        );
+        assert!(
+            warnings.snapshot().iter().any(|warning| {
+                warning.code == "fbx_import"
+                    && warning.requested["field"] == "subdivision"
+                    && warning.dropped.contains("control cage")
+            }),
+            "level {levels} should warn about falling back to the control cage"
+        );
+    }
+
+    // An empty mesh with a huge level must not spin inside ufbx's level loop.
+    let empty = subdiv_quad_fixture(i64::from(i32::MAX), true);
+    let asset = open(empty.as_bytes(), Path::new("empty_subdiv.fbx"))?;
+    assert_eq!(asset.document.meshes().count(), 0);
+
+    // A normal subdivision level still refines the quad into 16 quads (32 triangles).
+    let valid = subdiv_quad_fixture(2, false);
+    let warnings = crate::warnings::Collector::quiet();
+    let _scope = warnings.enter();
+    let asset = open(valid.as_bytes(), Path::new("valid_subdiv.fbx"))?;
+    let primitive = asset
+        .document
+        .meshes()
+        .next()
+        .context("refined mesh")?
+        .primitives()
+        .next()
+        .context("refined primitive")?;
+    assert_eq!(primitive.indices().context("refined indices")?.count(), 96);
+    assert!(
+        !warnings
+            .snapshot()
+            .iter()
+            .any(|warning| warning.requested["field"] == "subdivision"),
+        "valid subdivision should not emit a fallback warning"
+    );
+    Ok(())
+}
+
+#[test]
+fn subdivision_allocator_and_budget_limits_bound_memory_and_accumulate() -> Result<()> {
+    // Exercise both the ufbx allocator memory_limit path (past the O(1) floor
+    // check, including a skinned mesh with materials) and cumulative budget
+    // charging across multiple subdivided meshes.
+    let skinned = shape_quad_fixture(true, "1,1,1").replace(
+        "RenderDivisionLevels: 1",
+        "RenderDivisionLevels: 4",
+    );
+    let scene = load(skinned.as_bytes(), Path::new("skinned.fbx"), false, false)?;
+    let mesh = &scene.meshes[0];
+    let (temp_min, result_min) = subdivide_floor(mesh, mesh.subdivision_render_levels)
+        .map_err(anyhow::Error::msg)?;
+    let floor = temp_min.max(result_min);
+
+    // A budget just above the topological floor passes the pre-check but trips
+    // ufbx's own temp/result allocator limit cleanly without crashing.
+    let tight = Budget::new(floor + 1);
+    let err = subdivide_mesh(mesh, &tight)
+        .err()
+        .context("tight budget should fail inside ufbx")?;
+    assert!(err.contains("memory limit"), "expected ufbx MemoryLimit, got: {err}");
+
+    // A budget that fits one subdivision retains its actual result_memory_used
+    // and rejects a second subdivision once remaining headroom is exhausted.
+    let generous = Budget::new(8 << 20);
+    let (first, _reservation) = subdivide_mesh(mesh, &generous).map_err(anyhow::Error::msg)?;
+    let result_info = first
+        .subdivision_result
+        .as_ref()
+        .context("subdivision result metadata")?;
+    let used = result_info.result_memory_used;
+    let peak = used.max(result_info.temp_memory_used);
+    assert!(used > 0);
+    assert_eq!(generous.available(), (8 << 20) - used);
+
+    // Give enough room for one subdivision (plus slack for chunk rounding),
+    // then verify repeated subdivisions cannot exceed the shared budget.
+    let shared = Budget::new(peak.saturating_add(used / 2).saturating_add(64 << 10));
+    let mut held = Vec::new();
+    held.push(subdivide_mesh(mesh, &shared).map_err(anyhow::Error::msg)?);
+    let mut exhausted = false;
+    for _ in 0..8 {
+        match subdivide_mesh(mesh, &shared) {
+            Ok(item) => held.push(item),
+            Err(_) => {
+                exhausted = true;
+                break;
+            }
+        }
+    }
+    assert!(exhausted, "shared subdivision budget must bound repeated meshes");
+    Ok(())
+}
+
+#[test]
+fn fbx_load_enforces_allocator_memory_limit() -> Result<()> {
+    let file = subdiv_quad_fixture(1, false);
+    let err = load_with_limit(file.as_bytes(), Path::new("tiny.fbx"), false, false, 64)
+        .err()
+        .context("tiny load limit should fail")?;
+    assert!(
+        err.to_string().contains("memory limit"),
+        "expected ufbx load MemoryLimit error, got: {err:#}"
+    );
+    assert_eq!(load_memory_limit(1024, 0), None);
+    assert_eq!(load_memory_limit(1024, 1), None);
+    assert_eq!(load_memory_limit(1024, 1 << 40), Some(LOAD_MEMORY_FLOOR));
+    assert_eq!(
+        load_memory_limit(32 << 20, 1 << 40),
+        Some((32usize << 20) * LOAD_MEMORY_SCALE)
+    );
+    assert_eq!(load_memory_limit(32 << 20, 128 << 20), Some(64 << 20));
+    Ok(())
+}

@@ -70,8 +70,9 @@ in libraries/std/fragments and libraries/std/delivery.
 
 secondary.bounces defaults to zero. diffuse, glossy and transmission inherit
 the total bounce limit. secondary.indirect_clamp defaults to zero (unclamped).
-The current raster providers support total limits of 0 or 12, diffuse and glossy
-limits of 0 or 1, and transmission limits of 0 or 12. A positive indirect clamp
+Raster accepts total and transmission limits from 0 through 12. Solid glass
+counts entry, internal reflections and exit against the smaller limit. Diffuse
+and glossy accept 0 or 1 and inherit at most one bounce. A positive indirect clamp
 requires primary=ray.
 sampling.samples accepts 1..4096 or auto. For auto, set sampling.auto_samples
 for the preferred budget and sampling.fallback_samples for native reconstruction.

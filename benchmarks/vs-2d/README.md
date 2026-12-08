@@ -7,6 +7,7 @@ with the same filename stem. Without one, the runner expects a nonuniform frame.
 
 ## Fastest measured settings
 
+Both devices ran vork commit `df7c56f5f8cbfb0b8ccb4dcf47da51d87413d8b0`.
 Against each competitor’s fastest measured settings, vork exported fastest on 9 of 12 clips on NVIDIA L4 and 11 of 12 on Apple M4.
 
 | Scene | Frames | vork | Remotion | HyperFrames | fframes |
@@ -43,11 +44,6 @@ Skia context count and encoder. Skia uses Vulkan on L4 and Metal on M4.
 `auto` lets the engine choose, and `max` selects fframes’ MaxPerformance
 policy. The encoders share a 12 Mb/s target. The delivered bitrate can vary
 by codec and clip.
-
-Results store records include trial and review evidence.
-
-- NVIDIA L4 — `523b46611ca0f5ee7c43fad59e53ad67ceea593205bb4389082e28565eeb6140`
-- Apple M4 — `f3fb449f990be8b1df254a0ea93e3c537ae43730d09cd296b3807286c4f64289`
 
 ## Original benchmark settings
 
@@ -150,6 +146,8 @@ FFRAMES_BENCH=/tmp/vs-2d-fframes/target/release/vork-suite \
 The evidence directory contains individual times, measured bitrate,
 utilisation samples and a frame from each successful cell. It also records
 the observed version, commit and SHA-256 of the vork and fframes executables.
+Use `--vork-commit FULL_SHA` to benchmark another revision. A local build
+may report an abbreviated commit matching that pin.
 Rebuild archive copies with the pinned commit embedded using `VORK_BUILD_COMMIT`
 for vork, or the build script above for fframes. The default replay exits nonzero when a selected cell fails, including a
 native binary with a missing or mismatched commit. A sweep keeps individual

@@ -1,6 +1,6 @@
 // A crossed-edge SAT witness owns one contact. Closest points on the finite
 // segments are the two surface anchors, including endpoint contacts.
-struct Inputs { uint pair_capacity; uint pair_lanes; float contact_distance; };
+struct Inputs { uint pair_capacity; uint pair_lanes; };
 
 void closestEdges(float3 a, float3 u, float3 b, float3 v, out float3 pa, out float3 pb) {
     float3 r = a - b;

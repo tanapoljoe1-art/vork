@@ -441,20 +441,17 @@ pub(super) fn capture_unit_command(
             return Err(MissingDependency(message).into());
         }
         // Successful identity checks skip AST dumps. Recover the declarations only
-        // when a failed member lookup needs the compiler's supported-name list,
-        // or a redefinition needs to know which file defined compute first.
-        if (diagnostics.contains("error[E30027]") || diagnostics.contains("error[E30201]"))
+        // when a failed member lookup needs the compiler's supported-name list.
+        if diagnostics.contains("error[E30027]")
             && !command.get_args().any(|arg| arg == "-dump-ast") {
             command.arg("-dump-ast");
             filesystem::compile(command, None)?;
         }
-        if let Some(message) = enums::compute_beside_fluid_module(&work.0)? {
-            bail!("{message}");
-        }
         if let Some(message) = enums::missing_members(&work.0, &diagnostics)? {
             bail!("Slang identity: {message}");
         }
-        bail!("Slang identity: {diagnostics}");
+        let hint = compute::extent_hint(&diagnostics, &work.0, &observations);
+        bail!("Slang identity: {diagnostics}{hint}");
     }
     let mut snapshot = Snapshot {
         files: BTreeMap::new(),
@@ -832,7 +829,7 @@ impl Compiler {
             include_strings.first().filter(|_| !bindings.is_empty()).map(Path::new),
             &BTreeMap::new(),
         ).map_err(|error| if bindings.is_empty() {error} else {
-            self.compute_error(error, origin, bindings)
+            anyhow::anyhow!(compute::compute_diagnostic(&format!("{error:#}"), origin))
         })?;
         let expected = prepared.receipt();
         Ok(PreparedProgram {

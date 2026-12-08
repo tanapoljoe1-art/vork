@@ -12,7 +12,7 @@ groupshared int quiet_balance[2];
 groupshared uint sparse_phases;
 
 // A binary silhouette has weighted central moment a*(1-a), even if both
-// hits and misses return black. Use the same effective count as luminance.
+// hits and misses return black. Use the same effective count as color.
 float coverage_power(PathMoment m) {
     let a = saturate(m.mean.w);
     if (a == 0. || a == 1.) return 0.;
@@ -40,8 +40,8 @@ void test_support(uint2 xy, uint lane) {
             if (any(p < 0) || any(p >= int2(config.size))) continue;
             let peer = moments[uint(p.y) * config.size.x + uint(p.x)];
             let power = path_relative_variance(peer);
-            let mean = dot(peer.mean.xyz, path_luminance);
-            let unsupported = peer.luminance_variance > (float(peer.count) / 4. - 1.) * mean * mean;
+            let mean_power = path_color_power(peer.mean.xyz);
+            let unsupported = peer.color_variance > (float(peer.count) / 4. - 1.) * mean_power;
             balance += power <= quiet_power ? 1 : -1;
             tail = tail || (unsupported && power > cap_power);
         }
@@ -55,12 +55,12 @@ void test_support(uint2 xy, uint lane) {
     let pilot = moments[pixel];
     // A black pilot gives no evidence about the rate of its first light hit.
     // Adjacent pilots can see that tail even when most of them are noisy.
-    let unlit = pilot.luminance_variance == 0. && all(pilot.mean.xyz == 0.);
+    let unlit = pilot.color_variance == 0. && all(pilot.mean.xyz == 0.);
     let sparse = (sparse_phases & (1u << opposite)) != 0u && (unlit || quiet_balance[opposite] >= 0);
     if (path_monitor(xy)) {
         // A perfectly quiet pilot cannot estimate the rate of a later event.
-        let quiet = pilot.luminance_variance == 0. && coverage_power(pilot) == 0.;
-        // A finite sentinel keeps its moments updating for late luminance events.
+        let quiet = pilot.color_variance == 0. && coverage_power(pilot) == 0.;
+        // A finite sentinel keeps its moments updating for late color events.
         moments[pixel].tail_fraction = quiet ? -1. : 1.;
     } else {
         moments[pixel].tail_fraction = sparse ? asfloat(0x7f800000u) : 0.;
@@ -80,7 +80,7 @@ void recheck_monitors(uint2 xy, uint lane) {
                 let p = int2(xy) + int2(x,y);
                 if (any(p < 0) || any(p >= int2(config.size))) continue;
                 let m = moments[uint(p.y) * config.size.x + uint(p.x)];
-                found = found || m.luminance_variance < 0. || (m.tail_fraction < 0. && coverage_power(m) > 0.);
+                found = found || m.color_variance < 0. || (m.tail_fraction < 0. && coverage_power(m) > 0.);
             }
         }
         if (found) InterlockedOr(late_support, 1u);
@@ -98,7 +98,7 @@ void reduce(uint3 tid : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     let pixel = tid.y * config.size.x + tid.x;
     let m = moments[pixel];
     if (path_monitor(tid.xy) || isinf(m.tail_fraction)) return;
-    if (late_support != 0u || m.luminance_variance < 0.) {
+    if (late_support != 0u || m.color_variance < 0.) {
         moments[pixel].tail_fraction = asfloat(0x7f800000u);
         return;
     }

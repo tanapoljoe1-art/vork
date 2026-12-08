@@ -523,16 +523,13 @@ impl PendingLine {
         }
     }
 
-    /// The request as text; a line that is not UTF-8 is decoded lossily only
-    /// while it is answered.
-    fn text(&self) -> std::borrow::Cow<'_, str> {
-        self.not_text.as_ref().map_or(std::borrow::Cow::Borrowed(self.line.as_str()), |(bytes, _)| String::from_utf8_lossy(bytes))
+    fn bytes(&self) -> &[u8] {
+        self.not_text.as_ref().map_or(self.line.as_bytes(), |(bytes, _)| bytes.as_slice())
     }
 
     fn not_text_reply(&self) -> Option<serde_json::Value> {
-        let (_, error) = self.not_text.as_ref()?;
-        // Answer with the request's id when the rest of the line still names one.
-        let id = request_error_id(self.text().as_bytes());
+        let (bytes, error) = self.not_text.as_ref()?;
+        let id = request_error_id(bytes).unwrap_or_default();
         Some(failure(&id, &usage(anyhow::anyhow!("request is not UTF-8 text ({error}); send JSON encoded as UTF-8"))))
     }
 
@@ -884,7 +881,7 @@ fn supervised() -> Result<()> {
         let (mut reply, pixels) = match response {
             Ok(packet) => packet,
             Err(error) => {
-                let id = request_error_id(line.as_bytes());
+                let id = request_error_id(line.as_bytes()).unwrap_or_default();
                 if let Some(active) = &worker && let Some(reason) = active.terminal_reason() {
                     let reply = terminal_refusal(&id, &reason);
                     finish_terminal(&mut stdin, &mut stdout, worker.take(), Some(reply), &reason, &mut incoming);
@@ -933,7 +930,10 @@ fn supervised() -> Result<()> {
             latest_edit_refused = true;
         }
         write_reply(&mut stdout, &reply)?;
-        if !pixels.is_empty() { stdout.write_all(&pixels)?; stdout.flush()?; }
+        if !pixels.is_empty() {
+            stdout.write_all(&pixels).map_err(crate::output::error)?;
+            stdout.flush().map_err(crate::output::error)?;
+        }
         if request.is_close && reply["ok"] == true { break; }
     }
     if let Some(worker) = worker { worker.finish()?; }
@@ -958,14 +958,22 @@ fn has_open_operation(line: &str) -> bool {
     parse_request_header::<Operation>(line).is_ok_and(|request| request.op == "open")
 }
 
-fn request_error_id(bytes: &[u8]) -> serde_json::Value {
-    // Error replies must apply the same input limit as the session worker.
-    if vork_scene::diagnostics::too_deep(bytes, vork_scene::MAX_JSON_DEPTH + 1, "request").is_some() {
-        return serde_json::Value::Null;
+/// An unreadable envelope is distinct from a complete request with no usable id:
+/// terminal delivery may end partway through a writer's last request.
+fn request_error_id(bytes: &[u8]) -> Option<serde_json::Value> {
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        id: Option<&'a serde_json::value::RawValue>,
     }
-    vork_scene::diagnostics::read_value(bytes).ok()
-        .and_then(|mut request| request.as_object_mut().and_then(|fields| fields.remove("id")))
-        .unwrap_or_default()
+    if bytes.trim_ascii_start().first() != Some(&b'{') { return None; }
+    let envelope = serde_json::from_slice::<Envelope>(bytes).ok()?;
+    let id = envelope.id.and_then(|raw| {
+        let bytes = raw.get().as_bytes();
+        if vork_scene::diagnostics::too_deep(bytes, vork_scene::MAX_JSON_DEPTH, "id").is_some() { return None; }
+        vork_scene::diagnostics::read_value(bytes).ok()
+    });
+    Some(id.unwrap_or_default())
 }
 
 fn finish_terminal(stdin: &mut BufReader<std::fs::File>, stdout: &mut impl Write,
@@ -973,7 +981,7 @@ fn finish_terminal(stdin: &mut BufReader<std::fs::File>, stdout: &mut impl Write
     let result = (|| -> Result<()> {
         if let Some(failed) = failed { write_reply(stdout, &failed)?; }
         for line in incoming.pending.drain(..) {
-            let id = request_error_id(line.text().as_bytes());
+            let id = request_error_id(line.bytes()).unwrap_or_default();
             write_reply(stdout, &terminal_refusal(&id, reason))?;
         }
         deliver_loss_prefixed(stdin, |value| write_reply(stdout, &value), None, reason, incoming.take_unqueued())
@@ -1076,8 +1084,6 @@ fn deliver_loss(stdin: &mut BufReader<std::fs::File>, reply: impl FnMut(serde_js
 fn deliver_loss_prefixed(stdin: &mut BufReader<std::fs::File>, mut reply: impl FnMut(serde_json::Value) -> Result<()>,
     failed: Option<serde_json::Value>, reason: &str, read: Vec<u8>) -> Result<()> {
     if let Some(failed) = failed { reply(failed)?; }
-    #[derive(Deserialize)]
-    struct Envelope { #[serde(default)] id: serde_json::Value }
     let available = queued_bytes(stdin.get_mut()) + stdin.buffer().len() as u64;
     let mut queued = read.as_slice().chain(stdin.take(available));
     let mut line = Vec::new();
@@ -1085,10 +1091,10 @@ fn deliver_loss_prefixed(stdin: &mut BufReader<std::fs::File>, mut reply: impl F
         queued.read_until(b'\n', &mut line)?;
         if line.is_empty() { break; }
         if !line.iter().all(u8::is_ascii_whitespace) {
-            match serde_json::from_slice::<Envelope>(&line) {
-                Ok(request) => reply(terminal_refusal(&request.id, reason))?,
-                Err(_) if line.ends_with(b"\n") => reply(terminal_refusal(&serde_json::Value::Null, reason))?,
-                Err(_) => break, // Incomplete line from a writer that still holds stdin.
+            match request_error_id(&line) {
+                Some(id) => reply(terminal_refusal(&id, reason))?,
+                None if line.ends_with(b"\n") => reply(terminal_refusal(&serde_json::Value::Null, reason))?,
+                None => break, // Incomplete line from a writer that still holds stdin.
             }
         }
         line.clear();
@@ -1111,7 +1117,19 @@ pub fn run(gpu: Option<vork_render::GpuSelection>) -> Result<()> {
     if !crate::supervise::worker() { return supervised(); }
     let _journal = crate::supervise::events(false)?;
     if let Some(index) = gpu { vork_render::select_gpu(index); }
-    serve(Worker::render_cli)
+    let mut requested = None;
+    serve(|worker, shot| {
+        let result = worker.render_cli(shot)?;
+        if result.0["interrupted"] != true && let Some(cache) = worker.native_catalogue_cache()
+            && requested.as_deref() != Some(cache)
+        {
+            match crate::setup::request_catalogue(cache) {
+                Ok(()) => requested = Some(cache.to_owned()),
+                Err(error) => eprintln!("Could not schedule background shader setup: {error:#}"),
+            }
+        }
+        Ok(result)
+    })
 }
 
 fn session_input() -> Result<BufReader<std::fs::File>> {
@@ -1165,7 +1183,7 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
         let mut value: serde_json::Value = match read {
             Ok(value) => value,
             Err(error) => {
-                reply(failure(&serde_json::Value::Null, &error))?;
+                reply(failure(&request_error_id(line.as_bytes()).unwrap_or_default(), &error))?;
                 continue;
             }
         };
@@ -1258,13 +1276,13 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
                 reply(value)?;
                 // Binary replies follow the line in a fixed order: RGBA8, then object IDs.
                 if ok && let Some(bytes) = pixel_sink.as_ref().and_then(|sink| sink.get()) {
-                    stdout.write_all(bytes)?;
+                    stdout.write_all(bytes).map_err(crate::output::error)?;
                 }
                 if ok && let Some(ids) = id_sink.as_ref().and_then(|sink| sink.get()) {
                     let bytes = ids.ids.iter().flat_map(|id| id.to_le_bytes()).collect::<Vec<_>>();
-                    stdout.write_all(&bytes)?;
+                    stdout.write_all(&bytes).map_err(crate::output::error)?;
                 }
-                stdout.flush()?;
+                stdout.flush().map_err(crate::output::error)?;
             }
             Err(error) if error.is::<vork_render::failure::GpuLost>() => {
                 exit_lost(&mut stdin, &mut reply, Some(failure(&id, &error)))
@@ -1283,7 +1301,7 @@ fn serve(mut render: impl FnMut(&mut Worker, Shot) -> Result<(serde_json::Value,
     let _shutdown_guard = scratch::request();
     let mut reply = |value| write_reply(&mut stdout, &value);
     if loss.is_lost() { exit_lost(&mut stdin, &mut reply, None); }
-    std::io::stderr().flush()?;
+    let _ = std::io::stderr().flush();
     worker.finish_pipeline_save();
     worker.close();
     if loss.is_lost() { exit_lost(&mut stdin, &mut reply, None); }
@@ -1875,18 +1893,34 @@ mod loss_tests {
     }
 
     #[test]
-    fn non_utf8_reply_recovers_an_id_only_within_the_session_depth_limit() {
+    fn non_utf8_reply_recovers_id_even_with_an_overdepth_document() {
         // Production session requests run on `vork_scene::scene_thread()` (main.rs).
         vork_scene::scene_thread().spawn(|| {
             let depth = vork_scene::MAX_JSON_DEPTH;
-            for (arrays, expected_id) in [(depth, 42.into()), (depth + 1, serde_json::Value::Null)] {
+            for arrays in [depth, depth + 1] {
                 let mut bytes = format!(r#"{{"id":42,"document":{}""#, "[".repeat(arrays)).into_bytes();
                 bytes.push(0xff);
                 bytes.extend_from_slice(format!("\"{}}}", "]".repeat(arrays)).as_bytes());
 
                 let reply = PendingLine::read(bytes, None).not_text_reply().unwrap();
-                assert_eq!(reply["id"], expected_id);
+                assert_eq!(reply["id"], 42);
                 assert!(reply["error"].as_str().unwrap().contains("not UTF-8 text"));
+            }
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn diagnostic_id_depth_is_limited_independently_of_the_envelope() {
+        vork_scene::scene_thread().spawn(|| {
+            for depth in [vork_scene::MAX_JSON_DEPTH, vork_scene::MAX_JSON_DEPTH + 1] {
+                let id = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+                let request = format!(r#"{{"id":{id}}}"#);
+                let value = request_error_id(request.as_bytes()).unwrap();
+                if depth == vork_scene::MAX_JSON_DEPTH {
+                    assert_eq!(value.to_string(), id);
+                } else {
+                    assert!(value.is_null());
+                }
             }
         }).unwrap().join().unwrap();
     }

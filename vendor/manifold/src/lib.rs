@@ -295,9 +295,13 @@ impl Solid {
     /// exactly zero signed volume, which no shell of a solid has; it is not
     /// part of the regularized result and is dropped here.
     pub fn exact(&self) -> Result<Boundary, Invalid> {
+        self.exact_in(&vork_limits::host::Budget::new(usize::MAX))
+    }
+
+    /// Regularize the boundary using the caller's host workspace.
+    pub fn exact_in(&self, room: &vork_limits::host::Budget) -> Result<Boundary, Invalid> {
         let mut exact = unsafe { read(self.0, None).map_err(Invalid::kernel)? };
-        let room = vork_limits::host::Budget::new(usize::MAX);
-        let enclosing = embedded::enclosing(&exact.points, &exact.triangles, &room)
+        let enclosing = embedded::enclosing(&exact.points, &exact.triangles, room)
             .map_err(Invalid::from_validation)?;
         if enclosing.iter().any(|&kept| !kept) {
             let mut kept = enclosing.iter();
@@ -344,6 +348,11 @@ impl Solid {
 /// feature finer than f32 precision that simplification cannot remove, such
 /// as two separate sheets closer than one step.
 pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
+    pack_in(exact, &vork_limits::host::Budget::new(usize::MAX))
+}
+
+/// Pack and validate using the caller's host workspace.
+pub fn pack_in(exact: Boundary, room: &vork_limits::host::Budget) -> Result<Boundary, Invalid> {
     if exact.sources.len() != exact.triangles.len() {
         return Err(Invalid::new(
             Defect::Coordinates,
@@ -356,19 +365,17 @@ pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
             vec![],
         ));
     }
-    let room = vork_limits::host::Budget::new(usize::MAX);
     let points = rounded(&exact.points);
-    let refusal = match validate(&points, &exact.triangles, &room) {
+    let refusal = match validate(&points, &exact.triangles, room) {
         Ok(()) => return Ok(Boundary { points, ..exact }),
         Err(refusal) => Invalid::from_validation(refusal),
     };
-    // An index outside the points or a coordinate beyond f32's range is no
-    // feature finer than f32: simplification would read a different mesh.
-    if refusal.defect == Defect::Coordinates {
+    // Simplification requires valid coordinates, indices and workspace.
+    if matches!(refusal.defect, Defect::Coordinates | Defect::Kernel) {
         return Err(refusal);
     }
     // Shells by first face; a shell's root is its first face.
-    let root = embedded::shells(exact.points.len(), &exact.triangles, &room)
+    let root = embedded::shells(exact.points.len(), &exact.triangles, room)
         .map_err(Invalid::from_validation)?;
     let mut shell = Vec::with_capacity(root.len());
     let mut members: Vec<Vec<usize>> = vec![];
@@ -399,10 +406,18 @@ pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
     let mut implicated: Vec<bool> = parts
         .iter()
         .map(|(part, _)| {
-            refusal.triangles.is_empty()
-                || topology::check(&part.points, &part.triangles, &room).is_err()
+            if refusal.triangles.is_empty() {
+                return Ok(true);
+            }
+            match topology::check(&part.points, &part.triangles, room)
+                .map_err(Invalid::from_validation)
+            {
+                Ok(()) => Ok(false),
+                Err(error) if error.defect == Defect::Kernel => Err(error),
+                Err(_) => Ok(true),
+            }
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     for &t in &refusal.triangles {
         implicated[shell[t]] = true;
     }
@@ -410,7 +425,7 @@ pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
         // Dropped before the rebuild: on a large result `rest` is nearly
         // the whole boundary.
         let (rest, part) = concat(&parts, |k| !implicated[k]);
-        crossing_parts(&rest, &part, &room, &mut implicated)?;
+        crossing_parts(&rest, &part, room, &mut implicated)?;
     }
     loop {
         for k in (0..parts.len()).filter(|&k| implicated[k]) {
@@ -420,10 +435,13 @@ pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
             parts[k] = (simplified, true);
         }
         let (whole, part) = concat(&parts, |_| true);
-        let Err(refusal) = validate(&whole.points, &whole.triangles, &room) else {
+        let Err(refusal) = validate(&whole.points, &whole.triangles, room) else {
             return Ok(whole);
         };
         let mut refusal = Invalid::from_validation(refusal);
+        if refusal.defect == Defect::Kernel {
+            return Err(refusal);
+        }
         implicated.fill(false);
         // A simplified shell does not change again, so a defect only on
         // simplified shells is final; otherwise simplification moves points
@@ -432,7 +450,7 @@ pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
         let fixed = |t: &usize| parts[part[*t]].1;
         if refusal.triangles.is_empty() || !refusal.triangles.iter().all(fixed) {
             if refusal.defect == Defect::Crossing {
-                crossing_parts(&whole, &part, &room, &mut implicated)?;
+                crossing_parts(&whole, &part, room, &mut implicated)?;
             }
             for &t in &refusal.triangles {
                 implicated[part[t]] = true;
@@ -443,7 +461,7 @@ pub fn pack(exact: Boundary) -> Result<Boundary, Invalid> {
         }
         if !implicated.contains(&true) {
             refusal.sources = refusal.triangles.iter().map(|&t| whole.sources[t]).collect();
-            return Err(remaining(&exact, refusal, &room));
+            return Err(remaining(&exact, refusal, room));
         }
     }
 }
@@ -469,6 +487,7 @@ fn crossing_parts(
 /// f32.
 fn remaining(exact: &Boundary, mut refusal: Invalid, room: &vork_limits::host::Budget) -> Invalid {
     match validate(&exact.points, &exact.triangles, room).map_err(Invalid::from_validation) {
+        Err(error) if error.defect == Defect::Kernel => error,
         Err(contact) if matches!(contact.defect, Defect::Crossing | Defect::Pinched) => Invalid {
             defect: Defect::Contact,
             sources: contact.triangles.iter().map(|&t| exact.sources[t]).collect(),

@@ -452,9 +452,6 @@ impl Asset {
         if !self.animated() { return Arc::clone(self.bind_pose.as_ref().expect("installed bind pose")); }
         Arc::new(self.evaluate_sampled(Some(samples), Some(plan)))
     }
-    pub(crate) fn local_transforms_with_plan(&self, samples: &Samples, plan: &Plan) -> Vec<vork_scene::Transform> {
-        self.sample_local_inputs(Some(samples), Some(plan)).0
-    }
     fn sample_local_inputs(&self, sampled: Option<&Samples>, plan: Option<&Plan>)
         -> (Vec<vork_scene::Transform>, Vec<Vec<f32>>, Vec<vork_scene::Visibility>) {
         let mut transforms: Vec<_> = self.nodes.iter().map(|n| n.1.clone()).collect();

@@ -188,10 +188,6 @@ pub(super) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
     assembly.part.state.push(assembly.resource("substeps"));
     recipe["buffers"]["flame_prior"] = json!({"type":"f32"});
 
-    recipe["programs"]["sources"] = json!({
-        "schedule": "simulation",
-        "source": include_str!("../../../../libraries/sim/smoke/programs/combustion.slang")
-    });
     let full_domain = staged || force.is_some();
     let pool = super::sparse::TilePool::new(domain.resolution, full_domain)?;
     let tile_lanes = pool.tile_count().min(128);
@@ -538,7 +534,7 @@ pub(super) fn expand(assembly: &mut Assembly, options: &serde_json::Map<String, 
             let binding = json!({"buffer":assembly.resource("neighbours")});
             assembly.part.tables.get_mut("materials").unwrap()[&pass]["inputs"]["neighbours"] = binding;
         }
-        let uses_solids=!colliders.is_empty() && matches!(name,"advect"|"pressure"|"pressure_black"|"project"|"divergence");
+        let uses_solids=!colliders.is_empty() && matches!(name,"advect"|"pressure"|"pressure_black"|"project");
         if uses_solids {
             for (alias,target) in [("solid","solid"),("solid_page","page")] {
                 let input=json!({"buffer":assembly.resource(target)});

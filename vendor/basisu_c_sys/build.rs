@@ -66,7 +66,6 @@ fn is_bare_wasm() -> bool {
 static ENCODER_SRCS: OnceLock<Vec<String>> = OnceLock::new();
 
 fn get_encoder_srcs() -> &'static [String] {
-    let dir = env!("CARGO_MANIFEST_DIR");
     let srcs = &[
         "vendored/basis_universal/transcoder/basisu_transcoder.cpp",
         "vendored/basis_universal/zstd/zstd.c",
@@ -75,7 +74,7 @@ fn get_encoder_srcs() -> &'static [String] {
     ENCODER_SRCS.get_or_init(|| {
         let mut vec = Vec::new();
         search_files(
-            std::path::PathBuf::from_iter([dir, "vendored/basis_universal/encoder/"]),
+            "vendored/basis_universal/encoder",
             "cpp",
             &mut vec,
         );

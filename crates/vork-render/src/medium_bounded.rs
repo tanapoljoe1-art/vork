@@ -462,6 +462,9 @@ impl super::Installed {
                         scene,material_name,&bounded.programs[material_name],animated.get(material_name))?),
                 };
                 *entry
+            } else if self.native.tracking && !interior {
+                let (program, _) = &bounded.programs[material_name];
+                source(draw.object).and_then(|g| g.tile_grid.as_ref()).filter(|_| !program.homogeneous && !program.emission_free).map(|grid| grid.dimensions)
             } else {None};
             for object in draw.instances.clone() {
                 let time_offset=roots[object as usize].time_offset;
@@ -1071,11 +1074,11 @@ impl super::Installed {
                 };
                 table[base as usize - MEDIUM_TRACKING_BOUND_BACK] = majorant.to_bits();
                 majorants.push((name.clone(), majorant));
-                // Build the spatial engine only when a normal carrier crossing
-                // offers at least four proposals per knot. This admission
-                // estimate affects cost only. The carrier ceiling is always valid.
+                // A live grid can become thick after installation. Its tile certificate
+                // follows publications, and the shader checks each ray's optical depth.
+                let live_grid = grids.iter().any(|(grid, _)| grid_can_change(scene, grid));
                 let thick = world.is_some_and(|(lo, hi)| majorant * (hi - lo).min_element() > 4. * 64.);
-                if thick && let Some(&directory) = self.instances.spatial_reservations.get(&base) {
+                if (thick || live_grid) && let Some(&directory) = self.instances.spatial_reservations.get(&base) {
                     // A declared ceiling applies to arbitrary seeks. When a
                     // binding is animated, prove its spatial subbounds for all
                     // finite times and unconstrained animated inputs as well.
@@ -1120,6 +1123,12 @@ impl super::Installed {
     }
 }
 
+fn grid_can_change(scene: &v2::Scene, grid: &str) -> bool {
+    scene.buffers[grid].data.is_none() || scene.simulation.is_some()
+        || scene.programs.values().any(|program| program.dispatch.is_some())
+        || scene.geometry.values().any(|geometry| geometry.take.is_some())
+}
+
 fn emitting_grid_dims(scene:&v2::Scene, name:&str, program:&(vork_slang::MediumProgram,Vec<u32>),
     animated:Option<&BTreeSet<String>>) -> Result<Option<[u32;3]>> {
     let (medium,words)=program;
@@ -1130,10 +1139,7 @@ fn emitting_grid_dims(scene:&v2::Scene, name:&str, program:&(vork_slang::MediumP
         let Some(v2::Input::Grid(binding))=scene.materials[name].inputs.get(&field) else {continue};
         let Some(grid_dims)=scene.buffers[&binding.grid].dims else {continue};
         dims.get_or_insert(grid_dims);
-        let immutable=scene.simulation.is_none() && scene.buffers[&binding.grid].data.is_some() &&
-            !scene.programs.values().any(|program|program.dispatch.is_some()) &&
-            scene.geometry.values().all(|geometry|geometry.take.is_none());
-        if !immutable {
+        if grid_can_change(scene, &binding.grid) {
             // A zero over every finite grid publication remains zero after replay.
             proof[slot+4]=Some((-f32::MAX).to_bits());
             proof[slot+5]=Some(f32::MAX.to_bits());

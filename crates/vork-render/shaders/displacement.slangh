@@ -19,7 +19,8 @@ static Evaluation evaluation;
 // Per-job bounds contain ordered min/max XYZ; word 6 flags nonfinite evaluation.
 uint float_key(float v) {let b=asuint(v);return (b&0x80000000u)!=0u ? ~b : (b^0x80000000u);}
 bool finite_f32(float v) {return (asuint(v)&0x7f800000u)!=0x7f800000u;}
-bool finite3(float3 v) {return all((asuint(v)&uint3(0x7f800000u))!=uint3(0x7f800000u));}
+bool finite3_bits(uint3 bits) {return all((bits&uint3(0x7f800000u))!=uint3(0x7f800000u));}
+bool finite3(float3 v) {return finite3_bits(asuint(v));}
 float source_word(uint at,uint pose) {if(pose==0u || evaluation.deforming==0u) return current_source[evaluation.addresses.x+at];
     return previous_source[(at/10u)*20u+(pose-1u)*10u+at%10u];}
 float3 source_vector(uint at,uint pose) {return float3(source_word(at,pose),source_word(at+1u,pose),source_word(at+2u,pose));}
@@ -50,13 +51,18 @@ uint attribute_stride() {return 1u+VORK_ATTRIBUTES;}
     let local_normal=mul(float4(n,0.),transpose(evaluation.to_stream)).xyz;
     let normal=evaluation.point_vertices!=0u ? float3(0.) : dot(local_normal,local_normal)>0. ? normalize(local_normal) : float3(0.,1.,0.);
     let record=material_records[evaluation.material];
-    let offset=displacement_dispatch(record.tag.x,local_position,normal,pose==0u ? evaluation.time : evaluation.previous_time,record.tag.w);
+    // Carry offset bits across dispatch so SPIR-V fast-math cannot fold a constant
+    // NaN/Inf switch arm with the zero default before finiteness is checked.
+    let offset_bits=displacement_dispatch(record.tag.x,local_position,normal,pose==0u ? evaluation.time : evaluation.previous_time,record.tag.w);
+    let offset_valid=finite3_bits(offset_bits);
+    let offset=offset_valid ? asfloat(offset_bits) : float3(0.);
     let raw_result=(evaluation.point_vertices!=0u ? float3(0.) : p)+mul(float4(offset,0.),evaluation.to_stream).xyz;
-    let result_valid=finite3(raw_result);
+    let result_valid=offset_valid && finite3(raw_result);
     if(!result_valid) {uint ignored;InterlockedOr(evaluation_scratch[evaluation.addresses.w+6],1u,ignored);}
     let result=evaluation.point_vertices==0u && !result_valid ? float3(0.) : raw_result;
+    let result_bits=evaluation.point_vertices!=0u && !offset_valid ? offset_bits : asuint(result);
     for(uint a=0u;a<3u;a++) {
-        evaluation_scratch[evaluation.addresses.z+(pose*evaluation_count()+vertex)*3u+a]=asuint(result[a]);
+        evaluation_scratch[evaluation.addresses.z+(pose*evaluation_count()+vertex)*3u+a]=result_bits[a];
         if(pose==0u && evaluation.point_vertices==0u) {uint ignored;InterlockedMin(evaluation_scratch[evaluation.addresses.w+a],float_key(result[a]),ignored);InterlockedMax(evaluation_scratch[evaluation.addresses.w+a+3u],float_key(result[a]),ignored);}
     }
 }

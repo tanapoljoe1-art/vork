@@ -1,4 +1,4 @@
-// Both writers consume the same traversal graph and selector patterns.
+// Generate the authored-document traversal graph from the scene schema.
 import { readFileSync, writeFileSync } from 'node:fs';
 const schemaRoot = JSON.parse(readFileSync(new URL('scene.schema.json', import.meta.url)));
 function graph(schema, filename = false) {
@@ -56,12 +56,7 @@ function prune(node) {
 }
 const result = {root: prune(root), defs: Object.fromEntries(Object.entries(defs).filter(([key]) => live.has(key)).map(([key,value]) => [key,prune(value)]))};
 const json = JSON.stringify(result, null, 2) + '\n';
-for (const [path, content] of [
-  ['src/resource-slots.ts', '// Generated from the Rust scene schema; do not edit.\nexport const resourceSlots = ' + json.trim() + ' as const;\n'],
-  ['../python/vork/_resource_slots.json', json],
-]) {
-  const url = new URL(path, import.meta.url);
-  if (process.argv.includes('--check')) {
-    if (readFileSync(url, 'utf8') !== content) throw new Error(`${path} is stale`);
-  } else writeFileSync(url, content);
-}
+const url = new URL('../../crates/vork-scene/src/resource_slots.json', import.meta.url);
+if (process.argv.includes('--check')) {
+  if (readFileSync(url, 'utf8') !== json) throw new Error('resource slot graph is stale');
+} else writeFileSync(url, json);

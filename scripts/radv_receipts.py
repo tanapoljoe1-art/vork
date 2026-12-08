@@ -6,6 +6,7 @@ import re
 
 
 INVALID_SHADER = -1000012000
+COMPILED_ATTEMPT = {"exit": 0, "results": {"library": 0, "link": 0}}
 
 
 # Complete contract verified by the archived qualification control.
@@ -57,6 +58,8 @@ def matching_receipts(rows, sha, settings, gpu, driver):
                        map(shader_refusal_attempt, ("library", "link"))):
                 continue
             outcome = "crashed"
+        if outcome == "compiled" and actual.get("vulkan_attempts") != [COMPILED_ATTEMPT]:
+            continue
         rid = row.get("id")
         if isinstance(rid, str) and re.fullmatch(r"[0-9a-f]{64}", rid) and isinstance(outcome, str):
             # The export is newest first.

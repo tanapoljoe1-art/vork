@@ -393,7 +393,7 @@ fn run(r: &Renderer, jobs: impl Iterator<Item = Configuration>, variants: pipeli
                 let compile = || -> Result<()> {
                     let scene = prepare(scene, integrator)?;
                     let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
-                        variants, readback, ..Default::default() })?;
+                        preparation_program: Some(name.clone()), variants, readback, ..Default::default() })?;
                     // Volume, resolve and composite pipelines belong to the frame slot.
                     let _frame = installed.create_frame_slot(r, Default::default())?;
                     Ok(())
@@ -655,6 +655,9 @@ pub(crate) fn warm_startup_views(r: &Renderer, variants: pipelines::VariantCompi
     let prepare = |name| -> Result<_> {
         let profile = v2::Profile::load(name)?;
         let mut scene = starter_scene(&profile)?;
+        // Pipeline descriptors depend on the starter's scene and profile. Its
+        // image is discarded, so exercise those descriptors at catalogue scale.
+        scene.render.resolution = [64, 48];
         resolve_for_setup(r, &mut scene.render.settings)?;
         let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
             variants: variants.clone(),
@@ -726,6 +729,33 @@ pub(crate) fn warm(r: &Renderer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn startup_views_cover_full_resolution_starter() -> Result<()> {
+        let mut renderer = crate::test_renderer()?;
+        if !scene_queries(&renderer) { return Ok(()); }
+        let root = tempfile::tempdir()?;
+        renderer.compiler = renderer.compiler.with_known(pipelines::Known::load(root.path().join("keys"), false));
+        warm_startup_views(&renderer, pipelines::VariantCompile::Fallback)?;
+        renderer.compiler.settle()?;
+        if let Some(snapshot) = renderer.compiler.known_snapshot() {
+            assert!(renderer.compiler.save_known(snapshot)?);
+        }
+        for name in [v2::DEFAULT_PROFILE, "std/previs"] {
+            let mut scene = starter_scene(&v2::Profile::load(name)?)?;
+            resolve_for_setup(&renderer, &mut scene.render.settings)?;
+            let readback = ReadbackOutputs { color: true, ..Default::default() };
+            let mut installed = renderer.install_with_options(scene, Path::new("."), InstallOptions {
+                variants: pipelines::VariantCompile::Fallback, readback, gpu_color: false, ..Default::default()
+            })?;
+            let mut frame = installed.create_frame_slot(&renderer, Default::default())?;
+            installed.render_frame_readback(&renderer, &mut frame, 0., readback)?;
+            renderer.compiler.settle()?;
+            assert!(renderer.compiler.known_snapshot().is_none(), "{name} required additional pipeline keys");
+        }
+        Ok(())
+    }
 
     /// Release preparation's CPU-only adapter (ray queries enabled) at std/path.
     fn release_jobs(scenes: &[serde_json::Value]) -> Result<Vec<(serde_json::Value, v2::Settings)>> {
@@ -926,8 +956,9 @@ mod tests {
     }
 
     /// After setup's built-in-material scenes, a one-frame render of another scene
-    /// with shipped programs (other materials, lights and glass) draws the setup
-    /// supersets with the pixels of its own specializations. Mac specializes reflections.
+    /// with shipped programs (other materials, lights and glass) compiles no ray-hit or
+    /// transmissive camera kernel: it draws the supersets setup stored, with the
+    /// pixels of its own specializations.
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn one_frame_renders_draw_setup_supersets() -> Result<()> {
@@ -969,10 +1000,7 @@ mod tests {
         };
         let superset = draw(&r, pipelines::VariantCompile::Fallback)?;
         let added: Vec<_> = variants()?.difference(&before).cloned().collect();
-        // Mac may compile the scene's reflection kernel on its first frame.
-        assert!(added.is_empty() || (cfg!(target_os = "macos") && added.len() == 1
-            && String::from_utf8_lossy(&std::fs::read(root.join(&added[0]))?).contains("reflections_pixel")),
-            "a one-frame render after setup compiled unexpected kernels: {added:?}");
+        assert!(added.is_empty(), "a one-frame render after setup compiled kernels: {added:?}");
         let specialized = draw(&r, pipelines::VariantCompile::Inline)?;
         assert!(variants()?.len() > before.len(), "the scene's own specializations are not setup's");
         let _ = std::fs::remove_dir_all(&root);

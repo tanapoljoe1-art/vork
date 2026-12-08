@@ -79,7 +79,15 @@ impl Placement {
 }
 
 pub(crate) fn node_address(parent: &str, index: usize) -> String {
-    if parent.is_empty() { format!("nodes[{index}]") } else { format!("{parent}.children[{index}]") }
+    let mut address = parent.to_owned();
+    append_node_address(&mut address, index);
+    address
+}
+
+pub(crate) fn append_node_address(address: &mut String, index: usize) {
+    use std::fmt::Write as _;
+    let prefix = if address.is_empty() { "nodes" } else { ".children" };
+    write!(address, "{prefix}[{index}]").unwrap();
 }
 
 pub(crate) fn warn_node(feature: &str, object: &Placement, fallback: &str) {
@@ -185,13 +193,10 @@ pub(crate) fn authored(scene: &mut Scene) -> Result<()> {
 
 /// Skip replay when the only consumers of its output are volumes this
 /// profile omits. Scene admission still validates the full simulation.
-pub(crate) fn omits_simulation_replay(scene: &Scene, solver_steps: &BTreeSet<String>) -> bool {
+pub(crate) fn omits_simulation_replay(scene: &Scene) -> bool {
     use vork_scene::v2::{Geometry, Input, Keys, Topology};
 
     let Some(sim) = &scene.simulation else { return false; };
-    let authored_steps: BTreeSet<_> = sim.init.iter().chain(&sim.steps)
-        .filter(|step| !solver_steps.contains(*step)).collect();
-    let scheduled = |program: &String| solver_steps.contains(program) || authored_steps.contains(program);
     // Scene validation requires every simulation write to belong to state.
     let reads_state = |name: &String| sim.state.contains(name);
     let geometry_reads_state = |g: &Geometry| g.buffer_dependencies().any(reads_state);
@@ -229,7 +234,7 @@ pub(crate) fn omits_simulation_replay(scene: &Scene, solver_steps: &BTreeSet<Str
         return false;
     }
     !scene.materials.iter().any(|(name, material)| {
-        if scheduled(&material.program) {
+        if sim.init.contains(&material.program) || sim.steps.contains(&material.program) {
             return false;
         }
         material.inputs.values().any(|input| match input {
@@ -261,13 +266,12 @@ mod tests {
             "options":{"name":"fire"}});
         let mut expanded = vork_std::sim::evaluate("smoke", &request.to_string())?["scene"].take();
         let mut scene: Scene = vork_scene::v2::from_test_value(expanded.clone())?;
-        let admitted = programs::solvers::admit(&scene, std::path::Path::new("."))?;
-        assert!(omits_simulation_replay(&scene, &admitted.solver_steps));
+        assert!(omits_simulation_replay(&scene));
 
         let material = serde_json::from_value(json!({"program":"std/openpbr",
             "inputs":{"reader":{"buffer":"fire_density"}}}))?;
         scene.fields_mut().materials.insert("reader".into(), material);
-        assert!(!omits_simulation_replay(&scene, &admitted.solver_steps));
+        assert!(!omits_simulation_replay(&scene));
         expanded["buffers"]["custom_result"] = json!({"type":"u32", "data":[0]});
         expanded["programs"]["fire_custom"] = json!({
             "schedule":"simulation", "dispatch":1,
@@ -276,18 +280,24 @@ mod tests {
         expanded["materials"]["fire_custom"] = json!({
             "program":"fire_custom", "inputs":{"result":{"buffer":"custom_result"}}
         });
-        expanded["simulation"]["steps"].as_array_mut().unwrap().push(json!("fire_custom"));
         expanded["simulation"]["state"].as_array_mut().unwrap().push(json!("custom_result"));
+        // An authored init-only program can coexist with generated solver steps.
+        let mut mixed = expanded.clone();
+        mixed["simulation"]["init"].as_array_mut().unwrap().push(json!("fire_custom"));
+        let mixed: Scene = vork_scene::v2::from_test_value(mixed)?;
+        mixed.validate()?;
+        programs::solvers::admit(&mixed, std::path::Path::new("."))?;
+        assert!(omits_simulation_replay(&mixed));
+        expanded["simulation"]["steps"].as_array_mut().unwrap().push(json!("fire_custom"));
         // The simulation also works as an authored schedule without a solver record.
         expanded["simulation"].as_object_mut().unwrap().remove("solvers");
         let mut scene: Scene = vork_scene::v2::from_test_value(expanded)?;
         scene.validate()?;
-        let admitted = programs::solvers::admit(&scene, std::path::Path::new("."))?;
-        assert!(omits_simulation_replay(&scene, &admitted.solver_steps));
+        assert!(omits_simulation_replay(&scene));
         scene.fields_mut().materials.insert("reader".into(), serde_json::from_value(json!({
             "program": "std/openpbr", "inputs": {"reader": {"buffer": "custom_result"}}
         }))?);
-        assert!(!omits_simulation_replay(&scene, &admitted.solver_steps));
+        assert!(!omits_simulation_replay(&scene));
         Ok(())
     }
 
@@ -314,11 +324,10 @@ mod tests {
             matches!(&node.kind, NodeKind::Mesh {geometry, ..}
                 if matches!(scene.geometry[geometry].topology, vork_scene::v2::Topology::Volume))
         }).unwrap().name.clone();
-        let admitted = programs::solvers::admit(&scene, std::path::Path::new("."))?;
-        assert!(omits_simulation_replay(&scene, &admitted.solver_steps));
+        assert!(omits_simulation_replay(&scene));
         *scene.fields_mut().materials.get_mut("reader").unwrap().inputs.get_mut("mesh").unwrap() =
             serde_json::from_value(json!({"geometry":volume_node}))?;
-        assert!(!omits_simulation_replay(&scene, &admitted.solver_steps));
+        assert!(!omits_simulation_replay(&scene));
         Ok(())
     }
 

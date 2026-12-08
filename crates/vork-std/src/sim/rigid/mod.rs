@@ -252,6 +252,27 @@ mod builder_tests {
     use serde_json::{Value, json};
 
     #[test]
+    fn resident_islands_keep_convergence_through_2048_active_bodies() -> anyhow::Result<()> {
+        for (count, dense) in [(65, false), (1025, false), (2048, false), (2049, true)] {
+            let scene = json!({"version":2,"geometry":{"piece":{"std":"box"}}});
+            let body = json!({"geometry":"piece","shape":{"type":"box","size":[1,1,1]}});
+            let options = json!({"body":vec![body; count]});
+            let result = crate::sim::build("rigid", scene, &options, "load")?;
+            let scene = &result["scene"];
+            let solve = &scene["materials"]["load_solve_contacts"]["inputs"];
+            assert_eq!(solve["max_rows"].as_u64().unwrap_or(0) > 0, dense, "{count}");
+            assert!(solve["iteration_limit"].as_u64() > solve["iterations"].as_u64());
+            let steps = scene["simulation"]["steps"].as_array().unwrap();
+            for program in ["sim/rigid_dense_solve_world", "sim/rigid_dense_colour"] {
+                assert_eq!(steps.iter().any(|step| {
+                    scene["programs"][step.as_str().unwrap()]["program"] == program
+                }), dense, "{count} bodies, {program}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rigid_expands_std_geometry_for_triangle_colliders() -> anyhow::Result<()> {
         let piece = json!({"std":"box","size":[1,2,3]});
         let floor = json!({"std":"box","size":[6,1,6]});
@@ -304,6 +325,20 @@ mod builder_tests {
         let inputs = scene["materials"]["pins_sample_0"]["inputs"].as_object().unwrap();
         let sampled: Vec<_> = inputs.iter().filter_map(|(_, v)| v.get("geometry")?.as_str()).collect();
         assert_eq!(sampled, names);
+        Ok(())
+    }
+
+    #[test]
+    fn contact_tolerance_uses_the_range_of_the_final_velocity() -> anyhow::Result<()> {
+        let scene = json!({"version":2,"geometry":{"box":{"std":"box"}}});
+        let mut options = json!({"body":[{"geometry":"box","shape":{"type":"sphere","radius":0.25}}],
+            "dt":1,"gravity":[3e38,3e38,0]});
+        let result = crate::sim::build("rigid", scene.clone(), &options, "rig")?;
+        let tolerance = result["scene"]["materials"]["rig_solve_contacts"]["inputs"]["tolerance"].as_f64().unwrap();
+        assert!((tolerance / (3e36 * 2.0_f64.sqrt()) - 1.0).abs() < 1e-6);
+        options["dt"] = json!(100);
+        let error = crate::sim::build("rigid", scene, &options, "rig").unwrap_err();
+        assert!(format!("{error:#}").contains("reduce gravity or dt"), "{error:#}");
         Ok(())
     }
 

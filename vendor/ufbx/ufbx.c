@@ -29458,7 +29458,7 @@ static ufbxi_noinline int ufbxi_subdivide_weights(ufbxi_subdivide_context *sc, u
 
 	ufbx_subdivision_weight_range *dst_ranges = ufbxi_push(&sc->result, ufbx_subdivision_weight_range, num_vertices);
 	ufbx_subdivision_weight *dst_weights = ufbxi_push(&sc->result, ufbx_subdivision_weight, sc->total_weights);
-	ufbxi_check_err(&sc->error, ranges && weights);
+	ufbxi_check_err(&sc->error, dst_ranges && dst_weights);
 
 	ufbxi_subdivision_vertex_weights *src_weights = (ufbxi_subdivision_vertex_weights*)output.values;
 
@@ -29767,7 +29767,7 @@ ufbxi_nodiscard static ufbxi_noinline int ufbxi_subdivide_mesh_level(ufbxi_subdi
 
 	if (result->material_parts.count > 0) {
 		result->material_parts.data = ufbxi_push_zero(&sc->result, ufbx_mesh_part, result->material_parts.count);
-		ufbxi_check_err(&sc->error, result->materials.data);
+		ufbxi_check_err(&sc->error, result->material_parts.data);
 	}
 
 	size_t index_offset = 0;

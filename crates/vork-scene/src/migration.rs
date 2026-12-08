@@ -42,8 +42,6 @@ pub const REFUSALS: &[(&str, &str)] = &[
     ("post/white_balance | post.white_balance", "{name} was removed; std.white_balance is a library, not a program: write a composite program that imports it and returns white_balance(color, inputs); see `vork help upgrade`"),
     ("std/particles | std.particles", "{name} was removed; use fluid.particles; see `vork help upgrade`"),
     ("std/display | std.display", "{name} was removed; use std.view: finish_view(srgb, ctx, gamma); see `vork help upgrade`"),
-    ("fluid.compute_after_include", "line {line} defines compute, which the fluid module it includes already defines ({module}); \
-                 only an unreleased vork.fluid.build wrote this form. Regenerate the scene with vork.fluid.build"),
 ];
 
 /// Substitute caller-supplied values in one pass: authored names cannot introduce placeholders.

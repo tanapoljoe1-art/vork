@@ -15,6 +15,7 @@ vork sim soft REQUEST.json --output reply.json
 Pass {"scene": SCENE, "options": OPTIONS} as JSON, a file path or - for stdin.
 The builder resolves relative asset paths from the working directory.
 Example options: {"name":"fabric","body":"patch","collider":"floor"}.
+Each scene supports one sim/soft solver. Use the same solver name to rebuild it.
 body names an asset node with one deformable body, or an absolute composed
 prim path that resolves to one placement. The optional collider names a
 triangle mesh node with source POSITION and NORMAL attributes. Save the
@@ -74,7 +75,7 @@ vork check scene.json
 
 A body collides only with that one mesh, which may be animated by node tracks,
 skin or morphs: merge a floor and its props into one collider mesh. Soft bodies
-do not collide with each other, with cloth or with rigid bodies; a collider that
+do not collide with cloth or rigid bodies; a collider that
 a solver writes (cloth, a soft body, rigid instances) is refused. Bake such a
 prop to an animated mesh proxy first.
 The builder reads mass, density, friction and elastic properties from the USD

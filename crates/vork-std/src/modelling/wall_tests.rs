@@ -237,9 +237,7 @@ fn union_of_overlapping_spokes_and_a_hub() {
     assert!(volume(&star) > 5. * 0.3 * 0.035 * 0.05 * 0.5);
 }
 
-// The refusals that remain say where and what to change.
-#[test]
-fn remaining_bevel_refusals_name_the_place_and_a_working_width() {
+fn triangular_prism() -> Mesh {
     // A triangular prism: its caps meet the sides at 90 degrees, its long
     // edges turn 108 and 143 degrees. With angle above 90 degrees only the
     // long edges are bevelled, and each ends at a vertex with no other.
@@ -255,7 +253,7 @@ fn remaining_bevel_refusals_name_the_place_and_a_working_width() {
     for (i, j) in [(0, 1), (1, 2), (2, 0)] {
         faces.extend([[i, j, j + 3], [i, j + 3, i + 3]]);
     }
-    let prism = Mesh {
+    Mesh {
         positions,
         vertex_ids: vec![],
         slots: vec![0; faces.len()],
@@ -263,7 +261,31 @@ fn remaining_bevel_refusals_name_the_place_and_a_working_width() {
         slot_count: 1,
         channels: Channels::default(),
         missing: Default::default(),
-    };
+    }
+}
+
+#[test]
+fn double_ended_bevel_refuses_before_outline_constraints() {
+    let mut prism = triangular_prism();
+    // A disjoint regular tetrahedron has four continuing fans. Its requested
+    // inset consumes the shell, but the prism's topology already rules out
+    // this bevel before any face needs an outline search.
+    prism.positions.extend([
+        [4., 1., 1.], [4., -1., -1.], [2., 1., -1.], [2., -1., 1.],
+    ]);
+    prism.faces.extend([[6, 7, 8], [6, 9, 7], [6, 8, 9], [7, 9, 8]]);
+    prism.slots.resize(prism.faces.len(), 0);
+    let budget = vork_limits::host::Budget::new(usize::MAX);
+    let error = test_bevel(&prism, &name("prism"), 4., 2, 1.7, &budget)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("terminates at both ends"), "{error:#}");
+}
+
+// The refusals that remain say where and what to change.
+#[test]
+fn remaining_bevel_refusals_name_the_place_and_a_working_width() {
+    let prism = triangular_prism();
     let error = format!(
         "{:#}",
         test_bevel(&prism, &name("prism"), 0.01, 2, 1.7, &vork_limits::host::Budget::new(usize::MAX)).err().unwrap()

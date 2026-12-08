@@ -9,7 +9,7 @@ pub(crate) enum ImageUse {
 }
 
 impl ImageUse {
-    pub(super) fn ignores_alternate(self, extension: &str) -> bool {
+    pub(crate) fn ignores_alternate(self, extension: &str) -> bool {
         match extension {
             "KHR_texture_basisu" | "EXT_texture_webp" | "MSFT_texture_dds" => true,
             // Character export reads AVIF sidecars and protects their paths at admission.
@@ -41,10 +41,32 @@ impl ImageIndices {
 
     pub(crate) fn for_document(doc: &gltf::Document, usage: ImageUse) -> Self {
         let root = doc.as_json();
+        // An opaque extension can reference images from anywhere in its payload.
+        // Preserve its index space and admit the same files the writer embeds.
+        if matches!(usage, ImageUse::ExportDependencies)
+            && doc.extensions_used().any(|name| {
+                !usage.ignores_alternate(name)
+                    && !matches!(
+                        name,
+                        "EXT_texture_avif"
+                            | "VRMC_vrm"
+                            | "EXT_mesh_gpu_instancing"
+                            | "KHR_materials_volume"
+                            | "KHR_materials_variants"
+                    )
+                    && !gltf::json::extensions::SUPPORTED_EXTENSIONS.contains(&name)
+                    && !crate::materials::GLTF_OPENPBR_EXTENSIONS.contains(&name)
+            })
+        {
+            return Self::All(root.images.len());
+        }
         Self::for_textures(
             usage,
             root.images.len(),
             doc.extensions_used(),
+            doc.extension_value("VRMC_vrm")
+                .and_then(|vrm| vrm.pointer("/meta/thumbnailImage"))
+                .and_then(index),
             root.textures.iter().map(|t| {
                 (
                     Some(t.source.value()),
@@ -61,6 +83,7 @@ impl ImageIndices {
             ImageUse::Render,
             array("images").len(),
             array("extensionsUsed").iter().filter_map(Value::as_str),
+            None,
             array("textures")
                 .iter()
                 .map(|t| (index(&t["source"]), t["extensions"].as_object())),
@@ -71,6 +94,7 @@ impl ImageIndices {
         usage: ImageUse,
         count: usize,
         mut used: impl Iterator<Item = &'a str>,
+        thumbnail: Option<usize>,
         textures: impl Iterator<Item = (Option<usize>, Option<&'a Map<String, Value>>)> + Clone,
     ) -> Self {
         if !used.any(|name| usage.ignores_alternate(name)) {
@@ -83,6 +107,21 @@ impl ImageIndices {
                     && let Some(slot) = index(&ext["source"]).and_then(|i| keep.get_mut(i))
                 {
                     *slot = false;
+                }
+            }
+        }
+        // A dropped alternate and a retained texture extension may share an image.
+        if matches!(usage, ImageUse::ExportDependencies) {
+            if let Some(slot) = thumbnail.and_then(|i| keep.get_mut(i)) {
+                *slot = true;
+            }
+            for extensions in textures.clone().filter_map(|(_, extensions)| extensions) {
+                if let Some(slot) = extensions
+                    .get("EXT_texture_avif")
+                    .and_then(|ext| index(&ext["source"]))
+                    .and_then(|i| keep.get_mut(i))
+                {
+                    *slot = true;
                 }
             }
         }

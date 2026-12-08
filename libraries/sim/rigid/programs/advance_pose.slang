@@ -11,10 +11,10 @@ void compute(ComputeContext ctx, Inputs inputs) {
     uint body = ctx.id.x;
     // Report the remaining interval after the clock chose this sweep's advance.
     // Even a completed sweep still integrates its final positive advance.
-    if (body == 0) remaining_word_store(0, asuint(remaining_load(0)));
+    if (body == 0) publish_stop(asuint(remaining_load(0)));
     if (advance_load(0) <= 0.) return;
-    if (local_reset_load(body)!=0) posed_rotation_store(body,float4(0));
-    if (local_reset_load(body) == 1) {
+    if (local_reset_load(body) != 0) {
+        posed_rotation_store(body,float4(0));
         // Endpoint callbacks and external acceleration have already run
         // once for this tick. Restore geometry and sleep from its admitted
         // generation, and velocity from just after that force evaluation.

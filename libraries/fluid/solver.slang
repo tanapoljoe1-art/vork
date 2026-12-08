@@ -600,32 +600,32 @@ void fluid_project(ComputeContext ctx) {
 }
 
 // Including this module defines the program's entry (fluid/entry.slang).
-// Stage numbers are the ones wrappers written for 0.4.0 to 0.8.0 select.
-#define FLUID_PASSES(PASS) \
- PASS(0, fluid_init) \
- PASS(1, fluid_transfer_velocity) \
- PASS(2, fluid_divergence) \
- PASS(3, fluid_pressure_red) \
- PASS(4, fluid_pressure_black) \
- PASS(5, fluid_project) \
- PASS(9, fluid_volume) \
- PASS(10, fluid_correct) \
- PASS(11, fluid_reset_correction) \
- PASS(14, fluid_marker_init) \
- PASS(15, fluid_marker_advect) \
- PASS(16, fluid_bin_clear) \
- PASS(17, fluid_bin_fill) \
- PASS(19, fluid_marker_surface) \
- PASS(20, fluid_marker_publish) \
- PASS(21, fluid_pressure_surface) \
- PASS(22, fluid_reduce_volume) \
- PASS(23, fluid_reduce_total) \
- PASS(24, fluid_wet_spread) \
- PASS(25, fluid_wet_publish) \
- PASS(26, fluid_film_reduce) \
- PASS(27, fluid_film_total) \
- PASS(30, fluid_mass) \
- PASS(31, fluid_density_mask) \
- PASS(32, fluid_density_mask_expand) \
- PASS(33, fluid_density_mask_publish)
+enum FluidPass {
+    fluid_init,
+    fluid_transfer_velocity,
+    fluid_divergence,
+    fluid_pressure_red,
+    fluid_pressure_black,
+    fluid_project,
+    fluid_volume,
+    fluid_correct,
+    fluid_reset_correction,
+    fluid_marker_init,
+    fluid_marker_advect,
+    fluid_bin_clear,
+    fluid_bin_fill,
+    fluid_marker_surface,
+    fluid_marker_publish,
+    fluid_pressure_surface,
+    fluid_reduce_volume,
+    fluid_reduce_total,
+    fluid_wet_spread,
+    fluid_wet_publish,
+    fluid_film_reduce,
+    fluid_film_total,
+    fluid_mass,
+    fluid_density_mask,
+    fluid_density_mask_expand,
+    fluid_density_mask_publish,
+};
 #include "fluid/entry.slang"

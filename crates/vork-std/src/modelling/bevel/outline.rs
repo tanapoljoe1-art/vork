@@ -651,17 +651,8 @@ impl<'a, 'b> Kinetic<'a, 'b> {
                 a.total_cmp(&b)
             })
             .unwrap();
-        // A corner on an outline side, end points included, meets it.
-        for k in 0..3 {
-            if self.across[t][k] != OUTLINE {
-                continue;
-            }
-            let (a, b, m) = (p[k], p[(k + 1) % 3], p[(k + 2) % 3]);
-            let d = b - a;
-            let s = (m - a).dot(d) / d.length_squared().max(f64::MIN_POSITIVE);
-            if (-1e-6..=1. + 1e-6).contains(&s) {
-                return Flat::Contact(v[(k + 2) % 3], v[k]);
-            }
+        if self.across[t][long] == OUTLINE {
+            return Flat::Contact(v[(long + 2) % 3], v[long]);
         }
         // A corner arriving on another that is not its neighbour meets that
         // one's edge.
@@ -719,7 +710,7 @@ impl<'a, 'b> Kinetic<'a, 'b> {
     /// and `w` is that width; or all three corners are, and `w` is within
     /// about the square root of the precision of it, as a flattening where
     /// three corners pass through one point is a double root. The corners
-    /// are tested at the width the edge vanishes, which is found exactly.
+    /// are tested at the width the edge vanishes, as computed from the two corner paths.
     fn explained(&self, t: usize, w: f64) -> bool {
         let v = self.triangles[t];
         let p = v.map(|g| self.paths[g]);
@@ -739,7 +730,7 @@ impl<'a, 'b> Kinetic<'a, 'b> {
         }) || v
             .into_iter()
             .flat_map(vanishing)
-            .any(|x| (x - w).abs() <= AT_ONCE.sqrt() * x && (0..3).all(|i| together(i, x)))
+            .any(|x| (x - w).abs() <= 8. * f64::EPSILON.sqrt() * x && (0..3).all(|i| together(i, x)))
     }
 
     /// The contacts at the first width in `(0, end]` where a corner meets an
@@ -846,23 +837,26 @@ fn flattens(p: [Path; 3], vanishing: &[f64], now: f64, end: f64) -> Option<f64> 
     if area < -flat || (area <= flat && (slope < 0. || (slope == 0. && c2 < 0.))) {
         return Some(now);
     }
-    // Candidates, each with whether to polish it: the roots of the
-    // polynomial about width zero and about `end` (where the corners of an
-    // outline closing on a point are close), or the widths sides vanish at,
-    // which are exact, and the other root found from one of them.
+    // An admitted disappearance may miss the edge transversely. Only
+    // deflate a genuinely quadratic polynomial at a root whose residual
+    // is within rounding error. Otherwise solve in both coordinate frames.
     let mut found = [(f64::NAN, false); 4];
-    match *vanishing {
-        [] => {
-            let ([e0, e1, e2], ..) = about(end);
-            let near = roots(e0, e1, e2, end).map(|t| end + t);
-            for (slot, w) in found.iter_mut().zip(roots(c0, c1, c2, end).chain(near)) {
-                *slot = (w, true);
-            }
+    let known = vanishing.iter().copied().find(|&w| {
+        let magnitude = c0.abs() + w * (c1.abs() + w * c2.abs());
+        w > 0. && about(w).0[0].abs() <= 4. * f64::EPSILON * magnitude
+    });
+    if let Some(w) = known
+        && !near_linear(c1, c2, end)
+    {
+        // About the known root the other factor is slope + c2 * delta.
+        let slope = about(w).0[1];
+        found[..2].copy_from_slice(&[(w, false), (w - slope / c2, true)]);
+    } else {
+        let ([e0, e1, e2], ..) = about(end);
+        let near = roots(e0, e1, e2, end).map(|t| end + t);
+        for (slot, w) in found.iter_mut().zip(roots(c0, c1, c2, end).chain(near)) {
+            *slot = (w, true);
         }
-        // c2 (w - w0) (w - w1) has c0 = c2 w0 w1.
-        [w] if c2 != 0. => found[..2].copy_from_slice(&[(w, false), (c0 / (c2 * w), true)]),
-        [w] => found[0] = (w, false),
-        [w, x, ..] => found[..2].copy_from_slice(&[(w, false), (x, false)]),
     }
     found
         .into_iter()
@@ -880,11 +874,15 @@ fn flattens(p: [Path; 3], vanishing: &[f64], now: f64, end: f64) -> Option<f64> 
         .min_by(f64::total_cmp)
 }
 
+fn near_linear(c1: f64, c2: f64, span: f64) -> bool {
+    c2.abs() * span <= 1e-12 * c1.abs().max(f64::MIN_POSITIVE)
+}
+
 /// The real roots of `c0 + c1 w + c2 w^2`, ascending, for widths up to
 /// `span`.
 fn roots(c0: f64, c1: f64, c2: f64, span: f64) -> impl Iterator<Item = f64> {
     let mut roots = [None; 2];
-    if c2.abs() * span <= 1e-12 * c1.abs().max(f64::MIN_POSITIVE) {
+    if near_linear(c1, c2, span) {
         if c1 != 0. {
             roots[0] = Some(-c0 / c1);
         }
@@ -933,6 +931,58 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn flattening_past_outline_endpoint_flips_diagonal() {
+        let mut ring = square([false; 4]);
+        ring[2].d = DVec2::new(5e-7, -1.);
+        let rings = [ring];
+        let budget = Budget::new(usize::MAX);
+        let outline = Kinetic::new(
+            &rings,
+            Some((&[], &[[0, 1, 2], [0, 2, 3]])),
+            &[f64::INFINITY; 4],
+            1.,
+            &budget,
+        )
+        .unwrap();
+        assert!(matches!(outline.classify(0, 1.), Flat::Flip(2)));
+    }
+
+    #[test]
+    fn approximate_disappearance_does_not_replace_area_root() {
+        // At width one the moving corner has zero displacement along
+        // the original edge, but misses its endpoint transversely.
+        let residual = 1e-10;
+        for speed in [0., 1e-14, 1.] {
+            let p = [
+                Path {
+                    o: DVec2::ZERO,
+                    d: DVec2::ZERO,
+                },
+                Path {
+                    o: DVec2::X,
+                    d: DVec2::new(-1., residual),
+                },
+                Path {
+                    o: DVec2::ONE,
+                    d: DVec2::Y * speed,
+                },
+            ];
+            let w = flattens(p, &[1.], 0., 1.).unwrap();
+            // Area is (1-w)(1+speed*w) - residual*w.
+            assert!(((1. - w) * (1. + speed * w) - residual * w).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
+    fn earlier_flattening_is_distinct_from_double_root() {
+        let rings = [square([true; 4])];
+        let budget = Budget::new(usize::MAX);
+        let outline = Kinetic::new(&rings, None, &[0.5; 4], 0.5, &budget).unwrap();
+        assert!(outline.explained(0, 0.5));
+        assert!(!outline.explained(0, 0.5 - 1e-6));
     }
 
     #[test]
@@ -1349,8 +1399,13 @@ mod tests {
                     assert!(matches!(event, Event::Collapse(..)), "{event:?}");
                     assert!((w - reach).abs() < 1e-9 * reach, "{w} against {reach}");
                 }
-                // corners - 3 cuts and a merge, then corners - 2 triangles.
-                assert_eq!(steps, 2 * corners as u64 - 4, "{n} points, star {star}");
+                // Removing the fan and scheduling its triangles takes about two
+                // steps per corner. Rounded paths can also flip diagonals
+                // shortly before they converge.
+                assert!(
+                    steps <= 3 * corners as u64,
+                    "{steps} steps for {n} points, star {star}"
+                );
             }
         }
     }

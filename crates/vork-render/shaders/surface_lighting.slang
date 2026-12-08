@@ -423,7 +423,7 @@ SurfaceAlbedo base_albedo<V:IVariant>(Closure c,Layers l,float3 view,SpecularRes
     let roughness=specular_roughness(l.base.specular_roughness);
     let moments=brdf_moments(float2(max(dot(c.geometry_normal,view),.0001),roughness));
     return SurfaceAlbedo(direct_diffuse(l.base,view,diffuse_albedo,reflection_scale)*REG_PI,
-        reflection_scale*specular_reflectance(specular,moments,internal_reflection_quadrature<V>(c)));
+        reflection_scale*specular_reflectance(specular,moments,directional_dielectric_response<V>(l.base)));
 }
 float coat_moment_albedo(Closure c,Layers l,float3 view) {
     let moments=brdf_moments(float2(max(dot(c.geometry_coat_normal,view),.0001),specular_roughness(c.coat_roughness))).rg;

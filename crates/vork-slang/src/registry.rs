@@ -72,6 +72,11 @@ optical_layout! {
     transmission_depth [1] => OPTICAL_TRANSMISSION_DEPTH,
 }
 
+pub fn pack_surface_bucket(bucket: u32, subsurface: bool) -> f32 {
+    let flag = if subsurface { MATERIAL_SUBSURFACE_BIT } else { 0 };
+    f32::from_bits((bucket << MATERIAL_SURFACE_BUCKET_SHIFT) | flag)
+}
+
 pub fn optical_blocks_straight_crossing(words: &[u32; OPTICAL_WORDS]) -> bool {
     let ior = f32::from_bits(words[OPTICAL_IOR]);
     ior > 0. && ior != 1. && f32::from_bits(words[OPTICAL_SPECULAR_WEIGHT]) == 1.
@@ -490,6 +495,7 @@ registry! {
     // Key words per visibility slot: draw + 1, object, primitive.
     VISIBILITY_KEY_WORDS: u32 => u32, "REG_VISIBILITY_KEY_WORDS" = 2;
     // Camera bin metadata: first result, sampled flag, count, centroid/lens sums and footprint.
+    CAMERA_SINGLE_METADATA_WORDS: u32 => u32, "REG_CAMERA_SINGLE_METADATA_WORDS" = 3;
     CAMERA_EVALUATION_METADATA_WORDS: u32 => u32, "REG_CAMERA_EVALUATION_METADATA_WORDS" = 10;
     // Opaque table work maps source visibility records to compact band-local results.
     CAMERA_IMPLICIT_SLOTS: u32 => u32, "REG_CAMERA_IMPLICIT_SLOTS" = 64;
@@ -545,10 +551,12 @@ registry! {
     // InterlockedMax retains the highest diagnostic. Nonfinite output from an
     // incomplete reservation may be retried, so both output diagnostics must
     // rank below every independent failure that must refuse the attempt.
+    /// Grow the ranked coverage pool before judging its provisional output.
+    COVERAGE_ID_POOL_EXHAUSTED: u32 => u32, "REG_COVERAGE_ID_POOL_EXHAUSTED" = u32::MAX - 16;
     /// Invalid scene-linear radiance refuses the exposure before publication.
-    RADIANCE_NONFINITE: u32 => u32, "REG_RADIANCE_NONFINITE" = u32::MAX - 16;
+    RADIANCE_NONFINITE: u32 => u32, "REG_RADIANCE_NONFINITE" = u32::MAX - 17;
     PATH_LAYOUT_INVALID: u32 => u32, "REG_PATH_LAYOUT_INVALID" = u32::MAX - 15;
-    DISPLAY_NONFINITE: u32 => u32, "REG_DISPLAY_NONFINITE" = u32::MAX - 17;
+    DISPLAY_NONFINITE: u32 => u32, "REG_DISPLAY_NONFINITE" = u32::MAX - 18;
     /// A view returned code values for a display other than the stage's destination: an independent failure.
     VIEW_DESTINATION: u32 => u32, "REG_VIEW_DESTINATION" = u32::MAX - 13;
     /// Invalid environment source radiance is independent of provisional output.
@@ -628,7 +636,6 @@ registry! {
     LOOP_SITE_CELL_INTERVAL: u32 => u32, "REG_LOOP_SITE_CELL_INTERVAL" = 30;
     LOOP_SITE_FIELD_DESCRIPTOR: u32 => u32, "REG_LOOP_SITE_FIELD_DESCRIPTOR" = 31;
     LOOP_SITE_MERGE_FIELD: u32 => u32, "REG_LOOP_SITE_MERGE_FIELD" = 32;
-    LOOP_SITE_SCREEN_FIELD: u32 => u32, "REG_LOOP_SITE_SCREEN_FIELD" = 33;
     LOOP_SITE_STRAIGHT_SHADOW: u32 => u32, "REG_LOOP_SITE_STRAIGHT_SHADOW" = 34;
     LOOP_SITE_STAGED_CLOSEST: u32 => u32, "REG_LOOP_SITE_STAGED_CLOSEST" = 35;
     LOOP_SITE_FLIGHT_TRIANGLE: u32 => u32, "REG_LOOP_SITE_FLIGHT_TRIANGLE" = 36;
@@ -786,6 +793,9 @@ registry! {
     /// Linear inverse-CDF intervals for the fixed Cycles Blackman–Harris film.
     PATH_FILTER_INTERVALS: usize => u32, "REG_PATH_FILTER_INTERVALS" = 1024;
     PATH_SOLID_WORDS: usize => u32, "REG_PATH_SOLID_WORDS" = 7;
+    // MaterialRecord.extra.w stores the subsurface flag below the surface bucket.
+    MATERIAL_SUBSURFACE_BIT: u32 => u32, "REG_MATERIAL_SUBSURFACE_BIT" = 1;
+    MATERIAL_SURFACE_BUCKET_SHIFT: u32 => u32, "REG_MATERIAL_SURFACE_BUCKET_SHIFT" = 1;
     // glTF COLOR_0 multiplies baseColor; authored OpenPBR does not consume vertex colour.
     // Null interface retained solely to bound participating coefficients.
     FLAG_INTERIOR_MEDIUM: u32 => u32, "REG_FLAG_INTERIOR_MEDIUM" = 1 << 22;
@@ -816,6 +826,7 @@ registry! {
     FLAG_NO_SOLID_BOUNDARY: u32 => u32, "REG_FLAG_NO_SOLID_BOUNDARY" = 16384;
     FLAG_CONSTANT_BOUNDARY: u32 => u32, "REG_FLAG_CONSTANT_BOUNDARY" = 32768;
     FLAG_NULL_CONNECTION: u32 => u32, "REG_FLAG_NULL_CONNECTION" = 256;
+    FLAG_GLTF_DIELECTRIC_SPECULAR: u32 => u32, "REG_FLAG_GLTF_DIELECTRIC_SPECULAR" = 1 << 24;
     FLAG_GLTF_UNLIT: u32 => u32, "REG_FLAG_GLTF_UNLIT" = 64;
     FLAG_VERTEX_COLOR: u32 => u32, "REG_FLAG_VERTEX_COLOR" = 8;
     // One fractional crossing per tap, plus the two endpoints.
@@ -970,8 +981,6 @@ pub const LOOP_SITES: &[LoopSite] = &[
     LoopSite { site: LOOP_SITE_FIELD_DESCRIPTOR, name: "dielectric_scene.slang next_field_root descriptor scan",
         limit: LoopLimit::Installed("the installed field descriptor count"), fix: "check field descriptor traversal" },
     LoopSite { site: LOOP_SITE_MERGE_FIELD, name: "dielectric_scene.slang field merge",
-        limit: LoopLimit::Installed("the sum of the installed field crossing allowances"), fix: "check implicit-field crossing progression" },
-    LoopSite { site: LOOP_SITE_SCREEN_FIELD, name: "screen_secondary.slang field merge",
         limit: LoopLimit::Installed("the sum of the installed field crossing allowances"), fix: "check implicit-field crossing progression" },
     LoopSite { site: LOOP_SITE_STRAIGHT_SHADOW, name: "staged_hit.slang combined AS and field candidate walk",
         limit: LoopLimit::Installed("the AS crossing allowance plus installed field visits and both phase transitions"), fix: "reduce overlapping geometry or check the field descriptors" },
@@ -1168,15 +1177,22 @@ mod diagnostic_tests {
 mod diagnostic_order_tests {
     use super::*;
     #[test]
-    fn independent_failures_outrank_retryable_output_diagnostics() {
+    fn coverage_growth_outranks_provisional_output() {
+        for output in [RADIANCE_NONFINITE, DISPLAY_NONFINITE] {
+            assert!(COVERAGE_ID_POOL_EXHAUSTED > output);
+        }
+    }
+
+    #[test]
+    fn independent_failures_outrank_coverage_growth() {
         let independent = [PATH_LAYOUT_INVALID,  PATH_MEDIUM_DISTANCE, PATH_MEDIUM_INVALID,
             PATH_MEDIUM_WORK, PATH_BOUNDARY_OVERFLOW, PATH_BOUNDARY_AMBIGUOUS,
             PATH_MEDIUM_MAJORANT, PATH_PROPAGATION_ERROR, CAMERA_RAY_INVALID,
             PATH_MEDIUM_DIVERGENT, CAMERA_COVERAGE_INVALID, IMPLICIT_INVALID,
             GEOMETRY_NONFINITE, ENVIRONMENT_INVALID, VIEW_DESTINATION, LOOP_EXHAUSTED];
         for code in independent {
-            assert!(code > RADIANCE_NONFINITE && code > DISPLAY_NONFINITE,
-                "independent diagnostic {code} must survive concurrent nonfinite output");
+            assert!(code > COVERAGE_ID_POOL_EXHAUSTED,
+                "independent diagnostic {code} must survive concurrent coverage overflow");
         }
     }
 }

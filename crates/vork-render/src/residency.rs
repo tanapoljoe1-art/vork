@@ -406,6 +406,25 @@ pub(crate) fn gpu_headroom(device: &wgpu::Device) -> Option<u64> {
     gpu_usage_headroom(device).map(|(_, free)| free)
 }
 
+/// Upper bound for a buffer upload. Growth headroom excludes reusable space
+/// in existing blocks and memory that allocation pressure can reclaim.
+pub(crate) fn buffer_room(device: &wgpu::Device, capacity: u64, needed: u64) -> u64 {
+    let Some(limit) = wgpu::hal::worker_memory::limit() else { return capacity; };
+    let capacity = capacity.min(limit);
+    let growth = gpu_headroom(device).unwrap_or(0);
+    if needed <= growth || needed > capacity {
+        return capacity;
+    }
+    let slack = device.generate_allocator_report().map_or(0, |report| {
+        // External allocations can contribute to total_reserved_bytes, but
+        // only allocator-managed blocks can supply space for a new buffer.
+        let blocks: u64 = report.blocks.iter().map(|block| block.size).sum();
+        blocks.saturating_sub(report.total_allocated_bytes)
+    });
+    capacity.min(growth.saturating_add(slack)
+        .saturating_add(crate::gpu_memory::ledger(device).retained_bytes()))
+}
+
 pub(crate) fn available(device: &wgpu::Device) -> Option<u64> {
     let native = native_available(device);
     if wgpu::hal::worker_memory::limit().is_none() { return native; }

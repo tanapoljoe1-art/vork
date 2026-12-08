@@ -15,9 +15,7 @@ NVIDIA Linux indices with nvidia-smi.
 Use a positive whole number of MiB. The default uses device headroom. The allowance
 covers the worker across session edits and worker replacement. Driver-internal and
 third-party scratch memory can exceed this budget.
-In 0.9.0 the limit does not cover static geometry page uploads.
-If the geometry exceeds available GPU memory, vork can run out of memory instead of
-refusing the scene up front.
+Static geometry page and object storage estimates use the worker allowance during scene installation.
 
 For view and colour settings, kept sessions and movies, use vork help render --all.
 For sound sources, gain, mute and WAV export, see vork help sound.

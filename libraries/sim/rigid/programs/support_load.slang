@@ -1,7 +1,7 @@
 // Estimate missing warm-start impulses for a stationary load path. The
 // ordinary coloured solve can reduce the estimate to zero, change its
 // pressure distribution or add friction. No mass or pose is constrained.
-struct Inputs { uint body_count; uint pair_capacity; float3 gravity; float interval; uint lanes; };
+struct Inputs { uint pair_capacity; float3 gravity; float interval; uint lanes; };
 groupshared uint missing[64];
 groupshared uint endpoints[64], initialCount[64];
 

@@ -95,6 +95,78 @@ fn final_tessellated_points_install_one_area_leaf_per_placement() -> Result<()> 
 }
 
 #[test]
+fn ray_reflections_without_gi_allocate_and_validate_emitter_weights() -> Result<()> {
+    let renderer = pollster::block_on(Renderer::create(
+        DeviceNeeds::ALL,
+        DeviceMode::Noop(NoopWork::Check { shaders: false }),
+    ))?;
+    let base = Path::new(".");
+    let settings = || -> Result<vork_scene::Settings> {
+        let mut settings = vork_scene::Profile::load("std/final")?.resolve(&Default::default())?;
+        let raster = settings.integrator.raster_mut().expect("raster profile");
+        raster.fast_gi = None;
+        raster.reflections = vork_scene::Reflections::Ray;
+        raster.refraction = vork_scene::Refraction::Environment;
+        Ok(settings)
+    };
+    let build_scene = |emissive: bool| -> Result<Scene> {
+        let mut nodes = vec![
+            serde_json::json!({"type": "camera", "translation": [0, 2, 4], "target": [0, 0, 0],
+                "material": {"program": "std/camera", "inputs": {"lens": 50}}}),
+            serde_json::json!({"type": "mesh", "name": "floor",
+                "geometry": {"attributes": {"POSITION": {"type": "vec3", "data": [[-4,0,-4],[4,0,-4],[4,0,4],[-4,0,4]]}},
+                    "indices": {"type": "u32", "data": [0,2,1,0,3,2]}},
+                "materials": [{"inputs": {"base_metalness": 1.0, "specular_roughness": 0.2}}]}),
+        ];
+        if emissive {
+            nodes.push(serde_json::json!({"type": "mesh", "name": "emitter",
+                "geometry": {"attributes": {"POSITION": {"type": "vec3", "data": [[-1,2,-1],[1,2,-1],[1,2,1],[-1,2,1]]}},
+                    "indices": {"type": "u32", "data": [0,1,2,0,2,3]}},
+                "materials": [{"inputs": {"emission_color": [1, 1, 1], "emission_luminance": 20}}]}));
+        }
+        let mut scene = crate::test_scene(serde_json::json!({
+            "version": 2,
+            "render": {"resolution": [32, 32]},
+            "nodes": nodes
+        }), base)?;
+        scene.apply_settings(settings()?)?;
+        Ok(scene)
+    };
+
+    // With mesh emitters and ray reflections (no GI, probes, or medium sources):
+    // both topology and float emitter_weights must be installed and validated.
+    let installed = renderer.install(build_scene(true)?, base)?;
+    let rays = installed.rays.as_ref().expect("ray reflections install rays");
+    assert_eq!(rays.emitter_sources, 1, "mesh emitter topology must record the source");
+    assert!(rays.emitter_weights.is_some(), "ray reflections without GI must allocate emitter_weights");
+    let objects = init(&renderer.device, "test objects", bytemuck::cast_slice(&gpu_objects(&installed.objects)),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+    let deforms: Vec<_> = (0..installed.draws.len()).map(|_| None).collect();
+    let mut frame_rays = rt::FrameRays::new(&installed, &renderer, &objects, &deforms)?
+        .expect("frame rays for reflections");
+    let weights_buf = frame_rays.emitter_weights_binding(rays)?;
+    assert!(std::ptr::eq(weights_buf, &frame_rays.emitter_weights.as_ref().unwrap().buffer),
+        "binding must return the float emitter_weights buffer, not alpha");
+    frame_rays.emitter_weights = None;
+    assert!(frame_rays.emitter_weights_binding(rays).is_err(),
+        "non-empty emitter topology must reject missing emitter_weights instead of binding alpha");
+
+    // Without mesh emitters: no weights tree is allocated, and binding succeeds with the placeholder.
+    let installed_empty = renderer.install(build_scene(false)?, base)?;
+    let rays_empty = installed_empty.rays.as_ref().expect("ray reflections install rays");
+    assert_eq!(rays_empty.emitter_sources, 0);
+    assert!(rays_empty.emitter_weights.is_none());
+    let objects_empty = init(&renderer.device, "test objects empty", bytemuck::cast_slice(&gpu_objects(&installed_empty.objects)),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+    let deforms_empty: Vec<_> = (0..installed_empty.draws.len()).map(|_| None).collect();
+    let frame_rays_empty = rt::FrameRays::new(&installed_empty, &renderer, &objects_empty, &deforms_empty)?
+        .expect("frame rays for empty reflections");
+    let placeholder = frame_rays_empty.emitter_weights_binding(rays_empty)?;
+    assert!(std::ptr::eq(placeholder, &rays_empty.alpha));
+    Ok(())
+}
+
+#[test]
 #[ignore="requires pinned Slang and Vulkan (lavapipe works)"]
 fn proposal_histogram_matches_defensive_mixture_and_reports_zero_mass()->Result<()> {
     let r=Renderer::new()?;

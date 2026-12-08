@@ -1,5 +1,4 @@
 import json
-import sys
 from .._engine import run_engine
 
 
@@ -8,8 +7,6 @@ def build(builder, scene, options):
                        input=json.dumps({'scene': scene, 'options': options}, allow_nan=False))
     if reply.returncode:
         raise ValueError(reply.stderr.strip())
-    if reply.stderr and sys.stderr is not None:
-        sys.stderr.write(reply.stderr)
     response = json.loads(reply.stdout)
     scene.update(response['scene'])
     return response['result']

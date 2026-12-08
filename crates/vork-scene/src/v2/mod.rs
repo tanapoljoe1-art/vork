@@ -160,6 +160,12 @@ impl Scene {
             .cloned().collect())
     }
 
+    /// Volume takes publish sparse grids instead of rows in the named storage buffers.
+    pub fn is_volume_take_destination(&self, name: &str) -> bool {
+        self.geometry.values().filter(|g| matches!(g.topology, Topology::Volume))
+            .any(|g| g.take_destinations().any(|destination| destination == name))
+    }
+
     /// Whether anything in the scene writes `buffer`: a take playing into it,
     /// or a compute material binding it writable. [`document_writes`] applies
     /// the same rule to a document that has not loaded.
@@ -961,23 +967,6 @@ mod tests {
         assert!(row[1].as_f64().unwrap().is_sign_negative());
         assert_eq!(row[2].as_number().unwrap().as_str(), "1e-1000");
         Ok(())
-    }
-
-    /// Admission does not read program source for fluid forms: the compiler's
-    /// parse decides whether a program defines compute after a fluid module
-    /// (vork-slang `compute_redefined_after_fluid_module`). Text that only
-    /// mentions the retired form, in a comment or an inactive block, loads.
-    #[test]
-    fn program_quoting_the_retired_fluid_wrapper_loads() {
-        let retired = "#include \"fluid/solver.slang\"\nvoid compute(ComputeContext ctx, Inputs inputs) { fluid_init(ctx); }\n";
-        for source in [
-            format!("struct Inputs {{}};\n/* Retired form:\n{retired}*/\n#define FLUID_PASS fluid_init\n#include \"fluid/solver.slang\"\n"),
-            format!("struct Inputs {{}};\n#if 0\n{retired}#endif\n#define FLUID_PASS fluid_init\n#include \"fluid/solver.slang\"\n"),
-        ] {
-            let document = serde_json::json!({"version": 2, "nodes": [], "programs": {"init": {"source": source, "schedule": "simulation", "dispatch": 1}}});
-            let bytes = serde_json::to_vec(&document).unwrap();
-            Scene::parse_json_with_source(&bytes, &bytes, None).unwrap();
-        }
     }
 
     #[test]

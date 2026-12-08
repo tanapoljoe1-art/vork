@@ -15,7 +15,7 @@ mod path_queue_tail {
     include!(concat!(env!("OUT_DIR"), "/path_queue_tail.rs"));
 }
 use path_queue_tail as layout;
-pub(crate) use path_queue_tail::{FLAT_LAMP_CAPACITY, MARKER_RECORD_LIT};
+pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, FLAT_LAMP_CAPACITY, MARKER_RECORD_LIT};
 mod pool;
 pub(crate) mod stages;
 use stages::{Launch, PathStage};
@@ -359,7 +359,7 @@ impl Occupancy {
 /// hold one point at one time. Solids that never move overlap as their world
 /// bounds do. A solid moved by animation moves rigidly with the nearest node on
 /// its chain that animates itself (a transform track, an aim, a glTF clip); the
-/// solids moved by one such node keep their relative placement, so they overlap
+/// solids sampling one such node at the same time offset keep their relative placement, so they overlap
 /// as their bounds do in that node's frame, whatever it does over time, scale
 /// 0 included. Each such group can overlap anything, so their capacities add.
 /// Animated materials do not move geometry.
@@ -425,8 +425,8 @@ pub(crate) fn occupancy(solids: &Solids, draws: &[install::Draw], roots: &[insta
             Some(_) if chain.iter().any(|&n| nodes[n].embedded.is_some()) => fixed.push(UNBOUNDED),
             Some(mover) => {
                 let relative = chain.iter().rev().fold(Mat4::IDENTITY, |m, &n| m * nodes[n].node.transform.matrix()) * root.local;
-                // An instance time offset shifts only its own node's animation.
-                let offset = if mover == root.node {root.time_offset.to_bits()} else {0};
+                // Instance pose sampling shifts the entire ancestor chain.
+                let offset = root.time_offset_key();
                 // Relative placement: the kernel's margin also grows with the
                 // node's world translation, which this does not bound.
                 groups.entry((mover, offset)).or_default().push(placed(id, relative));
@@ -692,26 +692,6 @@ pub(crate) enum MediumFirstOutputs {
 
 pub(crate) const MEDIUM_FIRST_OUTPUTS: u32 = MediumFirstOutputs::Coverage as u32;
 
-// STOPGAP until stage 49's medium leg leaves the chord loop without a
-// per-chord call (path small stages; #5097 shows a one-site leg compiles
-// on Mesa 25.2.8 but costs NVIDIA a call per chord), or until vork's RADV
-// floor is Mesa 25.3.4.
-// RADV compiles a raygen with one resume shader per callable site, each
-// holding the rest of its loop. Stage 49's chord loop has three or four
-// sites, and ACO's 32-bit liveness allocator wraps before Mesa 25.3.4
-// (Mesa commit 874255e8). Every other release engine compiles there.
-pub(crate) fn radv_aco_stage_limit(mode: u32) -> Option<&'static str> {
-    (mode == 49).then_some("custom ray propagation through participating media")
-}
-
-fn check_radv_aco_stages(driver: Option<&str>, modes: impl IntoIterator<Item = u32>) -> Result<()> {
-    if let Some(driver) = driver
-        && let Some(reason) = modes.into_iter().filter_map(radv_aco_stage_limit).last() {
-        anyhow::bail!("RADV ({driver}) cannot safely compile {reason}. Update to Mesa 25.3.4 or later.");
-    }
-    Ok(())
-}
-
 impl MediumFirstOutputs {
     pub(crate) const VARIANTS: [Self; 3] = [Self::Coverage, Self::Opaque, Self::TriangleGuides];
 
@@ -782,73 +762,86 @@ fn visit_engine_batches(
     supports_builtin_compute: bool,
     exhaustive: bool,
     selected: &[u32],
-    mut visit: impl FnMut(&crate::slang_forward::SlangScene, &mut [(u32, bool)], FilmPass) -> Result<()>,
+    mut visit: impl FnMut(&crate::slang_forward::SlangScene, &mut [(u32, bool)]) -> Result<()>,
 ) -> Result<()> {
     let mut scene = crate::slang_forward::SlangScene::queued_mesh();
     scene.setup_catalogue = true;
-    // This catalogue prepares the affine work layout used by camera film.
-    scene.affine_work_only = true;
     scene.native_curves = false;
-    let mut visit = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)], pass: FilmPass| -> Result<()> {
-        visit(scene, jobs, pass)?;
+    // A Vulkan Surface with glTF dielectric-only specular factors has a distinct
+    // Fresnel response. Keep both engines available for every Surface layout.
+    let mut visit = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
+        visit(scene, jobs)?;
+        if backend == wgpu::Backend::Vulkan {
+            let mut surface: Vec<_> = jobs.iter().copied()
+                .filter(|&(mode, _)| mode == crate::slang_forward::SURFACE_STAGE).collect();
+            if !surface.is_empty() {
+                let mut gltf = scene.clone();
+                gltf.gltf_dielectric_specular = true;
+                visit(&gltf, &mut surface)?;
+            }
+        }
+        Ok(())
+    };
+    let mut visit = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
+        visit(scene, jobs)?;
         let mut receivers: Vec<_> = jobs.iter().copied()
             .filter(|&(mode, _)| PathStage::of(mode).lit_direction).collect();
         if !receivers.is_empty() {
             let mut direction = scene.clone();
             direction.setup_lit_direction = true;
-            visit(&direction, &mut receivers, pass)?;
+            visit(&direction, &mut receivers)?;
         }
         if backend == wgpu::Backend::Vulkan && supports_builtin_compute && jobs.contains(&(0, false)) {
             let mut callable = scene.clone();
-            callable.setup_callable_surface = true;
-            visit(&callable, &mut [(0, false)], pass)?;
+            callable.surface_calls = Some(true);
+            visit(&callable, &mut [(0, false)])?;
         }
         Ok(())
     };
-    let mut visit_lamps = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)], pass: FilmPass| -> Result<()> {
-        visit(scene, jobs, pass)?;
+    let mut visit_lamps = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
+        visit(scene, jobs)?;
         let mut lamp_jobs: Vec<_> = jobs.iter().copied()
             .filter(|&(mode, flight)| PathStage::of(mode).lamp_hits && !flight).collect();
         if !lamp_jobs.is_empty() {
             let mut lamps = scene.clone();
             lamps.shared_lamp_hits = true;
-            visit(&lamps, &mut lamp_jobs, pass)?;
+            visit(&lamps, &mut lamp_jobs)?;
         }
         // An environment-only scene drops the local proposals from Surface.
         // Lamp counts share one recipe and choose flat or tree at run time.
         if !scene.path_field_sources && jobs.contains(&(crate::slang_forward::SURFACE_STAGE, false)) {
             let mut environment = scene.clone();
             environment.no_local_surface_sources = true;
-            visit(&environment, &mut [(crate::slang_forward::SURFACE_STAGE, false)], pass)?;
+            visit(&environment, &mut [(crate::slang_forward::SURFACE_STAGE, false)])?;
         }
         Ok(())
     };
-    let mut visit_surface = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)], pass: FilmPass| -> Result<()> {
-        visit_lamps(scene, jobs, pass)?;
+    let mut visit_surface = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
+        visit_lamps(scene, jobs)?;
         if exhaustive {
             for prune in &crate::slang_forward::STAGE_PRUNES {
                 let mut pruned: Vec<_> = jobs.iter().copied().filter(|&(mode, flight)| prune.applies(scene, mode, flight)).collect();
                 if pruned.is_empty() { continue; }
                 let mut kept = scene.clone();
                 (prune.keep)(&mut kept);
-                visit_lamps(&kept, &mut pruned, pass)?;
+                visit_lamps(&kept, &mut pruned)?;
             }
         }
         let mut surface: Vec<_> = jobs.iter().copied().filter(|&(mode, _)| mode == crate::slang_forward::SURFACE_STAGE).collect();
         if exhaustive && !surface.is_empty() {
             let mut curves = scene.clone();
             curves.native_curves = true;
-            visit_lamps(&curves, &mut surface, pass)?;
+            visit_lamps(&curves, &mut surface)?;
             if surface.contains(&(0, false)) {
                 curves.path_field_sources = true;
-                visit_lamps(&curves, &mut [(0, false)], pass)?;
+                visit_lamps(&curves, &mut [(0, false)])?;
             }
         }
         if surface.contains(&(0, false)) {
             if scene.surface_response.no_film() {
                 let mut base = scene.clone();
                 base.surface_response = crate::slang_forward::SurfaceResponse::Base;
-                visit_lamps(&base, &mut [(0, false)], pass)?;
+                visit_lamps(&base, &mut [(0, false)])?;
             }
         }
         // The pane Surface and visibility variants exceed the plain donor's warmup budget.
@@ -861,7 +854,7 @@ fn visit_engine_batches(
                 pane.triangle_flight = true;
                 pane.procedural_hits = false;
                 pane.native_curves = false;
-                visit_lamps(&pane, &mut pane_jobs, pass)?;
+                visit_lamps(&pane, &mut pane_jobs)?;
             }
         }
         Ok(())
@@ -876,7 +869,7 @@ fn visit_engine_batches(
         scene.surface_response = crate::slang_forward::SurfaceResponse::NoFilm;
         jobs.retain(|&(mode, flight)| !flight || mode == 46);
     }
-    visit_surface(&scene, &mut jobs, FilmPass::First)?;
+    visit_surface(&scene, &mut jobs)?;
     for (repeated, sensor) in [(true, false), (false, true), (true, true)] {
         if sensor && !exhaustive { continue; }
         let mut variants: Vec<_> = jobs.iter().copied().filter(|&(mode, _)| {
@@ -893,7 +886,7 @@ fn visit_engine_batches(
         if sensor {
             std::sync::Arc::make_mut(local.camera.as_mut().expect("standard camera")).sensor = true;
         }
-        visit_surface(&local, &mut variants, FilmPass::First)?;
+        visit_surface(&local, &mut variants)?;
     }
     // Keep both fixed medium engines in the setup catalogue. Thin scenes
     // use the original interval layout. Only the thick engine carries cells.
@@ -904,14 +897,14 @@ fn visit_engine_batches(
         local.medium = Some(std::sync::Arc::new(crate::medium::Native {
             spatial_majorants: true, ..Default::default()
         }));
-        visit_surface(&local, &mut spatial_jobs, FilmPass::First)?;
+        visit_surface(&local, &mut spatial_jobs)?;
         if exhaustive {
             spatial_jobs.retain(|&(mode, _)| {
                 let variant = StageVariant::select(mode, false, true);
                 variant.medium_sensor || variant.flight_sensor
             });
             std::sync::Arc::make_mut(local.camera.as_mut().unwrap()).sensor = true;
-            visit_surface(&local, &mut spatial_jobs, FilmPass::First)?;
+            visit_surface(&local, &mut spatial_jobs)?;
         }
     }
     // Ship and warm the volume-source receiver engine.
@@ -922,29 +915,26 @@ fn visit_engine_batches(
         local.medium = Some(std::sync::Arc::new(crate::medium::Native {
             volume_emitters: true, ..Default::default()
         }));
-        visit_surface(&local, &mut source_jobs, FilmPass::First)?;
+        visit_surface(&local, &mut source_jobs)?;
         std::sync::Arc::make_mut(local.medium.as_mut().unwrap()).spatial_majorants = true;
-        visit_surface(&local, &mut source_jobs, FilmPass::First)?;
+        visit_surface(&local, &mut source_jobs)?;
     }
     if !selected.is_empty() { return Ok(()); }
     if backend == wgpu::Backend::Metal {
         let mut triangle = scene.clone();
         triangle.native_triangle_closest = true;
-        visit_surface(&triangle, &mut [(2, false)], FilmPass::First)?;
+        visit_surface(&triangle, &mut [(2, false)])?;
         triangle.closest_filter_programs.insert(0);
-        visit_surface(&triangle, &mut [(2, false)], FilmPass::First)?;
+        visit_surface(&triangle, &mut [(2, false)])?;
     }
     // Both film configurations occur in ordinary scenes. Only the two
     // film-sensitive stages have a second raygen to install.
     use crate::slang_forward::SurfaceResponse;
     scene.surface_response = if scene.surface_response.no_film() { SurfaceResponse::Full } else { SurfaceResponse::NoFilm };
     jobs.retain(|&(mode, _)| PathStage::of(mode).film);
-    visit_surface(&scene, &mut jobs, FilmPass::Second)?;
+    visit_surface(&scene, &mut jobs)?;
     Ok(())
 }
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FilmPass { First, Second }
 
 /// Setup order for path stages: the longest compiler and driver work first.
 /// Curved traversal is a startup probe: leaving its driver build until the
@@ -965,38 +955,26 @@ fn common_group(scene: &crate::slang_forward::SlangScene, mode: u32) -> usize {
     stage.group.into()
 }
 
-/// Path setup jobs in order: each film pass longest first.
+/// Path setup jobs in order: longest first.
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
-fn setup_jobs(backend: wgpu::Backend, supports_builtin_compute: bool, selected: &[u32], exhaustive: bool,
-    affected_radv: Option<&str>) -> Result<[Vec<WarmJob>; 2]> {
-    check_radv_aco_stages(affected_radv, selected.iter().copied())?;
-    let mut passes: [Vec<WarmJob>; 2] = Default::default();
-    visit_engine_batches(backend, supports_builtin_compute, exhaustive, selected, |scene, batch, pass| {
+fn setup_jobs(backend: wgpu::Backend, supports_builtin_compute: bool, selected: &[u32], exhaustive: bool) -> Result<Vec<WarmJob>> {
+    let mut jobs = Vec::new();
+    visit_engine_batches(backend, supports_builtin_compute, exhaustive, selected, |scene, batch| {
         let scene = std::sync::Arc::new(scene.clone());
-        passes[(pass == FilmPass::Second) as usize].extend(batch.iter().copied()
-            .filter(|&(mode, _)| affected_radv.is_none() || radv_aco_stage_limit(mode).is_none())
+        jobs.extend(batch.iter().copied()
             .map(|(mode, flight)| (scene.clone(), mode, flight)));
         Ok(())
     })?;
-    if !exhaustive && selected.is_empty()
-        && matches!(backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal) {
-        // Glass and reflecting materials can need the second Surface recipe
-        // on their first frame. Queue it with the ordinary straight-ray stages.
-        let [first, second] = &mut passes;
-        first.append(second);
-        if backend == wgpu::Backend::Vulkan {
-            first.sort_by_key(|(scene, mode, _)| {
-                let group = common_group(scene, *mode);
-                // Start both opaque Surface builds before their shorter stages.
-                (group, group == 0 && *mode != 0)
-            });
-        } else {
-            first.sort_by_key(|(_, mode, _)| warm_priority(*mode));
-        }
-        return Ok(passes);
+    if !exhaustive && selected.is_empty() && backend == wgpu::Backend::Vulkan {
+        jobs.sort_by_key(|(scene, mode, _)| {
+            let group = common_group(scene, *mode);
+            // Start both opaque Surface builds before their shorter stages.
+            (group, group == 0 && *mode != 0)
+        });
+    } else {
+        jobs.sort_by_key(|(_, mode, _)| warm_priority(*mode));
     }
-    for jobs in &mut passes { jobs.sort_by_key(|(_, mode, _)| warm_priority(*mode)); }
-    Ok(passes)
+    Ok(jobs)
 }
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
@@ -1005,7 +983,7 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
     // The offline engine batches describe independent compiler inputs. Queue
     // them together so a slow surface stage cannot hold back sensor and film.
     let mut batches = Vec::new();
-    visit_engine_batches(r.adapter_info.backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), true, &[], |scene, jobs, _| {
+    visit_engine_batches(r.adapter_info.backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), true, &[], |scene, jobs| {
         batches.push((scene.clone(), jobs.to_vec()));
         Ok(())
     })?;
@@ -1015,7 +993,13 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
     #[cfg(target_os = "macos")]
     let metal_sources = crate::metal_libraries::source_dir();
     crate::programs::parallel_map_with_limit(&jobs, crate::programs::preparation_workers(), |&(scene, mode, flight)| {
-        let units = scene.path_stage_code(r, &empty, mode, flight, None)?;
+        let mut target = crate::slang_forward::PathTarget::new(r);
+        if r.adapter_info.backend == wgpu::Backend::Vulkan && PathStage::of(mode).medium_leg_unit {
+            target.split_medium_leg = true;
+            scene.path_stage_units(&target, &empty, mode, flight, None, false)?;
+            target.split_medium_leg = false;
+        }
+        let units = scene.path_stage_units(&target, &empty, mode, flight, None, false)?;
         #[cfg(target_os = "macos")]
         if let Some(directory) = &metal_sources {
             let source = std::str::from_utf8(&units[0].bytes)?;
@@ -1030,7 +1014,8 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
                 // These are the fixed Path layout's texture, sampler, and hit
                 // buffer argument tables. Larger scene layouts have other keys.
                 use vork_slang::registry::{MATERIAL_SAMPLER_CAPACITY, MATERIAL_TEXTURE_CAPACITY, RAY_HIT_BUFFERS};
-                let counts = [(23, MATERIAL_TEXTURE_CAPACITY), (24, MATERIAL_SAMPLER_CAPACITY), (27, RAY_HIT_BUFFERS)];
+                use crate::binding_abi::{PATH_MATERIAL_TEXTURES, PATH_MATERIAL_SAMPLERS, PATH_RAY_HITS};
+                let counts = [(PATH_MATERIAL_TEXTURES, MATERIAL_TEXTURE_CAPACITY), (PATH_MATERIAL_SAMPLERS, MATERIAL_SAMPLER_CAPACITY), (PATH_RAY_HITS, RAY_HIT_BUFFERS)];
                 let source = wgpu::hal::metal::specialize_argument_arrays(&source, &counts)
                     .map_err(anyhow::Error::msg)?;
                 crate::metal_libraries::capture(directory, &source)?;
@@ -1109,8 +1094,8 @@ impl PathCapabilities {
         target.limit_group_row(self.limits.max_compute_workgroups_per_dimension);
         let programs = crate::programs::Programs::default();
         let mut recipes = Vec::new();
-        for jobs in setup_jobs(backend, compute, &[], false, None)? {
-            let Some((first, _, _)) = jobs.first() else { continue };
+        let jobs = setup_jobs(backend, compute, &[], false)?;
+        if let Some((first, _, _)) = jobs.first() {
             let layout = self.layout(first.textures, first.samplers, capture)?;
             let layout_id = layout.identity();
             for (scene, mode, flight) in jobs {
@@ -1153,7 +1138,7 @@ pub(crate) fn prepare_exhaustive_until(r: &Renderer, finished: &std::sync::atomi
     #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     if let Some(backend) = r.setup_path_backend() {
         let programs = crate::programs::Programs::default();
-        for (scene, mode, flight) in setup_jobs(backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), &[], true, r.affected_radv())?.into_iter().flatten() {
+        for (scene, mode, flight) in setup_jobs(backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), &[], true)? {
             if finished.load(std::sync::atomic::Ordering::Relaxed) { break; }
             scene.path_stage_code(r, &programs, mode, flight, None)?;
         }
@@ -1185,12 +1170,12 @@ fn first_picture_job((scene, mode, flight): &WarmJob) -> bool {
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 pub(crate) fn common_vulkan_jobs(r: &Renderer) -> Result<(Vec<WarmJob>, Vec<WarmJob>)> {
     let batches = setup_jobs(wgpu::Backend::Vulkan,
-        crate::slang_forward::PathTarget::supports_builtin_compute(r), &[], false, r.affected_radv())?;
-    Ok(batches.into_iter().flatten().partition(first_picture_job))
+        crate::slang_forward::PathTarget::supports_builtin_compute(r), &[], false)?;
+    Ok(batches.into_iter().partition(first_picture_job))
 }
 
 /// Warm straight-ray engines and representative propagation pipelines.
-/// Every configuration of a film pass shares one worker pool, so a long stage
+/// Every configuration shares one worker pool, so a long stage
 /// of one configuration overlaps the others instead
 /// of running after them on otherwise idle workers.
 pub(crate) fn warm_engines(r: &Renderer, exhaustive: bool, selected: &[u32]) -> Result<()> {
@@ -1200,10 +1185,9 @@ pub(crate) fn warm_engines(r: &Renderer, exhaustive: bool, selected: &[u32]) -> 
 pub(crate) fn warm_engine_catalogue(r: &Renderer, exhaustive: bool, selected: &[u32], medium_prepared: bool) -> Result<()> {
     #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     if let Some(backend) = r.setup_path_backend() {
-        for mut jobs in setup_jobs(backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), selected, exhaustive, r.affected_radv())? {
-            if medium_prepared { jobs.retain(|(_, mode, _)| *mode != MEDIUM_FIRST_OUTPUTS); }
-            warm_engine_jobs(r, &jobs, false)?;
-        }
+        let mut jobs = setup_jobs(backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), selected, exhaustive)?;
+        if medium_prepared { jobs.retain(|(_, mode, _)| *mode != MEDIUM_FIRST_OUTPUTS); }
+        warm_engine_jobs(r, &jobs, false)?;
     }
     r.errors.check()
 }
@@ -1399,19 +1383,21 @@ impl StageQueues {
     }
 }
 
-pub(crate) const BUILTIN_SURFACE_WIDTH: u32 = 512;
-
 pub(crate) struct Trace {
     /// Live paths can hold dielectric interiors in the spill arena (the install has solids that can overlap).
     pub(crate) interiors: bool,
     builtin_compute: bool,
     pane_connection: bool,
+    shared_lamp_hits: bool,
     opaque_triangle_paths: bool,
     segment_light_terms: bool,
     writes_aovs: bool,
     procedural_hits: bool,
     camera_environment_slot: Option<u32>,
     propagation_slot: u32,
+    /// Stage 49's medium-leg callable (`PathStage::medium_leg_unit`): after the
+    /// propagation unit and the flight sensor's camera units.
+    medium_leg_slot: u32,
     queues: StageQueues,
     #[cfg(target_os="macos")]
     metal_launch: metal::Indirect,
@@ -1452,7 +1438,7 @@ impl Pool {
             return buffer.clone();
         }
         if std::env::var_os("VORK_TRACE_OPEN").is_some() {
-            eprintln!("path pool allocate {label}: {bytes} bytes");
+            diagnostic!("path pool allocate {label}: {bytes} bytes");
         }
         let buffer = crate::gpu_memory::buffer(device, &wgpu::BufferDescriptor {
             label: Some(label), size: bytes, usage, mapped_at_creation: false,
@@ -1541,8 +1527,6 @@ pub(crate) fn install_trace(
     programs: &crate::programs::Programs,
     options: &crate::InstallOptions, queues: StageQueues,
 ) -> Result<Option<Trace>> {
-    check_radv_aco_stages(r.affected_radv(),
-        queues.stages(scene.medium.is_some()).map(|(_, mode, _)| mode))?;
     #[cfg(test)]
     INSTALLED_STAGES.with_borrow_mut(|installed| if let Some(installed) = installed {
         installed.push((scene.clone(), programs.clone(), queues));
@@ -1780,14 +1764,30 @@ impl PathSpecialization {
     }
 }
 
+#[cfg(target_os="macos")]
 fn specializes_stage(mode: u32, callables: usize, limit: usize) -> bool {
     if !PathStage::of(mode).direct { return false; }
     // Direct dispatch embeds every callable arm in the stage. Bound that fan-out
     // before starting a worker: large material banks cost both compile and hit time.
     if std::env::var_os("VORK_TRACE_OPEN").is_some() {
-        eprintln!("path stage {mode} direct dispatch: {callables} callable slots (limit {limit})");
+        diagnostic!("path stage {mode} direct dispatch: {callables} callable slots (limit {limit})");
     }
     (1..=limit).contains(&callables)
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn callable_bytes(code: &[StageCode], slots: impl Iterator<Item=usize>) -> usize {
+    slots.fold(0usize, |total, slot| total.saturating_add(code[slot].bytes.len()))
+}
+
+// L4 native path compilation scales with the size of the SPIR-V input.
+// Summing the generic caller and selected callees conservatively charges
+// their shared code again. Retain the ordinary worker allowance as a floor.
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn direct_working_set(caller: usize, arms: usize) -> u64 {
+    use vork_limits::compiler::{DRIVER_PATH_BYTES_PER_CODE_BYTE, PATH_DRIVER_WORKING_SET};
+    (caller.saturating_add(arms) as u64).saturating_mul(DRIVER_PATH_BYTES_PER_CODE_BYTE)
+        .max(PATH_DRIVER_WORKING_SET)
 }
 
 #[cfg(any(target_os="linux",target_os="windows"))]
@@ -1796,6 +1796,9 @@ fn vulkan_stage(
     layout: &wgpu::PipelineLayout, key: crate::path_trace::LayoutKey, mode: u32, shader_mode: u32,
     code: &[StageCode], flight: bool, specialize: bool,
 ) -> Result<(crate::graph::TraceVariant, u32)> {
+    // Other stages and retained edits still need the full material bank. Only
+    // this executable uses the single-unit Vulkan compute layout.
+    let code = if code[0].builtin_compute { &code[..1] } else { code };
     let slot = r.path_libraries.link_slot(mode, key, code);
     if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
         vork_slang::progress::line(format!("path trace: {} raygen bytes, {} callable groups{}", code[0].bytes.len(), code.len()-1,
@@ -1808,14 +1811,21 @@ fn vulkan_stage(
         let handle: std::sync::Arc<dyn wgpu::hal::PathTraceExecutable> = executable;
         Ok((crate::pipelines::Drawn::inline(handle), limit))
     })?;
-    let active_surface = shader_mode == 0 && !scene.direct_surface_slots.is_empty();
-    let callables = if active_surface { scene.direct_surface_slots.len() } else { code.len().saturating_sub(1) };
-    // The Vulkan Surface switch only contains hit-dependent arms. On Kitchen,
-    // 70 such arms reduced whole-sample time with the installed SBT as fallback.
-    let direct_limit = if active_surface { 80 } else { 64 };
-    if !specialize
-        || !specializes_stage(shader_mode, callables, direct_limit)
-        || (shader_mode != 0 && scene.medium.as_ref().is_none_or(|medium| medium.point_entries.is_empty())) {
+    if !specialize || code[0].builtin_compute || !PathStage::of(shader_mode).direct {
+        return Ok((generic.clone(), *limit));
+    }
+    let direct_bytes = match shader_mode {
+        slang_forward::SURFACE_STAGE => callable_bytes(code, scene.direct_surface_slots.iter().copied()),
+        _ => {
+            let count = scene.medium.as_ref().map_or(0, |medium| medium.point_entries.len());
+            let first = programs.callable_count() as usize + 1;
+            callable_bytes(code, first..first + count)
+        }
+    };
+    if std::env::var_os("VORK_TRACE_OPEN").is_some() {
+        diagnostic!("path stage {shader_mode} direct dispatch: {} caller bytes, {direct_bytes} selected callable bytes", code[0].bytes.len());
+    }
+    if direct_bytes == 0 {
         return Ok((generic.clone(), *limit));
     }
     let target = crate::slang_forward::PathTarget::new(r);
@@ -1826,6 +1836,7 @@ fn vulkan_stage(
     let programs = programs.callable_bank();
     let scene = scene.clone();
     let specialized = crate::pipelines::Drawn::after_first_submit(generic.current(true).clone(), &r.compiler, mode,
+        direct_working_set(code[0].bytes.len(), direct_bytes),
         move |compiler, mut permit| {
             permit.use_per_call_admission();
             let code = scene.path_stage_units(&target, &programs, shader_mode, flight,
@@ -2006,20 +2017,20 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
                     #[cfg(any(target_os="linux",target_os="windows"))]
                     if let Some(cache) = r.path_libraries.opened_cache() {
                         cache.checkpoint_setup_cache()?;
-                        if trace_open { eprintln!("saved path setup group {group}"); }
+                        if trace_open { diagnostic!("saved path setup group {group}"); }
                     }
                 }
             }
             if trace_open {
                 let finish = started.elapsed();
-                eprintln!("path stage {mode}: input {:.3}s, driver {:.3}s (input {:.3}..{:.3}, driver {:.3}..{:.3})",
+                diagnostic!("path stage {mode}: input {:.3}s, driver {:.3}s (input {:.3}..{:.3}, driver {:.3}..{:.3})",
                     (driver_start - input_start).as_secs_f64(), (finish - driver_start).as_secs_f64(),
                     input_start.as_secs_f64(), driver_start.as_secs_f64(), driver_start.as_secs_f64(), finish.as_secs_f64());
             }
             Ok(())
         })?;
         if trace_open {
-            eprintln!("path engine warmup {:.3}s", started.elapsed().as_secs_f64());
+            diagnostic!("path engine warmup {:.3}s", started.elapsed().as_secs_f64());
         }
         return Ok(None);
     }
@@ -2032,7 +2043,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     };
     // Stage zero prepares the material table shared by the other surface stages.
     let stage_code = |(mode, shader_mode, flight), surface: Option<&[StageCode]>| {
-        if trace_open { eprintln!("queued stage {mode}"); }
+        if trace_open { diagnostic!("queued stage {mode}"); }
         // A volume source stage appends its own density callables to the surface bank.
         let stage = PathStage::of(mode);
         let reuse = surface.filter(|_| stage.surface_bank
@@ -2054,6 +2065,8 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
                 PathStage::of(mode).flight.uses(queues.propagation), specialize)
         }
     };
+    let propagation_slot = programs.callable_count()+if queues.medium {scene.medium.as_ref().map_or(0,|m|m.point_entries.len() as u32)} else {0};
+    let medium_leg_slot = propagation_slot + 1 + scene.camera.as_ref().filter(|camera| camera.sensor).map_or(0, |camera| camera.units.len() as u32);
     let mut remaining: Vec<_> = queues.stages(scene.medium.is_some()).collect();
     let surface_index = remaining.iter().position(|stage| stage.0 == slang_forward::SURFACE_STAGE).expect("surface engine");
     let surface = remaining.remove(surface_index);
@@ -2061,23 +2074,35 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     let surface_code = stage_code(surface, None)?;
     let build = |&stage: &(u32, u32, bool)| -> Result<_> {
         let mode = stage.0;
-        let code = stage_code(stage, Some(&surface_code))?;
+        let code = if mode == surface_mode { surface_code.clone() } else { stage_code(stage, Some(&surface_code))? };
+        #[cfg(not(target_os="macos"))]
+        anyhow::ensure!(!r.radv_aco_scratch_wrap || !PathStage::of(stage.1).medium_leg_unit || code.len() == medium_leg_slot as usize + 2,
+            "path stage {mode}: the medium leg is callable {} of {}, not {medium_leg_slot}", code.len().saturating_sub(2), code.len() - 1);
         let (pipeline, limit) = install_stage(mode, stage.1, &code)?;
-        let saved = (keep_bank && PathStage::of(mode).material_table
+        let saved = (keep_bank && mode != surface_mode && PathStage::of(mode).material_table
             && code.len() > 1).then_some((mode, code));
         Ok(((mode, pipeline), limit, saved))
     };
     let density_integrator_first = r.adapter_info.backend == wgpu::Backend::Vulkan
         && scene.medium.as_ref().is_some_and(|medium| !medium.point_entries.is_empty());
-    let ((executable, mut max_invocations), built) = link_scene_stages(
-        remaining, density_integrator_first, build,
-        || install_stage(surface_mode, surface.1, &surface_code),
-        |batch| if queues.medium || queues.propagation {
-            crate::programs::parallel_map_with_limit(batch, crate::programs::preparation_workers(), build)
-        } else {
-            batch.iter().map(build).collect()
-        },
-    )?;
+    let workers = crate::programs::preparation_workers();
+    let link_surface = || install_stage(surface_mode, surface.1, &surface_code);
+    let ((executable, mut max_invocations), built) = if density_integrator_first || r.native_catalogue_cache().is_none() {
+        link_scene_stages(remaining, density_integrator_first, build, link_surface,
+            |batch| if queues.medium || queues.propagation {
+                crate::programs::parallel_map_with_limit(batch, workers, build)
+            } else {
+                batch.iter().map(build).collect()
+            })?
+    } else {
+        // Only stage code depends on the shared surface bank. Its driver link
+        // can run alongside the scene's other links in the same bounded pool.
+        remaining.sort_by_key(|&(mode, _, _)| warm_priority(mode));
+        remaining.insert(0, surface);
+        let mut linked = crate::programs::parallel_map_with_limit(&remaining, workers, build)?.into_iter();
+        let ((_, executable), limit, _) = linked.next().expect("surface stage");
+        ((executable, limit), linked.collect())
+    };
     let mut stages = Vec::with_capacity(built.len());
     let mut saved_code = Vec::new();
     let builtin_compute = surface_code[0].builtin_compute;
@@ -2099,7 +2124,19 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // consumes a scatter bounce. Other transport routes keep the full budget.
     let opaque_triangle_paths = scene.opaque_transport_surfaces && !queues.solid
         && !queues.propagation && !queues.walk && !queues.lit_receivers;
-    Ok(Some(Trace {interiors: false, builtin_compute, pane_connection: scene.pane_connection, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot:programs.callable_count()+if queues.medium {scene.medium.as_ref().map_or(0,|m|m.point_entries.len() as u32)} else {0},procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.max_lit_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+    Ok(Some(Trace {interiors: false, builtin_compute, pane_connection: scene.pane_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.max_lit_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+}
+
+impl Trace {
+    fn validate_interface_record(&self) -> Result<()> {
+        // The interface record has two exclusive owners: boundary queues keep a
+        // segment pair there, and installs without them lend its first planes to
+        // lamp replay (install.rs admits replay only then).
+        const _: () = assert!(REG_PATH_LAMP_REPLAY_PLANES <= REG_PATH_INTERFACE_WORDS);
+        anyhow::ensure!(!(self.shared_lamp_hits && (self.queues.solid || self.queues.camera_boundary)),
+            "lamp replay and boundary queues both claim the path interface record");
+        Ok(())
+    }
 }
 
 pub(crate) struct Pipeline {
@@ -2477,34 +2514,6 @@ fn tile_chunks(extent: [u32; 2], tile: [u32; 2], planes_per_tile: u32, sample_ba
     (chunks, leaves, interleaved)
 }
 
-/// A receiver batch owns all of its work ordinals until the completion dispatch
-/// finishes. Submit and consume bind this pool directly. Transport between them
-/// uses the same installed trace, shading and shadow stages as camera film.
-pub(crate) struct ReceiverBatch<'a> {
-    pub extent: [u32; 2],
-    pub pass: crate::graph::Pass,
-    pub span: &'static str,
-    pub record: &'a dyn Fn(ReceiverTile<'_>, WorkPhase) -> Result<Vec<crate::graph::Dispatch>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WorkPhase { Submit, Complete }
-
-pub(crate) struct ReceiverTile<'a> {
-    pub state: &'a wgpu::Buffer,
-    pub capacity: u32,
-    pub output_word: u32,
-    pub header_word: u32,
-    pub optional_end: u32,
-    pub medium_end: u32,
-    pub procedural: bool,
-    pub solids: bool,
-    pub medium: bool,
-    pub interior_media: bool,
-    pub origin: [u32; 2],
-    pub extent: [u32; 2],
-}
-
 pub(crate) fn record(
     s: &InstalledScene,
     r: &Renderer,
@@ -2526,16 +2535,11 @@ pub(crate) fn record(
     recorder: &mut crate::graph::Recorder,
     view: &crate::views::ViewDesc,
     outputs: crate::compositor::Dependencies,
-    receivers: Option<&ReceiverBatch<'_>>,
 ) -> Result<()> {
-    if receivers.is_none() && !s.graph.runs(crate::graph::Pass::Path) {return Ok(());}
-    let guides=controls.denoising_guides.as_ref().filter(|_| receivers.is_none());
+    if !s.graph.runs(crate::graph::Pass::Path) {return Ok(());}
+    let guides=controls.denoising_guides.as_ref();
     let render=match &view.kind {crate::views::ViewKind::Image {render,..}=>&render.settings,_=>&s.render};
-    let secondary_quality;
-    let quality = if receivers.is_some() {
-        secondary_quality = vork_scene::v2::PathIntegrator::default().quality;
-        &secondary_quality
-    } else if let Some(path) = render.settings.integrator.path() {
+    let quality = if let Some(path) = render.settings.integrator.path() {
         &path.quality
     } else {
         return Ok(());
@@ -2552,7 +2556,7 @@ pub(crate) fn record(
         crate::views::ViewKind::Image { render, .. } => render.exposure_samples,
         _ => crate::plan::sampling_counts(render, true).0,
     };
-    let adaptive = receivers.is_none() && retained.adaptive && adaptive_pilot(samples as usize).is_some();
+    let adaptive = retained.adaptive && adaptive_pilot(samples as usize).is_some();
     let random_walk = retained.random_walk;
     let flags = (u32::from(quality.animated_seed) * layout::ANIMATED_SEED) | (u32::from(quality.specular_antialiasing) * layout::SPECULAR_AA);
     let rays_table = s.rays.as_ref().context("path ray table")?;
@@ -2562,7 +2566,7 @@ pub(crate) fn record(
         pool: [1,1,0,1],
         tile: [0;4],
         queue_layout: [0;4],
-        authored_flight: [s.propagation_base,retained.trace.propagation_slot,0,0],
+        authored_flight: [s.propagation_base,retained.trace.propagation_slot,0,retained.trace.medium_leg_slot],
         #[cfg(target_os="macos")]
         metal_dispatch: [0;4],
         interiors: [s.staged_interior_row(), 0, 0, 0],
@@ -2602,14 +2606,7 @@ pub(crate) fn record(
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(limit)=r.reference_transparent_bounces {params.limits[2]=limit;}
-    if receivers.is_some() {
-        // The sampled primary interaction has already consumed one lobe.
-        params.bounces = [1; 4];
-        params.environment[2] = 0;
-        params.sampling[2] |= layout::WORK_ENDPOINTS | layout::WORK_ADDRESSES;
-        params.sampling[2] &= !layout::CAMERA_EXTERIOR;
-    }
-    let [width,height] = receivers.map_or([target.texture().width(),target.texture().height()], |batch|batch.extent);
+    let [width,height] = [target.texture().width(),target.texture().height()];
     let moments = if adaptive {
         let bytes = u64::from(width) * u64::from(height) * constants::PATH_MOMENT_BYTES;
         ensure!(
@@ -2659,8 +2656,7 @@ pub(crate) fn record(
             | u32::from(ray_controls && outputs.normals) * layout::OUTPUT_NORMALS | u32::from(crate::catcher::has_mattes(&s.scene)) * layout::OUTPUT_HOLDOUT
             | u32::from(s.spectral) * layout::OUTPUT_SPECTRAL;
     }
-    let catcher_film=s.has_catchers && receivers.is_none();
-    if receivers.is_some() { params.sampling[3] &= !layout::OUTPUT_CONTROLS_AND_HOLDOUT; }
+    let catcher_film=s.has_catchers;
     if catcher_film { params.sampling[3]|=layout::CATCHER_FILM; }
     let procedural_hits=trace.procedural_hits;
     if procedural_hits { params.sampling[3]|=layout::PROCEDURAL_HITS; }
@@ -2720,12 +2716,7 @@ pub(crate) fn record(
         + u32::from(s.has_interior_media);
     let tail_planes = open_lighting_planes.checked_add(optional_tail_planes)
         .context("path queue tail exceeds address space")?;
-    // The interface record has two exclusive owners: boundary queues keep a
-    // segment pair there, and installs without them lend its first planes to
-    // lamp replay (install.rs admits replay only then).
-    const _: () = assert!(REG_PATH_LAMP_REPLAY_PLANES <= REG_PATH_INTERFACE_WORDS);
-    anyhow::ensure!(!(trace.bank.as_ref().is_some_and(|bank| bank.scene.shared_lamp_hits) && (trace.queues.solid || trace.queues.camera_boundary)),
-        "lamp replay and boundary queues both claim the path interface record");
+    trace.validate_interface_record()?;
     let interface_record = u64::from(REG_PATH_INTERFACE_WORDS) + 2 * u64::from(s.has_interior_media);
     let planes = {
         // Through FinishSlots, then each term's RGB result, connection record
@@ -2744,8 +2735,15 @@ pub(crate) fn record(
     // Each round owns its indirect arguments and regional scatter counter.
     let bucket_count = s.surface_bucket_count;
     let rounds=(params.bounces[0]+params.limits[2]+2) as usize;
-    let scheduled_rounds = if trace.opaque_triangle_paths && s.photon_bounds.is_none() && receivers.is_none() {
-        params.bounces[0] as usize + 1
+    let scheduled_rounds = if trace.opaque_triangle_paths && s.photon_bounds.is_none() {
+        // Without media or authored closures, a covered non-transmitting
+        // triangle can continue only with a diffuse or glossy event. Allow
+        // the final hit after the last permitted scatter.
+        let mut depth = params.bounces[0];
+        if !medium && s.first_program_material.is_none() {
+            depth = depth.min(params.bounces[1].saturating_add(params.bounces[2]));
+        }
+        depth as usize + 1
     } else { rounds };
     let reflecting_lit=trace.reflecting_lit;
     let phases=if reflecting_lit {2u64} else {1};
@@ -2761,7 +2759,7 @@ pub(crate) fn record(
     let shadow_blocker_words = if needs_blockers { u64::from(layout::BLOCKER_WORDS) * u64::from(receiver_capacity) } else { 0 };
     // Camera boundary initialization precedes all light connections and can
     // reuse their blocker prefix. The photon map still has its own suffix.
-    let initial_boundary = receivers.map_or(!s.camera_exterior, |_| trace.queues.solid);
+    let initial_boundary = !s.camera_exterior;
     let camera_words = layout::CAMERA_CROSSING_WORDS * rays_table.occupancy_solid_count.min(REG_CAMERA_SOLID_BATCH)
         * u32::from(initial_boundary || s.photon_bounds.is_some());
     let blocker_words = shadow_blocker_words.max(u64::from(camera_words));
@@ -2772,7 +2770,7 @@ pub(crate) fn record(
             s.light_plan.capacity() as u64 + 1 + u64::from(PHOTON_BUCKETS + slots.min(PHOTON_IDS) * PHOTON_RECORD_WORDS)
         } else { 0 }
     };
-    let output_words = if receivers.is_some() { u64::from(layout::WORK_OUTPUT_WORDS) } else { 4 * (1 + u64::from(params.environment[2])) + u64::from(adaptive) };
+    let output_words = 4 * (1 + u64::from(params.environment[2])) + u64::from(adaptive);
     // Budget all simultaneously live bindings, including a deferred film row
     // per slot when samples can batch. Each binding also has its device limit.
     let working_set = pool::StateLayout {
@@ -2784,7 +2782,7 @@ pub(crate) fn record(
     let pixel_count = u64::from(width) * u64::from(height);
     let bound = slot_bound(s, r, view).context("path pipeline installed")?;
     // The interior arena is sized from the view extent (interior_reservation).
-    debug_assert!(receivers.is_some() || view.extent == [width, height], "path target differs from its view extent");
+    debug_assert!(view.extent == [width, height], "path target differs from its view extent");
     // A sixteenth of device memory lets inexpensive transport fill the GPU,
     // while expensive connection layouts admit proportionately fewer paths.
     let limit = bound.dispatch.min(trace.max_invocations / receiver_capacity);
@@ -2815,21 +2813,16 @@ pub(crate) fn record(
     // Nested worlds use installation-local transients under their own submission lock.
     // Reserve only slots their picture can occupy, including all batched samples.
     let slot_limit = if s.nested_world { u64::from(slot_limit).min(bound.live(pixel_count)) as u32 } else { slot_limit };
-    let capacity = if receivers.is_some() {
-        pool::StateLayout { planes: planes+output_words, buckets:bucket_count, header_words }
-            .capacity(slot_limit,state_budget)
-    } else {
-        layout.capacity(slot_limit,state_budget)
-    };
+    let capacity = layout.capacity(slot_limit,state_budget);
     anyhow::ensure!(capacity > 0, "lit receiver connections exceed the GPU pool or dispatch limit");
-    let sample_batch = if bound.batch > 1 && receivers.is_none() && pixel_count <= u64::from(capacity)
+    let sample_batch = if bound.batch > 1 && pixel_count <= u64::from(capacity)
         && output_flags & layout::OUTPUT_CONTROLS_AND_HOLDOUT == 0 && guides.is_none() {
         layout.batch_size(capacity, pixel_count, output_words, state_budget, bound.batch)
     } else { 1 };
     // Keep the original sample planes and their frame uniforms. Only the
     // spatial extent of each transport launch follows the measured time.
     let capacity_limit = capacity.min(pixel_count.saturating_mul(u64::from(sample_batch)).min(u64::from(u32::MAX)) as u32);
-    debug_assert!(receivers.is_some() || u64::from(capacity_limit) <= bound.live(pixel_count), "admission exceeds its slot bound");
+    debug_assert!(u64::from(capacity_limit) <= bound.live(pixel_count), "admission exceeds its slot bound");
     let recorded_limit = TileBudget::capacity(&view.path_budget, capacity_limit);
     // Cover the image before adding another plane. Each full-image tile then
     // measures the same mix of pixels, even for a locally expensive camera.
@@ -2845,7 +2838,7 @@ pub(crate) fn record(
             let start=reference*rounds;
             stages.push((start,6));
             if adaptive && sample_batch == 1 && reference==0 { stages.push((start,23)); }
-            if receivers.is_none() { stages.push((start,if reference==0 {1} else {31})); }
+            stages.push((start,if reference==0 {1} else {31}));
             if initial_boundary { stages.push((start,13)); }
             for round in 0..scheduled_rounds {
                 let step=start+round;
@@ -2884,7 +2877,7 @@ pub(crate) fn record(
     // Before any measurement, the first plane group runs in cold leaves and
     // times the whole image. Later groups may then run as larger blocks.
     let (tile_chunks, leaves, interleaved) = tile_chunks([width, height], [tile_width, rows], planes_per_tile,
-        sample_batch, render.settings.samples, receivers.is_none() && !view.path_budget.measured(), u64::from(capacity_limit));
+        sample_batch, render.settings.samples, !view.path_budget.measured(), u64::from(capacity_limit));
     let grows = tile_chunks.iter().any(|chunk| !chunk.is_leaf());
     // Admission chooses the tiles and sample batch. Only their live slots
     // need backing, without padding the tile to the device limit. A growing
@@ -2910,9 +2903,7 @@ pub(crate) fn record(
         if s.nested_world { s.transients.buffer(d, label, bytes, usage) }
         else { r.path_pool.buffer(d, label, bytes, usage) }
     };
-    let state_words = output_start + if receivers.is_some() {
-        u64::from(capacity) * output_words
-    } else if sample_batch > 1 {
+    let state_words = output_start + if sample_batch > 1 {
         u64::from(sample_batch) * pixel_count * output_words
     } else { 0 };
     {
@@ -2961,7 +2952,7 @@ pub(crate) fn record(
             params.adaptive[3]=u32::from(adaptive && !light_pass) * layout::ADAPTIVE | u32::from(random_walk) * layout::RANDOM_WALK
                 | u32::from(reflecting_lit) * layout::REFLECTING_LIT | u32::from(mode>=64) * layout::LIT_PHASE
                 | u32::from(trace.builtin_compute) * layout::BUILTIN_GRID;
-            params.propagation[0]=u32::from(light_pass || receivers.map_or(!s.camera_exterior, |_|trace.queues.solid)) * layout::CAMERA_CONTAINMENT
+            params.propagation[0]=u32::from(light_pass || initial_boundary) * layout::CAMERA_CONTAINMENT
                 | u32::from(medium) * layout::HAS_MEDIA | u32::from(trace.queues.volume_emitters) * layout::VOLUME_SOURCES;
             params.clamp[2]=(bucket_count as f32).to_bits();
             params.pool[2]=output_start as u32; params.clamp[3]=(header_offset+round_words*(round as u64*phases+u64::from(mode>=64))) as u32;
@@ -3022,7 +3013,7 @@ pub(crate) fn record(
         entry(27,s.environment.primary.as_ref().and_then(|p|p.image_data.as_ref()).unwrap_or(table).as_entire_binding()),
         entry(16, wgpu::BindingResource::TextureView(&s.environment.source)),
         entry(17, s.environment.distribution.as_ref().unwrap_or(table).as_entire_binding()),
-        entry(18,rays.emitter_weights.as_ref().map_or(table,|weights|&weights.buffer).as_entire_binding()),
+        entry(18, rays.emitter_weights_binding(rays_table)?.as_entire_binding()),
     ];
     entries.push(entry(19, aovs.as_entire_binding()));
     let unused_guides = guides.is_none().then(|| s.transients.buffer(d,"unused path guides",32,wgpu::BufferUsages::STORAGE));
@@ -3159,30 +3150,6 @@ pub(crate) fn record(
         let dispatch=dispatch.at_path_stage(round,mode,chunk%chunks,starts_tile);
         if stage.controls {targets(dispatch)} else {dispatch}
     }).collect();
-    if let Some(batch)=receivers {
-        for (tile_index,chunk) in tile_chunks.iter().enumerate() {
-            let tile=|| ReceiverTile {
-                state:&state,capacity,output_word:u32::try_from(output_start).expect("bounded state"),
-                header_word:u32::try_from(header/4).expect("bounded header"),
-                optional_end:params.queue_layout[2],medium_end:params.queue_layout[3],
-                procedural:procedural_hits,solids:trace.queues.solid,medium,interior_media:s.has_interior_media,
-                origin:[chunk.columns[0],chunk.row],extent:[chunk.columns[1]-chunk.columns[0],chunk.rows],
-            };
-            // Initialize queue counters before the producer publishes any slots.
-            let reset=dispatches[tile_index].clone();
-            recorder.compute(batch.pass,batch.span,batch.span,false,vec![reset]);
-            recorder.feedback_last(r,None);
-            let submit=(batch.record)(tile(),WorkPhase::Submit)?;
-            recorder.compute(batch.pass,batch.span,batch.span,false,submit);
-            let transport=dispatches.chunks_exact(chunks).skip(1)
-                .map(|stage|stage[tile_index].clone()).collect();
-            recorder.compute(batch.pass,batch.span,batch.span,false,transport);
-            recorder.feedback_last(r,None);
-            let consume=(batch.record)(tile(),WorkPhase::Complete)?;
-            recorder.compute(batch.pass,batch.span,batch.span,false,consume);
-        }
-        return Ok(());
-    }
     let pilot_dispatch = |moments: &wgpu::Buffer| {
         variance_dispatch(r, moments, width, height, samples, quality.adaptive.noise_threshold)
     };
@@ -3265,6 +3232,129 @@ pub(crate) fn record(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn builtin_surface_with_an_installed_bank_keeps_other_stages_callables() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SURFACE_STAGE};
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let mut keys = Vec::new();
+        // The triangle uses slot zero. Both bindings install a bank containing
+        // the same authored program, including when only slot one names it.
+        for (slots, compute) in [(["white", "red"], true), (["red", "white"], false)] {
+            let mut doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+                "version": 2,
+                "geometry": {"tri": {"topology": "triangles", "attributes": {"POSITION": {
+                    "type": "vec3", "data": [[-1, -1, 0], [1, -1, 0], [0, 1, 0]]}}}},
+                "programs": {"red": {"source": "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_color = float3(1.,0.,0.); c.geometry_opacity=1.; return c; }"}},
+                "materials": {"white": {"program": "std/openpbr"}, "red": {"program": "red"}},
+                "nodes": [{"type":"camera", "translation":[0,0,3]}, {"type":"light", "shape":"environment", "energy":1},
+                    {"type":"mesh", "geometry":"tri", "materials":slots}]
+            }))?;
+            doc.render.settings = settings.clone();
+            super::INSTALLED_STAGES.set(Some(Vec::new()));
+            let result = renderer.install(doc, std::path::Path::new("."));
+            let installed = super::INSTALLED_STAGES.take().unwrap();
+            result?;
+            assert!(!installed.is_empty());
+            for (scene, programs, _) in installed {
+                assert!(programs.callable_count() > 0);
+                // Even the reachable authored record is cached at ordinary
+                // positions. Its callable handles hits outside the proof domain.
+                assert!(scene.direct_surface_slots.is_empty());
+                let bank = scene.path_stage_key_units(&target, &programs, SURFACE_STAGE, false)?;
+                let caller = bank[0].as_ref().expect("fixed Surface stage");
+                assert_eq!(caller.builtin_compute, compute);
+                assert_eq!(bank.len() - 1, programs.callable_count() as usize);
+                assert!(bank[1..].iter().all(Option::is_none));
+                keys.push((compute, caller.bytes.clone()));
+            }
+        }
+        let compute_key = keys.iter().find(|(c, _)| *c).map(|(_, k)| k);
+        let raygen_key = keys.iter().find(|(c, _)| !*c).map(|(_, k)| k);
+        assert_ne!(compute_key, raygen_key);
+        assert!(std::fs::read_dir(store.path())?.next().is_none(),
+            "key inspection must not compile into the test cache");
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn vulkan_setup_covers_both_surface_specular_responses() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SURFACE_STAGE};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+        let jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], false)?;
+        for callable in [false, true] {
+            let surface = jobs.iter().filter(|(scene, mode, flight)|
+                *mode == SURFACE_STAGE && !flight && scene.surface_calls.unwrap_or(false) == callable);
+            let ordinary = surface.clone().find(|(scene, _, _)| !scene.gltf_dielectric_specular)
+                .expect("setup covers ordinary surface shading");
+            let key = |scene: &crate::slang_forward::SlangScene| scene.path_stage_engine_key(&target, &programs, SURFACE_STAGE, false);
+            let mut tagged = ordinary.0.as_ref().clone();
+            tagged.gltf_dielectric_specular = true;
+            let tagged_key = key(&tagged)?.expect("fixed glTF Surface");
+            assert_ne!(key(&ordinary.0)?, Some(tagged_key.clone()));
+            let mut prepared = false;
+            for (scene, _, _) in surface.filter(|(scene, _, _)| scene.gltf_dielectric_specular) {
+                if key(scene)?.as_ref() == Some(&tagged_key) { prepared = true; break; }
+            }
+            assert!(prepared, "glTF specular Surface was missing at setup, callable={callable}");
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn direct_compile_budget_charges_only_embedded_code() {
+        use super::{StageCode, callable_bytes, direct_working_set};
+        let caller = StageCode::new(vec![0; 1024], false);
+        let cheap = StageCode::new(vec![0; 256], false);
+        let expensive = StageCode::new(vec![0; 8 << 20], false);
+        let mut code = vec![caller, expensive];
+        code.extend(std::iter::repeat_n(cheap, 100));
+        let cheap = direct_working_set(code[0].bytes.len(), callable_bytes(&code, 2..102));
+        let expensive = direct_working_set(code[0].bytes.len(), callable_bytes(&code, [1].into_iter()));
+        assert!(cheap < expensive);
+    }
+
+    #[test]
+    #[ignore = "requires a ray-tracing device and pinned Slang"]
+    fn one_shot_path_rejects_conflicting_interface_owners() -> anyhow::Result<()> {
+        let renderer = crate::test_renderer()?;
+        use serde_json::json;
+        let lamp = |x: f32| json!({"type":"light", "shape":"rectangle", "size":1,
+            "translation":[x,0,2], "target":[0,0,0], "energy":1});
+        let scene = vork_scene::v2::from_test_value(json!({
+            "version":2,
+            "buffers":{"p":{"type":"vec3","data":[[-1,-1,0],[1,-1,0],[0,1,0]]}},
+            "geometry":{"triangle":{"attributes":{"POSITION":"p"}}},
+            "materials":{"mirror":{"inputs":{"base_metalness":1}}},
+            "nodes":[{"type":"camera","translation":[0,0,3]},
+                {"type":"mesh","geometry":"triangle","materials":["mirror"]}, lamp(-1.), lamp(1.)],
+            "render":{"resolution":[8,8],"settings":{"integrator":"path","samples":1}}
+        }))?;
+        let mut installed = renderer.install(scene, std::path::Path::new("."))?;
+        let trace = &mut installed.path.as_mut().expect("path pipeline").trace;
+        assert!(trace.bank.is_none() && trace.shared_lamp_hits);
+        trace.validate_interface_record()?;
+        // Inject each conflicting boundary owner after ordinary scene admission.
+        for (solid, camera_boundary) in [(true, false), (false, true)] {
+            trace.queues.solid = solid;
+            trace.queues.camera_boundary = camera_boundary;
+            let error = trace.validate_interface_record().err()
+                .expect("conflicting interface owners must stop the frame");
+            assert!(format!("{error:#}").contains("both claim the path interface record"), "{error:#}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn subtree_mesh_instances_get_distinct_dielectric_solids() -> anyhow::Result<()> {
         use serde_json::json;
@@ -3388,15 +3478,19 @@ mod tests {
         // The induction proof also covers stages above release admission's callable limit.
         let target = crate::slang_forward::PathTarget::for_loop_proof(&renderer);
         let programs = crate::programs::Programs::default();
-        let jobs: Vec<_> = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], true, None)?
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], true)?;
+        // Reset builds the source prefix, camera admission searches it, and Surface gathers photons.
+        let mut photons = crate::slang_forward::SlangScene::queued_mesh();
+        photons.photon_bounds = Some([0., 0., 0., 1.]);
+        let photons = std::sync::Arc::new(photons);
+        for mode in [6, super::layout::MARKER_ADMIT_CAMERA, crate::slang_forward::SURFACE_STAGE] {
+            jobs.push((photons.clone(), mode, false));
+        }
         let results = crate::programs::parallel_map_with_limit(
             &jobs,
             crate::programs::preparation_workers(),
             |(scene, mode, flight)| {
-                let label = format!("path stage {mode}, flight={flight}");
+                let label = format!("path stage {mode}, flight={flight}, photons={}", scene.photon_bounds.is_some());
                 let mut count = 0;
                 let mut failures = Vec::new();
                 match scene.path_stage_units(&target, &programs, *mode, *flight, None, false) {
@@ -3426,10 +3520,25 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
+    fn exhaustive_setup_prioritizes_long_stages_across_film_variants() -> anyhow::Result<()> {
+        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
+            let jobs = super::setup_jobs(backend, true, &[], true)?;
+            for no_film in [true, false] {
+                assert!(jobs.iter().any(|(scene, mode, _)| {
+                    *mode == crate::slang_forward::SURFACE_STAGE && scene.surface_response.no_film() == no_film
+                }));
+            }
+            assert!(jobs.iter().map(|(_, mode, _)| super::warm_priority(*mode)).is_sorted());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
     fn pane_stages_are_reserved_for_exhaustive_warmup() -> anyhow::Result<()> {
         for exhaustive in [false, true] {
-            let jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], exhaustive, None)?;
-            let modes: std::collections::BTreeSet<_> = jobs.iter().flatten()
+            let jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], exhaustive)?;
+            let modes: std::collections::BTreeSet<_> = jobs.iter()
                 .filter(|(scene, _, _)| scene.pane_connection)
                 .map(|(_, mode, flight)| (*mode, *flight))
                 .collect();
@@ -3446,15 +3555,15 @@ mod tests {
 
         for (backend, compute) in [(wgpu::Backend::Vulkan, true), (wgpu::Backend::Vulkan, false), (wgpu::Backend::Metal, false)] {
             for exhaustive in [false, true] {
-                let jobs = super::setup_jobs(backend, compute, &[], exhaustive, None)?;
-                let base: Vec<_> = jobs.iter().flatten()
+                let jobs = super::setup_jobs(backend, compute, &[], exhaustive)?;
+                let base: Vec<_> = jobs.iter()
                     .filter(|(scene, _, _)| scene.surface_response == SurfaceResponse::Base)
                     .collect();
                 let mut lamp_variants = Vec::new();
                 for (scene, mode, flight) in base {
                     assert_eq!(*mode, 0);
                     assert!(!flight && !scene.native_curves && !scene.pane_connection && !scene.dispersion_only);
-                    lamp_variants.push((scene.setup_callable_surface, scene.no_local_surface_sources, scene.shared_lamp_hits));
+                    lamp_variants.push((scene.surface_calls.unwrap_or(false), scene.no_local_surface_sources, scene.shared_lamp_hits));
                 }
                 lamp_variants.sort_unstable();
                 // Flat or tree is a runtime choice. Lamp-hit replay and the
@@ -3466,7 +3575,7 @@ mod tests {
                 assert_eq!(lamp_variants, expected, "{backend:?}, exhaustive={exhaustive}");
                 for response in [SurfaceResponse::Full, SurfaceResponse::NoFilm] {
                     for curves in [false, true] {
-                        let count = jobs.iter().flatten().filter(|(s, mode, flight)| *mode == 0
+                        let count = jobs.iter().filter(|(s, mode, flight)| *mode == 0
                             && !flight && s.surface_response == response && s.path_field_sources
                             && s.native_curves == curves && !s.shared_lamp_hits).count();
                         assert_eq!(count, usize::from(exhaustive) * (1 + usize::from(compute)));
@@ -3482,12 +3591,11 @@ mod tests {
     fn common_setup_keeps_optional_medium_recipes_after_first_pictures() -> anyhow::Result<()> {
         use crate::slang_forward::SURFACE_STAGE;
         for compute in [false, true] {
-            let [jobs, second] = super::setup_jobs(wgpu::Backend::Vulkan, compute, &[], false, None)?;
-            assert!(second.is_empty());
+            let jobs = super::setup_jobs(wgpu::Backend::Vulkan, compute, &[], false)?;
             for callable in [false, true].into_iter().take(1 + usize::from(compute)) {
                 // Every lamp class shares the first picture's Surface recipes.
                 assert!(jobs.iter().filter(|(scene, mode, _)| *mode == SURFACE_STAGE
-                    && scene.setup_callable_surface == callable && scene.medium.is_none())
+                    && scene.surface_calls.unwrap_or(false) == callable && scene.medium.is_none())
                     .all(super::first_picture_job));
             }
             let spatial = jobs.iter().find(|(scene, _, _)|
@@ -3610,22 +3718,20 @@ mod tests {
             let mut first_picture_keys = BTreeSet::new();
             for exhaustive in [false, true] {
                 let mut keys = BTreeSet::new();
-                for (pass, jobs) in super::setup_jobs(backend, true, &[], exhaustive, None)?.iter().enumerate() {
-                    for job @ (scene, mode, flight) in jobs {
-                        let key = scene.path_stage_engine_key(&target, &empty, *mode, *flight)?
-                            .ok_or_else(|| anyhow::anyhow!("setup stage {mode} is not a fixed engine"))?;
-                        lines.push(format!("{backend:?} exhaustive={exhaustive} pass={pass} stage={mode} flight={flight} {key}"));
-                        if !exhaustive && super::first_picture_job(job) {
-                            first_picture_keys.insert(key.clone());
-                        }
-                        keys.insert(key);
+                let jobs = super::setup_jobs(backend, true, &[], exhaustive)?;
+                for job @ (scene, mode, flight) in &jobs {
+                    let key = scene.path_stage_engine_key(&target, &empty, *mode, *flight)?
+                        .ok_or_else(|| anyhow::anyhow!("setup stage {mode} is not a fixed engine"))?;
+                    lines.push(format!("{backend:?} exhaustive={exhaustive} stage={mode} flight={flight} {key}"));
+                    if !exhaustive && super::first_picture_job(job) {
+                        first_picture_keys.insert(key.clone());
                     }
+                    keys.insert(key);
                 }
                 catalogues.push(keys);
             }
             let [plain, all] = &catalogues[..] else { unreachable!() };
             let mut sensor_fog = crate::slang_forward::SlangScene::queued_mesh();
-            sensor_fog.affine_work_only = true;
             std::sync::Arc::make_mut(sensor_fog.camera.as_mut().unwrap()).sensor = true;
             sensor_fog.medium = Some(std::sync::Arc::new(crate::medium::Native {
                 homogeneous: true, repeated_homogeneous_binding: true, ..Default::default()
@@ -3764,8 +3870,8 @@ mod tests {
     fn medium_first_outputs_warm_the_callers_used_by_installation() -> anyhow::Result<()> {
         for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
             for exhaustive in [false, true] {
-                let jobs = super::setup_jobs(backend, true, &[], exhaustive, None)?;
-                let mut modes: Vec<_> = jobs.iter().flatten()
+                let jobs = super::setup_jobs(backend, true, &[], exhaustive)?;
+                let mut modes: Vec<_> = jobs.iter()
                     .filter_map(|(_, mode, flight)| matches!(*mode, 55..=57).then_some((*mode, *flight)))
                     .collect();
                 modes.sort_unstable();
@@ -3778,8 +3884,8 @@ mod tests {
             }
         }
         for mode in [55, 56, 57] {
-            let diagnostic = super::setup_jobs(wgpu::Backend::Vulkan, true, &[mode], false, None)?;
-            assert_eq!(diagnostic.iter().flatten().map(|(_, mode, _)| *mode).collect::<Vec<_>>(), [mode]);
+            let diagnostic = super::setup_jobs(wgpu::Backend::Vulkan, true, &[mode], false)?;
+            assert_eq!(diagnostic.iter().map(|(_, mode, _)| *mode).collect::<Vec<_>>(), [mode]);
         }
 
         let coverage = super::metal_caller_plan(55, false);
@@ -3807,44 +3913,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn old_radv_refuses_only_propagation_through_media() {
-        use super::{MediumFirstOutputs, StageQueues, check_radv_aco_stages};
-        let driver = Some("Mesa 25.2.8-0ubuntu0.24.04.1");
-        let check = |driver, queues: StageQueues| {
-            check_radv_aco_stages(driver, queues.stages(queues.medium).map(|(_, mode, _)| mode))
-        };
-        for first_outputs in [None, Some(MediumFirstOutputs::Coverage), Some(MediumFirstOutputs::Opaque),
-            Some(MediumFirstOutputs::TriangleGuides)] {
-            check(driver, StageQueues { medium: true, first_outputs, ..Default::default() }).unwrap();
-        }
-        check(driver, StageQueues::default()).unwrap();
-        check(driver, StageQueues { propagation: true, ..Default::default() }).unwrap();
-        let propagated = StageQueues { medium: true, propagation: true, ..Default::default() };
-        let error = check(driver, propagated).unwrap_err().to_string();
-        assert!(error.contains(driver.unwrap()) && error.contains("Mesa 25.3.4")
-            && error.contains("custom ray propagation through participating media"), "{error}");
-        check(None, propagated).unwrap();
-    }
-
+    /// Only the affected RADV target needs a separate medium-leg callable.
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
-    fn old_radv_setup_omits_the_stage_it_refuses() -> anyhow::Result<()> {
-        let backend = wgpu::Backend::Vulkan;
-        let driver = Some("Mesa 25.3.3");
-        for exhaustive in [false, true] {
-            let modes = |driver| -> anyhow::Result<Vec<u32>> {
-                Ok(super::setup_jobs(backend, true, &[], exhaustive, driver)?
-                    .into_iter().flatten().map(|(_, mode, _)| mode).collect())
-            };
-            let normal = modes(None)?;
-            assert!(normal.contains(&55) && normal.contains(&49) == exhaustive);
-            assert_eq!(modes(driver)?, normal.into_iter().filter(|&mode| mode != 49).collect::<Vec<_>>());
-        }
-        assert!(matches!(super::setup_jobs(backend, true, &[49], false, driver),
-            Err(error) if error.to_string().contains("Mesa 25.3.4")));
-        for mode in [55, 56, 57] {
-            assert!(super::setup_jobs(backend, true, &[mode], false, driver)?.iter().any(|jobs| !jobs.is_empty()));
+    fn medium_leg_callable_is_built_with_the_raygen_arguments() -> anyhow::Result<()> {
+        let store = tempfile::tempdir()?;
+        let empty = crate::programs::Programs::default();
+        assert_eq!(super::stages::STAGES.iter().filter(|stage| stage.medium_leg_unit).map(|stage| stage.mode).collect::<Vec<_>>(), [49]);
+        for (backend, split) in [(wgpu::Backend::Vulkan, true), (wgpu::Backend::Vulkan, false), (wgpu::Backend::Metal, false)] {
+            let mut target = crate::slang_forward::PathTarget::for_keys(backend == wgpu::Backend::Metal, true,
+                crate::disk_cache::Store::for_test(store.path().into()));
+            target.split_medium_leg = split;
+            let jobs = super::setup_jobs(backend, true, &[], true)?;
+            let (scene, _, flight) = jobs.iter().find(|(_, mode, _)| *mode == 49)
+                .ok_or_else(|| anyhow::anyhow!("{backend:?}: exhaustive setup lacks stage 49"))?;
+            let keys = scene.path_stage_unit_keys(&target, &empty, 49, *flight)?;
+            let args = |key: &Option<String>| key.as_deref().and_then(|key| key.split_once(' '))
+                .map(|(_, args)| args.split(' ').map(str::to_owned).collect::<Vec<_>>());
+            let raygen = args(&keys[0]).expect("fixed stage 49 raygen");
+            if !split {
+                assert_eq!(keys.len(), 1);
+                assert!(!raygen.iter().any(|arg| arg == "-DVORK_MEDIUM_LEG_CALLABLE"));
+                continue;
+            }
+            assert!(raygen.iter().any(|arg| arg == "-DVORK_MEDIUM_LEG_CALLABLE"), "{raygen:?}");
+            let leg = args(keys.last().unwrap()).expect("fixed medium leg callable");
+            assert_eq!(leg, raygen.into_iter().filter(|arg| arg != "-DVORK_MEDIUM_LEG_CALLABLE").collect::<Vec<_>>());
         }
         Ok(())
     }

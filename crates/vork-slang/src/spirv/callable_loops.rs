@@ -5,7 +5,7 @@ use spirv::Op;
 mod induction;
 use std::collections::{HashMap, HashSet};
 
-fn qualify_raygen(module: &[u8], digest: &str, entry: &str) -> Result<()> {
+fn qualify_raygen(module: &[u8], digest: &str, entry: &str, program: Option<&str>) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -26,7 +26,13 @@ fn qualify_raygen(module: &[u8], digest: &str, entry: &str) -> Result<()> {
         anyhow::bail!("no receipt runner configured");
     };
     let python = std::env::var_os("VORK_RECEIPT_PYTHON").unwrap_or_else(|| "python3".into());
-    let mut child = Command::new(python)
+    let mut command = Command::new(python);
+    if let Some(program) = program {
+        command.env("VORK_RADV_PROGRAM", program);
+    } else {
+        command.env_remove("VORK_RADV_PROGRAM");
+    }
+    let mut child = command
         .arg(helper)
         .args([digest, entry])
         .stdin(Stdio::piped())
@@ -396,7 +402,7 @@ impl Graph {
         Ok(checked)
     }
 
-    pub(super) fn check(&self, module: &[u8]) -> Result<()> {
+    pub(super) fn check(&self, module: &[u8], program: Option<&str>) -> Result<()> {
         if !self
             .functions
             .values()
@@ -474,7 +480,7 @@ impl Graph {
                 count += direct.get(&id).copied().unwrap_or(0);
                 if count > RAYGEN_SITE_LIMIT {
                     let digest = blake3::hash(module).to_hex();
-                    qualify_raygen(module, digest.as_str(), name).with_context(|| format!(
+                    qualify_raygen(module, digest.as_str(), name, program).with_context(|| format!(
                         "raygen {name} (module BLAKE3 {digest}) is not qualified for V710/RADV: at least {count} sites exceed the {RAYGEN_SITE_LIMIT}-site screen"
                     ))?;
                     break;

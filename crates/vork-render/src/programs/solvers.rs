@@ -178,6 +178,10 @@ fn program_difference(scene: &v2::Scene, found: &v2::Program, expected: &Value) 
     if origin != target {
         return Ok(field("program", show(origin.map(Value::from).as_ref()), show(target.map(Value::from).as_ref())));
     }
+    if found.stop_output != expected.stop_output {
+        let (f, e) = (serde_json::to_value(found.stop_output.as_ref())?, serde_json::to_value(expected.stop_output.as_ref())?);
+        return Ok(field("stop_output", show(Some(&f)), show(Some(&e))));
+    }
     if found.sim_callback != expected.sim_callback {
         let (f, e) = (serde_json::to_value(found.sim_callback)?, serde_json::to_value(expected.sim_callback)?);
         return Ok(field("sim_callback", show(Some(&f)), show(Some(&e))));
@@ -277,8 +281,6 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
         Ok(words)
     };
     let mut nodes = Vec::new();
-    let mut solver_steps = std::collections::BTreeSet::new();
-    let mut soft_owners = BTreeMap::new();
     let mut smoke_column_candidates = BTreeMap::new();
     for record in records {
         let library = record.library.as_str();
@@ -287,10 +289,6 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
             .map_err(|error| refusal(library, format!("{label}: its record no longer builds: {error:#}")))?;
         if let Some((buffer, count)) = &part.smoke_column_candidates {
             smoke_column_candidates.insert(buffer.clone(), *count);
-        }
-        if let Some((asset,path))=&part.soft_body
-            && let Some(other)=soft_owners.insert((asset.clone(),path.clone()),solver_name(record)) {
-            return Err(refusal(library,format!("{label} and {other} both own {asset} {path}; keep one owner")));
         }
         if let Some((asset,_))=&part.soft_body { soft_visuals.entry(asset.clone()).or_default().extend(part.soft_visuals.clone()); }
         if library == "sim/smoke"
@@ -305,7 +303,6 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
         )))?;
         owned.repeats.extend(repeats);
         claim(&mut owned, record, &part, scene)?;
-        solver_steps.extend(part.init.into_iter().chain(part.steps));
         nodes.extend(part.nodes.into_iter().map(|node| (node, record)));
     }
     for (node, record) in &nodes {
@@ -330,7 +327,7 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
             Some((status.clone(), RigidReceiptOwner { name: solver_name(record).to_owned(), bodies }))
         })
         .collect();
-    Ok(Admitted { words: read.into_inner(), soft_visuals, rigid_receipts, ownership, solver_steps })
+    Ok(Admitted { words: read.into_inner(), soft_visuals, rigid_receipts, ownership })
 }
 
 /// Buffer words admission resolved, by buffer name.
@@ -339,7 +336,6 @@ pub(crate) struct Admitted {
     pub(crate) words:BTreeMap<String,Arc<Vec<u32>>>,
     /// What the recorded solvers own; the scene that installs carries it.
     pub(crate) ownership: v2::SolverOwnership,
-    pub(crate) solver_steps: std::collections::BTreeSet<String>,
     pub(crate) soft_visuals:BTreeMap<String,BTreeMap<String,vork_std::sim::SoftVisual>>,
     pub(crate) rigid_receipts: BTreeMap<String, RigidReceiptOwner>,
 }
@@ -833,9 +829,9 @@ mod tests {
                 let loaded = typed(&scene);
                 assert!(!loaded.compute_binding_writable("read", buffer), "{schedule} {buffer}");
                 assert!(loaded.compute_binding_writable("read", "seen"), "{schedule} {buffer}");
-                let (declarations, _) = crate::compute::stage_declarations(&loaded, &loaded.materials["read"]).unwrap();
-                assert!(declarations.contains("nodes_load(uint i)") && !declarations.contains("nodes_store") && !declarations.contains("nodes_atomic"),
-                    "{declarations}");
+                let declarations = crate::compute::stage_declarations(&loaded, &loaded.materials["read"]).unwrap();
+                assert!(declarations.contains("nodes_load(uint i)") && !declarations.contains(" nodes_store(")
+                    && !declarations.contains("nodes_atomic_min(uint"), "{declarations}");
                 // The solver still writes it.
                 let writer = loaded.compute_materials().find(|(_, material, _)| loaded.solver_ownership.programs.contains(&material.program)
                     && material.buffer_inputs().any(|(_, bound)| bound == buffer) && loaded.compute_binding_writable(&material.program, buffer));
@@ -884,10 +880,10 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&scene)?)?;
             let error = crate::Renderer::check(&path, &profile, true).expect_err("invalid write compiled");
             let message = format!("{error:#}");
-            assert!(message.contains(&format!("undefined identifier '{missing}'")), "{message}");
+            assert!(message.contains(missing), "{message}");
             match hint {
-                Some(hint) => assert!(message.contains(&format!("hint: {hint}")), "{message}"),
-                None => assert!(!message.contains("bound read-only here"), "{message}"),
+                Some(hint) => assert!(message.contains("error[E33070]") && message.contains(&format!("hint: {hint}")), "{message}"),
+                None => assert!(message.contains("error[E30015]") && !message.contains("bound read-only here"), "{message}"),
             }
         }
         Ok(())
@@ -920,8 +916,8 @@ mod tests {
             std::fs::write(&path, serde_json::to_vec(&expanded)?)?;
             let error = crate::Renderer::check(&path, &profile, true).expect_err("callback write compiled");
             let message = format!("{error:#}");
-            assert!(message.contains("sim_callback.slang"), "{message}");
-            assert!(message.contains(&format!("undefined identifier '{operation}'")), "{message}");
+            assert!(message.contains("sim_callback.slang") && message.contains("error[E33070]"), "{message}");
+            assert!(message.contains(operation), "{message}");
             assert!(message.contains(&format!("hint: {alias} is bound read-only here: callback control inputs")), "{message}");
         }
         Ok(())

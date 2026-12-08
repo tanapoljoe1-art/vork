@@ -6,7 +6,6 @@ use crate::sim::Assembly;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
-use std::io::Write as _;
 
 struct Recipe<'a, 'b> {
     assembly: &'a mut Assembly<'b>,
@@ -41,11 +40,11 @@ impl Recipe<'_, '_> {
         for (key, v) in extra.as_object().context("invalid soft pass inputs")? {
             inputs.insert(key.clone(), v.clone());
         }
-        self.assembly.add(
-            "programs",
-            key,
-            json!({"schedule":"simulation","dispatch":count,"program":format!("sim/soft_{source}")}),
-        )?;
+        let mut program = json!({"schedule":"simulation","dispatch":count,"program":format!("sim/soft_{source}")});
+        if source == "finish_attempt" {
+            program["stop_output"] = json!("step_done");
+        }
+        self.assembly.add("programs", key, program)?;
         self.assembly.add(
             "materials",
             key,
@@ -235,15 +234,22 @@ impl Recipe<'_, '_> {
         bindings.push("old");
         let mut first = 0;
         let mut names = Vec::new();
-        for (c, group) in groups.iter().enumerate() {
+        let mut reverse_end = order.len();
+        for (c, (group, reverse)) in groups.iter().zip(groups.iter().rev()).enumerate() {
             let key = format!("{kind}_{c}");
-            self.pass(
-                &key,
-                kind,
-                group.len(),
-                &bindings,
-                { let mut values = parameters.clone(); values["first"] = json!(first); values },
-            )?;
+            let mut values = parameters.clone();
+            values["first"] = json!(first);
+            // One dispatch slot serves either colour as the sweep order alternates.
+            let count = if kind == "elastic" {
+                reverse_end -= reverse.len();
+                values["count"] = json!(group.len());
+                values["reverseFirst"] = json!(reverse_end);
+                values["reverseCount"] = json!(reverse.len());
+                group.len().max(reverse.len())
+            } else {
+                group.len()
+            };
+            self.pass(&key, kind, count, &bindings, values)?;
             names.push(key);
             first += group.len();
         }
@@ -257,17 +263,6 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
         .and_then(Value::as_str)
         .context("supply a USD asset node or body path")?;
     let (asset, path, body, visuals) = source::resolve(&assembly.source, body)?;
-    // There is no soft-soft contact: say so when the scene gains a second body.
-    if let super::super::Source::Document(scene, _) = &assembly.source {
-        let others: Vec<_> = scene["simulation"]["solvers"].as_array().into_iter().flatten()
-            .filter(|record| record["library"] == "sim/soft" && record["options"]["name"] != options["name"])
-            .filter_map(|record| record["options"]["name"].as_str())
-            .collect();
-        if !others.is_empty() {
-            let _ = writeln!(std::io::stderr(), "warning: soft bodies do not collide with each other; {} and {} pass through one another. Each body collides only with its own collider mesh.",
-                others.join(", "), assembly.part.name);
-        }
-    }
     assembly.part.soft_body = Some((asset, path.clone()));
     let mut r = Recipe {
         assembly,
@@ -315,10 +310,13 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
         &json!({"type":"f32","dims":[1,1,1],"data":[1.0]}),
     )?;
     r.state.push("step_fraction".into());
-    r.buffer("batches", "u32", json!([0]), true)?;
+    r.buffer("iteration", "u32", json!([0]), true)?;
     let tet_count=match &elements { Elements::Volume { ids,.. }=>ids.len(), _=>0 };
     let volume=tet_count>0;
     if volume {
+        r.buffer("moving", "u32", json!([0]), true)?;
+        r.buffer("last_iteration", "u32", json!([iterations - 1]), false)?;
+        r.buffer("attempts", "u32", json!([0]), true)?;
         r.buffer("tick_p", "vec3", json!(initial), true)?;
         r.buffer("tick_v", "vec3", json!(vec![[0.; 3]; n]), true)?;
         r.buffer("attempt_error", "u32", json!([0]), true)?;
@@ -346,7 +344,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
                 "step_done",
                 "step_fraction",
                 "attempt_error",
-                "batches",
+                "iteration", "moving", "attempts",
             ],
             json!({}),
         )?;
@@ -398,7 +396,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
         "predict",
         "predict",
         n,
-        &["p", "old", "split_shift", "velocity", "step_fraction", "batches"],
+        &["p", "old", "split_shift", "velocity", "step_fraction", "iteration"],
         json!({"damping":damping}),
     )?;
     r.steps.push("predict".into());
@@ -411,9 +409,6 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
             &["p","old","boundary_ids","boundary_weights","collider_plane","collider_end_plane",
               "collider_motion","step_fraction","step_clock","collider_position","collider_lo","collider_hi"],
             json!({"collider":{"geometry":name},"contactOffset":contact[0],"restOffset":contact[1]}))?;
-        if volume {
-            r.steps.push("contact".into());
-        }
     }
     let mut sweep = Vec::new();
     let mut surface_features = Vec::new();
@@ -527,7 +522,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
                 "reset_tet",
                 "reset_tet",
                 ids.len(),
-                &["tet_lambda", "step_fraction", "batches"],
+                &["tet_lambda", "step_fraction", "iteration"],
                 json!({}),
             )?;
             r.steps.push("reset_tet".into());
@@ -540,7 +535,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
             )?;
             sweep.extend(r.project("elastic", json!({"dampingTime":elasticity_damping}), &ids, n,
                 &["p","mass","tet","tet_grad1","tet_grad2","tet_grad3","split_shift",
-                  "tet_compliance","tet_lambda","attempt_error","step_fraction"])?);
+                  "tet_compliance","tet_lambda","attempt_error","step_fraction","iteration","moving"])?);
             if collider.is_some() {
                 let mut samples = BTreeMap::<_, Vec<usize>>::new();
                 for (row, (id, _)) in embedding.iter().enumerate() {
@@ -580,7 +575,6 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
                 r.pass("active_contacts","active_contacts",patches.len(),
                     &["step_fraction","contact_offsets","contact_rows","collider_plane",
                       "active_contact_rows","active_contact_count"],json!({}))?;
-                r.steps.push("active_contacts".into());
                 r.pass("contact_patch","contact_patch",patches.len(),
                     &["step_fraction","active_contact_rows","active_contact_count","contact_offsets",
                       "contact_tet","boundary_weights","collider_plane","collider_end_plane",
@@ -588,7 +582,7 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
                     json!({"staticFriction":contact[2],"dynamicFriction":contact[3]}))?;
                 r.pass("assemble_contact","assemble_contact",nodes.len(),
                     &["step_fraction","contact_node","corner_offsets","contact_corners","active_contact_count",
-                      "patch_shift","patch_split","p","split_shift"],json!({}))?;
+                      "patch_shift","patch_split","p","split_shift","moving"],json!({}))?;
             }
         }
     }
@@ -604,19 +598,9 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
         sweep.extend(["contact".into(), "apply_surface_contact".into()]);
     }
     if volume {
-        let contacts: &[&str] = if collider.is_some() {
-            &["contact_patch","assemble_contact"]
-        } else { &[] };
-        let batches = 16usize;
-        let pairs_per_batch = iterations.max(256).div_ceil(2 * batches);
-        for pair in 0..pairs_per_batch {
-            r.steps.extend_from_slice(&sweep);
-            r.steps.extend(contacts.iter().map(|pass| (*pass).to_owned()));
-            r.steps.extend(sweep.iter().rev().cloned());
-            if collider.is_some() && pair + 1 == pairs_per_batch {
-                r.steps.extend(["contact".into(), "active_contacts".into()]);
-            }
-            r.steps.extend(contacts.iter().map(|pass| (*pass).to_owned()));
+        r.steps.extend(sweep);
+        if collider.is_some() {
+            r.steps.extend(["contact", "active_contacts", "contact_patch", "assemble_contact"].map(String::from));
         }
         r.steps.push("check_tets".into());
         r.pass(
@@ -630,9 +614,9 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
                 "velocity",
                 "attempt_error",
                 "step_fraction",
-                "batches",
+                "iteration", "moving", "last_iteration",
             ],
-            json!({"lastBatch":batches-1}),
+            json!({}),
         )?;
         r.pass(
             "finish_attempt",
@@ -643,14 +627,16 @@ pub(in crate::sim) fn expand(assembly: &mut Assembly, options: &Map<String, Valu
                 "step_done",
                 "step_fraction",
                 "attempt_error",
-                "batches",
+                "iteration", "moving", "attempts", "last_iteration",
             ],
-            json!({"lastBatch":batches-1}),
+            json!({}),
         )?;
         r.steps
             .extend(["finish_particles".into(), "finish_attempt".into()]);
+        // One executor pass is one projection sweep. Only finish_attempt spends
+        // an adaptive trial, on acceptance or rejection of the whole substep.
         r.assembly.part.repeats.push(json!({
-            "start":attempt_start, "end":r.steps.len(), "iterations":255,
+            "start":attempt_start, "end":r.steps.len(), "iterations":255 * iterations as u64,
             "until":{"buffer":r.assembly.resource("step_done"),"equals":1}
         }));
         r.pass(

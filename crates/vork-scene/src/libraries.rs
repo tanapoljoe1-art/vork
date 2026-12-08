@@ -155,7 +155,11 @@ pub const LIBRARIES: &[Library] = &[
         listed: true,
         help: include_str!("../../../libraries/sim/soft/cloth-help.txt"),
         compute_scenes: &[],
-        modules: modules!("sim/soft": "solver" false, "body" false, "self" false, "volume" false, "membrane" false, "hinge" false, "closest" false, "contact" false, "contact_constraint" false, "rate" false),
+        modules: modules!("sim/soft":
+            "solver" false, "stretch" false, "hinge" false, "body" false, "body_contacts" false,
+            "body_contact_geometry" false, "body_memberships" false, "self" false, "self_geometry" false,
+            "closest" false, "volume" false, "iso_constraint" false, "membrane" false, "triangle_pair" false,
+            "contact" false, "contact_constraint" false, "rate" false),
         images: &[],
     },
 
@@ -209,15 +213,14 @@ impl StdJson {
         }
     }
 
-    fn is_reserved(self, stem: &str) -> bool {
-        matches!(self, Self::Profile) && stem.eq_ignore_ascii_case("realtime")
-    }
-
     fn available(self, root: &Path) -> Result<Vec<String>> {
         let dir = root.join(self.directory());
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                anyhow::ensure!(root.is_dir(), "missing standard library installation at {}", root.display());
+                return Ok(Vec::new());
+            }
             Err(error) => return Err(error).with_context(|| format!("list {}", dir.display())),
         };
         let mut stems = Vec::new();
@@ -226,7 +229,6 @@ impl StdJson {
             if path.extension().is_some_and(|ext| ext == "json")
                 && let Some(stem) = path.file_stem().and_then(|stem| stem.to_str())
                 && valid_std_stem(stem)
-                && !self.is_reserved(stem)
                 && !(matches!(self, Self::Profile) && stem == "draft")
                 && path.is_file()
             {
@@ -239,7 +241,6 @@ impl StdJson {
 
     pub(crate) fn path(self, root: &Path, name: &str) -> Result<PathBuf> {
         if let Some(stem) = name.strip_prefix(self.prefix()).filter(|stem| valid_std_stem(stem)) {
-            anyhow::ensure!(!self.is_reserved(stem), "profile std/realtime is reserved until real-time ships");
             let path = root.join(self.directory()).join(format!("{stem}.json"));
             match path.metadata() {
                 Ok(metadata) if metadata.is_file() => return Ok(path),
@@ -271,11 +272,37 @@ fn valid_std_stem(stem: &str) -> bool {
 pub(crate) fn std_json_root() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     let executable = executable.canonicalize().unwrap_or(executable);
+    Ok(std_json_root_for(&executable))
+}
+
+fn std_json_root_for(executable: &Path) -> PathBuf {
     let installed = executable.with_file_name("libraries").join("std");
     if installed.is_dir() {
-        return Ok(installed);
+        return installed;
     }
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/std"))
+    // Cargo runs binaries from the profile directory and tests/examples from
+    // its deps and examples subdirectories. A relocated binary is an install.
+    let profile = Path::new(env!("OUT_DIR")).ancestors().nth(3).and_then(|p| p.canonicalize().ok());
+    if let Some(profile) = profile
+        && let Some(dir) = executable.parent()
+        && (dir == profile || dir == profile.join("deps") || dir == profile.join("examples"))
+    {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/std");
+        if source.is_dir() {
+            return source;
+        }
+    }
+    installed
+}
+
+#[test]
+fn relocated_program_looks_for_profiles_beside_its_executable() {
+    let program = std::env::current_exe().unwrap().with_file_name("relocated").join("worker");
+    let expected = program.with_file_name("libraries").join("std");
+    let root = std_json_root_for(&program);
+    assert_eq!(root, expected);
+    let error = StdJson::Profile.path(&root, "std/final").unwrap_err();
+    assert!(format!("{error:#}").contains(&expected.display().to_string()));
 }
 
 pub fn profile_names() -> Result<Vec<String>> {
@@ -331,7 +358,7 @@ pub fn compute_program(name: &str) -> Option<&'static str> {
     macro_rules! pair_source {
         ($mode:literal, $stage:literal $(, $features:literal)*) => { concat!(
             $mode,
-            include_str!("../../../libraries/sim/rigid/receipt.slang"),
+            include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
             include_str!("../../../libraries/sim/rigid/pair_pose.slang"),
             $(include_str!(concat!("../../../libraries/sim/rigid/", $features)),)*
             include_str!(concat!("../../../libraries/sim/rigid/programs/", $stage, ".slang"))) };
@@ -355,10 +382,10 @@ pub fn compute_program(name: &str) -> Option<&'static str> {
             include_str!("../../../libraries/sim/rigid/programs/color_pairs.slang")) };
         ("rigid", "dense_colour") => { concat!(include_str!("../../../libraries/sim/rigid/contact_colour.slang"),
             include_str!("../../../libraries/sim/rigid/programs/dense_colour.slang")) };
-        ("rigid", "wake_changes") => { concat!(include_str!("../../../libraries/sim/rigid/receipt.slang"),
+        ("rigid", "wake_changes") => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
             include_str!("../../../libraries/sim/rigid/cached_pair.slang"),
             include_str!("../../../libraries/sim/rigid/programs/wake_changes.slang")) };
-        ("rigid", $stage:tt) => { concat!(include_str!("../../../libraries/sim/rigid/receipt.slang"),
+        ("rigid", $stage:tt) => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
             include_str!(concat!("../../../libraries/sim/rigid/programs/", $stage, ".slang"))) };
         ($module:tt, $stage:tt) => { include_str!(concat!("../../../libraries/sim/", $module, "/programs/", $stage, ".slang")) };
     }
@@ -371,7 +398,7 @@ pub fn compute_program(name: &str) -> Option<&'static str> {
     entries!(
         "sparse" => ["reserve_rows", "collider_clock", "collider_incoming", "collider_vertices"],
         "soft" => ["visual","snapshot", "self_count", "self_generate", "self_refit", "self_solve", "save_tick", "start_tick", "check_tets", "finish_particles", "finish_attempt", "finish_tick", "bend", "contact", "apply_surface_contact", "surface_features", "active_contacts", "contact_patch", "assemble_contact", "refit_collider", "elastic", "predict", "publish", "reset_bend", "reset_membrane", "reset_tet", "strain", "update_velocity"],
-        "smoke" => ["advect", "sources", "forces", "divergence", "pressure", "project", "collider_vertices"],
+        "smoke" => ["advect", "combustion", "forces", "divergence", "pressure", "project"],
         "rigid" => ["support_load", "wake_changes", "clock", "free_velocity", "sample_collider",
             "pose_shape", "advance_pose", "build_bounds", "color_pairs", "dense_colour", "islands", "kinematic_velocity",
             "order_pairs", "pair_offsets", "publish_instances", "query_pairs", "sort_bounds", "swept_bounds"]
@@ -421,5 +448,23 @@ fn geometry_and_simulation_libraries_have_help() {
         let library = library(name).unwrap();
         assert!(!library.listed);
         assert!(library.help.starts_with(name));
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::{compute_program, rigid_receipt};
+
+    #[test]
+    fn rigid_kernels_share_the_host_receipt_layout() {
+        for unit in ["sim/rigid_clock", "sim/rigid_wake_changes", "sim/rigid_solve_contacts",
+                     "sim/rigid_solve_contacts_world"] {
+            let source = compute_program(unit).unwrap();
+            for (name, offset) in [("STATUS_WORDS", rigid_receipt::STATUS_WORDS),
+                                   ("WORK_WORDS", rigid_receipt::WORK_WORDS)] {
+                let declaration = format!("static const uint RIGID_{name} = {offset};");
+                assert!(source.contains(&declaration), "{unit} lacks {declaration}");
+            }
+        }
     }
 }

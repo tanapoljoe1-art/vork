@@ -950,6 +950,7 @@
     "advance_limit": {"program":"sim/rigid_advance_limit","dispatch":1,"schedule":"simulation"},
     "advance_pose": {
       "program": "sim/rigid_advance_pose",
+      "stop_output": "remaining_word",
       "dispatch": 1,
       "schedule": "simulation"
     },
@@ -1148,15 +1149,12 @@
         "posed_rotation": {"buffer":"posed_rotation"},
         "local_step": {"buffer":"local_step"},
         "local_reset": {"buffer":"local_reset"},
-        "local_active": {"buffer":"local_active"},
-        "local_left": {"buffer":"local_left"},
         "tick_velocity": {"buffer":"tick_velocity"},
         "tick_changed": {"buffer":"tick_changed"},
         "start_position": {"buffer":"start_position"},
         "start_rotation": {"buffer":"start_rotation"},
         "rest": {"buffer":"rest"},
         "changed": {"buffer":"changed"},
-        "parent": {"buffer":"parent"},
         "turn": {"buffer": "turn"},
         "remaining": {"buffer": "remaining"},
         "remaining_word": {"buffer": "remaining_word"},
@@ -1499,9 +1497,6 @@
         "required": {
           "buffer": "required"
         },
-        "separation": {
-          "buffer": "separation"
-        },
         "vertex": {
           "buffer": "vertex"
         },
@@ -1509,7 +1504,6 @@
           "buffer": "witness_kind"
         },
         "pair_capacity": 1,
-        "contact_distance": 1,
         "remaining": {
           "buffer": "remaining"
         }
@@ -1609,7 +1603,6 @@
         "member_first": {"buffer":"member_first"},
         "member_rows": {"buffer":"member_rows"},
         "local_active": {"buffer":"local_active"},
-        "local_reset": {"buffer":"local_reset"},
         "local_sweeps": {"buffer":"local_sweeps"},
         "speculative": {"buffer":"speculative"},
         "graph_cache": {"buffer":"graph_cache"},
@@ -1911,7 +1904,6 @@
       "program": "query_pairs",
       "inputs": {
         "tick_velocity": {"buffer":"tick_velocity"},
-        "velocity": {"buffer":"velocity"},
         "counts": {
           "buffer": "counts"
         },
@@ -2164,7 +2156,6 @@
           "buffer": "witness_kind"
         },
         "pair_capacity": 1,
-        "contact_distance": 1,
         "remaining": {
           "buffer": "remaining"
         }
@@ -2554,7 +2545,6 @@
           0
         ],
         "interval": 0.004166666666666667,
-        "body_count": 4,
         "pair_capacity": 1
       }
     },

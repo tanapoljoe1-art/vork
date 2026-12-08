@@ -63,7 +63,7 @@ pub(crate) enum Display<'a> {
 }
 
 /// One frame's display exposure: alpha-weighted shares of covered pixels in 0..1, and mean display luma.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub struct Exposure {
     /// Mean alpha; zero coverage makes the exposure values undefined (JSON null).
     pub coverage: f64,
@@ -72,9 +72,16 @@ pub struct Exposure {
     /// its authored display colours as they are has nothing to clip, and a full channel there is the colour asked for.
     pub clipped: Option<f64>,
     /// Display Rec.709 luma below 2.5% (ARRI false-colour black clipping).
+    #[serde(deserialize_with = "null_as_nan")]
     pub near_black: f64,
     /// Mean display Rec.709 luma.
+    #[serde(deserialize_with = "null_as_nan")]
     pub mean: f64,
+}
+
+// JSON represents the undefined ratios of an uncovered frame as null.
+fn null_as_nan<'de, D: serde::Deserializer<'de>>(input: D) -> Result<f64, D::Error> {
+    Ok(<Option<f64> as serde::Deserialize>::deserialize(input)?.unwrap_or(f64::NAN))
 }
 
 impl Exposure {

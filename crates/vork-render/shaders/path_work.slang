@@ -17,16 +17,6 @@ struct PathWorkItem {
     uint3 lobe_depth; // diffuse, glossy and transmission interactions already taken
 };
 
-// A consumer requesting first endpoints reserves six planes beginning at the
-// batch output offset. Plane zero is the tag and is initialized on admission.
-// A slot has one owner at a time, including during compacted queue processing.
-enum WorkEndpointKind : uint { Escape, Triangle, Field, Curve, Gaussian, Light, Medium }
-struct WorkEndpoint {
-    WorkEndpointKind kind;
-    uint instance;
-    uint primitive;
-    float3 position;
-};
 // The fixed transport prefix precedes the optional slot columns and queues.
 // All clients use the same structure of arrays in the live path pool.
 uint work_column(PathColumn column, uint capacity, uint slot) {
@@ -75,69 +65,21 @@ void store_work_transport(RWStructuredBuffer<uint> pool, uint capacity, PathWork
     pool[work_column(PathColumn.PreviousPdf,capacity,slot)] = 0u;
 }
 
-struct PathWorkAddress {
-    uint2 pixel;
-    uint sample;
-    uint stream;
-    uint count;
-};
-
-// The consumer owns the meanings of ordinal and pixel. Neither is a queue
-// index. Address planes are present only for producer-defined sample layouts.
-struct PathWorkBatch {
-    uint capacity;
-    uint outputs;
-    uint word(uint ordinal,uint plane) {return outputs + plane*capacity + ordinal;}
-
-    void set_address(RWStructuredBuffer<uint> pool,uint ordinal,PathWorkAddress address) {
-        pool[word(ordinal,PATH_WORK_OUTPUT_PIXEL_X)]=address.pixel.x;
-        pool[word(ordinal,PATH_WORK_OUTPUT_PIXEL_Y)]=address.pixel.y;
-        pool[word(ordinal,PATH_WORK_OUTPUT_SAMPLE)]=address.sample;
-        pool[word(ordinal,PATH_WORK_OUTPUT_STREAM)]=address.stream;
-        pool[word(ordinal,PATH_WORK_OUTPUT_SAMPLE_COUNT)]=address.count;
-    }
-    void accept(RWStructuredBuffer<uint> pool,uint ordinal,WorkEndpoint endpoint) {
-        if(pool[word(ordinal,PATH_WORK_OUTPUT_KIND)] != uint(WorkEndpointKind.Escape)) return;
-        pool[word(ordinal,PATH_WORK_OUTPUT_KIND)] = uint(endpoint.kind);
-        pool[word(ordinal,PATH_WORK_OUTPUT_INSTANCE)] = endpoint.instance;
-        pool[word(ordinal,PATH_WORK_OUTPUT_PRIMITIVE)] = endpoint.primitive;
-        for(uint i=0u;i<3u;++i) pool[word(ordinal,PATH_WORK_OUTPUT_POSITION+i)] = asuint(endpoint.position[i]);
-    }
-    WorkEndpoint endpoint(RWStructuredBuffer<uint> pool,uint ordinal) {
-        WorkEndpoint result={};
-        result.kind=WorkEndpointKind(pool[word(ordinal,PATH_WORK_OUTPUT_KIND)]);
-        if(result.kind!=WorkEndpointKind.Escape) {
-            result.instance=pool[word(ordinal,PATH_WORK_OUTPUT_INSTANCE)];
-            result.primitive=pool[word(ordinal,PATH_WORK_OUTPUT_PRIMITIVE)];
-            for(uint i=0u;i<3u;++i) result.position[i]=asfloat(pool[word(ordinal,PATH_WORK_OUTPUT_POSITION+i)]);
-        }
-        return result;
-    }
-    float3 radiance(RWStructuredBuffer<uint> pool,uint ordinal) {
-        return load_work_vector(pool, work_column(PathColumn.RadianceR,capacity,0u), ordinal);
-    }
-};
-
-// Descriptor for direct submission into a live transport pool. The caller
-// issues the path reset before submission and makes the writes visible before
-// closest traversal or dielectric containment runs.
 static const uint work_has_procedural_shift=0u, work_has_solids_shift=1u, work_has_medium_shift=2u, work_has_interior_shift=3u;
 struct PathWorkAdmission {
-    PathWorkBatch batch;
+    uint capacity;
     uint header;
     uint optional_end;
     uint medium_end;
     uint features; // procedural hits, solids, medium, interior medium
     uint medium_word(uint column,uint slot) {
         let owner=uint((features&(1u<<work_has_interior_shift))!=0u && column<MediumColumn.LightPoints);
-        return medium_end-(MediumColumn.Count+owner-column)*batch.capacity+slot;
+        return medium_end-(MediumColumn.Count+owner-column)*capacity+slot;
     }
     void initialize(RWStructuredBuffer<uint> pool,PathWorkItem work,uint film_flags,
-            bool endpoint,bool environment_weight,float film_measure,bool write_measure) {
+            bool environment_weight,float film_measure,bool write_measure) {
         let slot=work.ordinal;
-        let capacity=batch.capacity;
         store_work_transport(pool,capacity,work);
-        if(endpoint) pool[batch.word(slot,PATH_WORK_OUTPUT_KIND)]=uint(WorkEndpointKind.Escape);
         pool[optional_end-capacity+slot]=asuint(1.);
         pool[work_column(PathColumn.FilmFlags,capacity,slot)]=film_flags;
         if((features&(1u<<work_has_procedural_shift))!=0u) {
@@ -168,11 +110,6 @@ struct PathWorkAdmission {
         let lane=WavePrefixCountBits(true);
 #endif
         let destination=WaveReadLaneFirst(first)+lane;
-        pool[work_column(solid ? PathColumn.CameraBoundarySlots : PathColumn.ClosestSlots,batch.capacity,destination)]=slot;
-    }
-    void submit(RWStructuredBuffer<uint> pool,PathWorkItem work,PathWorkAddress address) {
-        initialize(pool,work,1u,true,true,1.,true);
-        batch.set_address(pool,work.ordinal,address);
-        enqueue(pool,work.ordinal,(features&(1u<<work_has_solids_shift))!=0u);
+        pool[work_column(solid ? PathColumn.CameraBoundarySlots : PathColumn.ClosestSlots,capacity,destination)]=slot;
     }
 };

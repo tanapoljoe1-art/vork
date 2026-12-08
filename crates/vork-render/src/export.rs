@@ -2,6 +2,7 @@
 //! stages requiring a GPU publication are refused before any asset is published.
 use crate::*;
 mod character;
+mod snapshot;
 use vork_limits::{MAX_EXPORT_ANIMATION_SAMPLES, MAX_EXPORT_NODE_SAMPLES, MAX_GLB_BYTES};
 use serde_json::{Value, json};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
@@ -22,6 +23,33 @@ pub struct Export {
     /// Executable provenance supplied by the CLI; crate version for internal callers.
     pub vork_version: String,
 }
+const ACCESSOR_VIEWS: [&str; 3] = ["/bufferView", "/sparse/indices/bufferView", "/sparse/values/bufferView"];
+
+// gltf-json 1.4 serializes an absent TextureTransform::tex_coord as null.
+// Only its typed texture infos need correction. Other extension data and extras
+// are already carried as JSON and must pass through verbatim.
+fn source_document(doc: &gltf::Document) -> Result<Value> {
+    let mut json = serde_json::to_value(doc.as_json())?;
+    for material in json.get_mut("materials").and_then(Value::as_array_mut).into_iter().flatten() {
+        for pointer in [
+            "/pbrMetallicRoughness/baseColorTexture",
+            "/pbrMetallicRoughness/metallicRoughnessTexture",
+            "/emissiveTexture",
+            "/extensions/KHR_materials_transmission/transmissionTexture",
+            "/extensions/KHR_materials_volume/thicknessTexture",
+        ] {
+            if let Some(transform) = material.pointer_mut(pointer)
+                .and_then(|info| info.pointer_mut("/extensions/KHR_texture_transform"))
+                .and_then(Value::as_object_mut)
+                && transform.get("texCoord") == Some(&Value::Null)
+            {
+                transform.remove("texCoord");
+            }
+        }
+    }
+    Ok(json)
+}
+
 struct ExportTime {
     first: vork_time::Request,
     seconds: f32,
@@ -43,7 +71,8 @@ struct Writer {
     samplers: Vec<Value>,
     cameras: Vec<Value>,
     lights: Vec<Value>,
-    extensions: BTreeSet<String>,
+    required_extensions: BTreeSet<String>,
+    optional_extensions: BTreeSet<String>,
     issues: Vec<Value>,
     node_issues: BTreeSet<(&'static str, usize)>,
     dispositions: Vec<Value>,
@@ -118,7 +147,7 @@ impl Binary {
 fn mesh_attributes(
     source: &v2::Geometry,
     uv_sets: u8,
-    skinned: bool,
+    write_normals: bool,
 ) -> impl Iterator<Item = (&'static str, usize, &'static str)> {
     [
         ("POSITION", 3, "VEC3"),
@@ -129,8 +158,8 @@ fn mesh_attributes(
     ]
     .into_iter()
     .filter(move |&(name, _, _)| match name {
-        // A rest NORMAL requests interpolation after skin deformation.
-        "NORMAL" => !skinned || source.attributes.contains_key("NORMAL"),
+        // glTF readers generate flat face normals when NORMAL is absent.
+        "NORMAL" => write_normals,
         "TANGENT" => source.attributes.contains_key("TANGENT"),
         "TEXCOORD_0" => uv_sets & 1 != 0,
         "TEXCOORD_1" => uv_sets & 2 != 0,
@@ -149,7 +178,7 @@ impl Writer {
     }
 
     fn curve_mesh_end(&self, source: &v2::Geometry, vertices: u64, indices: u64) -> u64 {
-        let components: usize = mesh_attributes(source, crate::curves::EXPORT_UV_SETS, false)
+        let components: usize = mesh_attributes(source, crate::curves::EXPORT_UV_SETS, true)
             .map(|(_, width, _)| width)
             .sum();
         self.bin.len.next_multiple_of(4) as u64
@@ -245,8 +274,7 @@ impl Writer {
         &mut self,
         source: &v2::Geometry,
         geometry: &geometry::Geometry,
-        slot_count: usize,
-        skinned: bool,
+        write_normals: bool,
     ) -> Result<EncodedGeometry> {
         let vertices = &geometry.vertices;
         ensure!(
@@ -261,7 +289,7 @@ impl Writer {
             "export index outside vertex range"
         );
         let mut attributes = json!({});
-        for (name, width, kind) in mesh_attributes(source, geometry.uv_sets, skinned) {
+        for (name, width, kind) in mesh_attributes(source, geometry.uv_sets, write_normals) {
             let rows = vertices.iter().map(|v| match name {
                 "POSITION" => v.POSITION.as_slice(),
                 "NORMAL" => v.NORMAL.as_slice(),
@@ -282,10 +310,17 @@ impl Writer {
                 .into();
             self.dispositions.push(json!({"kind":"attribute","source":"COLOR_0","disposition":"preserved","meaning":"retained as _VORK_COLOR_0; native OpenPBR has no implicit vertex-color multiplication"}));
         }
+        let valid_normals = if write_normals {
+            vertices.iter().all(|v| (Vec3::from_array(v.NORMAL).length_squared() - 1.).abs() < 1e-4)
+        } else {
+            geometry.indices.as_chunks::<3>().0.iter().all(|face| {
+                let [a, b, c] = face.map(|i| Vec3::from_array(vertices[i as usize].POSITION));
+                let normal = (b - a).cross(c - a).normalize_or_zero();
+                (normal.length_squared() - 1.).abs() < 1e-4
+            })
+        };
         ensure!(
-            vertices
-                .iter()
-                .all(|v| (Vec3::from_array(v.NORMAL).length_squared() - 1.).abs() < 1e-4),
+            valid_normals,
             "mesh contains degenerate normals; remove zero-area triangles and supply unit normals"
         );
         if source.attributes.contains_key("TANGENT") {
@@ -306,7 +341,7 @@ impl Writer {
             );
         }
         let mut ranges = Vec::new();
-        for (range, material_slot) in buffers::groups(source, geometry.indices.len(), slot_count)? {
+        for (range, material_slot) in buffers::groups(source, geometry.indices.len())? {
             if !range.is_empty() {
                 ranges.push(EncodedRange {
                     material_slot,
@@ -322,11 +357,11 @@ impl Writer {
         })
     }
 
-    fn bind_mesh(&mut self, geometry: &EncodedGeometry, slots: &[usize]) -> Result<usize> {
+    fn bind_mesh(&mut self, geometry: &EncodedGeometry, slots: &[usize], use_default: bool) -> Result<usize> {
         let mut primitives = Vec::with_capacity(geometry.ranges.len());
         for range in &geometry.ranges {
             let material = slots
-                .get(range.material_slot)
+                .get(if use_default { 0 } else { range.material_slot })
                 .context("geometry material range references a missing material slot")?;
             primitives.push(json!({
                 "attributes": geometry.attributes,
@@ -613,7 +648,7 @@ impl Writer {
                 let strength = color.iter().copied().fold(1., f32::max);
                 out[factor] = json!(color.iter().map(|v| v / strength).collect::<Vec<_>>());
                 if strength > 1. {
-                    self.extensions
+                    self.optional_extensions
                         .insert("KHR_materials_emissive_strength".into());
                     out["extensions"] =
                         json!({"KHR_materials_emissive_strength":{"emissiveStrength":strength}});
@@ -649,7 +684,7 @@ impl Writer {
                     false,
                 );
             }
-            self.extensions.insert("KHR_materials_clearcoat".into());
+            self.optional_extensions.insert("KHR_materials_clearcoat".into());
             out["extensions"]["KHR_materials_clearcoat"] = json!({"clearcoatFactor":scalar("coat_weight")?,"clearcoatRoughnessFactor":scalar("coat_roughness")?});
         }
         out["alphaMode"] = json!(if scalar("geometry_opacity")? < 1. {
@@ -832,7 +867,7 @@ impl Export {
             }));
             selected.sort_unstable();
         }
-        let placement_frames = selected.iter().copied().filter(|&i| {
+        let mut placement_frames = selected.iter().copied().filter(|&i| {
             matches!(nodes[i].node.kind, NodeKind::Node { instances: Some(_) })
         }).collect::<Vec<_>>();
         ensure!(placement_frames.is_empty() || !animated,
@@ -857,7 +892,9 @@ impl Export {
                 false,
             );
         }
+        let soft_visuals = crate::admit_solvers(&scene, base)?.soft_visuals;
         if let Some(index) = root
+            && !soft_visuals.contains_key(&nodes[index].node.name)
             && matches!(nodes[index].node.kind, NodeKind::Asset { .. })
             && (!nodes[index].node.rig.is_empty()
                 || scene
@@ -917,6 +954,12 @@ impl Export {
         plan.mark_nodes(&mut bind_nodes, 0)?;
         let mut samples = plan.samples();
         plan.sample_request_into(time, request, &mut samples)?;
+        if !animated {
+            // Scatter prototypes can live under an inactive authoring node.
+            // Their placed copies have their own clocks in the evaluated hierarchy.
+            selected.retain(|&i| !plan.absent(&samples, i));
+            placement_frames.retain(|&i| !plan.absent(&samples, i));
+        }
         for (binding, value) in plan.material_values(&samples, 0.) {
             let (material, input) = &material_keys[binding.parameter];
             let value = match value {
@@ -1000,6 +1043,7 @@ impl Export {
         let mut roots = Vec::new();
         let mut material_ids = BTreeMap::new();
         let mut mesh_ids = BTreeMap::new();
+        let mut imported = BTreeMap::new();
         let mut unskinned_geometry = BTreeMap::new();
         let mut skins = Vec::new();
         let media = scene.media_readers();
@@ -1143,6 +1187,8 @@ impl Export {
                             mesh
                         } else {
                             let slots = &binding.materials;
+                            let write_normals = curves || source.attributes.contains_key("NORMAL")
+                                || source.attributes.contains_key("TANGENT");
                             let decode = |w: &Writer| {
                                 if curves {
                                     crate::curves::export_mesh(
@@ -1160,13 +1206,15 @@ impl Export {
                                         },
                                     )
                                 } else {
-                                    buffers::geometry_v2(&scene, geometry, &buffers, &[], 8, None)
+                                    let room = vork_limits::host::Budget::new(usize::MAX);
+                                    buffers::triangle_geometry(&scene, geometry, &buffers, &[], write_normals, &room)
+                                        .map(|(geometry, _)| geometry)
                                 }
                             };
                             let mesh = if let Some(skin) = skin {
                                 let g = decode(&w)?;
-                                let encoded = w.encode_geometry(source, &g, slots.len(), true)?;
-                                let mesh = w.bind_mesh(&encoded, slots)?;
+                                let encoded = w.encode_geometry(source, &g, write_normals)?;
+                                let mesh = w.bind_mesh(&encoded, slots, materials.is_empty())?;
                                 ensure!(
                                     instances.is_none(),
                                     "node {address}: skinned instances are not qualified; expand into individual meshes"
@@ -1245,12 +1293,11 @@ impl Export {
                                         entry.insert(w.encode_geometry(
                                             source,
                                             &g,
-                                            slots.len(),
-                                            false,
+                                            write_normals,
                                         )?)
                                     }
                                 };
-                                w.bind_mesh(encoded, slots)?
+                                w.bind_mesh(encoded, slots, materials.is_empty())?
                             };
                             mesh_ids.insert(binding, mesh);
                             mesh
@@ -1289,6 +1336,28 @@ impl Export {
                             }
                         }
                     }
+                }
+                NodeKind::Asset { .. } if soft_visuals.contains_key(&n.name) => w.issue(
+                    "imported_asset",
+                    &address,
+                    "simulated imported surface",
+                    "refused; export cannot snapshot soft-body deformation",
+                    "supply baked triangle buffers for the requested time",
+                    true,
+                ),
+                NodeKind::Asset { file, materials, nodes: overrides }
+                    if !animated && materials.is_empty() && overrides.is_empty()
+                        && n.rig.is_empty() && plan.clips_for_asset(&n.name).next().is_none()
+                        && !plan.targets().any(|target| matches!(target,
+                            v2::TrackTarget::Imported { asset, .. } if asset == &n.name)) =>
+                {
+                    let prototype = match imported.entry(file) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(snapshot::Prototype::load(
+                            &mut w, &base.join(file),
+                        ).with_context(|| format!("export imported asset {address}"))?),
+                    };
+                    prototype.place(&mut output, &mut node)?;
                 }
                 NodeKind::Asset { .. } => w.issue(
                     "imported_asset",
@@ -1491,7 +1560,7 @@ impl Export {
                         node["extensions"] =
                             json!({"KHR_lights_punctual":{"light":w.lights.len()}});
                         w.lights.push(light);
-                        w.extensions.insert("KHR_lights_punctual".into());
+                        w.optional_extensions.insert("KHR_lights_punctual".into());
                     } else {
                         w.issue("light_representation",&address,"area/environment illumination","omitted","replace with punctual lights or select an asset subtree; acknowledge light_representation to omit",false);
                     }
@@ -1819,9 +1888,11 @@ impl Export {
                 document[key] = Value::Array(items);
             }
         }
-        if !w.extensions.is_empty() {
-            document["extensionsUsed"] = json!(w.extensions);
-            document["extensionsRequired"] = json!(w.extensions);
+        if !w.required_extensions.is_empty() || !w.optional_extensions.is_empty() {
+            document["extensionsUsed"] = json!(w.required_extensions.union(&w.optional_extensions).collect::<Vec<_>>());
+        }
+        if !w.required_extensions.is_empty() {
+            document["extensionsRequired"] = json!(w.required_extensions);
         }
         if !w.lights.is_empty() {
             document["extensions"] = json!({"KHR_lights_punctual":{"lights":w.lights}});
@@ -2137,8 +2208,14 @@ fn publish_export(
     }
     Ok(report)
 }
-/// glTF uses ordinary relative PNGs; GLB retains the same images in bufferViews.
+/// External glTF uses relative image files. GLB keeps the encoded images in bufferViews.
 fn externalize_images(document: &mut Value, bin: &mut Binary, out: &Path) -> Result<usize> {
+    if document["images"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(0);
+    }
+    let accessor_views: BTreeSet<_> = document["accessors"].as_array().into_iter().flatten()
+        .flat_map(|a| ACCESSOR_VIEWS.iter().filter_map(move |p| a.pointer(p).and_then(Value::as_u64)))
+        .collect();
     let mut removed = BTreeSet::new();
     let mut resources = 0;
     let views = document["bufferViews"]
@@ -2153,18 +2230,25 @@ fn externalize_images(document: &mut Value, bin: &mut Binary, out: &Path) -> Res
             let offset = views[view]["byteOffset"].as_u64().unwrap_or(0) as usize;
             let length = views[view]["byteLength"].as_u64().unwrap() as usize;
             let digest = bin.hash_range(offset, length)?;
-            let name = format!("{}.png", digest.to_hex());
+            let suffix = match image["mimeType"].as_str() {
+                Some("image/png") => "png",
+                Some("image/jpeg") => "jpg",
+                other => bail!("cannot externalize image of type {other:?}"),
+            };
+            let name = format!("{}.{suffix}", digest.to_hex());
             output_run::publish_immutable_with(&out.with_file_name(&name), length as u64, digest, |file| {
                 bin.copy_range(offset, length, file)
             })?;
             resources += length;
             image.as_object_mut().unwrap().remove("bufferView");
             image["uri"] = name.into();
-            removed.insert(view);
+            if !accessor_views.contains(&(view as u64)) {
+                removed.insert(view);
+            }
         }
     }
     if removed.is_empty() {
-        return Ok(0);
+        return Ok(resources);
     }
     let mut packed = Binary::default();
     let mut retained = Vec::new();
@@ -2181,8 +2265,11 @@ fn externalize_images(document: &mut Value, bin: &mut Binary, out: &Path) -> Res
     }
     if let Some(accessors) = document.get_mut("accessors").and_then(Value::as_array_mut) {
         for accessor in accessors {
-            if let Some(index) = accessor["bufferView"].as_u64() {
-                accessor["bufferView"] = remap[&(index as usize)].into();
+            for pointer in ACCESSOR_VIEWS {
+                if let Some(index) = accessor.pointer_mut(pointer) {
+                    let old = index.as_u64().context("invalid accessor bufferView")? as usize;
+                    *index = remap[&old].into();
+                }
             }
         }
     }
@@ -2284,6 +2371,28 @@ mod tests {
         }
     }
     #[test]
+    fn source_texture_transforms_preserve_inherited_and_explicit_uv_sets() -> Result<()> {
+        let inherited = json!({"index":0, "texCoord":1, "extensions":{
+            "KHR_texture_transform":{"rotation":0.25}}});
+        let mut explicit = inherited.clone();
+        explicit["extensions"]["KHR_texture_transform"]["texCoord"] = json!(0);
+        let source = json!({"asset":{"version":"2.0"}, "images":[{"uri":"image.png"}],
+            "textures":[{"source":0}], "materials":[{"pbrMetallicRoughness":{
+                "baseColorTexture":inherited, "metallicRoughnessTexture":explicit}}]});
+        let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&source)?)?.document;
+        let exported = source_document(&doc)?;
+        let pbr = &exported["materials"][0]["pbrMetallicRoughness"];
+        for (name, expected) in [("baseColorTexture", None), ("metallicRoughnessTexture", Some(json!(0)))] {
+            let info = &pbr[name];
+            assert_eq!(info["texCoord"], 1);
+            let transform = &info["extensions"]["KHR_texture_transform"];
+            assert_eq!(transform["rotation"], 0.25);
+            assert_eq!(transform.get("texCoord"), expected.as_ref());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_chain_reaches_a_goal_parented_to_its_character() -> Result<()> {
         let c = Case::new();
         let scene = json!({"version":2,"nodes":[{"name":"actor","translation":[1,0,0],
@@ -2351,6 +2460,83 @@ mod tests {
     }
 
     #[test]
+    fn imported_scatter_reuses_meshes_and_preserves_nested_worlds() -> Result<()> {
+        let case = Case::new();
+        let mut prototype = triangle();
+        prototype["buffers"]["p"]["data"][1] = json!([4,0,0]);
+        case.export(prototype, Some("parent"), "prototype.glb").run()?;
+        let mut scene = triangle();
+        scene["buffers"]["placements"] = json!({"type":"vec3","data":[[10,0,0],[20,0,0]]});
+        scene["nodes"].as_array_mut().unwrap().extend([
+            json!({"name":"scatter","instances":{"attributes":{"TRANSLATION":"placements"}},
+                "children":[{"type":"asset","name":"placed","file":"prototype.glb"}]}),
+            json!({"name":"prototypes","active":false,"children":[{"type":"asset","name":"source","file":"prototype.glb"}]}),
+            json!({"type":"asset","name":"single","translation":[30,0,0],"file":"prototype.glb"}),
+        ]);
+        let export = case.export(scene, None, "landscape.glb");
+        export.run()?;
+        let (doc, buffers, _) = gltf::import(&export.out)?;
+        assert_eq!(doc.meshes().len(), 2);
+        let mut pending: Vec<_> = doc.default_scene().unwrap().nodes().map(|n| (n, Mat4::IDENTITY)).collect();
+        let mut positions = Vec::new();
+        while let Some((node, parent)) = pending.pop() {
+            let world = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
+            if let Some(mesh) = node.mesh() {
+                let primitive = mesh.primitives().next().unwrap();
+                let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+                let width = if mesh.index() == 0 { 1. } else { 4. };
+                assert_eq!(reader.read_positions().unwrap().nth(1), Some([width, 0., 0.]));
+                assert_eq!(primitive.material().index(), Some(mesh.index()));
+                positions.push((mesh.index(), world.w_axis.truncate().to_array()));
+            }
+            pending.extend(node.children().map(|child| (child, world)));
+        }
+        positions.sort_by(|a,b| a.1[0].total_cmp(&b.1[0]));
+        assert_eq!(positions, [(0,[2.,3.,0.]), (1,[12.,3.,0.]), (1,[22.,3.,0.]), (1,[32.,3.,0.])]);
+        Ok(())
+    }
+
+    #[test]
+    fn imported_sources_keep_their_own_textures_in_external_gltf() -> Result<()> {
+        let case = Case::new();
+        let mut source = triangle();
+        source["buffers"]["uv"] = json!({"type":"vec2","data":[[0,0],[1,0],[0,1]]});
+        source["geometry"]["g"]["attributes"]["TEXCOORD_0"] = json!("uv");
+        let template = case.export(source, Some("mesh"), "template.gltf");
+        template.run()?;
+        let mut asset: Value = serde_json::from_slice(&std::fs::read(template.out)?)?;
+        asset["textures"] = json!([{"source":0,"sampler":0}]);
+        asset["samplers"] = json!([{"magFilter":9728}]);
+        asset["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index":0});
+        let mut nodes = Vec::new();
+        for (name, color) in [("red", [225u8, 0, 0]), ("green", [0, 225, 0])] {
+            let image = format!("{name}.jpg");
+            image::RgbImage::from_pixel(2, 2, image::Rgb(color)).save(case.0.join(&image))?;
+            asset["images"] = json!([{"uri":image}]);
+            let file = format!("{name}.gltf");
+            std::fs::write(case.0.join(&file), serde_json::to_vec(&asset)?)?;
+            nodes.push(json!({"type":"asset","name":name,"file":file}));
+        }
+        let export = case.export(json!({"version":2,"nodes":nodes}), None, "mixed.gltf");
+        export.run()?;
+        let (doc, _, images) = gltf::import(&export.out)?;
+        for (channel, mesh) in doc.meshes().enumerate() {
+            let texture = mesh.primitives().next().unwrap().material().pbr_metallic_roughness()
+                .base_color_texture().unwrap().texture();
+            assert_eq!(texture.sampler().index(), Some(channel));
+            let image = texture.source();
+            assert!(matches!(image.source(), gltf::image::Source::Uri { uri, .. } if uri.ends_with(".jpg")));
+            assert!(images[image.index()].pixels[channel] > 220);
+        }
+        assert_eq!(doc.meshes().len(), 2);
+
+        std::fs::remove_file(case.0.join("green.jpg"))?;
+        let error = export.run().unwrap_err();
+        assert!(format!("{error:#}").contains("green.jpg"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
     fn export_checks_glb_node_budget_before_expanding_placements() {
         let child_count = 512;
         let mut nodes = vec![json!({"children": (1..=child_count).collect::<Vec<_>>()})];
@@ -2403,14 +2589,40 @@ mod tests {
         let report = e.run()?;
         let doc = import::open(&e.out)?;
         let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
-        assert_eq!(primitive.attributes().count(), 2);
         let reader = primitive.reader(|_| doc.blob.as_deref());
-        let normals: Vec<_> = reader.read_normals().unwrap().collect();
-        assert_eq!(normals.len(), 6);
-        assert_eq!(normals[0], [0., 0., 1.]);
-        assert_ne!(normals[0], normals[3]);
-        assert_eq!(report["counts"]["buffer_bytes"], 6 * (12 + 12 + 4));
+        assert!(reader.read_normals().is_none());
+        assert!(reader.read_colors(0).is_none());
+        assert_eq!(reader.read_positions().unwrap().count(), 4);
+        assert_eq!(reader.read_indices().unwrap().into_u32().collect::<Vec<_>>(), [0,1,2,1,3,2]);
+        assert_eq!(report["counts"]["buffer_bytes"], 4 * 12 + 6 * 4);
         assert_eq!(report["asset_bytes"].as_u64(), Some(std::fs::metadata(&e.out)?.len()));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_indices_and_uv_and_normal_seams_round_trip() -> Result<()> {
+        let c = Case::new();
+        let mut scene = triangle();
+        let positions = [[0.,0.,0.], [1.,0.,0.], [0.,1.,0.], [1.,1.,0.], [0.,0.,0.]];
+        let normals = [[0.,0.,1.], [0.,0.,1.], [0.,0.,1.], [0.,0.,1.], [0.,1.,0.]];
+        let uvs = [[0.,0.], [1.,0.], [0.,1.], [1.,1.], [0.5,0.5]];
+        let indices = [0,1,2, 1,3,2, 4,2,1];
+        scene["geometry"]["g"]["indices"] = json!("i");
+        scene["geometry"]["g"]["attributes"]["NORMAL"] = json!("n");
+        scene["geometry"]["g"]["attributes"]["TEXCOORD_0"] = json!("uv");
+        scene["buffers"]["p"]["data"] = json!(positions);
+        scene["buffers"]["i"] = json!({"type":"u32","data":indices});
+        scene["buffers"]["n"] = json!({"type":"vec3","data":normals});
+        scene["buffers"]["uv"] = json!({"type":"vec2","data":uvs});
+        let export = c.export(scene, Some("mesh"), "seams.glb");
+        export.run()?;
+        let doc = import::open(&export.out)?;
+        let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = primitive.reader(|_| doc.blob.as_deref());
+        assert_eq!(reader.read_indices().unwrap().into_u32().collect::<Vec<_>>(), indices);
+        assert_eq!(reader.read_positions().unwrap().collect::<Vec<_>>(), positions);
+        assert_eq!(reader.read_normals().unwrap().collect::<Vec<_>>(), normals);
+        assert_eq!(reader.read_tex_coords(0).unwrap().into_f32().collect::<Vec<_>>(), uvs);
         Ok(())
     }
 
@@ -2632,7 +2844,7 @@ mod tests {
                 crate::curves::EXPORT_UV_SETS,
             );
             let predicted = writer.curve_mesh_end(source, 3, index_count);
-            writer.encode_geometry(source, &geometry, 1, false).unwrap();
+            writer.encode_geometry(source, &geometry, true).unwrap();
             assert_eq!(predicted, writer.bin.len as u64);
             assert_eq!(predicted, prefix.next_multiple_of(4) as u64 + 3 * vertex_bytes + index_bytes);
 
@@ -3096,7 +3308,7 @@ mod tests {
         }
     }
     #[test]
-    fn analytic_triangle_subtree_preserves_world_placement_and_generated_normals() {
+    fn analytic_triangle_subtree_preserves_world_placement_and_flat_shading() {
         let c = Case::new();
         let e = c.export(triangle(), Some("mesh"), "a.glb");
         let report = e.run().unwrap();
@@ -3111,7 +3323,7 @@ mod tests {
             reader.read_positions().unwrap().collect::<Vec<_>>(),
             vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]
         );
-        assert!(reader.read_normals().unwrap().all(|n| n == [0., 0., 1.]));
+        assert!(reader.read_normals().is_none());
         assert_eq!(
             reader
                 .read_indices()
@@ -3183,7 +3395,7 @@ mod tests {
             ]}},
             "materials": {"red":{"inputs":{"base_color":[1,0,0]}},
                           "blue":{"inputs":{"base_color":[0,0,1]}}},
-            "nodes":[{"type":"mesh","name":"plain","geometry":"panel","materials":["red","red"]}]
+            "nodes":[{"type":"mesh","name":"plain","geometry":"panel","materials":[]}]
         });
         let control = c.export(scene.clone(), None, "control.glb").run().unwrap();
         let nodes = scene["nodes"].as_array_mut().unwrap();
@@ -3207,7 +3419,7 @@ mod tests {
             assert_eq!(mesh("repeat").index(), mesh("striped").index());
             let plain = mesh("plain");
             for (name, expected) in [
-                ("plain", ["red", "red"]),
+                ("plain", ["<default>", "<default>"]),
                 ("striped", ["blue", "red"]),
                 ("swapped", ["red", "blue"]),
             ] {
@@ -3235,6 +3447,12 @@ mod tests {
             assert_eq!(report["counts"]["vertices"], 18);
             assert_eq!(report["counts"]["triangles"], 6);
         }
+
+        // The imported snapshot counts shared positions once per mesh definition too.
+        let snapshot = json!({"version":2,"nodes":[{"type":"asset","name":"panels","file":"panels.glb"}]});
+        let report = c.export(snapshot, Some("panels"), "snapshot.glb").run().unwrap();
+        assert_eq!(report["counts"]["vertices"], 18);
+        assert_eq!(report["counts"]["triangles"], 6);
 
         // An independent authored geometry still owns its accessors.
         scene["geometry"]["other"] = scene["geometry"]["panel"].clone();
@@ -3286,10 +3504,7 @@ mod tests {
                 primitive.get(&gltf::Semantic::Weights(0)).is_some(),
                 node.skin().is_some()
             );
-            assert_eq!(
-                primitive.get(&gltf::Semantic::Normals).is_some(),
-                node.skin().is_none()
-            );
+            assert!(primitive.get(&gltf::Semantic::Normals).is_none());
         }
     }
 
@@ -3435,6 +3650,32 @@ mod tests {
         assert_eq!(reader.read_positions().unwrap().collect::<Vec<_>>(), [[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]]);
         assert!(sidecars["bytes"].as_u64().unwrap() > sidecars["asset_bytes"].as_u64().unwrap());
     }
+    #[test]
+    fn optional_extensions_preserve_the_core_mesh() -> Result<()> {
+        let c = Case::new();
+        let mut scene = triangle();
+        scene["materials"] = json!({"m":{"inputs":{
+            "coat_weight":1, "coat_ior":1.5, "emission_color":[1,1,1], "emission_luminance":4
+        }}});
+        scene["nodes"][0]["children"][0]["materials"] = json!(["m"]);
+        scene["nodes"].as_array_mut().unwrap().push(
+            json!({"type":"light","shape":"sun","angle":0,"energy":2}),
+        );
+        let export = c.export(scene, None, "optional.glb");
+        export.run()?;
+        let doc = gltf::Gltf::open(&export.out)?;
+        assert_eq!(doc.extensions_required().count(), 0);
+        let used: BTreeSet<_> = doc.extensions_used().collect();
+        for name in ["KHR_lights_punctual", "KHR_materials_clearcoat", "KHR_materials_emissive_strength"] {
+            assert!(used.contains(name), "missing {name}");
+        }
+        let primitive = doc.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = primitive.reader(|_| doc.blob.as_deref());
+        assert_eq!(reader.read_positions().unwrap().collect::<Vec<_>>(),
+                   [[0.,0.,0.], [1.,0.,0.], [0.,1.,0.]]);
+        Ok(())
+    }
+
     #[test]
     fn punctual_light_units_and_spot_cones_invert_the_importer() {
         let c = Case::new();

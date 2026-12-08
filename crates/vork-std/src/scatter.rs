@@ -276,25 +276,20 @@ struct FaceStream {
 }
 
 impl FaceStream {
-    fn new(face: usize, seed: u64, area: f64, density: f64, upper: f64) -> Result<Self> {
-        let limit = area * density * upper;
-        ensure!(
-            limit.is_finite() && limit < usize::MAX as f64,
-            "sample count exceeds addressable memory"
-        );
+    fn new(face: usize, seed: u64, rate: f64, limit: f64) -> Self {
         let face_key = mix(seed ^ mix(face as u64));
-        Ok(Self {
+        Self {
             face,
             face_key,
             rng: Random(face_key ^ 0x9e3779b97f4a7c15),
             ordinal: 0,
             arrival: 0.,
             limit,
-            rate: area * upper,
+            rate,
             priority: 0.,
             u: 0.,
             v: 0.,
-        })
+        }
     }
 
     fn advance(&mut self, weights: [f64; 3], upper: f64) -> bool {
@@ -406,7 +401,7 @@ impl SpacingGrid {
         (keys, 3)
     }
 
-    fn insert(&mut self, position: DVec3) -> bool {
+    fn insert_if(&mut self, position: DVec3, place: impl FnOnce() -> bool) -> bool {
         let [(xs, nx), (ys, ny), (zs, nz)] = position.to_array().map(|axis| self.axis_cells(axis));
         for &z in &zs[..nz] {
             for &y in &ys[..ny] {
@@ -428,6 +423,9 @@ impl SpacingGrid {
                 }
             }
         }
+        if !place() {
+            return false;
+        }
         self.buckets
             .entry([xs[0], ys[0], zs[0]])
             .or_default()
@@ -445,57 +443,37 @@ fn resolve_buffer<'a>(scene: &'a Value, reference: &'a Value) -> Result<&'a Valu
     }
 }
 
-fn read_column<T: serde::de::DeserializeOwned>(
-    scene: &Value,
-    base: &Path,
-    reference: &Value,
-    kind: &str,
-    stride: usize,
-    decode: impl Fn(&[u8]) -> T,
-) -> Result<Vec<T>> {
-    let buffer = resolve_buffer(scene, reference)?;
+fn column_buffer(scene: &Value, reference: &Value, kind: &str) -> Result<Buffer> {
+    let value = resolve_buffer(scene, reference)?;
     ensure!(
-        buffer["type"].as_str() == Some(kind),
+        value["type"] == kind,
         "expected a {kind} buffer name or inline buffer object"
     );
-    if let Some(data) = buffer.get("data").filter(|v| !v.is_null()) {
-        return Ok(serde_json::from_value(data.clone())?);
+    let buffer: Buffer = serde_json::from_value(value.clone())?;
+    buffer.validate_source(reference.as_str().unwrap_or(kind))?;
+    Ok(buffer)
+}
+
+fn column_words(buffer: &Buffer, base: &Path) -> Result<Vec<u32>> {
+    buffer.words(|file| buffer.observed_file_words(&base.join(file)))
+}
+
+fn geometry_words(scene: &Value, base: &Path, reference: &Value, kind: &str) -> Result<Vec<u32>> {
+    let buffer = column_buffer(scene, reference, kind)?;
+    // An empty triangle mesh has empty inline attribute and index columns.
+    if buffer.data.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(Vec::new());
     }
-    let path = buffer["file"]
-        .as_str()
-        .context("buffer needs data or file")?;
-    let file = vork_inputs::bytes(base.join(path))
-        .with_context(|| format!("read geometry buffer {path}"))?;
-    let offset = buffer
-        .get("offset")
-        .map(|v| serde_json::from_value(v.clone()))
-        .transpose()?
-        .unwrap_or(0usize);
-    let bytes = file.get(offset..).context("buffer offset exceeds file")?;
-    let bytes = match buffer.get("count").filter(|v| !v.is_null()) {
-        Some(count) => {
-            let count: usize = serde_json::from_value(count.clone())?;
-            bytes
-                .get(..count.checked_mul(stride).context("buffer size overflow")?)
-                .context("buffer count exceeds file")?
-        }
-        None => bytes,
-    };
-    ensure!(
-        offset % 4 == 0 && bytes.len() % stride == 0,
-        "misaligned geometry buffer"
-    );
-    Ok(bytes.chunks_exact(stride).map(decode).collect())
+    column_words(&buffer, base)
 }
 
 fn read_vec3(scene: &Value, base: &Path, reference: &Value) -> Result<Vec<DVec3>> {
-    read_column(scene, base, reference, "vec3", 12, |bytes| {
-        DVec3::from_array(std::array::from_fn(|i| {
-            f64::from(f32::from_le_bytes(
-                bytes[i * 4..i * 4 + 4].try_into().unwrap(),
-            ))
-        }))
-    })
+    Ok(geometry_words(scene, base, reference, "vec3")?
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|row| DVec3::from_array(row.map(|word| f64::from(f32::from_bits(word)))))
+        .collect())
 }
 
 fn read_mask(
@@ -508,27 +486,14 @@ fn read_mask(
     let Some(reference) = reference else {
         return Ok(None);
     };
-    let buffer: Buffer = (|| {
-        let buffer = resolve_buffer(scene, reference)?;
-        ensure!(
-            buffer["type"] == "f32",
-            "expected a f32 buffer name or inline buffer object"
-        );
-        Ok::<_, anyhow::Error>(serde_json::from_value(buffer.clone())?)
-    })()
-    .with_context(|| label.to_owned())?;
+    let buffer = column_buffer(scene, reference, "f32").with_context(|| label.to_owned())?;
     // Reject known size mismatches before allocating or reading the mask.
     let weight_error = || format!("{label} needs one weight in [0, 1] per vertex");
     ensure!(
         buffer.len().is_none_or(|len| len == vertex_count),
         weight_error()
     );
-    let words = buffer
-        .words(|file| {
-            ensure!(buffer.offset % 4 == 0, "misaligned geometry buffer");
-            buffer.observed_file_words(&base.join(file))
-        })
-        .with_context(|| label.to_owned())?;
+    let words = column_words(&buffer, base).with_context(|| label.to_owned())?;
     let weights: Vec<f64> = words
         .into_iter()
         .map(|word| f64::from(f32::from_bits(word)))
@@ -700,21 +665,18 @@ pub fn evaluate(scene: &Value, options: Value, base: &Path) -> Result<Fragment> 
         (Some((r, _, _)), Some(reference)) if matches!(r.align, Alignment::Normal) => {
             let normals = read_vec3(scene, base, reference).context("NORMAL")?;
             ensure!(
-                normals.len() == positions.len() && normals.iter().all(|n| n.is_finite()),
+                normals.len() == positions.len(),
                 "NORMAL needs one finite vector per vertex"
             );
             Some(normals)
         }
         _ => None,
     };
-    ensure!(
-        positions.iter().all(|p| p.is_finite()),
-        "POSITION must be finite"
-    );
     let indices: Vec<usize> = match mesh.get("indices").filter(|v| !v.is_null()) {
-        Some(indices) => read_column(scene, base, indices, "u32", 4, |bytes| {
-            u32::from_le_bytes(bytes.try_into().unwrap()) as usize
-        })?,
+        Some(indices) => geometry_words(scene, base, indices, "u32")?
+            .into_iter()
+            .map(|index| index as usize)
+            .collect(),
         None => (0..positions.len()).collect(),
     };
     if let Some(counts) = mesh.get("face_vertex_counts").filter(|v| !v.is_null()) {
@@ -760,12 +722,28 @@ pub fn evaluate(scene: &Value, options: Value, base: &Path) -> Result<Fragment> 
         let weights = [0, 1, 2].map(|i| density_mask.as_ref().map_or(1., |m| m[corners[i]]));
         (vertices, weights, weights.into_iter().fold(0., f64::max))
     };
+    // A Poisson stream draws against the face maximum before mask or spacing rejection.
+    // Admit the whole request before advancing even the first stream.
+    const MAX_EXPECTED_CANDIDATES: usize = 1_000_000;
+    let workload = |[a, b, c]: [DVec3; 3], upper: f64| {
+        let area = 0.5 * (b - a).cross(c - a).length();
+        (area * upper, area * o.density * upper)
+    };
+    let mut expected = 0.;
+    for face in 0..indices.len() / 3 {
+        let (vertices, _, upper) = triangle(face);
+        expected += workload(vertices, upper).1;
+        ensure!(
+            expected <= MAX_EXPECTED_CANDIDATES as f64,
+            "scatter exceeds the limit of {MAX_EXPECTED_CANDIDATES} expected candidates; reduce density or check the surface units"
+        );
+    }
     let mut placements: Vec<_> = prototypes.iter().map(|_| Placements::default()).collect();
     let has_scale = scale.is_some() || scale_mask.is_some();
     let mut place = |stream: &FaceStream, point: Candidate| {
         if !weighted && rotation.is_none() && !has_scale {
             placements[0].translations.push(point.position);
-            return;
+            return true;
         }
         // The key is fixed before either density or spacing can discard a point.
         // Draw every channel in a fixed order so enabling one leaves the others alone.
@@ -787,7 +765,7 @@ pub fn evaluate(scene: &Value, options: Value, base: &Path) -> Result<Fragment> 
             (min * (1. - scale_draw) + max * scale_draw) * weight
         });
         if size == Some(0.) && matches!(prototypes[variant], Prototype::Asset(_)) {
-            return;
+            return false;
         }
         let batch = &mut placements[variant];
         batch.translations.push(point.position);
@@ -819,12 +797,13 @@ pub fn evaluate(scene: &Value, options: Value, base: &Path) -> Result<Fragment> 
         if let Some(size) = size {
             batch.scales.push(DVec3::splat(size));
         }
+        true
     };
     let mut streams = Vec::new();
     for face in 0..indices.len() / 3 {
         let ([a, b, c], weights, upper) = triangle(face);
-        let area = 0.5 * (b - a).cross(c - a).length();
-        let mut stream = FaceStream::new(face, o.seed, area, o.density, upper)?;
+        let (rate, limit) = workload([a, b, c], upper);
+        let mut stream = FaceStream::new(face, o.seed, rate, limit);
         if o.distance_min > 0. {
             if stream.advance(weights, upper) {
                 streams.push(stream);
@@ -845,9 +824,7 @@ pub fn evaluate(scene: &Value, options: Value, base: &Path) -> Result<Fragment> 
         while let Some(mut stream) = streams.peek_mut() {
             let (vertices, weights, upper) = triangle(stream.face);
             let point = stream.point(vertices);
-            if grid.insert(point.position) {
-                place(&stream, point);
-            }
+            grid.insert_if(point.position, || place(&stream, point));
             if !stream.advance(weights, upper) {
                 std::collections::binary_heap::PeekMut::pop(stream);
             }
@@ -944,6 +921,24 @@ mod tests {
 
     const NODE: &str = "plants_instances";
     const TOLERANCE: f64 = 1e-9;
+
+    #[test]
+    fn candidate_budget_covers_all_faces_before_spacing() {
+        let mut options = options();
+        // Two half-unit triangles fit separately and exceed the budget together.
+        options["density"] = json!(1_500_000);
+        for spacing in [0., 10.] {
+            options["distance_min"] = json!(spacing);
+            assert!(
+                scatter(&options)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("expected candidates")
+            );
+        }
+        options["density_mask"] = json!({"type":"f32","data":[0,0,0,0]});
+        assert!(scatter(&options).is_ok());
+    }
 
     #[test]
     fn placement_positions_are_independent_of_optional_controls() {
@@ -1146,8 +1141,8 @@ mod tests {
         let mut grid = SpacingGrid::new(1e-20);
         for i in 0..1024 {
             let point = DVec3::new(1. + f64::from(i) / 1024., 1., 1.);
-            assert!(grid.insert(point));
-            assert!(!grid.insert(point));
+            assert!(grid.insert_if(point, || true));
+            assert!(!grid.insert_if(point, || true));
         }
         assert_eq!(grid.buckets.len(), 1024);
     }
@@ -1174,12 +1169,42 @@ mod tests {
                         let delta = point - *other;
                         delta.x.hypot(delta.y) >= distance
                     });
-                    assert_eq!(grid.insert(point), expected, "{point:?} at {distance}");
+                    assert_eq!(grid.insert_if(point, || true), expected, "{point:?} at {distance}");
                     if expected {
                         accepted.push(point);
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn zero_scale_assets_leave_spacing_available() {
+        let mut options = options();
+        options["scene"]["nodes"] = json!([{"name":"tree","type":"asset","file":"tree.gltf"}]);
+        options["instance"] = json!("tree");
+        // Coincident triangles have independent mask values and share one spacing radius.
+        options["scene"]["buffers"]["positions"]["data"] = json!([
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 0, 1],
+            [0, 0, 0],
+            [1, 0, 0],
+            [0, 0, 1]
+        ]);
+        options["scene"]["buffers"]["indices"]["data"] = json!([0, 1, 2, 3, 4, 5]);
+        options["distance_min"] = json!(2);
+        for weights in [[0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0]] {
+            options["scale_mask"] = json!({"type":"f32","data":weights});
+            let fragment = result(&options);
+            assert_eq!(
+                fragment["buffers"][format!("{NODE}_TRANSLATION")]["data"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                1
+            );
+            let scales = column::<DVec3>(&fragment, NODE, "SCALE");
+            assert!(matches!(scales.as_slice(), [size] if size.abs_diff_eq(DVec3::ONE, TOLERANCE)));
         }
     }
 
@@ -1426,6 +1451,39 @@ mod tests {
     #[test]
     fn density_and_scale_masks_decode_zero_initialized_dense_buffers() {
         assert_zero_masks(json!({"type":"f32","dims":[4,1,1]}));
+    }
+
+    #[test]
+    fn scatter_on_empty_triangle_mesh_has_no_placements() {
+        let mut options = options();
+        for name in ["positions", "indices"] {
+            options["scene"]["buffers"][name]["data"] = json!([]);
+        }
+        assert_eq!(result(&options), json!({}));
+    }
+
+    #[test]
+    fn scatter_reads_only_the_dense_index_view() {
+        let mut options = options();
+        let expected = result(&options);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes: Vec<_> = [99u32, 0, 1, 2, 1, 3, 2, 99]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        std::fs::write(file.path(), bytes).unwrap();
+        options["scene"]["buffers"]["indices"] =
+            json!({"type":"u32","file":file.path(),"offset":4,"dims":[6,1,1]});
+        assert_eq!(result(&options), expected);
+    }
+
+    #[test]
+    fn scatter_rejects_file_view_fields_on_inline_positions() {
+        for field in ["offset", "count"] {
+            let mut options = options();
+            options["scene"]["buffers"]["positions"][field] = json!(4);
+            assert!(scatter(&options).is_err(), "accepted inline {field}");
+        }
     }
 
     #[test]

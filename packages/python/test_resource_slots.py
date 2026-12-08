@@ -1,7 +1,6 @@
 """Enumerate file slots independently from the full published schema, not the writer graph."""
 import copy
 import json
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,7 +20,7 @@ def resource_paths(node, seen=frozenset(), path=()):
         for child in node.get(key, []):
             yield from resource_paths(child, seen, path)
     for key, child in node.get('properties', {}).items():
-        if key in ('file', 'source_origin') and 'string' in str(child.get('type')):
+        if key in ('file', 'source_origin', 'take') and 'string' in str(child.get('type')):
             yield path + (key,)
         else:
             yield from resource_paths(child, seen, path + (key,))

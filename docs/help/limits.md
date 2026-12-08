@@ -5,7 +5,6 @@ recent NVIDIA Vulkan (Windows/Linux) and Linux AMD Vulkan with ray queries and s
 features is eligible, including Intel. If the preferred GPU lacks a requirement,
 vork prefers discrete fallback GPUs, then integrated GPUs, and chooses the one
 with the most device memory within each class. Use --gpu or VORK_GPU to override.
-RADV on Mesa older than 25.3.4 refuses renders that use custom ray propagation through participating media. Updating to Mesa 25.3.4 or later removes the limit.
 For opt-in CPU rendering, see vork help limits --all.
 Install scripts for GitHub releases: install.sh for macOS/Linux and install.ps1
 for Windows x64.
@@ -40,8 +39,9 @@ std/path still has finite depth, adaptive sampling and denoising. It clamps each
 indirect contribution to mean absolute RGB 10 after accounting for bundled view
 exposure. Custom views and render images use unit gain. Direct contributions are unclamped. The clamp matches Cycles’ brightness measure and preserves
 hue, but bright indirect light can lose energy.
-Path transport refuses `render.root` and reachable `image.render.root` subtree
-renders on every device, including CPU Vulkan. For a subtree render without
+With `render.root`, path transport renders the whole scene and reports the
+omitted subtree selection. A reachable 3D capture with `image.render.root`
+still requires raster transport because expanding it can create a feedback loop. For a subtree render without
 physical-aperture depth of field, disable depth of field (`use_dof:false`) and
 use a raster profile such as `--profile std/final`. To render the selected
 content with physical-aperture depth of field, put it in a separate scene and

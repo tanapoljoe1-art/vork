@@ -324,18 +324,23 @@ pub(super) fn animations(
             animations.push(empty());
             continue;
         }
+        let bake_limit = subdivide_budget_bytes(crate::subdivision::host_budget());
+        if bake_limit == 0 {
+            loss(
+                file,
+                &stack.element.name,
+                "animation",
+                "Omitting an oversized animation stack. Split it into shorter takes.",
+            );
+            animations.push(empty());
+            continue;
+        }
         let baked = match ufbx::bake_anim(
             scene,
             &stack.anim,
             ufbx::BakeOpts {
-                temp_allocator: ufbx::AllocatorOpts {
-                    memory_limit: 256 << 20,
-                    ..Default::default()
-                },
-                result_allocator: ufbx::AllocatorOpts {
-                    memory_limit: 256 << 20,
-                    ..Default::default()
-                },
+                temp_allocator: allocator_opts(bake_limit),
+                result_allocator: allocator_opts(bake_limit),
                 ..Default::default()
             },
         ) {
@@ -399,10 +404,26 @@ pub(super) fn animations(
                 worlds[id] = parent * sheared.unwrap_or_else(|| DMat4::from_scale_rotation_translation(s, r, t));
             }
         }
+        let eval_limit = half_host_budget(crate::subdivision::host_budget());
+        ensure!(
+            eval_limit > 0,
+            "evaluate FBX stack {}: host memory budget exhausted",
+            stack.element.name
+        );
         for (frame, &time) in times.iter().enumerate() {
-            let pose = ufbx::evaluate_scene(scene, &stack.anim, time, Default::default()).map_err(
-                |e| anyhow::anyhow!("evaluate FBX stack {} at {time}: {e:?}", stack.element.name),
-            )?;
+            let pose = ufbx::evaluate_scene(
+                scene,
+                &stack.anim,
+                time,
+                ufbx::EvaluateOpts {
+                    temp_allocator: allocator_opts(eval_limit),
+                    result_allocator: allocator_opts(eval_limit),
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| {
+                anyhow::anyhow!("evaluate FBX stack {} at {time}: {e:?}", stack.element.name)
+            })?;
             for n in &pose.nodes {
                 if !animated[n.element.typed_id as usize] {
                     continue;

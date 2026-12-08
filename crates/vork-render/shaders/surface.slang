@@ -366,11 +366,11 @@ Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v,
     // Even default-white COLOR_0 can interpolate to a value slightly off one.
     if ((material_records[record].tag.z&REG_FLAG_VERTEX_COLOR)!=0u) {
         evaluated.closure.base_color*=v.COLOR_0.rgb;
-#ifndef VORK_NO_GLTF_TINT
-        if (V.has_gltf_tint) { evaluated.closure.gltf_material=true; }
-#endif
     }
 #ifndef VORK_NO_GLTF_TINT
+    if (V.has_gltf_tint) {
+        evaluated.closure.gltf_flags=material_records[record].tag.z&(REG_FLAG_VERTEX_COLOR|REG_FLAG_GLTF_DIELECTRIC_SPECULAR);
+    }
     if (V.has_gltf_tint && (material_records[record].tag.z&REG_FLAG_GLTF_UNLIT)!=0u) { evaluated.closure.emission_color=evaluated.closure.base_color;evaluated.closure.emission_luminance=1.; }
 #endif
     return evaluated;

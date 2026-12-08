@@ -511,11 +511,6 @@ pub(crate) fn open_fast(r: &Renderer) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// The sample budget `resolve_default` gives these settings on this renderer.
-pub(crate) fn default_budget(r: &Renderer, settings: &vork_scene::Settings) -> u32 {
-    budget_with(settings, || open_fast(r))
-}
-
 /// Apply `fallback_with` to the settings an installation renders.
 pub(crate) fn resolve_default(r: &Renderer, settings: &mut vork_scene::Settings) -> Result<()> {
     let Some(reason) = resolve_default_settings(r, settings)? else { return Ok(()) };
@@ -560,18 +555,9 @@ fn fall_back_with(
     Some(reason)
 }
 
-/// The budget `fall_back_with` leaves. Asks for the device only when its answer
-/// can change the budget: a fixed budget (the call's or the profile's) is the
-/// same with or without OIDN, so it never pays for device discovery.
-fn budget_with(settings: &vork_scene::Settings, open: impl FnOnce() -> std::result::Result<(), String>) -> u32 {
-    let undenoised = settings.undenoised_samples();
-    if undenoised == settings.samples { return undenoised; }
-    if fallback_with(settings, open).is_some() { undenoised } else { settings.samples }
-}
-
 #[cfg(test)]
 mod capability_tests {
-    use super::{budget_with, fall_back_with};
+    use super::fall_back_with;
     use vork_scene::v2::{CallOverrides, Profile};
 
     #[test]
@@ -613,73 +599,28 @@ mod capability_tests {
         }
     }
 
-    /// Admission (`default_budget`) and installation (`resolve_default`) read one
-    /// decision: after a failed GPU denoiser both take the undenoised budget, and
-    /// a render that keeps its denoiser keeps the denoised budget.
     #[test]
-    fn failed_gpu_denoiser_takes_the_raster_fallback_budget_everywhere() {
-        let failed = || Err("GPU OIDN failed: injected".to_string());
-        for (name, call_samples, undenoised) in [
-            ("std/final", None, 32), ("std/final", Some(5), 5),
-        ] {
-            let call = CallOverrides::resolve(call_samples.map(|n| ("samples".into(), serde_json::json!(n)))).unwrap();
-            let settings = Profile::load(name).unwrap().resolve(&call.settings).unwrap();
-            assert!(settings.fallback.is_some(), "{name}");
-            let admitted = budget_with(&settings, failed);
-            let mut installed = settings.clone();
-            assert!(fall_back_with(&mut installed, failed).is_some(), "{name}");
-            assert!(installed.integrator.denoiser().is_none(), "{name}: a failed GPU denoiser must not run");
-            assert_eq!((admitted, installed.samples), (undenoised, undenoised), "{name} {call_samples:?}");
-            assert_eq!(budget_with(&settings, || Ok(())), settings.samples, "{name}");
-
-            // Without a denoiser to lose, the budget is the one the settings already hold.
-            let mut undenoised_settings = settings.clone();
-            let explicit = undenoised_settings.explicit_denoise;
-            undenoised_settings.disable_denoiser();
-            undenoised_settings.explicit_denoise = explicit;
-            let mut kept = undenoised_settings.clone();
-            assert!(fall_back_with(&mut kept, || panic!("no denoiser to open")).is_none());
-            assert_eq!(kept, undenoised_settings);
-            assert_eq!(budget_with(&undenoised_settings, || panic!("no denoiser to open")), settings.samples);
+    fn path_installation_keeps_the_resolved_sample_budget_without_probing() {
+        let profile = Profile::load("std/path").unwrap();
+        for samples in [None, Some(5)] {
+            let call = CallOverrides::resolve(samples.map(|n| ("samples".into(), serde_json::json!(n)))).unwrap();
+            let mut settings = profile.resolve(&call.settings).unwrap();
+            let admitted = settings.samples;
+            assert!(fall_back_with(&mut settings, || panic!("Path must not probe GPU OIDN")).is_none());
+            assert_eq!(settings.samples, admitted);
         }
     }
 
-    /// Admission asks for the device only when its answer can change the budget
-    /// A fixed budget or a denoiser with a CPU fallback needs no GPU probe at
-    /// admission. The default Final budget needs one.
-    #[test]
-    fn fixed_budget_admission_probes_only_when_the_answer_matters() {
-        let custom = Profile::parse("budget.json", br#"{"version":1,"base":"std/final","sampling":{"samples":128}}"#).unwrap();
-        for (name, profile) in [("std/final", Profile::load("std/final").unwrap()),
-            ("std/path", Profile::load("std/path").unwrap()), ("custom", custom)] {
-            let call = CallOverrides::resolve([("samples".into(), serde_json::json!(5))]).unwrap();
-            let mut cases = vec![(profile.resolve(&call.settings).unwrap(), false)];
-            let default = profile.resolve(&Default::default()).unwrap();
-            let differs = default.undenoised_samples() != default.samples;
-            assert_eq!(differs, name == "std/final", "{name}");
-            cases.push((default, differs));
-            for (settings, probes) in cases {
-                for (outcome, expected) in [(Ok(()), settings.samples), (Err("injected".to_string()), settings.undenoised_samples())] {
-                    let count = std::cell::Cell::new(0);
-                    let budget = budget_with(&settings, || { count.set(count.get() + 1); outcome });
-                    assert_eq!((budget, count.get()), (expected, usize::from(probes)), "{name} {}", settings.samples);
-                }
-            }
-        }
-    }
-
-    /// The same, through a real renderer whose GPU denoiser failed.
     #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn failed_gpu_denoiser_on_a_renderer_keeps_path_oidn() -> anyhow::Result<()> {
         let renderer = crate::test_renderer()?;
         renderer.failed_gpu_denoiser.get_or_init(|| "GPU OIDN failed: injected".into());
         for (name, samples, denoise) in [("std/final", 32, false), ("std/path", 64, true)] {
-            let settings = Profile::load(name)?.resolve(&Default::default())?;
-            let mut installed = settings.clone();
+            let mut installed = Profile::load(name)?.resolve(&Default::default())?;
             super::resolve_default(&renderer, &mut installed)?;
             assert_eq!(installed.integrator.denoiser().is_some(), denoise, "{name}");
-            assert_eq!((super::default_budget(&renderer, &settings), installed.samples), (samples, samples), "{name}");
+            assert_eq!(installed.samples, samples, "{name}");
         }
         Ok(())
     }
@@ -696,7 +637,6 @@ mod capability_tests {
             let mut kept = settings.clone();
             assert!(fall_back_with(&mut kept, || panic!("explicit denoise=true must not probe GPU OIDN")).is_none());
             assert_eq!(kept, settings, "{name}");
-            assert_eq!(budget_with(&settings, || panic!("explicit denoise=true must not probe GPU OIDN")), settings.samples);
         }
     }
 
@@ -717,7 +657,6 @@ mod capability_tests {
         let mut installed_settings = settings.clone();
         super::resolve_default(&renderer, &mut installed_settings)?;
         assert_eq!(installed_settings, settings);
-        assert_eq!(super::default_budget(&renderer, &settings), settings.samples);
         assert_eq!(super::open_fast(&renderer), Err("GPU OIDN failed: injected".to_string()));
 
         let mut scene = crate::test_scene(document, std::path::Path::new("."))?;

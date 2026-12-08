@@ -155,7 +155,7 @@ enum LoopFlow { Break, Continue, Mixed }
 /// The sources that can change between frames for an object that does not
 /// move, or the wavelength alone for spectral output dependency proofs.
 #[derive(Clone, Debug)]
-struct Live { emission_guide: bool, unit_alpha_words: Option<std::sync::Arc<[usize]>>, texels: bool, wavelength: bool, query_bounds: bool }
+struct Live { volume_guide: bool, emission_guide: bool, unit_alpha_words: Option<std::sync::Arc<[usize]>>, texels: bool, wavelength: bool, query_bounds: bool }
 /// Bridge calls reading the camera.
 const CAMERA_CALLS: [&str; 2] = ["vork_world_to_camera", "vork_world_to_window"];
 /// Shading context fields that change between frames at a fixed point.
@@ -355,6 +355,21 @@ fn expression(
                     naga::BinaryOperator::Multiply=>Some(a*b), naga::BinaryOperator::Divide=>Some(a/b), _=>None,
                 };
                 if let Some(n)=n {return if n.is_finite() {Value::Number(n.into())} else {Value::Unknown};}
+            }
+        }
+    }
+    // A volume guide may use a resolved scalar intensity when the RGB
+    // modulation is unknown. Transport always evaluates the complete program.
+    if state.live.as_ref().is_some_and(|live| live.volume_guide)
+        && let E::Binary { op: naga::BinaryOperator::Multiply, left, right } = function.expressions[handle] {
+        for (scale, color) in [(left, right), (right, left)] {
+            if let E::Splat { size, value } = function.expressions[scale] {
+                let intensity = get(value);
+                let modulation = get(color);
+                if interval::bounds(&intensity).is_some()
+                    && (0..size as usize).all(|i| interval::bounds(&modulation.part(i)).is_none()) {
+                    return Value::Parts(vec![intensity; size as usize]);
+                }
             }
         }
     }
@@ -1127,6 +1142,9 @@ fn block(
             S::Loop {
                 body, continuing, break_if,
             } => {
+                if state.live.as_ref().is_some_and(|live| live.volume_guide) {
+                    return unknown(state);
+                }
                 if let Some((after,returned)) = constant_loop(evaluation,function,args,state,body,continuing,*break_if,depth) {
                     *state=after;
                     if returned.is_some() {return returned;}
@@ -1917,7 +1935,7 @@ pub(super) fn compute_query_filters(wgsl:&str,abi:&Abi)->Result<Vec<QueryFilter>
     let function=&module.entry_points.iter().find(|entry|entry.name=="vork_entry").context("compute query entry missing")?.function;
     let reads=std::sync::Arc::new(std::sync::Mutex::new(QueryReads::default()));
     let args=vec![Value::Unknown;function.arguments.len()];
-    let (_,state)=evaluate_mode(&module,function,&args,0,false,Some(Vec::<Option<u32>>::new().into()),Some(Live { emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true,false,None,Some(reads.clone()),None,false,None);
+    let (_,state)=evaluate_mode(&module,function,&args,0,false,Some(Vec::<Option<u32>>::new().into()),Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true,false,None,Some(reads.clone()),None,false,None);
     let failures=state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     ensure!(!reads.lock().unwrap().incomplete,"trace: compute entry query filters are not provably finite; use fixed query filters");
@@ -1932,7 +1950,7 @@ pub(super) fn require_bounded_query_caller(wgsl: &str, entry: &str, abi: &Abi) -
     let args = vec![Value::Unknown; function.arguments.len()];
     // Signature stubs are not runtime values: inputs and image samples must
     // remain unknown. The non-time live domain keeps fixed loop counters exact.
-    let (_, state) = evaluate(&module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live { emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}), true);
+    let (_, state) = evaluate(&module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}), true);
     let failures = state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     Ok(())
@@ -2138,7 +2156,7 @@ impl EffectProbe {
     /// A scale for sampling an authored light. Unresolved outputs fall back to
     /// unit radiance. This estimate never selects a surface or removes support.
     pub fn emission_guide(&self, words: &[Option<u32>]) -> f32 {
-        let live = Live { emission_guide:true, unit_alpha_words:None, texels:false, wavelength:true, query_bounds:true };
+        let live = Live { volume_guide:false, emission_guide:true, unit_alpha_words:None, texels:false, wavelength:true, query_bounds:true };
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function,
             &[], 0, false, Some(words.into()), Some(live), true);
         let channel = |i| state.effects.get(&(registry::EFFECT_EMISSION_RGB as usize + i))
@@ -2150,7 +2168,7 @@ impl EffectProbe {
     /// Upper bound on saturated simple-closure coverage. Only image handles
     /// read directly from the identified binding words carry a unit-alpha range.
     pub fn coverage_upper_bound(&self, words: &[Option<u32>], unit_alpha_words: &[usize]) -> f32 {
-        let live = Live { emission_guide:false, unit_alpha_words: (!unit_alpha_words.is_empty()).then(|| unit_alpha_words.into()), texels: false, wavelength: true, query_bounds: true };
+        let live = Live { volume_guide:false, emission_guide:false, unit_alpha_words: (!unit_alpha_words.is_empty()).then(|| unit_alpha_words.into()), texels: false, wavelength: true, query_bounds: true };
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function,
             &[], 0, false, Some(words.into()), Some(live), true);
         if state.effects.contains_key(&usize::MAX) || query_bound_failure(&state.proof_failures.lock().unwrap()).is_some() {
@@ -2215,7 +2233,7 @@ impl EffectProbe {
     /// Every closure contributes dispersion and wavelength summaries; weights
     /// contribute wavelength dependencies too.
     pub fn spectral_requirement(&self, words:&[Option<u32>]) -> SpectralRequirement {
-        let live=Some(Live {emission_guide:false,unit_alpha_words:None,texels:false,wavelength:true,query_bounds:false});
+        let live=Some(Live {volume_guide:false,emission_guide:false,unit_alpha_words:None,texels:false,wavelength:true,query_bounds:false});
         let (_,state)=evaluate(&self.module,&self.module.entry_points[self.entry].function,&[],0,false,Some(words.into()),live,false);
         if state.effects.contains_key(&usize::MAX)
             || [registry::EFFECT_SURFACE_WAVELENGTH,registry::EFFECT_LIT_WAVELENGTH].into_iter()
@@ -2233,7 +2251,7 @@ impl EffectProbe {
     /// `capabilities`: it reads the clock, the camera or,
     /// when `live_texels` (an image that can change), a texel. Unproven is true.
     pub fn coverage_varies(&self, words: &[Option<u32>], live_texels: bool) -> bool {
-        let live = Some(Live { emission_guide:false, unit_alpha_words:None, texels: live_texels, wavelength:false, query_bounds:false });
+        let live = Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None, texels: live_texels, wavelength:false, query_bounds:false });
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function, &[], 0, false, Some(words.into()), live, false);
         state.effects.contains_key(&usize::MAX) || state.effects.get(&1).is_none_or(Value::time)
     }
@@ -3293,6 +3311,10 @@ pub(super) fn medium_majorant(module:&naga::Module,entry:&str,words:&[Option<u32
     interval::majorant(module,entry,words,ranges,position,world,times)
 }
 
+pub(super) fn medium_emission_guide(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
+    interval::coefficient_bound(module,entry,words,ranges,position,world,times,interval::MediumBound::EmissionGuide)
+}
+
 pub(super) fn medium_emission_bound(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
     interval::coefficient_bound(module,entry,words,ranges,position,world,times,interval::MediumBound::Emission)
 }
@@ -3596,7 +3618,7 @@ mod query_loop_tests {
         for i in 1..48 {source+=&format!("fn chain{i}(x:f32)->f32{{return chain{}(x);}}",i-1);}
         let module=naga::front::wgsl::parse_str(&source)?;
         let function=module.functions.iter().last().unwrap().1;
-        let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
+        let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
         assert!(query_bound_failure(&state.proof_failures.lock().unwrap()).is_none());
         // Recursive call graphs cannot enter the validated Naga interpreter.
         let error=naga::front::wgsl::parse_str("fn recursiveHelper(x:f32)->f32{return recursiveHelper(x);}").unwrap_err();
@@ -3618,7 +3640,7 @@ mod query_loop_tests {
             let source=format!("fn helper(x:f32)->f32 {{{body}}}");
             let module=naga::front::wgsl::parse_str(&source)?;
             let function=&module.functions.iter().next().unwrap().1;
-            let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
+            let (_,state)=evaluate(&module,function,&[Value::Unknown],0,false,None,Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}),true);
             let failures=state.proof_failures.lock().unwrap();
             assert_eq!(query_bound_failure(&failures).is_none(),finite,"{body}: {failures:?}");
             if !finite {assert!(query_bound_failure(&failures).unwrap().starts_with("helper: loop"));}

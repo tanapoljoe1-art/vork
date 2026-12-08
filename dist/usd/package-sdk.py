@@ -1,4 +1,4 @@
-"""Build and package the bridge against a release-built v25.11 SDK on Mac or Windows."""
+"""Build and package the bridge against a release-built v25.11 SDK."""
 import argparse
 import os
 from pathlib import Path
@@ -21,8 +21,7 @@ root = Path(__file__).resolve().parents[2]
 native = root / "crates/vork-render/native/usd"
 sdk = args.sdk.resolve()
 windows = platform.system() == "Windows"
-if not windows and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
-    parser.error("use package-linux on Linux")
+linux = platform.system() == "Linux"
 
 
 def relocate_macos(lib):
@@ -53,7 +52,7 @@ def relocate_macos(lib):
         subprocess.run(["codesign", "--verify", "--strict", library], check=True)
 
 
-libraries = "arch tf gf pegtl js trace work plug vt ts ar kind sdf sdr pcp usd usdGeom usdShade usdPhysics usdSkel".split()
+libraries = Path(__file__).with_name("runtime-modules.txt").read_text().split()
 with tempfile.TemporaryDirectory() as work:
     work = Path(work)
     build = work / "build"
@@ -64,6 +63,8 @@ with tempfile.TemporaryDirectory() as work:
     licenses.mkdir()
     if windows:
         config = ["-G", "Visual Studio 17 2022", "-A", "x64"]
+    elif linux:
+        config = ["-DCMAKE_BUILD_TYPE=Release"]
     else:
         minimum = (root / "dist/macos-minimum.txt").read_text().strip()
         config = [
@@ -79,10 +80,13 @@ with tempfile.TemporaryDirectory() as work:
         shutil.move(pack / "bin/vork_usd_reader.dll", lib)
         shutil.rmtree(pack / "bin")
         shutil.copy2(sdk / "bin/tbb12.dll", lib)
+    elif linux:
+        shutil.copy2(sdk / "lib/libtbb.so.12", lib)
     else:
         shutil.copy2((sdk / "lib/libtbb.12.dylib").resolve(), lib / "libtbb.12.dylib")
+    extension = "so" if linux else "dylib"
     for name in libraries:
-        library = f"usd_{name}.dll" if windows else f"libusd_{name}.dylib"
+        library = f"usd_{name}.dll" if windows else f"libusd_{name}.{extension}"
         shutil.copy2(sdk / "lib" / library, lib)
         resources = sdk / "lib/usd" / name
         if resources.exists():
@@ -100,6 +104,9 @@ with tempfile.TemporaryDirectory() as work:
         crt, = (vs/"VC/Redist/MSVC"/version/"x64").glob("Microsoft.VC*.CRT")
         ship_vc_runtime(lib, crt)
         shutil.copy2(root/"dist/licenses/msvc-runtime.txt",licenses)
+    elif linux:
+        subprocess.run(["cmake", f"-Dlibdir={lib}", "-P", Path(__file__).with_name("relocate-linux.cmake")], check=True)
+        subprocess.run(["strip", "--strip-unneeded", *lib.glob("*.so")], check=True)
     else:
         relocate_macos(lib)
     with tarfile.open(args.archive, "w:gz") as archive:
@@ -110,7 +117,9 @@ with tempfile.TemporaryDirectory() as work:
     with tarfile.open(args.archive) as archive:
         archive.extractall(installed)
     duration = time.monotonic() - start
-    reader = "vork_usd_reader.dll" if windows else "libvork_usd_reader.dylib"
+    reader = "vork_usd_reader.dll" if windows else f"libvork_usd_reader.{extension}"
+    if linux:
+        subprocess.run([sys.executable, native / "tests/linux-package.py", installed / "lib" / reader], check=True)
     subprocess.run([sys.executable, native / "tests/composition.py", installed / "lib" / reader], check=True, cwd=installed)
     print("archive bytes", args.archive.stat().st_size, "installed file bytes",
           sum(p.stat().st_size for p in installed.rglob("*") if p.is_file()), "unpack seconds", duration)

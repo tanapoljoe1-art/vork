@@ -497,17 +497,21 @@ fn check_canvas_bounded(scene: &Value) -> Output {
 
 #[test]
 fn qa_2d_tiny_dash_refuses_excessive_expansion_in_one_line() {
-    for (pattern, offset, length) in [
-        (json!([1e-8, 1e-8]), 0., None),
-        (json!([0., 1e-8, 1e-8]), 3., None),
-        (json!([1., 1.]), -2., Some(1e12)),
+    for (d, pattern, offset, length, cap) in [
+        ("M20 20H110V100H20Z", json!([1e-8, 1e-8]), 0., None, "butt"),
+        ("M20 20H110V100H20Z", json!([0., 1e-8, 1e-8]), 3., None, "butt"),
+        ("M20 20H110V100H20Z", json!([1., 1.]), -2., Some(1e12), "butt"),
+        ("M0 0 L100000 100000", json!([0.0001, 0.0001]), 0., None, "butt"),
+        ("M0 0 L1000 0", json!([0.0001, 0.0001]), 0., None, "butt"),
+        ("M0 0 L1000 0", json!([0.001, 0.001]), 0., None, "round"),
     ] {
-        let mut path = json!({"name":"box","type":"path","d":"M20 20H110V100H20Z",
-            "fill":"red","stroke":"white","stroke-width":4,"stroke-dasharray":pattern,"stroke-dashoffset":offset});
+        let mut path = json!({"name":"box","type":"path","d":d,
+            "fill":"red","stroke":"white","stroke-width":2,"stroke-linecap":cap,
+            "stroke-dasharray":pattern,"stroke-dashoffset":offset});
         if let Some(length) = length { path["pathLength"] = json!(length); }
-        let output = check_canvas_bounded(&json!({"version":2,"composition":{"space":"2d"},"nodes":[path]}));
+        let output = check_canvas_bounded(&json!({"version":2,"composition":{"space":"2d"},"render":{"resolution":[64,64]},"nodes":[path]}));
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{error}");
+        assert!(!output.status.success(), "{d} {pattern}: {error}");
         assert_eq!(error.lines().count(), 1, "{error}");
         assert!(error.contains("stroke-dasharray") && error.contains("budget"), "{error}");
     }
@@ -684,4 +688,28 @@ fn missing_file_diagnostics_name_the_authored_path_resolution_and_field() {
         assert!(error.contains(resolved_frame.to_str().unwrap()), "{error}");
     }
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_ies_admission_is_independent_of_compositor_and_aovs() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("light.ies");
+    let mut scene = json!({
+        "version":2, "nodes":[{"type":"camera"},{"type":"light","shape":"point","image":"profile"}],
+        "images":{"profile":{"file":profile}},
+        "programs":{"paint":{"source":"struct Inputs {}; float4 composite(CompositeContext c, Inputs i) { return float4(1.,0.,0.,1.); }"}},
+        "composition":{"space":"3d","compositor":[{"program":"paint"}]}, "render":{"resolution":[16,16]}
+    });
+    for aovs in [json!([]), json!([{"name":"mask","type":"value"}])] {
+        scene["render"]["aovs"] = aovs;
+        std::fs::write(&profile, b"IESNA:LM-63-2002\nTILT=NONE\n1 1000 1 2 1 1 1 0 0 0 1 1 10\n0 180\n0\n100 100\n").unwrap();
+        let valid = check(&scene);
+        assert!(valid.status.success(), "{}", String::from_utf8_lossy(&valid.stderr));
+        std::fs::write(&profile, b"IESNA:LM-63-2002\nTILT=INCLUDE\n").unwrap();
+        for preset in ["std/path", "std/final"] {
+            let invalid = check_profile(&scene, preset);
+            let error = String::from_utf8_lossy(&invalid.stderr);
+            assert!(!invalid.status.success() && error.contains("re-export the profile without a tilt table"), "{preset}: {error}");
+        }
+    }
 }

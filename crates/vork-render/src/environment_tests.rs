@@ -566,7 +566,12 @@ import vork_prelude;
         let actual=min(uint2(float2(frac(uv.x),clamp(uv.y,0.,1.))*float2(8,4)),uint2(7,3));
         if (actual.y*8u+actual.x==cell) {count+=1.;moment+=direction.y;}
     }
-    result[cell]=float4(count/65536.,moment/65536.,environment_proposal_pdf(cdf,uint2(8,4),center)*omega,0.);
+    // With nearly all sky energy in the upper row, a downward receiver
+    // should spend few draws there. Reverse the receiver on the second half.
+    let front=cell<16u ? float3(1.) : float3(100.);
+    let back=cell<16u ? float3(100.) : float3(1.);
+    let probability=diffuse_environment_probability(front,back,float3(1.));
+    result[cell]=float4(count/65536.,moment/65536.,environment_proposal_pdf(cdf,uint2(8,4),center)*omega,probability*count/65536.);
 }
 "#;
         let entries=[
@@ -600,6 +605,13 @@ import vork_prelude;
                 assert!((v[0]-mass).abs()<0.0005,"sample mass sparse={sparse} cell{i}: {v:?}, expected{mass}");
                 assert!((v[1]-mass*mean).abs()<0.0005,"angular moment sparse={sparse} cell{i}: {v:?}");
                 assert!((v[2]-mass).abs()<0.00001,"PDF mass sparse={sparse} cell{i}: {v:?}, expected{mass}");
+            }
+            if sparse {
+                let discarded_downward: f32 = actual[..16].iter().map(|v| v[3]).sum();
+                assert!(discarded_downward > 0. && discarded_downward < 0.1,
+                    "downward receiver discarded {discarded_downward} of its total draws");
+                assert!(actual[17][3] > 0.4 * actual[17][0],
+                    "bright-facing receiver lost its environment proposal");
             }
         }
         r.errors.check()?;Ok(())

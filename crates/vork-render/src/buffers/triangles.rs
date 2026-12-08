@@ -9,6 +9,7 @@ pub(crate) fn triangle_geometry<'a>(
     name: &str,
     buffers: &SceneBuffers,
     names: &[String],
+    generate_flat_normals: bool,
     room: &'a Budget,
 ) -> Result<(crate::geometry::Geometry, Reservation<'a>)> {
     let source = &scene.geometry[name];
@@ -115,7 +116,7 @@ pub(crate) fn triangle_geometry<'a>(
     if let Some(indices) = source_indices {
         crate::polygon::validate_index_range(indices, vertices, "triangle")?;
     }
-    let flat = normal.is_none()
+    let flat = generate_flat_normals && normal.is_none()
         && source
             .subdivision
             .as_ref()

@@ -84,10 +84,10 @@ void fluid_distance_reset(ComputeContext ctx) {
 }
 
 // Including this module defines the program's entry (fluid/entry.slang).
-// Stage numbers are the ones wrappers written for 0.4.0 to 0.8.0 select.
-#define FLUID_PASSES(PASS) \
- PASS(34, fluid_distance_surface) \
- PASS(35, fluid_distance_reset) \
- PASS(37, fluid_capacity) \
- PASS(38, fluid_capacity_check)
+enum FluidPass {
+    fluid_distance_surface,
+    fluid_distance_reset,
+    fluid_capacity,
+    fluid_capacity_check,
+};
 #include "fluid/entry.slang"

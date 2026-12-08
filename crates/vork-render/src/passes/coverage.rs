@@ -4,8 +4,6 @@ use crate::*;
 use vork_slang::registry::*;
 use std::collections::BTreeMap;
 
-pub(crate) const ID_POOL_EXHAUSTED: u32 = u32::MAX - 18;
-
 #[derive(Clone)]
 pub(crate) struct Coverage {
     pub buffer: wgpu::Buffer,

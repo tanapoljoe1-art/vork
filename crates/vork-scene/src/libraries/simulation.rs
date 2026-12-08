@@ -7,7 +7,7 @@ pub enum Sample { Start, Midpoint, Incoming, Outgoing, End }
 pub struct PoseInput {
     pub geometry: &'static str,
     pub reset: &'static str,
-    pub speed: Option<&'static str>,
+    pub speed: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -23,11 +23,10 @@ pub fn replay(program: Option<&str>) -> Replay {
         Some("sim/rigid_sample_collider") => replay.sample = Sample::End,
         Some("sim/sparse_collider_midpoint") => replay.sample = Sample::Midpoint,
         Some("sim/sparse_collider_incoming") => replay.sample = Sample::Incoming,
-        Some("sim/smoke_collider_vertices" | "sim/sparse_collider_vertices") => {
-            let sparse = program == Some("sim/sparse_collider_vertices");
-            replay.sample = if sparse { Sample::Outgoing } else { Sample::End };
+        Some("sim/sparse_collider_vertices") => {
+            replay.sample = Sample::Outgoing;
             replay.pose = Some(PoseInput {
-                geometry: "collider", reset: "reset_pose", speed: sparse.then_some("motion"),
+                geometry: "collider", reset: "reset_pose", speed: "motion",
             });
         }
         Some("sim/sparse_collider_clock") => replay.clock = Some(("display_frame", "budget")),

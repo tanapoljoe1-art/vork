@@ -84,9 +84,8 @@ scene.update(version=2,nodes=[
 scene['materials']['water']=dict(inputs=dict(base_weight=0,specular_weight=0,emission_luminance=1,emission_color=[1,0,0]))
 # Inline the selected checkout's library sources so the same GPU test binary
 # can compare the audited and repaired numerics without changing renderer code.
-# The entry stays an include: it is the dispatch contract vork reads, by file.
 for program in scene['programs'].values():
-    for module in ('config','solver','reconstruction','volume','surface','film','whitewater'):
+    for module in ('config','solver','reconstruction','volume','surface','film','whitewater','entry'):
         program['source']=program['source'].replace('#include "fluid/'+module+'.slang"',Path(__file__).with_name(module+'.slang').read_text())
 if kind=='dam':
     scene['nodes'][0]['scale']=[2,1,2]

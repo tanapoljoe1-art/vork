@@ -54,6 +54,11 @@ impl Binding {
         format!("{prefix}{slot}")
     }
 }
+pub const PATH_MATERIAL_FIRST: u32 = 22;
+pub const PATH_MATERIAL_TEXTURES: u32 = PATH_MATERIAL_FIRST + 1;
+pub const PATH_MATERIAL_SAMPLERS: u32 = PATH_MATERIAL_FIRST + 2;
+pub const PATH_RAY_HITS: u32 = PATH_MATERIAL_FIRST + MATERIAL.len() as u32;
+
 pub fn material_registers(first: u32) -> Vec<String> {
     MATERIAL
         .iter()

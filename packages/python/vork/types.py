@@ -15,7 +15,6 @@ Buffer = Union['InlineBuffer', 'FileBuffer', 'DenseBuffer', 'DenseFileBuffer']
 BufferType = Literal['f32', 'i32', 'u32', 'vec2', 'vec3', 'vec4', 'ivec2', 'ivec3', 'ivec4', 'uvec2', 'uvec3', 'uvec4', 'mat4']
 Channel = Literal['r', 'g', 'b', 'a', 'rgb']
 Choice = Union[int, 'Auto']
-Choice2 = Union[float, 'Auto']
 Clock = Union[float, str]
 ColorSpace = Literal['sRGB', 'Linear Rec.709', 'Linear Rec.2020', 'ACEScg', 'Display P3', 'Non-Color']
 CompositeEntry = Union['NameOr', 'CompositeNode']
@@ -123,7 +122,7 @@ JointLimit = TypedDict('JointLimit', {'axis': Required[list[float]], 'swing': Re
 Keys1 = TypedDict('Keys1', {'times': Required['NameOr3'], 'values': Required['NameOr3']}, total=False)
 TrackLayer = TypedDict('TrackLayer', {'blend': 'Blend', 'clip': None, 'loop': bool, 'name': Union[str, None], 'offset': float, 'speed': float, 'tracks': Required[Union[list['Track']]], 'weight': float}, total=False)
 ClipLayer = TypedDict('ClipLayer', {'blend': 'Blend', 'clip': Required[Union['Clip']], 'loop': bool, 'name': Union[str, None], 'offset': float, 'speed': float, 'tracks': None, 'weight': float}, total=False)
-Lobe = TypedDict('Lobe', {'bounces': int, 'rays_per_pixel': 'Choice', 'resolution_scale': Union[float, 'Auto']}, total=False)
+Lobe = TypedDict('Lobe', {'bounces': int}, total=False)
 Material = TypedDict('Material', {'double_sided': bool, 'extinction_majorant': Union[float, None], 'inputs': dict[str, 'Input'], 'opacity': Union['Opacity', None], 'priority': int, 'program': 'NameOr2'}, total=False)
 MaterialPaint = TypedDict('MaterialPaint', {'material': Required['NameOr']}, total=False)
 MaterialRange = TypedDict('MaterialRange', {'count': Required[int], 'material_index': Required[int], 'start': Required[int]}, total=False)
@@ -142,9 +141,9 @@ NodeClipLayer = TypedDict('NodeClipLayer', {'blend': 'Blend', 'clip': Required[U
 ObjectCoverage = TypedDict('ObjectCoverage', {'object_index': Required[list[int]]}, total=False)
 OutputDestination = TypedDict('OutputDestination', {'color_space': 'WorkingColorSpace', 'display': 'OutputDisplay', 'file': Required[str], 'peak_luminance': float, 'reference_white': float}, total=False)
 ProfileFile = TypedDict('ProfileFile', {'base': str, 'delivery': Union[str, None], 'description': str, 'fragment': Union[str, None], 'primary': 'Primary', 'reconstruct': 'Reconstruction', 'sampling': 'Sampling', 'secondary': 'Secondary', 'shading': 'Shading', 'version': Required[int]}, total=False)
-FileProgram = TypedDict('FileProgram', {'dispatch': Union['ComputeDispatch', None], 'file': Required[Union[str]], 'program': None, 'schedule': Union['ComputeSchedule', None], 'sim_callback': Union['SimCallback', None], 'source': None, 'source_origin': None}, total=False)
-SourceProgram = TypedDict('SourceProgram', {'dispatch': Union['ComputeDispatch', None], 'file': None, 'program': None, 'schedule': Union['ComputeSchedule', None], 'sim_callback': Union['SimCallback', None], 'source': Required[Union[str]], 'source_origin': Union[str, None]}, total=False)
-NamedProgram = TypedDict('NamedProgram', {'dispatch': Union['ComputeDispatch', None], 'file': None, 'program': Required[str], 'schedule': Union['ComputeSchedule', None], 'sim_callback': Union['SimCallback', None], 'source': None, 'source_origin': None}, total=False)
+FileProgram = TypedDict('FileProgram', {'dispatch': Union['ComputeDispatch', None], 'file': Required[Union[str]], 'program': None, 'schedule': Union['ComputeSchedule', None], 'sim_callback': Union['SimCallback', None], 'source': None, 'source_origin': None, 'stop_output': Union[str, None]}, total=False)
+SourceProgram = TypedDict('SourceProgram', {'dispatch': Union['ComputeDispatch', None], 'file': None, 'program': None, 'schedule': Union['ComputeSchedule', None], 'sim_callback': Union['SimCallback', None], 'source': Required[Union[str]], 'source_origin': Union[str, None], 'stop_output': Union[str, None]}, total=False)
+NamedProgram = TypedDict('NamedProgram', {'dispatch': Union['ComputeDispatch', None], 'file': None, 'program': Required[str], 'schedule': Union['ComputeSchedule', None], 'sim_callback': Union['SimCallback', None], 'source': None, 'source_origin': None, 'stop_output': Union[str, None]}, total=False)
 Propagation = TypedDict('Propagation', {'bounds': Required[list[list[float]]], 'program': Required[str]}, total=False)
 Render = TypedDict('Render', {'aovs': list['Aov'], 'background': 'Background', 'camera': Union[str, None], 'duration': 'Clock', 'fps': 'Time', 'motion_blur': Union['MotionBlur', None], 'resolution': list[int], 'root': Union[str, None]}, total=False)
 RepeatUntil = TypedDict('RepeatUntil', {'buffer': Required[str], 'equals': Required[int]}, total=False)

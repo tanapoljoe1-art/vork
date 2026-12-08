@@ -14,7 +14,7 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         },
         ..ReadbackOutputs::default()
     };
-    let render = |fused: bool, strength: f32, key_direction: [f32; 3], near_plane: bool| -> Result<FrameOutput> {
+    let render = |fused: bool, strength: f32, key_direction: [f32; 3], near_plane: bool, weak_caster: Option<bool>| -> Result<FrameOutput> {
         // At column 32 the receiver covers the right half of each pixel.
         // The nearer rectangle lies in the path of the camera-relative key
         // and covers only the right half of column 40. Sample zero misses
@@ -23,7 +23,7 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         // Binary-exact clip distances put the blocker at device depth zero.
         let blocker_z = if near_plane { 0.5 } else { 0.65 };
         let near = if near_plane { 4.5 } else { 1. };
-        let mut scene: Scene = vork_scene::v2::from_test_value(json!({
+        let mut fixture = json!({
             "version": 2,
             "render": {"resolution": [64,64], "settings": {
                 "integrator": "raster", "samples": 4, "fast_gi": null,
@@ -47,7 +47,14 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
                 "receiver":{"type":"vec3","data":[[0.03125,-1,0],[1.5,-1,0],[1.5,1,0],[0.03125,1,0]]},
                 "blocker":{"type":"vec3","data":[[0.53125,-1,blocker_z],[0.5625,-1,blocker_z],[0.5625,1,blocker_z],[0.53125,1,blocker_z]]}
             }
-        }))?;
+        });
+        if let Some(casts) = weak_caster {
+            fixture["nodes"].as_array_mut().unwrap().push(json!({
+                "name":"weak","type":"mesh","geometry":"blocker",
+                "translation":[-0.375,0,-0.48],"visible_shadow":casts
+            }));
+        }
+        let mut scene: Scene = vork_scene::v2::from_test_value(fixture)?;
         scene.render.settings.object_grey = true;
         scene.render.settings.clay_albedo = 0.5;
         scene.render.settings.base_color_emission = true;
@@ -85,9 +92,9 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         slot.collect(&renderer)
     };
     let key = [1., 0., 0.6];
-    let unshadowed = render(false, 0., key, false)?;
-    let standalone = render(false, 1., key, false)?;
-    let fused = render(true, 1., key, false)?;
+    let unshadowed = render(false, 0., key, false, None)?;
+    let standalone = render(false, 1., key, false, None)?;
+    let fused = render(true, 1., key, false, None)?;
     let pixel = 32 * 64 + 32;
     let red = |frame: &FrameOutput, pixel: usize| frame.linear_rgba.as_ref().unwrap()[pixel][0];
     let reference = red(&unshadowed, pixel);
@@ -110,14 +117,23 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
         fused.linear_rgba.as_ref().unwrap(),
         standalone.linear_rgba.as_ref().unwrap(),
     );
+    // Column 34 now crosses the soft depth ramp before the stronger caster at
+    // column 40. Enabling that extra caster must never brighten the receiver.
+    let without = render(true, 1., key, false, Some(false))?;
+    let with = render(true, 1., key, false, Some(true))?;
+    for y in 20..44 {
+        let i = y * 64 + 32;
+        assert!(red(&with, i) <= red(&without, i) + 0.0001,
+            "weak caster erased the stronger shadow at row {y}");
+    }
     // A perfectly tangent key has zero cosine at its centre. Only rays
     // drawn from a disk with nonzero spread can shadow the receiver.
     for (description, key, near_plane) in [
         ("parallel key", [0.22, 0.12, 0.], false),
         ("near-plane caster", key, true),
     ] {
-        let lit = render(true, 0., key, near_plane)?;
-        let shadow = render(true, 1., key, near_plane)?;
+        let lit = render(true, 0., key, near_plane, None)?;
+        let shadow = render(true, 1., key, near_plane, None)?;
         let strongest = (20..44).flat_map(|y| (33..40).map(move |x| y * 64 + x))
             .map(|i| red(&lit, i) - red(&shadow, i)).fold(0_f32, f32::max);
         assert!(strongest > 0.001, "{description}: maximum receiver shadow {strongest}");

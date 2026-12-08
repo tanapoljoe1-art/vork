@@ -905,10 +905,6 @@ fn audio_answer(mix: &crate::audio::Mix, question: &Question) -> Result<Value> {
     question.shape(per_time)
 }
 fn audio_answers(mix: &crate::audio::Mix, questions: Vec<Question>) -> Result<Value> {
-    ensure!(
-        questions.iter().all(|q| q.kind == "audio"),
-        "ask: picture answers about a 2D canvas are not built yet"
-    );
     Ok(Value::Array(
         questions
             .iter()

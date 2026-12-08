@@ -2,16 +2,8 @@
 # Publish approved assets by dispatch; serialize releases without cancellation.
 # Publishes the tested registry files of a published GitHub release to npm and
 # PyPI through OIDC trusted publishing. No tokens, passwords or logins.
-#
-# Publication requires all registry packages, tested file digests, approval of the npm / pypi
-# environments, and npm dependency visibility before dependant uploads. GitHub archive availability
-# is independent of registry publication.
-# dry_run (the default) verifies and prints the plan, then stops before upload.
-#
-# Dispatch in the public repository at a published release tag, or select main
-# and enter the published tag to use updated tooling with earlier release files.
 name: Publish approved registry assets
-run-name: Registry ${{ inputs.registry }} for ${{ inputs.tag || github.ref_name }} (receipt ${{ inputs.manifest_sha256 }}, dry run ${{ inputs.dry_run }})
+run-name: Registry ${{ inputs.registry }} for ${{ inputs.tag || github.ref_name }} (receipt ${{ inputs.manifest_sha256 }})
 on:
   workflow_dispatch:
     inputs:
@@ -22,18 +14,11 @@ on:
         description: Tested manifest SHA-256 retained in the approved release record
         type: string
         required: true
-      source_manifest_sha256:
-        description: Original release receipt when repacking monolithic npm assets (npm only)
-        type: string
       registry:
         description: Registry to publish (select one to finish after a partial failure)
         type: choice
         options: [both, npm, pypi]
         default: both
-      dry_run:
-        description: Verify and print the plan only; publish nothing
-        type: boolean
-        default: true
 permissions:
   contents: read
 env:
@@ -42,12 +27,14 @@ concurrency:
   group: registry-${{ github.ref == 'refs/heads/main' && format('refs/tags/{0}', inputs.tag) || github.ref }}
   cancel-in-progress: false
 jobs:
-  plan:
+  publish:
     if: github.repository == 'voyager-so/vork' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    outputs:
-      version: ${{ steps.release.outputs.version }}
+    timeout-minutes: 240
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - name: Download the published release files
@@ -72,86 +59,25 @@ jobs:
             --pattern '*.tgz' --pattern '*.whl' --pattern tested-manifest.json
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v4
-        if: inputs.source_manifest_sha256
         with:
-          node-version: '24.22.0'
-      - name: Split approved monolithic npm assets
-        if: inputs.source_manifest_sha256
-        env:
-          ORIGINAL: ${{ inputs.source_manifest_sha256 }}
-          REGISTRY: ${{ inputs.registry }}
-        run: |
-          set -euo pipefail
-          test "$REGISTRY" = npm
-          npm install --global npm@11.19.1
-          mv registry-dist release-input
-          python3 scripts/split-release-npm --dist release-input --output registry-dist --manifest-sha256 "$ORIGINAL"
-      - name: Verify the complete set of tested registry files
+          node-version: '24'
+      - name: Require an npm with trusted publishing
+        if: inputs.registry != 'pypi'
+        run: npm install --global npm@11.5.1
+      - name: Publish the tested files, dependencies first
+        if: inputs.registry != 'pypi'
+        working-directory: registry-dist
         env:
           VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
-          python3 scripts/registry_plan.py --dist registry-dist --manifest registry-dist/tested-manifest.json \
-            --manifest-sha256 "$MANIFEST_SHA256" --version "$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tested-registry-files
-          path: registry-dist/
-          if-no-files-found: error
-          retention-days: 7
-      - if: inputs.dry_run
-        run: echo "Dry run. Nothing was published."
-  npm:
-    needs: plan
-    if: ${{ !inputs.dry_run && (inputs.registry == 'both' || inputs.registry == 'npm') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    environment: npm
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: tested-registry-files
-          path: registry-dist
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Require an npm with trusted publishing
-        run: |
-          set -euo pipefail
-          npm install --global npm@11
-          node -e 'const [a,b,c]=process.versions.node.split(".").map(Number); if (a<22||(a===22&&b<14)) throw new Error("Node 22.14+ required")'
-          npm --version | awk -F. '{ if ($1 < 11 || ($1 == 11 && ($2 < 5 || ($2 == 5 && $3 < 1)))) { print "npm 11.5.1+ required"; exit 1 } }'
-      - name: Publish the tested files, dependencies first
-        working-directory: registry-dist
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          set -euo pipefail
           python3 ../scripts/registry_plan.py --dist . --manifest tested-manifest.json --version "$VERSION" --publish-npm --manifest-sha256 "$MANIFEST_SHA256"
 
-  pypi:
-    needs: plan
-    if: ${{ !inputs.dry_run && (inputs.registry == 'both' || inputs.registry == 'pypi') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: pypi
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: tested-registry-files
-          path: registry-dist
-      - name: Verify again and select the SDK-only wheel
+      - name: Stage the Python launcher wheel
+        if: inputs.registry != 'npm'
         id: wheel
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
           staging=$(mktemp -d .pypi-upload.XXXXXXXX)

@@ -12,6 +12,8 @@ pub enum ResourceRead {
     /// An image slot: a still, a movie, or, when its name has a `%d` or `%04d` field,
     /// the frames of a sequence.
     Footage,
+    /// A published archive or an interchange directory.
+    Take,
 }
 
 impl Scene {
@@ -108,6 +110,9 @@ macro_rules! file_slots {
                     }
                     match & $($m)? node.kind {
                         NodeKind::Asset { file, .. } => visit(file, Asset)?,
+                        NodeKind::Mesh { instances: Some(instances), .. } | NodeKind::Node { instances: Some(instances) } => {
+                            if let Some(file) = & $($m)? instances.take { visit(file, ResourceRead::Take)?; }
+                        }
                         NodeKind::Text { font, content, .. } => {
                             font_files(font, visit)?;
                             if let Content::Runs(runs) = content {
@@ -120,6 +125,7 @@ macro_rules! file_slots {
                 }
                 Ok(())
             }
+            for (_, geometry) in & $($m)? scene.geometry { if let Some(file) = & $($m)? geometry.take { visit(file, ResourceRead::Take)?; } }
             for (_, buffer) in & $($m)? scene.buffers { if let Some(file) = & $($m)? buffer.file { visit(file, File)?; } }
             for (_, image) in & $($m)? scene.images { if let Some(file) = & $($m)? image.file { visit(file, Footage)?; } }
             for (_, program) in & $($m)? scene.programs { if let Some(file) = & $($m)? program.file { visit(file, File)?; } }
@@ -145,6 +151,7 @@ mod tests {
     fn resource_paths_are_the_relocated_slots() -> Result<()> {
         let mut scene: Scene = from_test_value(serde_json::json!({
             "version": 2,
+            "geometry": {"water": {"take": "water.vtake", "attributes": {"POSITION":"p"}}},
             "buffers": {"p": {"type": "vec3", "file": "p.glb", "count": 1}},
             "images": {"brick": {"file": "tex/brick%04d.png"}},
             "animation": [{"clip": {"target": "fox", "file": "walk.glb"}}],
@@ -152,10 +159,18 @@ mod tests {
                 {"type": "asset", "name": "fox", "file": "models/Fox%d.glb", "audio": {"file": "step.wav"},
                  "children": [{"type": "text", "name": "t", "content": [{"content": "a", "font": "b.ttf"}], "font": ["a.ttf", "c.ttf"],
                      "animation": [{"tracks": [{"path": ["font"], "keys": [[0, "keyed.ttf"], [1, ["k1.ttf", "k2.ttf"]]]}]}]}]},
-                {"type": "camera"}]
+                {"type": "mesh", "geometry":"water", "instances":{"take":"spray.vtake"}}, {"type": "camera"}]
         }))?;
+        let mut authored = serde_json::to_value(&scene)?;
+        let mut authored_files = Vec::new();
+        crate::map_authored_resource_paths(&mut authored, |file| {
+            authored_files.push(file.clone());
+            Ok(())
+        })?;
+        authored_files.sort();
         let mut read: Vec<(String, ResourceRead)> = scene.resource_paths().into_iter().map(|(file, how)| (file.to_owned(), how)).collect();
         read.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(authored_files, read.iter().map(|(file, _)| file.clone()).collect::<Vec<_>>());
         let footage: Vec<_> = read.iter().filter(|(_, how)| *how == ResourceRead::Footage).map(|(file, _)| file.as_str()).collect();
         assert_eq!(footage, ["tex/brick%04d.png"], "only image slots are footage; a model named with %d is a file");
         let assets: Vec<_> = read.iter().filter(|(_, how)| *how == ResourceRead::Asset).map(|(file, _)| file.as_str()).collect();
@@ -164,7 +179,7 @@ mod tests {
         scene.map_resource_paths(|file| { relocated.push(file.clone()); file.insert_str(0, "moved/"); Ok(()) })?;
         relocated.sort();
         assert_eq!(read.iter().map(|(file, _)| file.clone()).collect::<Vec<_>>(), relocated);
-        assert_eq!(read.len(), 11, "{read:?}");
+        assert_eq!(read.iter().filter(|(_, how)| *how == ResourceRead::Take).map(|(file, _)| file.as_str()).collect::<Vec<_>>(), ["spray.vtake", "water.vtake"]);
         // Relocation rewrote every slot it visited, keyed tracks included.
         assert!(scene.resource_paths().iter().all(|(file, _)| file.starts_with("moved/")), "{:?}", scene.resource_paths());
         Ok(())

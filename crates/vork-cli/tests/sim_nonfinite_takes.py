@@ -13,6 +13,9 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packages/python"))
 from vork.cloth import attach
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench/rigid/research"))
+from vtake_bytes import column_bytes
+
 VORK = os.environ["VORK_BIN"]
 TRIANGLE = {
     "attributes": {"POSITION": "vertices"},
@@ -96,7 +99,7 @@ def read_archive(path):
 def refused_publish(work, doc, kind, tick, time, last):
     source, dest = work / f"{kind}.json", work / f"{kind}.vtake"
     write_scene(source, doc)
-    result = command("take", "publish", source, "--output", dest, check=False)
+    result = command("take", "publish", "--ticks", source, "--output", dest, check=False)
     assert result.returncode and not dest.exists(), result
     print(result.stderr)
     expected = ["take publish: tick 0/", "take publish: tick 1/", "ETA",
@@ -115,7 +118,7 @@ def refused_publish(work, doc, kind, tick, time, last):
         for column in sample["columns"]:
             info = column["array"]
             if info["scalar"] == "F32":
-                values = struct.iter_unpack("<f", data[column["offset"]:][:4 * info["count"] * info["components"]])
+                values = struct.iter_unpack("<f", column_bytes(data, column, info["components"]))
                 assert all(math.isfinite(value) for value, in values)
     return prefix, name, index
 

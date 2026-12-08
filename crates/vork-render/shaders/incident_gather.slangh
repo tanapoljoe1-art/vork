@@ -113,7 +113,7 @@ struct IncidentNeighbors<V:IVariant> : ISlotVisitor {
         if(slot_key(at).x!=key.x) {return;}
         if(!per_sample(at)) {include(at,0xffffffffu);return;}
         if(light<camera_config.spatial_lights && ((camera_config.local_lights>>light)&1u)==0u) {
-            let record=layout.record(at,direct_keys)*REG_CAMERA_EVALUATION_METADATA_WORDS;
+            let record=layout.record(at,direct_keys)*metadata_words();
             let first=evaluation_metadata[record];let samples=evaluation_metadata[record+2u];
             if(samples==0u || first>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY] || samples>evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]-first) {return;}
             let e=evaluation_read<V>(first);

@@ -583,3 +583,120 @@ fn character_report_records_exact_clock_and_resolved_input_identity() -> Result<
     assert!(import::open(&export.out)?.nodes().any(|node| node.name() == Some("b_Hip_02")));
     Ok(())
 }
+
+#[test]
+fn character_clip_embeds_retained_texture_sources() -> Result<()> {
+    let case = Case::new();
+    let dir = case.0.path();
+    let blue = include_bytes!("../../tests/fixtures/alternate-images/blue.avif");
+    std::fs::write(dir.join("blue.avif"), blue)?;
+    image::RgbImage::from_pixel(1, 1, image::Rgb([220, 30, 30])).save(dir.join("red.png"))?;
+    let mut source: Value = serde_json::from_str(SHEARED_FACE)?;
+    source["extensionsUsed"] = json!(["EXT_texture_webp", "EXT_texture_avif", "KHR_texture_transform", "VRMC_vrm"]);
+    source["extensionsRequired"] = json!(["KHR_texture_transform"]);
+    source["extensions"] = json!({"VRMC_vrm":{"meta":{"thumbnailImage":1}}});
+    source["images"] = json!([{"uri":"missing.webp"},{"uri":"red.png"},{"uri":"blue.avif"}]);
+    source["textures"] = json!([
+        {"source":1,"extensions":{"EXT_texture_webp":{"source":0},"EXT_texture_avif":{"source":2}}},
+        {"source":1,"extensions":{"EXT_texture_webp":{"source":2}}}
+    ]);
+    source["materials"] = json!([{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}]);
+    source["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"] =
+        json!({"KHR_texture_transform":{"offset":[0.5,0.0]}});
+    source["meshes"][0]["primitives"][0]["material"] = json!(0);
+    source["nodes"][1].as_object_mut().unwrap().remove("matrix");
+    // The time grid and morph values both use [0.0, 1.0].
+    source["buffers"].as_array_mut().unwrap().push(json!({
+        "byteLength":8,"uri":"data:application/octet-stream;base64,AAAAAAAAgD8="}));
+    source["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":1,"byteLength":8}));
+    source["accessors"].as_array_mut().unwrap().push(json!({
+        "bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]}));
+    source["animations"] = json!([{"name":"Smile","samplers":[{"input":2,"output":2}],
+        "channels":[{"sampler":0,"target":{"node":1,"path":"weights"}}]}]);
+    write_face(&case, &source)?;
+    let mut scene = morph_scene("actor");
+    scene["animation"] = json!([{"clip":{"target":"actor","name":"Smile"}}]);
+    let mut export = case.export(scene, "actor");
+    export.frame_start = Some(0);
+    export.frame_end = Some(3);
+    export.allow_losses.push("animation_resampling".into());
+    export.run()?;
+    for name in ["face.gltf", "red.png", "blue.avif"] {
+        std::fs::remove_file(dir.join(name))?;
+    }
+    crate::fuzz::gltf(&export.out)?;
+    let gltf::Gltf { document, blob } = gltf::Gltf::open(&export.out)?;
+    let buffers = import::buffers(&document, None, blob)?;
+    let textures: Vec<_> = document.textures().collect();
+    assert!(
+        textures
+            .iter()
+            .all(|t| t.source().index() == 0 && t.extension_value("EXT_texture_webp").is_none())
+    );
+    assert_eq!(
+        document.extensions_used().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["EXT_texture_avif", "KHR_texture_transform", "VRMC_vrm"])
+    );
+    assert_eq!(document.extensions_required().collect::<Vec<_>>(), ["KHR_texture_transform"]);
+    assert_eq!(
+        document.extension_value("VRMC_vrm").unwrap()["meta"]["thumbnailImage"],
+        0
+    );
+    assert_eq!(
+        textures[0].extension_value("EXT_texture_avif").unwrap()["source"],
+        1
+    );
+    let images: Vec<_> = document.images().collect();
+    assert_eq!(images.len(), 2);
+    let bytes = |i: usize| crate::materials::encoded_image(&images[i], &buffers, None);
+    assert_eq!(
+        image::load_from_memory(&bytes(0)?.0)?.to_rgb8().as_raw(),
+        &[220, 30, 30]
+    );
+    assert_eq!(bytes(1)?.0.as_ref(), blue.as_slice());
+    let channel = document
+        .animations()
+        .flat_map(|a| a.channels())
+        .find(|c| c.target().property() == gltf::animation::Property::MorphTargetWeights)
+        .unwrap();
+    let gltf::animation::util::ReadOutputs::MorphTargetWeights(values) = channel
+        .reader(|b| Some(&buffers[b.index()]))
+        .read_outputs()
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(values.into_f32().collect::<Vec<_>>(), [0., 0.25, 0.5, 0.75]);
+    Ok(())
+}
+
+#[test]
+fn character_export_preserves_images_referenced_by_opaque_extensions() -> Result<()> {
+    let case = Case::new();
+    let dir = case.0.path();
+    for (name, pixel) in [("red.png", [220, 30, 30]), ("thumb.png", [30, 220, 30])] {
+        image::RgbImage::from_pixel(1, 1, image::Rgb(pixel)).save(dir.join(name))?;
+    }
+    let mut source: Value = serde_json::from_str(SHEARED_FACE)?;
+    source["extensionsUsed"] = json!(["EXT_texture_webp", "VENDOR_preview"]);
+    source["extensions"] = json!({"VENDOR_preview": {"previewImage": 0}});
+    source["images"] = json!([{"uri":"thumb.png"}, {"uri":"red.png"}]);
+    source["textures"] = json!([{"source":1,"extensions":{"EXT_texture_webp":{"source":0}}}]);
+    write_face(&case, &source)?;
+    let export = case.export(morph_scene("actor"), "actor");
+    export.run()?;
+    let (doc, _, images) = gltf::import(&export.out)?;
+    assert_eq!(
+        doc.extension_value("VENDOR_preview").unwrap()["previewImage"],
+        0
+    );
+    assert_eq!(images[0].pixels, [30, 220, 30]);
+    assert_eq!(doc.textures().next().unwrap().source().index(), 1);
+    assert_eq!(images[1].pixels, [220, 30, 30]);
+    std::fs::remove_file(dir.join("thumb.png"))?;
+    assert!(export.run().is_err());
+    Ok(())
+}

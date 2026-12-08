@@ -149,6 +149,9 @@ fn unknown_field(path: &str) -> String {
     }
     let library = path.split('/').next().filter(|name| vork_scene::libraries::library(name).is_some()).unwrap_or("std");
     let listing = format!("; list fields with `vork help {library} --all` or `vork help TOPIC --all`");
+    if path.len() > vork_scene::diagnostics::MAX_SUGGESTION_BYTES {
+        return format!("unknown field {path:?}{listing}");
+    }
     // Variant annotations describe a field, but are not part of its wire path.
     fn wire_path(name: &str) -> &str { name.split_once(' ').map_or(name, |(path, _)| path) }
     fn leaf(name: &str) -> &str { wire_path(name).rsplit('.').next().unwrap_or(name) }

@@ -1,0 +1,976 @@
+io: Check stream state and remaining bytes before allocating in VDB readers
+
+OpenVDB 13.1's binary readers (readString, MetaMap::readMeta, Metadata,
+DelayedLoadMetadata, GridDescriptor, File::readGridDescriptors, Stream,
+Compression, and tree topology/buffer readers) allocate buffers and loop
+directly on counts and lengths read from the input stream without checking
+stream failure or the bytes remaining in the file. In readString(), an
+uninitialized uint32_t length on a failed stream allocates and fills up to
+4 GiB immediately; a corrupt metadata count, string length, compressed chunk
+size, grid count, or backward grid offset can trigger multi-GB allocations
+from a tiny file.
+
+Record the byte length of seekable VDB input streams via two portable 31-bit
+ios_base::iword slots (safe on 32-bit long Windows as well as 64-bit Unix),
+and require every read and file-declared count/offset/chunk size to fit within
+the stream before allocating or seeking.
+---
+
+diff --git a/openvdb/openvdb/MetaMap.cc b/openvdb/openvdb/MetaMap.cc
+index ba19ca0..8f47aa4 100644
+--- a/openvdb/openvdb/MetaMap.cc
++++ b/openvdb/openvdb/MetaMap.cc
+@@ -4,6 +4,7 @@
+ #include "MetaMap.h"
+ 
+ #include "util/logging.h"
++#include <openvdb/io/io.h>
+ #include <sstream>
+ 
+ 
+@@ -56,7 +57,9 @@ MetaMap::readMeta(std::istream &is)
+ 
+     // Read in the number of metadata items.
+     Index32 count = 0;
+-    is.read(reinterpret_cast<char*>(&count), sizeof(Index32));
++    io::readExact(is, reinterpret_cast<char*>(&count), sizeof(Index32));
++    // Each entry stores at least name length, type length, and value byte count.
++    io::checkStreamItems(is, count, 3 * sizeof(Index32));
+ 
+     // Read in each metadata.
+     for (Index32 i = 0; i < count; ++i) {
+diff --git a/openvdb/openvdb/Metadata.cc b/openvdb/openvdb/Metadata.cc
+index 8819d4c..7ecb3f9 100644
+--- a/openvdb/openvdb/Metadata.cc
++++ b/openvdb/openvdb/Metadata.cc
+@@ -140,8 +140,9 @@ UnknownMetadata::readValue(std::istream& is, Index32 numBytes)
+ {
+     mBytes.clear();
+     if (numBytes > 0) {
++        io::checkStreamAvailable(is, static_cast<uint64_t>(numBytes));
+         ByteVec buffer(numBytes);
+-        is.read(reinterpret_cast<char*>(&buffer[0]), numBytes);
++        io::readExact(is, reinterpret_cast<char*>(&buffer[0]), numBytes);
+         mBytes.swap(buffer);
+     }
+ }
+diff --git a/openvdb/openvdb/Metadata.h b/openvdb/openvdb/Metadata.h
+index 6106944..094af77 100644
+--- a/openvdb/openvdb/Metadata.h
++++ b/openvdb/openvdb/Metadata.h
+@@ -181,7 +181,7 @@ inline Index32
+ Metadata::readSize(std::istream& is)
+ {
+     Index32 n = 0;
+-    is.read(reinterpret_cast<char*>(&n), sizeof(Index32));
++    io::readExact(is, reinterpret_cast<char*>(&n), sizeof(Index32));
+     return n;
+ }
+ 
+@@ -280,10 +280,13 @@ TypedMetadata<T>::copy(const Metadata &other)
+ 
+ template<typename T>
+ inline void
+-TypedMetadata<T>::readValue(std::istream& is, [[maybe_unused]] Index32 numBytes)
++TypedMetadata<T>::readValue(std::istream& is, Index32 numBytes)
+ {
+-    OPENVDB_ASSERT(this->size() == numBytes);
+-    is.read(reinterpret_cast<char*>(&mValue), this->size());
++    if (this->size() != numBytes) {
++        OPENVDB_THROW(IoError, "metadata byte count mismatch (expected "
++            << this->size() << ", got " << numBytes << ")");
++    }
++    io::readExact(is, reinterpret_cast<char*>(&mValue), this->size());
+ }
+ 
+ template<typename T>
+@@ -399,8 +402,9 @@ template<>
+ inline void
+ StringMetadata::readValue(std::istream& is, Index32 size)
+ {
++    io::checkStreamAvailable(is, static_cast<uint64_t>(size));
+     mValue.resize(size, '\0');
+-    is.read(&mValue[0], size);
++    if (size > 0) io::readExact(is, &mValue[0], size);
+ }
+ 
+ template<>
+diff --git a/openvdb/openvdb/io/Archive.cc b/openvdb/openvdb/io/Archive.cc
+index b8facd3..96c86b5 100644
+--- a/openvdb/openvdb/io/Archive.cc
++++ b/openvdb/openvdb/io/Archive.cc
+@@ -101,6 +101,18 @@ struct StreamState
+     int metadata;
+ };
+ 
++namespace {
++struct StreamSizeSlots {
++    int lo;
++    int hi;
++    StreamSizeSlots() : lo(std::ios_base::xalloc()), hi(std::ios_base::xalloc()) {}
++};
++StreamSizeSlots& getStreamSizeSlots() {
++    static StreamSizeSlots slots;
++    return slots;
++}
++} // unnamed namespace
++
+ inline StreamState& GetSteamState()
+ {
+     static StreamState sStreamState;
+@@ -795,6 +807,77 @@ Archive::setGridCompression(std::ostream& os, const GridBase& grid) const
+ }
+ 
+ 
++void
++setStreamSize(std::ios_base& strm, uint64_t size)
++{
++    const auto& slots = getStreamSizeSlots();
++    // Split across two 31-bit non-negative long values so 32-bit long (Windows)
++    // supports files larger than 2 GiB, while hi == 0 means unset.
++    strm.iword(slots.lo) = static_cast<long>(size & 0x7fffffffULL);
++    strm.iword(slots.hi) = static_cast<long>(((size >> 31) & 0x3fffffffULL) + 1ULL);
++}
++
++
++bool
++getStreamSize(std::ios_base& strm, uint64_t& size)
++{
++    const auto& slots = getStreamSizeSlots();
++    const long hi = strm.iword(slots.hi);
++    if (hi <= 0) return false;
++    const long lo = strm.iword(slots.lo);
++    if (lo < 0) return false;
++    size = (static_cast<uint64_t>(hi - 1) << 31) | static_cast<uint64_t>(lo);
++    return true;
++}
++
++
++void
++checkStreamAvailable(std::istream& is, uint64_t numBytes)
++{
++    if (!is) {
++        OPENVDB_THROW(IoError, "unexpected end of VDB stream");
++    }
++    uint64_t totalSize = 0;
++    if (getStreamSize(is, totalSize)) {
++        const std::streampos pos = is.tellg();
++        if (pos < std::streampos(0)) {
++            OPENVDB_THROW(IoError, "invalid VDB stream position");
++        }
++        const uint64_t offset = static_cast<uint64_t>(pos);
++        if (offset > totalSize || numBytes > totalSize - offset) {
++            OPENVDB_THROW(IoError,
++                "VDB file truncated or declares size (" << numBytes
++                << " bytes) beyond end of file");
++        }
++    }
++}
++
++
++void
++checkStreamItems(std::istream& is, uint64_t count, uint64_t minBytesEach)
++{
++    if (count == 0 || minBytesEach == 0) {
++        if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream");
++        return;
++    }
++    const uint64_t maxUint64 = std::numeric_limits<uint64_t>::max();
++    const uint64_t need = (count > maxUint64 / minBytesEach) ? maxUint64 : (count * minBytesEach);
++    checkStreamAvailable(is, need);
++}
++
++
++void
++readExact(std::istream& is, char* data, size_t numBytes)
++{
++    checkStreamAvailable(is, static_cast<uint64_t>(numBytes));
++    if (numBytes == 0) return;
++    is.read(data, static_cast<std::streamsize>(numBytes));
++    if (!is || static_cast<size_t>(is.gcount()) != numBytes) {
++        OPENVDB_THROW(IoError, "unexpected end of VDB stream");
++    }
++}
++
++
+ void
+ Archive::readGridCompression(std::istream& is)
+ {
+@@ -802,7 +885,7 @@ Archive::readGridCompression(std::istream& is)
+ 
+     if (getFormatVersion(is) >= OPENVDB_FILE_VERSION_NODE_MASK_COMPRESSION) {
+         uint32_t c = COMPRESS_NONE;
+-        is.read(reinterpret_cast<char*>(&c), sizeof(uint32_t));
++        io::readExact(is, reinterpret_cast<char*>(&c), sizeof(uint32_t));
+         io::setDataCompression(is, c);
+     }
+ }
+@@ -941,15 +1024,15 @@ bool
+ Archive::readHeader(std::istream& is)
+ {
+     // 1) Read the magic number for VDB.
+-    int64_t magic;
++    int64_t magic = 0;
+     is.read(reinterpret_cast<char*>(&magic), sizeof(int64_t));
+ 
+-    if (magic != OPENVDB_MAGIC) {
++    if (!is || is.gcount() != sizeof(int64_t) || magic != OPENVDB_MAGIC) {
+         OPENVDB_THROW(IoError, "not a VDB file");
+     }
+ 
+     // 2) Read the file format version number.
+-    is.read(reinterpret_cast<char*>(&mFileVersion), sizeof(uint32_t));
++    io::readExact(is, reinterpret_cast<char*>(&mFileVersion), sizeof(uint32_t));
+     if (mFileVersion > OPENVDB_FILE_VERSION) {
+         OPENVDB_LOG_WARN("unsupported VDB file format (expected version "
+             << OPENVDB_FILE_VERSION << " or earlier, got version " << mFileVersion << ")");
+@@ -960,17 +1043,17 @@ Archive::readHeader(std::istream& is)
+ 
+     // 3) Read the library version numbers (not stored prior to file format version 211).
+     mLibraryVersion.first = mLibraryVersion.second = 0;
+-    uint32_t version;
+-    is.read(reinterpret_cast<char*>(&version), sizeof(uint32_t));
++    uint32_t version = 0;
++    io::readExact(is, reinterpret_cast<char*>(&version), sizeof(uint32_t));
+     mLibraryVersion.first = version; // major version
+-    is.read(reinterpret_cast<char*>(&version), sizeof(uint32_t));
++    io::readExact(is, reinterpret_cast<char*>(&version), sizeof(uint32_t));
+     mLibraryVersion.second = version; // minor version
+ 
+     // 4) Read the flag indicating whether the stream supports partial reading.
+     //    (Versions prior to 212 have no flag because they always supported partial reading.)
+     mInputHasGridOffsets = true;
+-    char hasGridOffsets;
+-    is.read(&hasGridOffsets, sizeof(char));
++    char hasGridOffsets = 0;
++    io::readExact(is, &hasGridOffsets, sizeof(char));
+     mInputHasGridOffsets = hasGridOffsets;
+ 
+     // 5) Read the flag that indicates whether data is compressed.
+@@ -983,8 +1066,8 @@ Archive::readHeader(std::istream& is)
+     if (mFileVersion >= OPENVDB_FILE_VERSION_SELECTIVE_COMPRESSION &&
+         mFileVersion < OPENVDB_FILE_VERSION_NODE_MASK_COMPRESSION)
+     {
+-        char isCompressed;
+-        is.read(&isCompressed, sizeof(char));
++        char isCompressed = 0;
++        io::readExact(is, &isCompressed, sizeof(char));
+         mCompression = (isCompressed != 0 ? COMPRESS_ZIP : COMPRESS_NONE);
+     }
+ 
+@@ -995,7 +1078,7 @@ Archive::readHeader(std::istream& is)
+     // UUID is stored as fixed-length ASCII string
+     // The extra 4 bytes are for the hyphens.
+     char uuidValues[16*2+4+1];
+-    is.read(uuidValues, 16*2+4);
++    io::readExact(is, uuidValues, 16*2+4);
+     uuidValues[16*2+4] = 0;
+     mUuid = uuidValues;
+ 
+@@ -1087,7 +1170,10 @@ int32_t
+ Archive::readGridCount(std::istream& is)
+ {
+     int32_t gridCount = 0;
+-    is.read(reinterpret_cast<char*>(&gridCount), sizeof(int32_t));
++    io::readExact(is, reinterpret_cast<char*>(&gridCount), sizeof(int32_t));
++    if (gridCount < 0) {
++        OPENVDB_THROW(IoError, "negative VDB grid count (" << gridCount << ")");
++    }
+     return gridCount;
+ }
+ 
+diff --git a/openvdb/openvdb/io/Compression.cc b/openvdb/openvdb/io/Compression.cc
+index b9f4847..1db7328 100644
+--- a/openvdb/openvdb/io/Compression.cc
++++ b/openvdb/openvdb/io/Compression.cc
+@@ -129,26 +129,33 @@ unzipFromStream(std::istream& is, char* data, size_t numBytes)
+     if (!is.good())
+         OPENVDB_THROW(RuntimeError, "Stream failure reading the size of a zip chunk");
+ 
++    if (numZippedBytes == std::numeric_limits<Int64>::min()) {
++        OPENVDB_THROW(IoError, "Invalid zip chunk size");
++    }
+     if (numZippedBytes <= 0) {
+         // Check for an error
+         if (size_t(-numZippedBytes) != numBytes) {
+             OPENVDB_THROW(RuntimeError, "Expected to read a " << numBytes
+                 << "-byte chunk, got a " << -numZippedBytes << "-byte chunk");
+         }
++        checkStreamAvailable(is, static_cast<uint64_t>(numBytes));
+         // Read the uncompressed data.
+         if (data == nullptr) {
+             is.seekg(-numZippedBytes, std::ios_base::cur);
++            if (!is) OPENVDB_THROW(IoError, "Stream failure seeking over zip chunk");
+         } else {
+-            is.read(data, -numZippedBytes);
++            readExact(is, data, numBytes);
+         }
+     } else {
++        checkStreamAvailable(is, static_cast<uint64_t>(numZippedBytes));
+         if (data == nullptr) {
+             // Seek over the compressed data.
+             is.seekg(numZippedBytes, std::ios_base::cur);
++            if (!is) OPENVDB_THROW(IoError, "Stream failure seeking over zip chunk");
+         } else {
+             // Read the compressed data.
+             std::unique_ptr<Bytef[]> zippedData(new Bytef[numZippedBytes]);
+-            is.read(reinterpret_cast<char*>(zippedData.get()), numZippedBytes);
++            readExact(is, reinterpret_cast<char*>(zippedData.get()), static_cast<size_t>(numZippedBytes));
+             // Uncompress the data.
+             uLongf numUnzippedBytes = numBytes;
+             int status = uncompress(
+@@ -158,12 +165,12 @@ unzipFromStream(std::istream& is, char* data, size_t numBytes)
+                 std::string errDescr;
+                 if (const char* s = zError(status)) errDescr = s;
+                 if (!errDescr.empty()) errDescr = " (" + errDescr + ")";
+-                OPENVDB_LOG_DEBUG("zlib uncompress() returned error code " << status << errDescr);
++                OPENVDB_THROW(RuntimeError, "zlib uncompress() returned error code " << status << errDescr);
+             }
+             if (numUnzippedBytes != numBytes) {
+                 OPENVDB_THROW(RuntimeError, "Expected to decompress " << numBytes
+                     << " byte" << (numBytes == 1 ? "" : "s") << ", got "
+-                    << numZippedBytes << " byte" << (numZippedBytes == 1 ? "" : "s"));
++                    << numUnzippedBytes << " byte" << (numUnzippedBytes == 1 ? "" : "s"));
+             }
+         }
+     }
+@@ -278,26 +285,41 @@ bloscFromStream(std::istream& is, char* data, size_t numBytes)
+     if (!is.good())
+         OPENVDB_THROW(RuntimeError, "Stream failure reading the size of a blosc chunk");
+ 
++    if (numCompressedBytes == std::numeric_limits<Int64>::min()) {
++        OPENVDB_THROW(IoError, "Invalid blosc chunk size");
++    }
+     if (numCompressedBytes <= 0) {
+         // Check for an error
+         if (size_t(-numCompressedBytes) != numBytes) {
+             OPENVDB_THROW(RuntimeError, "Expected to read a " << numBytes
+                 << "-byte uncompressed chunk, got a " << -numCompressedBytes << "-byte chunk");
+         }
++        checkStreamAvailable(is, static_cast<uint64_t>(numBytes));
+         // Read the uncompressed data.
+         if (data == nullptr) {
+             is.seekg(-numCompressedBytes, std::ios_base::cur);
++            if (!is) OPENVDB_THROW(IoError, "Stream failure seeking over blosc chunk");
+         } else {
+-            is.read(data, -numCompressedBytes);
++            readExact(is, data, numBytes);
+         }
+     } else {
++        checkStreamAvailable(is, static_cast<uint64_t>(numCompressedBytes));
+         if (data == nullptr) {
+             // Seek over the compressed data.
+             is.seekg(numCompressedBytes, std::ios_base::cur);
++            if (!is) OPENVDB_THROW(IoError, "Stream failure seeking over blosc chunk");
+         } else {
++            if (numCompressedBytes < BLOSC_MIN_HEADER_LENGTH) {
++                OPENVDB_THROW(IoError, "Truncated blosc chunk header");
++            }
+             // Read the compressed data.
+             std::unique_ptr<char[]> compressedData(new char[numCompressedBytes]);
+-            is.read(reinterpret_cast<char*>(compressedData.get()), numCompressedBytes);
++            readExact(is, reinterpret_cast<char*>(compressedData.get()), static_cast<size_t>(numCompressedBytes));
++            size_t nbytes = 0, cbytes = 0, blocksize = 0;
++            blosc_cbuffer_sizes(compressedData.get(), &nbytes, &cbytes, &blocksize);
++            if (cbytes > static_cast<size_t>(numCompressedBytes) || nbytes != numBytes) {
++                OPENVDB_THROW(IoError, "Corrupt blosc chunk header");
++            }
+             // Uncompress the data.
+             const int numUncompressedBytes = blosc_decompress_ctx(
+                 /*src=*/compressedData.get(), /*dest=*/data, numBytes, /*numthreads=*/1);
+diff --git a/openvdb/openvdb/io/Compression.h b/openvdb/openvdb/io/Compression.h
+index fee97f2..82cf4dd 100644
+--- a/openvdb/openvdb/io/Compression.h
++++ b/openvdb/openvdb/io/Compression.h
+@@ -262,9 +262,12 @@ readData(std::istream& is, T* data, Index count, uint32_t compression,
+     } else if (compression & COMPRESS_ZIP) {
+         unzipFromStream(is, reinterpret_cast<char*>(data), sizeof(T) * count);
+     } else if (seek) {
+-        is.seekg(sizeof(T) * count, std::ios_base::cur);
++        checkStreamItems(is, count, sizeof(T));
++        is.seekg(static_cast<std::streamoff>(sizeof(T) * count), std::ios_base::cur);
++        if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream");
+     } else {
+-        is.read(reinterpret_cast<char*>(data), sizeof(T) * count);
++        checkStreamItems(is, count, sizeof(T));
++        readExact(is, reinterpret_cast<char*>(data), sizeof(T) * count);
+     }
+ }
+ 
+@@ -277,11 +280,12 @@ readData<std::string>(std::istream& is, std::string* data, Index count, uint32_t
+     for (Index i = 0; i < count; ++i) {
+         size_t len = 0;
+         is >> len;
+-        //data[i].resize(len);
+-        //is.read(&(data[i][0]), len);
+-
+-        std::string buffer(len+1, ' ');
+-        is.read(&buffer[0], len+1);
++        if (!is || len == std::numeric_limits<size_t>::max()) {
++            OPENVDB_THROW(IoError, "unexpected end of VDB string data");
++        }
++        checkStreamAvailable(is, static_cast<uint64_t>(len) + 1);
++        std::string buffer(len + 1, ' ');
++        readExact(is, &buffer[0], len + 1);
+         if (data != nullptr) data[i].assign(buffer, 0, len);
+     }
+ }
+@@ -497,8 +501,9 @@ readCompressedValues(std::istream& is, ValueT* destBuf, Index destCount,
+             metadata = delayLoadMeta->getMask(leafIndex);
+             is.seekg(/*bytes=*/1, std::ios_base::cur);
+         } else {
+-            is.read(reinterpret_cast<char*>(&metadata), /*bytes=*/1);
++            readExact(is, reinterpret_cast<char*>(&metadata), /*bytes=*/1);
+         }
++        if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream");
+     }
+ 
+     ValueT background = zeroVal<ValueT>();
+@@ -515,16 +520,20 @@ readCompressedValues(std::istream& is, ValueT* destBuf, Index destCount,
+     {
+         // Read one of at most two distinct inactive values.
+         if (seek) {
++            checkStreamAvailable(is, sizeof(ValueT));
+             is.seekg(/*bytes=*/sizeof(ValueT), std::ios_base::cur);
++            if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream");
+         } else {
+-            is.read(reinterpret_cast<char*>(&inactiveVal0), /*bytes=*/sizeof(ValueT));
++            readExact(is, reinterpret_cast<char*>(&inactiveVal0), /*bytes=*/sizeof(ValueT));
+         }
+         if (metadata == MASK_AND_TWO_INACTIVE_VALS) {
+             // Read the second of two distinct inactive values.
+             if (seek) {
++                checkStreamAvailable(is, sizeof(ValueT));
+                 is.seekg(/*bytes=*/sizeof(ValueT), std::ios_base::cur);
++                if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream");
+             } else {
+-                is.read(reinterpret_cast<char*>(&inactiveVal1), /*bytes=*/sizeof(ValueT));
++                readExact(is, reinterpret_cast<char*>(&inactiveVal1), /*bytes=*/sizeof(ValueT));
+             }
+         }
+     }
+@@ -536,11 +545,13 @@ readCompressedValues(std::istream& is, ValueT* destBuf, Index destCount,
+     {
+         // For use in mask compression (only), read the bitmask that selects
+         // between two distinct inactive values.
++        checkStreamAvailable(is, selectionMask.memUsage());
+         if (seek) {
+             is.seekg(/*bytes=*/selectionMask.memUsage(), std::ios_base::cur);
+         } else {
+             selectionMask.load(is);
+         }
++        if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream");
+     }
+ 
+     ValueT* tempBuf = destBuf;
+diff --git a/openvdb/openvdb/io/DelayedLoadMetadata.cc b/openvdb/openvdb/io/DelayedLoadMetadata.cc
+index 1f958b0..8dc0316 100644
+--- a/openvdb/openvdb/io/DelayedLoadMetadata.cc
++++ b/openvdb/openvdb/io/DelayedLoadMetadata.cc
+@@ -3,6 +3,7 @@
+ 
+ #include "DelayedLoadMetadata.h"
+ 
++#include <openvdb/io/io.h>
+ #include <openvdb/points/StreamCompression.h>
+ #include <openvdb/util/Assert.h>
+ 
+@@ -148,27 +149,51 @@ void DelayedLoadMetadata::setCompressedSize(size_t index, const CompressedSizeTy
+ void DelayedLoadMetadata::readValue(std::istream& is, Index32 numBytes)
+ {
+     if (numBytes == 0)  return;
++    io::checkStreamAvailable(is, static_cast<uint64_t>(numBytes));
++    if (numBytes < 3 * sizeof(Index32)) {
++        OPENVDB_THROW(IoError, "truncated DelayedLoadMetadata");
++    }
+ 
+-    // initial header size
++    // initial header size (accounts for the trailing compressed-size length field)
+     size_t total = sizeof(Index32);
+ 
+     Index32 count = 0;
+-    is.read(reinterpret_cast<char*>(&count), sizeof(Index32));
++    io::readExact(is, reinterpret_cast<char*>(&count), sizeof(Index32));
+     total += sizeof(Index32);
+ 
++    uint64_t streamSize = 0;
++    if (io::getStreamSize(is, streamSize) && static_cast<uint64_t>(count) > streamSize / 64) {
++        OPENVDB_THROW(IoError, "DelayedLoadMetadata leaf count exceeds file size");
++    }
++
+     Index32 bytes = 0;
+-    is.read(reinterpret_cast<char*>(&bytes), sizeof(Index32));
++    io::readExact(is, reinterpret_cast<char*>(&bytes), sizeof(Index32));
+     total += sizeof(Index32);
+ 
+     if (bytes > Index32(0)) {
++        if (bytes > numBytes - total) {
++            OPENVDB_THROW(IoError, "DelayedLoadMetadata mask size exceeds metadata payload");
++        }
++#ifdef OPENVDB_USE_BLOSC
++        if (bytes < BLOSC_MIN_HEADER_LENGTH) {
++            OPENVDB_THROW(IoError, "DelayedLoadMetadata blosc header truncated");
++        }
++#endif
+         std::unique_ptr<char[]> compressedBuffer(new char[bytes]);
+-        is.read(reinterpret_cast<char*>(compressedBuffer.get()), bytes);
++        io::readExact(is, reinterpret_cast<char*>(compressedBuffer.get()), bytes);
+ 
+         total += bytes;
+ 
+ #ifdef OPENVDB_USE_BLOSC
++        size_t uncompressedBytes = 0, compressedBytes = 0, blockSize = 0;
++        blosc_cbuffer_sizes(compressedBuffer.get(), &uncompressedBytes, &compressedBytes, &blockSize);
++        const size_t expectedMaskBytes = size_t(count) * sizeof(MaskType);
++        const bool validMaskSize = (uncompressedBytes == expectedMaskBytes) ||
++            (uncompressedBytes == compression::BLOSC_PAD_BYTES && expectedMaskBytes <= compression::BLOSC_PAD_BYTES);
++        if (compressedBytes > bytes || !validMaskSize) {
++            OPENVDB_THROW(IoError, "corrupt DelayedLoadMetadata mask blosc header");
++        }
+         // pad to include BLOSC_MAX_OVERHEAD
+-        size_t uncompressedBytes = openvdb::compression::bloscUncompressedSize(compressedBuffer.get());
+         const size_t paddedCount = padMask(uncompressedBytes + BLOSC_MAX_OVERHEAD);
+ 
+         mMask.reserve(paddedCount);
+@@ -180,23 +205,43 @@ void DelayedLoadMetadata::readValue(std::istream& is, Index32 numBytes)
+         compression::bloscDecompress(reinterpret_cast<char*>(mMask.data()), count*sizeof(MaskType), mMask.capacity()*sizeof(MaskType), compressedBuffer.get());
+ #endif
+     } else {
++        if (static_cast<size_t>(count) > (numBytes - total) / sizeof(MaskType)) {
++            OPENVDB_THROW(IoError, "DelayedLoadMetadata mask count exceeds metadata payload");
++        }
+         mMask.resize(count);
+-        is.read(reinterpret_cast<char*>(mMask.data()), count*sizeof(MaskType));
++        if (count > 0) {
++            io::readExact(is, reinterpret_cast<char*>(mMask.data()), count*sizeof(MaskType));
++        }
+         total += count*sizeof(MaskType);
+     }
+ 
+-    is.read(reinterpret_cast<char*>(&bytes), sizeof(Index32));
++    io::readExact(is, reinterpret_cast<char*>(&bytes), sizeof(Index32));
+ 
+     if (bytes != std::numeric_limits<Index32>::max()) {
+         if (bytes > Index32(0)) {
++            if (bytes > numBytes - total) {
++                OPENVDB_THROW(IoError, "DelayedLoadMetadata offset size exceeds metadata payload");
++            }
++#ifdef OPENVDB_USE_BLOSC
++            if (bytes < BLOSC_MIN_HEADER_LENGTH) {
++                OPENVDB_THROW(IoError, "DelayedLoadMetadata offset blosc header truncated");
++            }
++#endif
+             std::unique_ptr<char[]> compressedBuffer(new char[bytes]);
+-            is.read(reinterpret_cast<char*>(compressedBuffer.get()), bytes);
++            io::readExact(is, reinterpret_cast<char*>(compressedBuffer.get()), bytes);
+ 
+             total += size_t(bytes);
+ 
+ #ifdef OPENVDB_USE_BLOSC
++            size_t uncompressedBytes = 0, compressedBytes = 0, blockSize = 0;
++            blosc_cbuffer_sizes(compressedBuffer.get(), &uncompressedBytes, &compressedBytes, &blockSize);
++            const size_t expectedOffsetBytes = size_t(count) * sizeof(CompressedSizeType);
++            const bool validOffsetSize = (uncompressedBytes == expectedOffsetBytes) ||
++                (uncompressedBytes == compression::BLOSC_PAD_BYTES && expectedOffsetBytes <= compression::BLOSC_PAD_BYTES);
++            if (compressedBytes > bytes || !validOffsetSize) {
++                OPENVDB_THROW(IoError, "corrupt DelayedLoadMetadata offset blosc header");
++            }
+             // pad to include BLOSC_MAX_OVERHEAD
+-            size_t uncompressedBytes = openvdb::compression::bloscUncompressedSize(compressedBuffer.get());
+             const size_t paddedCount = padCompressedSize(uncompressedBytes + BLOSC_MAX_OVERHEAD);
+ 
+             mCompressedSize.reserve(paddedCount);
+@@ -208,12 +253,20 @@ void DelayedLoadMetadata::readValue(std::istream& is, Index32 numBytes)
+             compression::bloscDecompress(reinterpret_cast<char*>(mCompressedSize.data()), count*sizeof(CompressedSizeType), mCompressedSize.capacity()*sizeof(CompressedSizeType), compressedBuffer.get());
+ #endif
+         } else {
++            if (static_cast<size_t>(count) > (numBytes - total) / sizeof(CompressedSizeType)) {
++                OPENVDB_THROW(IoError, "DelayedLoadMetadata offset count exceeds metadata payload");
++            }
+             mCompressedSize.resize(count);
+-            is.read(reinterpret_cast<char*>(mCompressedSize.data()), count*sizeof(CompressedSizeType));
++            if (count > 0) {
++                io::readExact(is, reinterpret_cast<char*>(mCompressedSize.data()), count*sizeof(CompressedSizeType));
++            }
+             total += count*sizeof(CompressedSizeType);
+         }
+     }
+ 
++    if (total > numBytes) {
++        OPENVDB_THROW(IoError, "DelayedLoadMetadata exceeds declared payload size");
++    }
+     Index32 totalBytes = static_cast<Index32>(total);
+ 
+     if (totalBytes < numBytes) {
+@@ -223,7 +276,7 @@ void DelayedLoadMetadata::readValue(std::istream& is, Index32 numBytes)
+         std::vector<char> buffer(BUFFER_SIZE);
+         for (Index32 bytesRemaining = numBytes - totalBytes; bytesRemaining > 0; ) {
+             const Index32 bytesToSkip = std::min<Index32>(bytesRemaining, BUFFER_SIZE);
+-            is.read(&buffer[0], bytesToSkip);
++            io::readExact(is, &buffer[0], bytesToSkip);
+             bytesRemaining -= bytesToSkip;
+         }
+     }
+diff --git a/openvdb/openvdb/io/File.cc b/openvdb/openvdb/io/File.cc
+index 5c64de3..60fb23c 100644
+--- a/openvdb/openvdb/io/File.cc
++++ b/openvdb/openvdb/io/File.cc
+@@ -51,6 +51,9 @@ struct File::Impl
+ 
+         GridBase::Ptr grid = file.createGrid(gd);
+         gd.seekToGrid(file.inputStream());
++        if (!file.inputStream()) {
++            OPENVDB_THROW(IoError, "failed to seek to grid in " << file.filename());
++        }
+         unarchive(file, grid, gd, bbox);
+         return grid;
+     }
+@@ -344,6 +347,14 @@ File::open(bool /*delayLoad = true*/)
+         OPENVDB_THROW(IoError, "could not open file " << filename());
+     }
+ 
++    newStream->seekg(0, std::ios_base::end);
++    const std::streampos streamEnd = newStream->tellg();
++    if (streamEnd < std::streampos(0)) {
++        OPENVDB_THROW(IoError, "could not determine size of file " << filename());
++    }
++    newStream->seekg(0, std::ios_base::beg);
++    io::setStreamSize(*newStream, static_cast<uint64_t>(streamEnd));
++
+     // Read in the file header.
+     bool newFile = false;
+     try {
+@@ -387,6 +398,8 @@ File::open(bool /*delayLoad = true*/)
+ 
+         // Stream in the entire contents of the file and append all grids to mGrids.
+         const int32_t gridCount = readGridCount(inputStream());
++        // Each GridDescriptor stores at least 3 string lengths and 3 64-bit offsets.
++        io::checkStreamItems(inputStream(), static_cast<uint64_t>(gridCount), 36);
+         for (int32_t i = 0; i < gridCount; ++i) {
+             GridDescriptor gd;
+             gd.read(inputStream());
+@@ -693,16 +706,38 @@ File::readGridDescriptors(std::istream& is)
+ 
+     gridDescriptors().clear();
+ 
+-    for (int32_t i = 0, N = readGridCount(is); i < N; ++i) {
++    const int32_t N = readGridCount(is);
++    // Each GridDescriptor stores at least 3 string lengths and 3 64-bit offsets.
++    io::checkStreamItems(is, static_cast<uint64_t>(N), 36);
++    uint64_t totalSize = 0;
++    const bool hasSize = io::getStreamSize(is, totalSize);
++    for (int32_t i = 0; i < N; ++i) {
++        const std::streampos descStart = is.tellg();
+         // Read the grid descriptor.
+         GridDescriptor gd;
+         gd.read(is);
++        const std::streampos descEnd = is.tellg();
++        if (descStart < std::streampos(0) || descEnd <= descStart) {
++            OPENVDB_THROW(IoError, "invalid VDB grid descriptor stream position");
++        }
++        if (gd.getGridPos() < static_cast<int64_t>(descEnd) ||
++            gd.getEndPos() < gd.getGridPos() ||
++            (hasSize && static_cast<uint64_t>(gd.getEndPos()) > totalSize)) {
++            OPENVDB_THROW(IoError, "corrupt VDB grid offsets");
++        }
++        if (!gd.isInstance() &&
++            (gd.getBlockPos() < gd.getGridPos() || gd.getBlockPos() > gd.getEndPos())) {
++            OPENVDB_THROW(IoError, "corrupt VDB grid block offset");
++        }
+ 
+         // Add the descriptor to the dictionary.
+         gridDescriptors().insert(std::make_pair(gd.gridName(), gd));
+ 
+         // Skip forward to the next descriptor.
+         gd.seekToEnd(is);
++        if (!is) {
++            OPENVDB_THROW(IoError, "failed to seek to next VDB grid descriptor");
++        }
+     }
+ }
+ 
+@@ -783,6 +818,9 @@ File::readGridPartial(const GridDescriptor& gd, bool readTopology) const
+ 
+     // Seek to grid.
+     gd.seekToGrid(inputStream());
++    if (!inputStream()) {
++        OPENVDB_THROW(IoError, "failed to seek to grid in " << filename());
++    }
+ 
+     // Read the grid partially.
+     readGridPartial(grid, inputStream(), gd.isInstance(), readTopology);
+diff --git a/openvdb/openvdb/io/GridDescriptor.cc b/openvdb/openvdb/io/GridDescriptor.cc
+index 961f622..f0846b1 100644
+--- a/openvdb/openvdb/io/GridDescriptor.cc
++++ b/openvdb/openvdb/io/GridDescriptor.cc
+@@ -97,9 +97,9 @@ GridDescriptor::read(std::istream &is)
+     if (grid) grid->setSaveFloatAsHalf(mSaveFloatAsHalf);
+ 
+     // Read in the offsets.
+-    is.read(reinterpret_cast<char*>(&mGridPos), sizeof(int64_t));
+-    is.read(reinterpret_cast<char*>(&mBlockPos), sizeof(int64_t));
+-    is.read(reinterpret_cast<char*>(&mEndPos), sizeof(int64_t));
++    io::readExact(is, reinterpret_cast<char*>(&mGridPos), sizeof(int64_t));
++    io::readExact(is, reinterpret_cast<char*>(&mBlockPos), sizeof(int64_t));
++    io::readExact(is, reinterpret_cast<char*>(&mEndPos), sizeof(int64_t));
+ 
+     return grid;
+ }
+diff --git a/openvdb/openvdb/io/Stream.cc b/openvdb/openvdb/io/Stream.cc
+index 662a2f4..9bd115c 100644
+--- a/openvdb/openvdb/io/Stream.cc
++++ b/openvdb/openvdb/io/Stream.cc
+@@ -103,6 +103,18 @@ Stream::Stream(std::istream& is, bool delayLoad): mImpl(new Impl)
+ #endif // OPENVDB_USE_DELAYED_LOADING
+ 
+     if (!mImpl->mFile) {
++        const std::streampos startPos = is.tellg();
++        if (startPos >= std::streampos(0)) {
++            is.seekg(0, std::ios_base::end);
++            const std::streampos endPos = is.tellg();
++            if (endPos >= startPos) {
++                io::setStreamSize(is, static_cast<uint64_t>(endPos));
++            }
++            is.clear();
++            is.seekg(startPos);
++        } else {
++            is.clear();
++        }
+         readHeader(is);
+ 
+         // Tag the input stream with the library and file format version numbers
+@@ -118,6 +130,7 @@ Stream::Stream(std::istream& is, bool delayLoad): mImpl(new Impl)
+ 
+         // Read in the number of grids.
+         const int32_t gridCount = readGridCount(is);
++        io::checkStreamItems(is, static_cast<uint64_t>(gridCount), 36);
+ 
+         // Read in all grids and insert them into mGrids.
+         mImpl->mGrids.reset(new GridPtrVec);
+diff --git a/openvdb/openvdb/io/io.h b/openvdb/openvdb/io/io.h
+index ff3adb6..4491161 100644
+--- a/openvdb/openvdb/io/io.h
++++ b/openvdb/openvdb/io/io.h
+@@ -275,6 +275,18 @@ OPENVDB_API void setStreamMetadataPtr(std::ios_base&,
+ /// and return a shared pointer to the object.
+ OPENVDB_API SharedPtr<StreamMetadata> clearStreamMetadataPtr(std::ios_base&);
+ 
++/// @brief Record the total byte length of a seekable input stream so readers can
++/// reject truncated files or absurd allocation counts before allocating.
++OPENVDB_API void setStreamSize(std::ios_base&, uint64_t size);
++/// @brief Retrieve the recorded byte length of a stream, if set.
++OPENVDB_API bool getStreamSize(std::ios_base&, uint64_t& size);
++/// @brief Throw IoError if the stream has failed or fewer than @a numBytes remain.
++OPENVDB_API void checkStreamAvailable(std::istream&, uint64_t numBytes);
++/// @brief Throw IoError if @a count items of at least @a minBytesEach bytes cannot fit in the stream.
++OPENVDB_API void checkStreamItems(std::istream&, uint64_t count, uint64_t minBytesEach);
++/// @brief Read exactly @a numBytes from @a is or throw IoError.
++OPENVDB_API void readExact(std::istream&, char* data, size_t numBytes);
++
+ } // namespace io
+ } // namespace OPENVDB_VERSION_NAME
+ } // namespace openvdb
+diff --git a/openvdb/openvdb/math/Transform.cc b/openvdb/openvdb/math/Transform.cc
+index 709b64f..8db131d 100644
+--- a/openvdb/openvdb/math/Transform.cc
++++ b/openvdb/openvdb/math/Transform.cc
+@@ -79,6 +79,9 @@ Transform::read(std::istream& is)
+     // Create the map of the type and then read it in.
+     mMap = math::MapRegistry::createMap(type);
+     mMap->read(is);
++    if (!is) {
++        OPENVDB_THROW(IoError, "unexpected end of VDB stream while reading transform");
++    }
+ }
+ 
+ 
+diff --git a/openvdb/openvdb/tree/InternalNode.h b/openvdb/openvdb/tree/InternalNode.h
+index 83903ba..a2bbad6 100644
+--- a/openvdb/openvdb/tree/InternalNode.h
++++ b/openvdb/openvdb/tree/InternalNode.h
+@@ -2422,8 +2422,10 @@ InternalNode<ChildT, Log2Dim>::readTopology(std::istream& is, bool fromHalf)
+     const ValueType background = (!io::getGridBackgroundValuePtr(is) ? zeroVal<ValueType>()
+         : *static_cast<const ValueType*>(io::getGridBackgroundValuePtr(is)));
+ 
++    io::checkStreamAvailable(is, static_cast<uint64_t>(mChildMask.memUsage()) + mValueMask.memUsage());
+     mChildMask.load(is);
+     mValueMask.load(is);
++    if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream while reading internal node masks");
+ 
+     const bool oldVersion =
+         (io::getFormatVersion(is) < OPENVDB_FILE_VERSION_NODE_MASK_COMPRESSION);
+@@ -2450,6 +2452,7 @@ InternalNode<ChildT, Log2Dim>::readTopology(std::istream& is, bool fromHalf)
+     }
+ 
+     // Read in all child nodes and insert them into the table at their proper locations.
++    io::checkStreamItems(is, mChildMask.countOn(), ChildNodeType::NodeMaskType::memUsage());
+     for (ChildOnIter iter = this->beginChildOn(); iter; ++iter) {
+         ChildNodeType* child = new ChildNodeType(PartialCreate(), iter.getCoord(), background);
+         mNodes[iter.pos()].setChild(child);
+diff --git a/openvdb/openvdb/tree/LeafNode.h b/openvdb/openvdb/tree/LeafNode.h
+index 11951c1..28bc7f5 100644
+--- a/openvdb/openvdb/tree/LeafNode.h
++++ b/openvdb/openvdb/tree/LeafNode.h
+@@ -1326,7 +1326,9 @@ template<typename T, Index Log2Dim>
+ inline void
+ LeafNode<T, Log2Dim>::readTopology(std::istream& is, bool /*fromHalf*/)
+ {
++    io::checkStreamAvailable(is, mValueMask.memUsage());
+     mValueMask.load(is);
++    if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream while reading leaf topology");
+ }
+ 
+ 
+@@ -1379,6 +1381,7 @@ LeafNode<T,Log2Dim>::readBuffers(std::istream& is, const CoordBBox& clipBBox, bo
+     std::streamoff maskpos = is.tellg();
+ #endif
+ 
++    io::checkStreamAvailable(is, mValueMask.memUsage());
+     if (seekable) {
+         // Seek over the value mask.
+         mValueMask.seek(is);
+@@ -1386,14 +1389,15 @@ LeafNode<T,Log2Dim>::readBuffers(std::istream& is, const CoordBBox& clipBBox, bo
+         // Read in the value mask.
+         mValueMask.load(is);
+     }
++    if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream while reading leaf mask");
+ 
+     int8_t numBuffers = 1;
+     if (io::getFormatVersion(is) < OPENVDB_FILE_VERSION_NODE_MASK_COMPRESSION) {
+         // Read in the origin.
+-        is.read(reinterpret_cast<char*>(&mOrigin), sizeof(Coord::ValueType) * 3);
++        io::readExact(is, reinterpret_cast<char*>(&mOrigin), sizeof(Coord::ValueType) * 3);
+ 
+         // Read in the number of buffers, which should now always be one.
+-        is.read(reinterpret_cast<char*>(&numBuffers), sizeof(int8_t));
++        io::readExact(is, reinterpret_cast<char*>(&numBuffers), sizeof(int8_t));
+     }
+ 
+     CoordBBox nodeBBox = this->getNodeBoundingBox();
+diff --git a/openvdb/openvdb/tree/LeafNodeBool.h b/openvdb/openvdb/tree/LeafNodeBool.h
+index 80dd31c..831a6a0 100644
+--- a/openvdb/openvdb/tree/LeafNodeBool.h
++++ b/openvdb/openvdb/tree/LeafNodeBool.h
+@@ -988,7 +988,9 @@ template<Index Log2Dim>
+ inline void
+ LeafNode<bool, Log2Dim>::readTopology(std::istream& is, bool /*fromHalf*/)
+ {
++    io::checkStreamAvailable(is, mValueMask.memUsage());
+     mValueMask.load(is);
++    if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream while reading bool leaf topology");
+ }
+ 
+ 
+diff --git a/openvdb/openvdb/tree/LeafNodeMask.h b/openvdb/openvdb/tree/LeafNodeMask.h
+index 1a5e9a2..f4797d6 100644
+--- a/openvdb/openvdb/tree/LeafNodeMask.h
++++ b/openvdb/openvdb/tree/LeafNodeMask.h
+@@ -974,7 +974,9 @@ template<Index Log2Dim>
+ inline void
+ LeafNode<ValueMask, Log2Dim>::readTopology(std::istream& is, bool /*fromHalf*/)
+ {
++    io::checkStreamAvailable(is, mBuffer.mData.memUsage());
+     mBuffer.mData.load(is);
++    if (!is) OPENVDB_THROW(IoError, "unexpected end of VDB stream while reading mask leaf topology");
+ }
+ 
+ 
+diff --git a/openvdb/openvdb/tree/RootNode.h b/openvdb/openvdb/tree/RootNode.h
+index cf73184..4f596c8 100644
+--- a/openvdb/openvdb/tree/RootNode.h
++++ b/openvdb/openvdb/tree/RootNode.h
+@@ -2390,34 +2390,43 @@ RootNode<ChildT>::readTopology(std::istream& is, bool fromHalf)
+ 
+     // Read a RootNode that was stored in the current format.
+ 
+-    is.read(reinterpret_cast<char*>(&mBackground), sizeof(ValueType));
++    io::readExact(is, reinterpret_cast<char*>(&mBackground), sizeof(ValueType));
+     io::setGridBackgroundValuePtr(is, &mBackground);
+ 
+     Index numTiles = 0, numChildren = 0;
+-    is.read(reinterpret_cast<char*>(&numTiles), sizeof(Index));
+-    is.read(reinterpret_cast<char*>(&numChildren), sizeof(Index));
++    io::readExact(is, reinterpret_cast<char*>(&numTiles), sizeof(Index));
++    io::readExact(is, reinterpret_cast<char*>(&numChildren), sizeof(Index));
+ 
+     if (numTiles == 0 && numChildren == 0) return false;
+ 
++    const uint64_t tileBytes = 3 * sizeof(Int32) + sizeof(ValueType) + sizeof(bool);
++    const uint64_t minChildBytes = 3 * sizeof(Int32) + ChildT::NodeMaskType::memUsage();
++    io::checkStreamItems(is, numTiles, tileBytes);
++    io::checkStreamItems(is, numChildren, minChildBytes);
++
+     Int32 vec[3];
+     ValueType value;
+     bool active;
+ 
+     // Read tiles.
+     for (Index n = 0; n < numTiles; ++n) {
+-        is.read(reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
+-        is.read(reinterpret_cast<char*>(&value), sizeof(ValueType));
+-        is.read(reinterpret_cast<char*>(&active), sizeof(bool));
++        io::readExact(is, reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
++        io::readExact(is, reinterpret_cast<char*>(&value), sizeof(ValueType));
++        io::readExact(is, reinterpret_cast<char*>(&active), sizeof(bool));
+         mTable.emplace(Coord(vec), Tile(value, active));
+     }
+ 
+     // Read child nodes.
++    io::checkStreamItems(is, numChildren, minChildBytes);
+     for (Index n = 0; n < numChildren; ++n) {
+-        is.read(reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
++        io::readExact(is, reinterpret_cast<char*>(vec), 3 * sizeof(Int32));
+         Coord origin(vec);
+-        ChildT* child = new ChildT(PartialCreate(), origin, mBackground);
++        std::unique_ptr<ChildT> child(new ChildT(PartialCreate(), origin, mBackground));
+         child->readTopology(is, fromHalf);
+-        mTable.emplace(Coord(vec), *child);
++        auto [it, inserted] = mTable.emplace(Coord(vec), *child);
++        if (inserted) {
++            child.release();
++        }
+     }
+ 
+     return true; // not empty
+diff --git a/openvdb/openvdb/tree/Tree.h b/openvdb/openvdb/tree/Tree.h
+index e0e9988..1ab1ac1 100644
+--- a/openvdb/openvdb/tree/Tree.h
++++ b/openvdb/openvdb/tree/Tree.h
+@@ -1143,8 +1143,8 @@ struct Tree5 {
+ inline void
+ TreeBase::readTopology(std::istream& is, bool /*saveFloatAsHalf*/)
+ {
+-    int32_t bufferCount;
+-    is.read(reinterpret_cast<char*>(&bufferCount), sizeof(int32_t));
++    int32_t bufferCount = 0;
++    io::readExact(is, reinterpret_cast<char*>(&bufferCount), sizeof(int32_t));
+     if (bufferCount != 1) OPENVDB_LOG_WARN("multi-buffer trees are no longer supported");
+ }
+ 
+diff --git a/openvdb/openvdb/util/Name.h b/openvdb/openvdb/util/Name.h
+index 5bbc33a..efb28eb 100644
+--- a/openvdb/openvdb/util/Name.h
++++ b/openvdb/openvdb/util/Name.h
+@@ -6,6 +6,7 @@
+ 
+ #include <openvdb/Platform.h>
+ #include <openvdb/version.h>
++#include <openvdb/io/io.h>
+ #include <string>
+ #include <iostream>
+ #include <vector>
+@@ -21,10 +22,11 @@ typedef std::string Name;
+ inline Name
+ readString(std::istream& is)
+ {
+-    uint32_t size;
+-    is.read(reinterpret_cast<char*>(&size), sizeof(uint32_t));
++    uint32_t size = 0;
++    io::readExact(is, reinterpret_cast<char*>(&size), sizeof(uint32_t));
++    io::checkStreamAvailable(is, static_cast<uint64_t>(size));
+     std::string buffer(size, ' ');
+-    if (size>0) is.read(&buffer[0], size);
++    if (size > 0) io::readExact(is, &buffer[0], size);
+     return buffer;
+ }
+ 

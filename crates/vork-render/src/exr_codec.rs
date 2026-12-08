@@ -1,7 +1,7 @@
 //! Blender ImageFormatSettings.exr_codec names (lowercased RNA enum tokens) and OpenEXR encodings.
 use exr::prelude::{Blocks, Compression, Encoding, LineOrder};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExrCodec {
     None,
     Rle,

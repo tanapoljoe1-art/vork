@@ -80,7 +80,9 @@ A buffer in simulation.state is read from the simulation at each at time: vork r
 it on the GPU from the nearest checkpoint, then copies just the range back
 (a dense grid element is x + nx*(y + ny*z); a library solver's help gives the
 element order of its buffers). Count is the visible element count.
+<!-- help-reference -->
   vork ask ink.json '[{"buffer":"ink_stats","at":[1.5,3]}]'
+<!-- /help-reference -->
 Buffers that frame or install programs write refuse.
 A node's tool data reads back with {"field":"nodes.NAME.extras"}.
 {"ray":{"origin":[0,1,5],"direction":[0,0,-1],"max_distance":100},"at":0.5} casts a

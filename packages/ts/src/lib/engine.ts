@@ -9,9 +9,12 @@ export function engine(): string {
     throw new Error(`Unsupported vork platform: ${target}`);
   }
   const name = target.replace('win32', 'windows');
+  const native = `@voyager-so/vork-${name}`;
+  const require = createRequire(import.meta.url);
   try {
-    return createRequire(import.meta.url)(`@voyager-so/vork-${name}/install.cjs`)();
-  } catch {
+    require.resolve(`${native}/package.json`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error;
     // Registry dist/lib and archive lib have different depths.
     for (const path of ['../package.json', '../../package.json']) {
       const url = new URL(path, import.meta.url);
@@ -21,6 +24,11 @@ export function engine(): string {
     }
     // Archive/source SDKs retain the existing PATH install route.
     return 'vork';
+  }
+  try {
+    return require(`${native}/install.cjs`)();
+  } catch (cause) {
+    throw new Error(`Could not prepare ${native}: ${cause instanceof Error ? cause.message.trimEnd() : String(cause)}. Run vork --version before making the install read-only, or set VORK_BIN to an installed executable.`, {cause});
   }
 }
 

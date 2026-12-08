@@ -13,6 +13,33 @@ impl BufferType {
         }
     }
 }
+impl Buffer {
+    /// Validate dimensions, grid metadata and inline/file view fields before decoding.
+    pub fn validate_source(&self, name: &str) -> Result<()> {
+        ensure!(self.data.is_none() || self.file.is_none(), "buffer {name}: data and file are mutually exclusive");
+        if let Some(dims) = self.dims {
+            ensure!(dims.iter().all(|&n| n > 0), "buffer {name}: dims must be positive");
+            let count = dims.into_iter().try_fold(1u32, |n, d| n.checked_mul(d)).context("dense grid dimensions overflow")?;
+            ensure!(count.checked_mul(self.element_type.width() as u32).is_some(), "buffer {name}: dense grid word count overflows");
+            ensure!(self.grid.is_none(), "buffer {name}: dims cannot be combined with grid");
+            ensure!(self.file.is_some() || (self.offset == 0 && self.count.is_none()), "buffer {name}: offset/count require a file");
+            ensure!(self.count.is_none_or(|n| n == count), "buffer {name}: count differs from dims product");
+            ensure!(self.data.as_ref().is_none_or(|v| v.len() == count as usize), "buffer {name}: data length differs from dims product");
+        }
+        if let Some(grid) = &self.grid {
+            ensure!(!grid.is_empty() && self.data.is_none() && self.offset == 0 && self.count.is_none(), "buffer {name}: grids require a name/file and no data/offset/count");
+            ensure!(matches!(self.element_type, BufferType::F32 | BufferType::Vec3), "buffer {name}: grid voxel type must be f32 or vec3");
+            ensure!(self.file.as_deref().is_some_and(|p| p.ends_with(".vdb") || p.ends_with(".nvdb")), "buffer {name}: grids require .vdb/.nvdb files");
+        }
+        if self.data.is_some() {
+            ensure!(
+                self.offset == 0 && self.count.is_none(),
+                "buffer {name}: offset/count require a file"
+            );
+        }
+        Ok(())
+    }
+}
 impl Scene {
     pub fn empty_triangle_mesh(&self, g: &Geometry) -> bool {
         matches!(g.topology, Topology::Triangles) && g.attributes.contains_key("POSITION")
@@ -50,6 +77,8 @@ impl Scene {
             ensure!(matches!(g.topology,Topology::Volume), "geometry {name}: tile_grid requires a live volume");
             ensure!(grid.dimensions.iter().all(|&n|n>0) && grid.ambient_kelvin.is_none_or(|k|k.is_finite() && k>0.),
                 "geometry {name}: invalid tile grid extent or ambient temperature");
+            ensure!(!g.attributes.contains_key("velocity") || grid.domain_size.is_some(),
+                "geometry {name}: provide tile_grid.domain_size in metres for the velocity channel");
             ensure!(grid.domain_size.is_none_or(|size|size.into_iter().all(|extent|extent > 0. && (2./extent).is_finite() && extent.is_finite())),
                 "geometry {name}: tile_grid.domain_size needs three positive finite lengths in metres");
             let keys=lookup(&grid.keys)?;
@@ -247,31 +276,10 @@ impl Scene {
     #[doc(hidden)]
     pub fn validate_buffer_descriptor(&self, name: &str) -> Result<()> {
         let b = self.buffers.get(name).with_context(|| format!("unknown buffer {name:?}"))?;
-        if let Some(dims) = b.dims {
-            ensure!(dims.iter().all(|&n| n > 0), "buffer {name}: dims must be positive");
-            let count = dims.into_iter().try_fold(1u32, |n, d| n.checked_mul(d)).context("dense grid dimensions overflow")?;
-            ensure!(count.checked_mul(b.element_type.width() as u32).is_some(), "buffer {name}: dense grid word count overflows");
-            ensure!(b.grid.is_none(), "buffer {name}: dims cannot be combined with grid");
-            ensure!(b.data.is_none() || b.file.is_none(), "buffer {name}: data and file are mutually exclusive");
-            ensure!(b.file.is_some() || (b.offset == 0 && b.count.is_none()), "buffer {name}: offset/count require a file");
-            ensure!(b.count.is_none_or(|n| n == count), "buffer {name}: count differs from dims product");
-            ensure!(b.data.as_ref().is_none_or(|v| v.len() == count as usize), "buffer {name}: data length differs from dims product");
-        }
-        if let Some(grid) = &b.grid {
-            ensure!(!grid.is_empty() && b.data.is_none() && b.offset == 0 && b.count.is_none(), "buffer {name}: grids require a name/file and no data/offset/count");
-            ensure!(matches!(b.element_type, BufferType::F32 | BufferType::Vec3), "buffer {name}: grid voxel type must be f32 or vec3");
-            ensure!(b.file.as_deref().is_some_and(|p| p.ends_with(".vdb") || p.ends_with(".nvdb")), "buffer {name}: grids require .vdb/.nvdb files");
-        }
         b.validate_file_offset().map_err(|error| {
             anyhow::anyhow!("{}: {error}", diagnostics::scene_buffer_reference(self, name))
         })?;
-        if b.data.is_some() {
-            ensure!(
-                b.offset == 0 && b.count.is_none(),
-                "buffer {name}: offset/count require a file"
-            );
-        }
-        Ok(())
+        b.validate_source(name)
     }
 
     pub(super) fn validate_resources(&self, nodes_by_name: &NodeIndex<'_>, require_selection: bool, drawing: &MediaReaders<'_>) -> Result<()> {
@@ -339,13 +347,23 @@ impl Scene {
                 );
             } else {
                 ensure!(
-                    p.dispatch.is_none(),
+                    p.dispatch.is_none() && p.stop_output.is_none(),
                     "program {name}: compute bindings/dispatch require a schedule"
                 );
             }
             Ok(())
         }).filter_map(Result::err));
         let result = (|| -> Result<()> {
+        for (_, material, program) in self.compute_materials() {
+            let Some(alias) = &program.stop_output else { continue };
+            let bound = material.buffer_inputs().find(|(binding, _)| *binding == alias)
+                .and_then(|(_, name)| self.buffers.get(name).map(|buffer| (name, buffer)));
+            ensure!(program.schedule == Some(ComputeSchedule::Simulation) && bound.is_some_and(|(name, buffer)|
+                buffer.element_type == BufferType::U32 && buffer.len() == Some(1)
+                && self.compute_binding_writable(&material.program, name)
+                && program.sim_callback.is_none_or(|role| role.writes_binding(alias))),
+                "program {}: stop_output {alias:?} requires a writable single-u32 simulation binding for publish_stop", material.program);
+        }
         if let Some(sim) = &self.simulation {
             ensure!(sim.t0.as_f32().is_finite() && Simulation::valid_dt(&sim.dt), "simulation: finite t0 and positive finite dt required");
             ensure!(!sim.state.is_empty() && !sim.init.is_empty() && !sim.steps.is_empty(), "simulation: state, init and steps must be nonempty");
@@ -357,16 +375,18 @@ impl Scene {
                     "simulation: repeats require ordered disjoint step ranges");
                 // A repeat without a stop word is unrolled into every tick, so
                 // its count stays small. With one, unused sweeps never run.
-                let recorded_rigid = sim.solvers.iter().any(|record| record.library == "sim/rigid" &&
-                    record.options.get("name").and_then(|v| v.as_str()).is_some_and(|name|
-                        sim.steps[block.end - 1] == format!("{name}_advance_pose")));
-                let most = match (block.until.is_some(), recorded_rigid) {
-                    (true, true) => u64::MAX,
-                    (true, false) => 255,
+                // Solver admission checks the whole range and iteration count
+                // against the rebuilt part after programs have been resolved.
+                let advance = self.programs.get(&sim.steps[block.end - 1])
+                    .and_then(|program| program.bundled_compute.as_deref());
+                let most = match (block.until.is_some(), advance) {
+                    (true, Some("sim/rigid_advance_pose")) => u64::MAX,
+                    (true, Some("sim/soft_finish_attempt")) => 255 * u64::from(u32::MAX),
+                    (true, _) => 255,
                     _ => 32,
                 };
                 ensure!((1..=most).contains(&block.iterations),
-                    "simulation: a repeat takes 1 to 32 iterations, or up to 255 with until");
+                    "simulation: a repeat takes 1 to 32 iterations, or up to 255 with until unless the solver supplies the bound");
                 if let Some(grow) = &block.grow {
                     let count = self.buffers.get(&grow.count).context("simulation: missing growth count buffer")?;
                     ensure!(count.element_type == BufferType::U32 && count.len() == Some(1)
@@ -399,12 +419,12 @@ impl Scene {
                 ensure!(buffer.element_type == BufferType::U32 && buffer.len() == Some(1)
                     && sim.state.contains(name) && !grown_buffers.contains(name),
                     "simulation: repeats.until buffer {name:?} must be a fixed, single-u32 state buffer");
-                ensure!(self.compute_materials().any(|(_, material, program)| {
+                let writers = self.compute_materials().filter(|(_, material, program)| {
                     sim.steps[block.start..block.end].contains(&material.program)
-                        && program.schedule == Some(ComputeSchedule::Simulation)
-                        && self.compute_binding_writable(&material.program, name)
-                        && material.buffer_inputs().any(|(_, bound)| bound == name)
-                }), "simulation: repeats.until buffer {name:?} must be bound as a writable input to a program inside the repeat that writes at element index 0");
+                        && program.stop_output.as_ref().is_some_and(|alias|
+                            material.buffer_inputs().any(|(binding, bound)| binding == alias && bound == name))
+                }).count();
+                ensure!(writers == 1, "simulation: repeats.until buffer {name:?} requires exactly one pass with stop_output bound to it inside the repeat; found {writers}. Publish with publish_stop(uint value)");
             }
             let state: std::collections::BTreeSet<_> = sim.state.iter().collect();
             ensure!(state.len() == sim.state.len(), "simulation: duplicate state buffer");
@@ -819,10 +839,9 @@ impl Scene {
                             );
                         }
                         ensure!(
-                            g.material_ranges
-                                .iter()
-                                .all(|r| (r.material_index as usize) < materials.len().max(1)),
-                            "mesh {:?}: material_ranges material_index exceeds its {} materials", n.name, materials.len().max(1)
+                            materials.is_empty() || g.material_ranges.iter()
+                                .all(|r| (r.material_index as usize) < materials.len()),
+                            "mesh {:?}: material_ranges material_index exceeds its {} materials", n.name, materials.len()
                         );
                         if let Some(i) = instances {
                             if i.take.is_some() || i.generation.is_some() || i.output.is_some() {
@@ -1960,6 +1979,19 @@ mod orthographic_sensor_tests {
 mod group_alignment_tests {
     use super::*;
     #[test]
+    fn empty_material_bindings_cover_every_geometry_slot() -> Result<()> {
+        let mut scene = serde_json::json!({"version":2,
+            "nodes":[{"type":"camera"},{"name":"mesh","type":"mesh","geometry":"g","materials":[]}],
+            "materials":{"paint":{}},
+            "buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}},
+            "geometry":{"g":{"attributes":{"POSITION":"p"},"material_ranges":[{"start":0,"count":3,"material_index":1}]}}});
+        crate::v2::from_test_value::<Scene>(scene.clone())?.validate()?;
+        scene["nodes"][1]["materials"] = serde_json::json!(["paint"]);
+        assert!(crate::v2::from_test_value::<Scene>(scene.clone())?.validate().is_err());
+        scene["nodes"][1]["materials"] = serde_json::json!(["paint","paint"]);
+        crate::v2::from_test_value::<Scene>(scene)?.validate()
+    }
+    #[test]
     fn groups_partition_whole_triangles_at_validation() -> Result<()> {
         let mut json = serde_json::json!({"version":2,"nodes":[{"type":"camera","material":{"program":"std/camera","inputs":{"projection":"persp"}}}],
             "buffers":{"p":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0],[0,0,0],[1,0,0],[0,1,0]]}},
@@ -2104,7 +2136,7 @@ mod simulation_tests {
             "version":2, "nodes":[{"type":"camera"}],
             "buffers":{"stop":{"type":"u32","data":[7]},"other":{"type":"u32","data":[0]}},
             "programs":{
-                "writer":{"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { stop_store(0, 7u); }","schedule":"simulation","dispatch":1},
+                "writer":{"stop_output":"stop","source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { publish_stop(7u); }","schedule":"simulation","dispatch":1},
                 "other":{"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) {}","schedule":"simulation","dispatch":1}
             },
             "materials":{
@@ -2118,6 +2150,23 @@ mod simulation_tests {
         });
         let validate = |value| crate::v2::from_test_value::<Scene>(value)?.validate();
         validate(base.clone())?;
+        let mut missing = base.clone();
+        missing["programs"]["writer"].as_object_mut().unwrap().remove("stop_output");
+        let error = validate(missing).unwrap_err().to_string();
+        assert!(error.contains("stop_output") && error.contains("publish_stop"), "{error}");
+        let mut duplicate = base.clone();
+        duplicate["materials"]["another"] = duplicate["materials"]["writer"].clone();
+        assert!(validate(duplicate).unwrap_err().to_string().contains("found 2"));
+        // Scene validation runs before the renderer rebuilds recorded solvers.
+        // At this stage only the resolved bundled program identifies the pass.
+        let mut rigid = base.clone();
+        rigid["simulation"]["repeats"][0]["iterations"] = json!(771);
+        rigid["programs"]["writer"].as_object_mut().unwrap().remove("source");
+        rigid["programs"]["writer"]["program"] = json!("sim/rigid_advance_pose");
+        Scene::from_json(&serde_json::to_vec(&rigid)?)?;
+        rigid["programs"]["writer"] = base["programs"]["writer"].clone();
+        let error = Scene::from_json(&serde_json::to_vec(&rigid)?).expect_err("accepted a long authored repeat");
+        assert!(format!("{error:#}").contains("up to 255 with until"), "{error:#}");
         let mut long = base.clone();
         long["simulation"]["repeats"][0]["iterations"] = json!(255);
         validate(long.clone())?;
@@ -2127,9 +2176,9 @@ mod simulation_tests {
 
         for (pointer, invalid, message) in [
             ("/simulation/repeats/0/until/buffer", json!("missing"), "is missing"),
-            ("/buffers/stop/type", json!("f32"), "single-u32 state buffer"),
-            ("/buffers/stop/data", json!([7, 7]), "single-u32 state buffer"),
-            ("/simulation/steps", json!(["other", "writer"]), "writable input to a program inside the repeat"),
+            ("/buffers/stop/type", json!("f32"), "single-u32"),
+            ("/buffers/stop/data", json!([7, 7]), "single-u32"),
+            ("/simulation/steps", json!(["other", "writer"]), "exactly one pass with stop_output"),
         ] {
             let mut scene = base.clone();
             *scene.pointer_mut(pointer).unwrap() = invalid;
@@ -2224,6 +2273,30 @@ mod simulation_tests {
 #[cfg(test)]
 mod dense_grid_tests {
     use super::*;
+    #[test]
+    fn tile_velocity_requires_an_explicit_domain_size() -> Result<()> {
+        let scene: Scene = crate::v2::from_test_value(serde_json::json!({
+            "version": 2, "nodes": [{"type": "camera"}],
+            "buffers": {"keys": {"type":"u32","dims":[1,1,1]}, "count": {"type":"u32","dims":[1,1,1]},
+                "v": {"type":"vec3","dims":[512,1,1]}},
+            "simulation": {"t0":0,"dt":1,"seed":0,"state":["keys","count","v"],"init":[],"steps":[],
+                "repeats":[{"start":0,"end":1,"iterations":1,"grow":{"count":"count","buffers":["keys","v"]}}]},
+            "geometry": {"g": {"topology": "volume", "attributes": {"velocity": "v"},
+                "tile_grid": {"dimensions": [8, 8, 8], "keys": "keys", "count": "count"}}}
+        }))?;
+        let mut geometry = scene.geometry["g"].clone();
+        let check = |g: &Geometry| scene.validate_geometry("g", g, &|name| scene.buffers.get(name).context("missing buffer"));
+        let error = check(&geometry).unwrap_err();
+        assert!(error.to_string().contains("tile_grid.domain_size"), "{error}");
+        for extent in [0., f32::from_bits(1), -1.] {
+            geometry.tile_grid.as_mut().unwrap().domain_size = Some([1., extent, 2.]);
+            assert!(check(&geometry).is_err());
+        }
+        geometry.tile_grid.as_mut().unwrap().domain_size = Some([1., 3., 2.]);
+        check(&geometry)?;
+        Ok(())
+    }
+
     #[test]
     fn dense_fields_stay_on_volume_geometry() -> Result<()> {
         let mut value = serde_json::json!({"version":2,"nodes":[{"type":"camera"}],

@@ -47,12 +47,12 @@ pip_binary = subprocess.check_output([sys.executable, '-c',
     'from vork._engine import engine; print(engine())'], env=pip_env, text=True).strip()
 run(['node', '--input-type=module', '-e', 'import {extrude} from "@voyager-so/vork"; console.log(Object.keys(extrude("shape", {outline:[[0,0],[1,0],[0,1]]})));'])
 run([sys.executable, '-c', 'from vork import std; print(list(std("rounded_box", name="ball")))'], env=pip_env)
-# Check the installed npm runtime and the SDK-only pip metadata.
+# Check the installed npm runtime and the pip launcher metadata.
 npm_runtime = Path('node_modules/@voyager-so') / ('vork-' + target) / 'runtime'
 runtime = npm_runtime.resolve()
 from importlib.metadata import distribution
 assert not distribution('vork').requires
-assert not distribution('vork').entry_points
+assert distribution('vork').entry_points.select(group='console_scripts', name='vork')
 companion = 'vork-slang-filesystem.exe' if os.name == 'nt' else 'vork-slang-filesystem'
 adapter = npm_runtime / companion
 assert adapter.is_file(), f'missing installed Slang filesystem adapter: {adapter}'

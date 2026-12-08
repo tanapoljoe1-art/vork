@@ -883,28 +883,23 @@ fn fluid_zero_cell_reports_its_cause() -> Result<()> {
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-fn fluid_stage_wrapper_selects_through_the_pass_table() -> Result<()> {
-    // The last publication pass as 0.4.0-0.8.0 wrote it: Inputs.stage chooses
-    // the pass at run time from the same table the builder's FLUID_PASS names.
-    // A stage outside the table is refused when the scene installs.
+fn fluid_pressure_surface_publishes_the_drop() -> Result<()> {
+    let document = fluid_fixture("drop", 120)?;
+    // Read an X row through the drop on the 60 x 20 x 20 pressure grid.
+    // Init seeds the far end with the distance to the drop (> 0.1 m).
+    // The pressure_surface pass publishes the short marker support distance in empty space
+    // and negative pressure-field values inside the drop.
+    let scene = crate::test_scene(document, Path::new("."))?;
+    let reader = crate::ask::Reader::new(scene.into(), Path::new("."), Default::default(), None);
     let renderer = crate::test_renderer()?;
-    for (stage, failure) in [(21, None), (99, Some("input stage: 99 is not a FluidStage"))] {
-        let mut document=fluid_fixture("drop",120)?;
-        document["programs"]["pressure_surface"]["source"] =
-            include_str!("../tests/fixtures/fluid_stage_wrapper.slang").into();
-        document["materials"]["pressure_surface"]["inputs"]["stage"]=stage.into();
-        let result=renderer.install(crate::test_scene(document,Path::new("."))?,Path::new(".")).and_then(|installed| {
-            let mut frame=installed.create_frame_slot(&renderer,Default::default())?;
-            frame.submit(&installed,&renderer,0.).and_then(|()|frame.collect(&renderer).map(|_|()))
-        });
-        match failure {
-            None => result.with_context(||format!("stage {stage}"))?,
-            Some(part) => {
-                let message=format!("{:#}",result.err().context("stage 99 installed")?);
-                ensure!(message.contains(part) && message.contains("21 (fluid_pressure_surface)"),"stage {stage}: {message}");
-            }
-        }
-    }
+    let answers = reader.ask(&serde_json::json!([{
+        "buffer": "phi", "range": [60 * (15 + 20 * 9), 60], "at": 0
+    }]), Some(&renderer))?;
+    let row = answers[0].as_array().context("missing phi row")?;
+    let outside = row[0].as_f64().context("missing exterior phi")?;
+    ensure!(outside > 0. && outside < 0.01, "pressure_surface exterior phi = {outside} m");
+    ensure!(row.iter().any(|v| v.as_f64().is_some_and(|phi| phi < 0.)),
+        "pressure_surface published no liquid in the drop");
     Ok(())
 }
 
@@ -1001,6 +996,7 @@ fn fluid_edge_publication_and_physical_volume() -> Result<()> {
                 // states the contract: far below one display cell in solver units.
                 let before: &[f32] = bytemuck::cast_slice(&words);
                 let after: &[f32] = bytemuck::cast_slice(&restored);
+                ensure!(after.iter().all(|v| v.is_finite()), "small-drop field after backward seek contains non-finite samples");
                 let (differing, largest) = before.iter().zip(after).fold((0usize, 0f32), |(n, m), (&a, &b)| {
                     if a.to_bits()==b.to_bits() {(n, m)} else {(n+1, m.max((a-b).abs()))}
                 });
@@ -1049,49 +1045,8 @@ fn fluid_edge_publication_and_physical_volume() -> Result<()> {
     Ok(())
 }
 
-// The fdac96eb9 water fixture retains its original buffer layout and table
-// module import. Its fluid wrappers call the current pass entry points.
-fn water_040_fixture() -> Result<(Scene,PathBuf)> {
-    let mut document:serde_json::Value=serde_json::from_str(include_str!("../tests/fixtures/water-0.4.0/scene.json"))?;
-    assert!(!document["buffers"].as_object().unwrap().contains_key("fluid_status"));
-    assert!(document["materials"].as_object().unwrap().values().all(|m| m["inputs"].get("fluid_status").is_none()));
-    for program in document["programs"].as_object_mut().unwrap().values_mut() {
-        if program["file"] == "table.slang" {
-            program.as_object_mut().unwrap().remove("file");
-            program["source"]=include_str!("../tests/fixtures/water-0.4.0/table.slang").into();
-        }
-    }
-    let base=std::env::var_os("VORK_TEST_WATER_ROOT").map(PathBuf::from)
-        .unwrap_or_else(||Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/water"));
-    Ok((crate::test_scene(document,&base)?,base))
-}
-
-#[test]
-#[ignore = "requires pinned Slang and production-size fluid buffers; no GPU"]
-fn water_040_without_status_checks_on_cpu() -> Result<()> {
-    let (scene,base)=water_040_fixture()?;
-    let mut renderer=pollster::block_on(Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
-    renderer.install(scene,&base)?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires real GPU, pinned Slang, and production-size fluid buffers"]
-fn water_040_without_status_loads_and_renders() -> Result<()> {
-    let renderer=Renderer::new()?;
-    let (mut scene,base)=water_040_fixture()?;
-    scene.render.resolution=[160,90];
-    scene.render.settings=vork_scene::Settings::for_test_profile("std/final",Default::default());
-    scene.render.settings.samples=1;
-    let installed=renderer.install(scene,&base)?;
-    let mut frame=installed.create_frame_slot(&renderer,ReadbackPrecision::Float)?;
-    frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {float:FloatOutputs {color:true,..Default::default()},..Default::default()})?;
-    let pixels=frame.collect(&renderer)?.linear_rgba.context("missing water frame")?;
-    assert_eq!(pixels.len(),160*90);
-    assert!(pixels.iter().flatten().all(|v|v.is_finite()));
-    assert!(pixels.iter().any(|p|p[..3].iter().any(|v|*v>0.01)),"empty water frame");
-    Ok(())
-}
+#[cfg(vork_private_tests)]
+include!("implicit_water_040_tests_private.rs");
 
 #[test]
 #[ignore = "requires a supported GPU and pinned Slang"]

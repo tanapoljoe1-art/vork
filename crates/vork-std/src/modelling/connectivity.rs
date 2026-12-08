@@ -18,41 +18,6 @@ impl Components<'_> {
     }
 }
 
-pub(super) struct ShellVertices<'a> {
-    roots: Array<'a, usize>,
-    vertices: Array<'a, usize>,
-}
-
-impl<'a> ShellVertices<'a> {
-    pub(super) fn new(
-        budget: &'a Budget,
-        count: usize,
-        triangles: &[[usize; 3]],
-    ) -> Result<Self> {
-        let mut groups = Components(budget.array("mesh shell roots", count, |v| v)?);
-        for &[a, b, c] in triangles {
-            groups.join(a, b);
-            groups.join(a, c);
-        }
-        for v in 0..count {
-            groups.0[v] = groups.root(v);
-        }
-        let roots = groups.0;
-        let mut vertices = budget.array("mesh shell vertices", count, |v| v)?;
-        vertices.sort_unstable_by_key(|&v| roots[v]);
-        Ok(Self { roots, vertices })
-    }
-
-    pub(super) fn of(&self, vertex: usize) -> impl Iterator<Item = usize> + '_ {
-        let root = self.roots[vertex];
-        let start = self.vertices.partition_point(|&v| self.roots[v] < root);
-        self.vertices[start..]
-            .iter()
-            .copied()
-            .take_while(move |&v| self.roots[v] == root)
-    }
-}
-
 fn place(mesh: &Mesh, t: &[u32; 3]) -> String {
     let p = t.map(|v| mesh.positions[v as usize]);
     format!(

@@ -18,16 +18,6 @@ float3 stock_smoke_inlet_world(float3 local, float3 extent, float time, float ra
     return rate * exp(-dot(offset,offset));
 }
 
-// Saved dense smoke programs embed a call to this six-argument reaction.
-float3 stock_smoke_reaction(float3 q, float3 rate, float dt, float cooling_rate, float burn_rate, float3 u) {
-    q *= exp(-dt * float3(.08,cooling_rate,.2));
-    q += dt * rate;
-    float burned = min(q.z,q.z*(1.-exp(-burn_rate*dt))*saturate((q.y-300.)/300.));
-    q += burned * float3(.35,1500.,-1.);
-    float edge = min(min(min(u.x,1.-u.x),min(u.z,1.-u.z)),1.-u.y);
-    return max(q*exp(-dt*30.*(1.-smoothstep(0.,.12,edge))),float3(0.));
-}
-
 float4 stock_smoke_reaction(float3 q, float3 rate, float dt, float cooling_rate, float burn_rate, float soot_yield, float3 u) {
     q.y *= exp(-dt * cooling_rate);
 #ifdef SMOKE_OPEN

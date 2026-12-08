@@ -785,7 +785,8 @@ fn snapshot_sources(r: &Renderer, mesh: &Mesh, frame: &Frame, encoder: &mut wgpu
 /// Evaluate the union of current and historical requests in scene-time order.
 pub(crate) fn prepare_exposure(
     r: &Renderer, s: &InstalledScene, frames: &[Option<Frame>], compute: &compute::Compute,
-    samples: &[vork_time::Request], previous: &[vork_time::Request], shutter_open: vork_time::Request, placement: bool,
+    samples: &[vork_time::Request], previous: &[vork_time::Request], shutter_open: vork_time::Request,
+    placement: bool, retain_checkpoint: bool,
     checkpoint: &mut Option<compute::Checkpoint>,
 ) -> Result<bool> {
     #[cfg(test)]
@@ -822,7 +823,7 @@ pub(crate) fn prepare_exposure(
     let Some(exposure) = compute.allocate_exposure(&keys, &placement_keys, canonical) else { return Ok(false); };
 
     let mut cursor = compute.cursor.lock().unwrap();
-    compute.plan_exposure(&mut cursor, shutter_open, times[0].1, last_tick)?;
+    compute.plan_exposure(&mut cursor, shutter_open, times[0].1, last_tick, retain_checkpoint)?;
     let mut encoder = r.device.create_command_encoder(&Default::default());
     let mut pending = keys;
     pending.extend(placement_keys);
@@ -1245,7 +1246,7 @@ mod tests {
 
         let frames = resources(&r, &installed)?;
         let mut checkpoint = None;
-        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, &mut checkpoint)?);
+        assert!(prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint)?);
         let (optional, required) = (
             compute.cursor.lock().unwrap().test_exposure_bytes(),
             frames.iter().flatten().flat_map(|frame| {
@@ -1260,7 +1261,7 @@ mod tests {
 
         let frames = resources(&r, &installed)?;
         let (status, budget) = gpu_memory::test_exposure_budget(capacity, || {
-            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, &mut checkpoint)
+            prepare_exposure(&r, &installed, &frames, compute, &samples, &previous, samples[0].clone(), false, true, &mut checkpoint)
         });
         eprintln!("capacity={capacity}, optional={optional}, required={required}, refused_optional={}, overcommitted_history={}",
             budget.refused_optional, budget.overcommitted_history);
@@ -1605,7 +1606,7 @@ void compute(ComputeContext ctx,Inputs inputs) {
                 let frames = resources(&r, &installed)?;
                 let before = compute.cursor.lock().unwrap().replay_ticks;
                 assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(start),
-                    &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, &mut checkpoint)?);
+                    &samples(start - 4), ((start - 1) as f32 / 32.).into(), true, true, &mut checkpoint)?);
                 let mut cursor = compute.cursor.lock().unwrap();
                 cursor.exposure = None;
                 let ticks = cursor.replay_ticks - before;
@@ -1621,6 +1622,118 @@ void compute(ComputeContext ctx,Inputs inputs) {
         // tick 94 on the way to the last sample at tick 97.
         assert_eq!(retry_ticks[0], retry_ticks[1],
             "retry replay ticks after forward and backward seeks");
+        r.wait(None)?;
+        r.errors.check()
+    }
+
+    #[test]
+    #[ignore = "requires GPU and pinned Slang"]
+    fn final_blurred_exposure_retains_no_resident_checkpoint_and_releases_predecessor() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let mut value = scene(false);
+        value["render"]["fps"] = json!(8);
+        value["render"]["duration"] = json!(4);
+        value["programs"]["move"]["schedule"] = json!("simulation");
+        value["programs"]["initialize"] = value["programs"]["move"].clone();
+        value["materials"]["initialize"] = value["materials"]["move"].clone();
+        value["materials"]["initialize"]["program"] = json!("initialize");
+        value["simulation"] = json!({"t0":0,"dt":0.03125,"seed":0,
+            "state":["p","color","uv","heat","width","live"],"init":["initialize"],"steps":["move"]});
+        v2::replace_integrator(&mut value, json!({"integrator":"raster","samples":1,
+            "fast_gi":null,"reflections":"environment"}));
+        let samples = |tick: u32| [tick, tick + 2].map(|i| vork_time::Request::Numeric(i as f32 / 32.));
+
+        // One-shot frame at tick 0 allocates and retains no resident checkpoint.
+        let installed = r.install(serde_json::from_value(value.clone())?, Path::new("."))?;
+        let compute = installed.compute.as_ref().unwrap();
+        let frames = resources(&r, &installed)?;
+        let mut checkpoint = None;
+        let (prepared, allocations) = gpu_memory::test_buffer_allocations(|| {
+            prepare_exposure(&r, &installed, &frames, compute, &samples(4), &samples(0),
+                (3.0_f32 / 32.).into(), true, false, &mut checkpoint)
+        });
+        assert!(prepared?);
+        assert!(!allocations.iter().any(|label| label == "resident simulation checkpoint"),
+            "tick-0 one-shot exposure allocated an unread resident checkpoint: {allocations:?}");
+        {
+            let mut cursor = compute.cursor.lock().unwrap();
+            assert_eq!(cursor.test_resident_count(), 0, "tick-0 one-shot exposure must not retain resident checkpoints");
+            cursor.exposure = None;
+        }
+
+        // One-shot late frame keeps only its history prefix while in flight so a
+        // FrameRedo retry does not replay from tick 0, then releases it on acceptance.
+        let installed = r.install(serde_json::from_value(value.clone())?, Path::new("."))?;
+        let compute = installed.compute.as_ref().unwrap();
+        let frames = resources(&r, &installed)?;
+        let mut checkpoint = None;
+        {
+            let _guard = compute::ExposureGuard::new(compute, &r.queue);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
+                (94.0_f32 / 32.).into(), true, false, &mut checkpoint)?);
+        }
+        let frames = resources(&r, &installed)?;
+        let before = compute.cursor.lock().unwrap().replay_ticks;
+        {
+            let _guard = compute::ExposureGuard::new(compute, &r.queue);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
+                (94.0_f32 / 32.).into(), true, false, &mut checkpoint)?);
+        }
+        {
+            let ticks = compute.cursor.lock().unwrap().replay_ticks - before;
+            anyhow::ensure!(ticks <= 8, "retried late one-shot frame ran {ticks} ticks instead of restoring history");
+        }
+        compute.release_resident_checkpoints();
+        assert_eq!(compute.cursor.lock().unwrap().test_resident_count(), 0,
+            "accepted late one-shot exposure must release its retry checkpoint");
+
+        // A preceding frame retains its shutter-open checkpoint; consuming shutter
+        // samples during an active exposure must not clear it. The final clip frame
+        // allocates no new resident checkpoint, keeps the predecessor checkpoint
+        // alive across a FrameRedo retry, and releases it on acceptance.
+        let installed = r.install(serde_json::from_value(value)?, Path::new("."))?;
+        let compute = installed.compute.as_ref().unwrap();
+        let mut checkpoint = None;
+        let frames = resources(&r, &installed)?;
+        {
+            let _guard = compute::ExposureGuard::new(compute, &r.queue);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(95), &samples(91),
+                (95.0_f32 / 32.).into(), true, true, &mut checkpoint)?);
+            let mut cursor = compute.cursor.lock().unwrap();
+            for sample in samples(95) {
+                compute.consume_request(&mut cursor, sample)?;
+            }
+        }
+        assert!(compute.cursor.lock().unwrap().test_resident_count() > 0,
+            "non-final exposure must keep its shutter-open checkpoint even when a sample matches shutter open");
+        let frames = resources(&r, &installed)?;
+        let before = compute.cursor.lock().unwrap().replay_ticks;
+        let (prepared, allocations) = gpu_memory::test_buffer_allocations(|| {
+            let _guard = compute::ExposureGuard::new(compute, &r.queue);
+            prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95),
+                (98.0_f32 / 32.).into(), true, false, &mut checkpoint)
+        });
+        assert!(prepared?);
+        assert!(!allocations.iter().any(|label| label == "resident simulation checkpoint"),
+            "final advancing exposure allocated a new resident checkpoint: {allocations:?}");
+        {
+            let ticks = compute.cursor.lock().unwrap().replay_ticks - before;
+            anyhow::ensure!(ticks <= 8, "final frame ran {ticks} ticks instead of restoring predecessor checkpoint");
+        }
+        let frames = resources(&r, &installed)?;
+        let before_retry = compute.cursor.lock().unwrap().replay_ticks;
+        {
+            let _guard = compute::ExposureGuard::new(compute, &r.queue);
+            assert!(prepare_exposure(&r, &installed, &frames, compute, &samples(99), &samples(95),
+                (98.0_f32 / 32.).into(), true, false, &mut checkpoint)?);
+        }
+        {
+            let ticks = compute.cursor.lock().unwrap().replay_ticks - before_retry;
+            anyhow::ensure!(ticks <= 8, "retried final clip frame ran {ticks} ticks instead of reusing predecessor checkpoint");
+        }
+        compute.release_resident_checkpoints();
+        assert_eq!(compute.cursor.lock().unwrap().test_resident_count(), 0,
+            "accepted final clip exposure must release predecessor resident checkpoint");
         r.wait(None)?;
         r.errors.check()
     }

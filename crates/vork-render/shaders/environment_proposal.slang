@@ -2,6 +2,13 @@
 // The actual float CDF increments define its PDF, including zero-mass cells.
 import vork_constants;
 import vork_prelude;
+// Allocate fewer full-sphere draws when most diffuse sky energy faces away.
+float diffuse_environment_probability(float3 front,float3 back,float3 tint) {
+    let luma=tint*float3(.2126,.7152,.0722);
+    let receiver=max(dot(front,luma),0.);
+    let opposite=max(dot(back,luma),0.);
+    return clamp(receiver/max(receiver+opposite,1e-30),.05,.5);
+}
 float environment_proposal_pdf(StructuredBuffer<float2> distribution,uint2 size,float3 direction) {
     let uv=equirect_uv(direction);
     let cell=min(uint2(float2(frac(uv.x),clamp(uv.y,0.,1.))*float2(size)),size-1u);

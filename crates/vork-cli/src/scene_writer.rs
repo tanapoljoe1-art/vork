@@ -4,140 +4,16 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    fs::{self, File, OpenOptions},
+    collections::{BTreeMap, HashMap},
+    fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::LazyLock,
 };
 use vork_limits::MIN_SCENE_BUFFER_SIDECAR_BYTES;
 use vork_scene::v2::{Buffer, BufferType};
 use vork_std::scatter;
 
 const BUILDER_BUFFERS: &str = "vork-builder-buffers";
-
-#[derive(Deserialize)]
-struct ResourceSlots {
-    root: Slot,
-    defs: BTreeMap<String, Slot>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct Slot {
-    file: bool,
-    #[serde(rename = "ref")]
-    reference: Option<String>,
-    branches: Vec<Slot>,
-    key_prefixes: Vec<KeyPrefix>,
-    key_values: Vec<KeyValue>,
-    properties: BTreeMap<String, Slot>,
-    items: Option<Box<Slot>>,
-    values: Option<Box<Slot>>,
-}
-
-type Pattern = Vec<Option<String>>;
-
-#[derive(Deserialize)]
-struct KeyPrefix {
-    path: Pattern,
-    repeat: bool,
-}
-
-#[derive(Deserialize)]
-struct KeyValue {
-    paths: Vec<Pattern>,
-    value: Slot,
-}
-
-static RESOURCE_SLOTS: LazyLock<ResourceSlots> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../../packages/python/vork/_resource_slots.json"
-    ))
-    .expect("generated scene resource graph")
-});
-
-impl Slot {
-    fn files<'a>(&self, value: &Value, path: &mut Vec<String>, files: &mut BTreeSet<Vec<String>>) {
-        if self.file && value.is_string() {
-            files.insert(path.clone());
-        }
-        if let Some(reference) = &self.reference {
-            RESOURCE_SLOTS.defs[reference].files(value, path, files);
-        }
-        for branch in &self.branches {
-            branch.files(value, path, files);
-        }
-        if let Some(object) = value.as_object() {
-            if !self.key_values.is_empty()
-                && let (Some(track), Some(keys)) =
-                    (value["path"].as_array(), value["keys"].as_array())
-                && let Some(slot) = self.track_value(track)
-            {
-                path.push("keys".into());
-                for (index, pair) in keys.iter().enumerate() {
-                    if let Some(key) = pair.as_array().and_then(|pair| pair.get(1)) {
-                        path.extend([index.to_string(), "1".into()]);
-                        slot.files(key, path, files);
-                        path.truncate(path.len() - 2);
-                    }
-                }
-                path.pop();
-            }
-            for (key, child) in object {
-                if let Some(slot) = self.properties.get(key) {
-                    visit_slot(child, key, slot, path, files);
-                }
-                if let Some(slot) = &self.values {
-                    visit_slot(child, key, slot, path, files);
-                }
-            }
-        } else if let (Some(items), Some(slot)) = (value.as_array(), &self.items) {
-            for (index, item) in items.iter().enumerate() {
-                visit_slot(item, &index.to_string(), slot, path, files);
-            }
-        }
-    }
-
-    fn track_value(&self, mut path: &[Value]) -> Option<&Slot> {
-        let matches = |path: &[Value], pattern: &Pattern| {
-            path.len() >= pattern.len()
-                && path
-                    .iter()
-                    .zip(pattern)
-                    .all(|(key, name)| name.as_ref().is_none_or(|s| key == s.as_str()))
-        };
-        for prefix in &self.key_prefixes {
-            while matches(path, &prefix.path) {
-                path = &path[prefix.path.len()..];
-                if !prefix.repeat {
-                    break;
-                }
-            }
-        }
-        self.key_values
-            .iter()
-            .find(|entry| {
-                entry
-                    .paths
-                    .iter()
-                    .any(|pattern| path.len() == pattern.len() && matches(path, pattern))
-            })
-            .map(|entry| &entry.value)
-    }
-}
-
-fn visit_slot(
-    value: &Value,
-    key: &str,
-    slot: &Slot,
-    path: &mut Vec<String>,
-    files: &mut BTreeSet<Vec<String>>,
-) {
-    path.push(key.to_owned());
-    slot.files(value, path, files);
-    path.pop();
-}
 
 fn physical(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
@@ -170,30 +46,18 @@ fn relative(path: &Path, directory: &Path) -> PathBuf {
 }
 
 fn relocate(scene: &mut Value, base: &Path, directory: &Path) -> Result<()> {
-    let mut files = BTreeSet::new();
-    RESOURCE_SLOTS
-        .root
-        .files(scene, &mut Vec::new(), &mut files);
-    for path in files {
-        let mut slot = &mut *scene;
-        for key in path {
-            slot = if slot.is_array() {
-                &mut slot[key.parse::<usize>()?]
-            } else {
-                &mut slot[key]
-            };
-        }
-        let source = base.join(slot.as_str().expect("resource file"));
+    vork_scene::map_authored_resource_paths(scene, |file| {
+        let source = base.join(&*file);
         let relocated = match (source.parent(), source.file_name()) {
             (Some(parent), Some(name)) => relative(&physical(parent)?.join(name), directory),
             _ => relative(&physical(&source)?, directory),
         };
-        *slot = relocated
+        *file = relocated
             .to_str()
             .context("scene resource path must be UTF-8")?
             .into();
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn pack_buffer(
@@ -271,11 +135,8 @@ fn buffers<'a>(value: &'a mut Value, path: &str, out: &mut Vec<BufferObject<'a>>
     }
 }
 
-/// A failed save leaves its temporary in place: dropping it would unlink
-/// whatever file then holds that name.
 fn staged(directory: &Path) -> Result<tempfile::NamedTempFile> {
     let mut builder = tempfile::Builder::new();
-    builder.disable_cleanup(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -449,12 +310,9 @@ pub(crate) fn write_bevel(
         |json, packed| {
             let publish = |packed: Option<(&str, &[u8])>| -> Result<()> {
                 if let Some((name, bytes)) = packed {
-                    let _sidecar_lock = if destination.is_none() {
+                    if destination.is_none() {
                         fs::create_dir_all(directory.join(BUILDER_BUFFERS))?;
-                        Some(lock(&directory.join(name))?)
-                    } else {
-                        None
-                    };
+                    }
                     Packed {
                         filename: name.to_owned(),
                         bytes,
@@ -465,7 +323,6 @@ pub(crate) fn write_bevel(
             };
             if let Some(path) = destination {
                 let path = directory.join(path.file_name().context("give a scene filename")?);
-                let _lock = lock(&path)?;
                 let mode = destination_mode(&path)?;
                 publish(packed)?;
                 persist_json(&directory, &path, mode, json)?;
@@ -518,7 +375,6 @@ fn write_document(
         if let Some(packed) = packed {
             let directory = fs::canonicalize(base)?;
             fs::create_dir_all(directory.join(BUILDER_BUFFERS))?;
-            let _lock = lock(&directory.join(&packed.filename))?;
             packed.publish(&directory)?;
         }
         return Ok(Some(json));
@@ -534,7 +390,6 @@ fn write_document(
         .and_then(|name| name.to_str())
         .context("give a UTF-8 scene filename")?;
     let destination = directory.join(prefix);
-    let _lock = lock(&destination)?;
     let mode = destination_mode(&destination)?;
     let scene = scene(&mut document, builder);
     relocate(scene, &physical(base)?, &directory)?;
@@ -570,7 +425,15 @@ fn persist_json(
     mode: Option<fs::Permissions>,
     bytes: &[u8],
 ) -> Result<()> {
-    let mut temp = staged(directory)?;
+    let mut workspace = tempfile::Builder::new();
+    workspace.prefix(".vork-scene-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        workspace.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let staging = workspace.tempdir_in(directory)?;
+    let mut temp = staged(staging.path())?;
     temp.write_all(bytes)?;
     temp.write_all(b"\n")?;
     if let Some(mode) = mode {
@@ -580,16 +443,18 @@ fn persist_json(
     Ok(())
 }
 
-fn lock(destination: &Path) -> Result<File> {
-    let locks = std::env::temp_dir().join("vork-scene-writes");
-    fs::create_dir_all(&locks)?;
-    let key = Sha256::digest(destination.as_os_str().as_encoded_bytes());
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(locks.join(format!("{key:x}.lock")))?;
-    file.lock()?;
-    Ok(file)
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+
+    #[test]
+    fn failed_json_publication_reclaims_its_staging_file() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("occupied");
+        fs::create_dir(&destination)?;
+        assert!(persist_json(root.path(), &destination, None, b"{}").is_err());
+        let remaining = fs::read_dir(root.path())?.map(|item| item.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(remaining, [destination]);
+        Ok(())
+    }
 }

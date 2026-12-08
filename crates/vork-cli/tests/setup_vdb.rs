@@ -115,7 +115,7 @@ fn setup_diagnostics_and_receipt_redact_mirror_credentials() -> anyhow::Result<(
     for text in [&warning, &receipt] {
         assert!(
             text.contains(&format!(
-                "http://{address}/SHA256SUMS was not found (HTTP 404)"
+                "SHA256SUMS (mirror origin http://{address}) was not found (HTTP 404)"
             )),
             "{text}"
         );
@@ -138,6 +138,11 @@ fn failed_mirror_switch_blocks_managed_conversion_but_allows_override() -> anyho
     fs::copy(
         source.with_file_name("vork-slang-filesystem"),
         root.join("vork-slang-filesystem"),
+    )?;
+    fs::create_dir(root.join("libraries"))?;
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/std"),
+        root.join("libraries/std"),
     )?;
     let mirror = root.join("mirror-a");
     fs::create_dir(&mirror)?;

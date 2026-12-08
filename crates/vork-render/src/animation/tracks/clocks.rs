@@ -738,6 +738,10 @@ mod tests {
                 "animation":[{"tracks":[{"path":["animation","tint","weight"],
                     "interpolation":"STEP","keys":[[0,0],["1/3",1],[4,0.5]]}]},
                     {"name":"tint","tracks":[{"path":["render","background"],"keys":[[0,[0,0,0]],[4,[1,1,1]]]}]}]}))?;
+            // The camera inherits scene time. Either twin alone covers every other domain.
+            let (left, right) = plan.domains.by_node[1..].split_at(plan.clocks.len() / 2);
+            assert_eq!(left, right, "corresponding twin clocks must share a domain (seed {seed})");
+            assert!(plan.domains.representatives.len() <= left.len(), "redundant clock representatives (seed {seed})");
             let mut shared = plan.samples_naming_changes();
             let mut fresh = plan.samples_naming_changes();
             for seek in 0..30 {

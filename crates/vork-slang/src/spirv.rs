@@ -155,6 +155,11 @@ fn check_loop_bounds(code: &[u8], scope: LoopScope) -> anyhow::Result<usize> {
 
 /// Validate the final driver input, including modules loaded from cache.
 pub fn check_shader_shape(code: &[u8]) -> anyhow::Result<()> {
+    check_program_shape(code, None)
+}
+
+/// Include the preparing program in offline raygen receipt diagnostics.
+pub fn check_program_shape(code: &[u8], program: Option<&str>) -> anyhow::Result<()> {
     use ::spirv::{Op, StorageClass};
     use std::collections::{HashMap, HashSet};
 
@@ -224,7 +229,7 @@ pub fn check_shader_shape(code: &[u8]) -> anyhow::Result<()> {
         if let Some(words) = entry { sizes.insert(operand(1), words); }
     }
     if let Some(error) = oversized { return Err(error.into()); }
-    graph.check(code)
+    graph.check(code, program)
 }
 
 mod callable_loops;

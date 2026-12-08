@@ -579,7 +579,10 @@ impl CpuScene {
         instance: Option<usize>,
     ) -> Result<Option<Bounds>> {
         let subtree = matches!(self.nodes[root].node.kind, NodeKind::Node { instances: Some(_) });
-        if instance.is_some() && !subtree {
+        if let (Some(index), NodeKind::Node { instances: Some(definition) }) = (instance, &self.nodes[root].node.kind) {
+            let count = self.live_instance_count(definition, buffers::instance_count(definition, &self.buffers)?)?;
+            ensure!(index < count, "ask: instance is outside the live count");
+        } else if instance.is_some() {
             self.placements(root, pose, instance)?;
         }
         let group_instance = instance.filter(|_| subtree);

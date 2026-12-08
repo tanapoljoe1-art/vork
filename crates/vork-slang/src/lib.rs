@@ -99,7 +99,7 @@ pub use trace::QueryFilter;
 pub use effects::{EffectProbe, SpectralRequirement};
 mod ast;
 mod enums;
-pub use enums::{InputCases, InputEnum};
+pub use enums::InputEnum;
 mod coordinates;
 mod attributes;
 mod declarations;
@@ -207,7 +207,6 @@ pub const NO_IMAGE: u32 = u32::MAX;
 #[derive(Clone)]
 pub struct Compiler {
     callback_module: Option<std::sync::Arc<str>>,
-    compute_bindings: std::sync::Arc<[ComputeBinding]>,
     /// Optional module re-exported by the program workspace for this stage.
     stage_module: Option<(&'static str, &'static str)>,
     surface_bindings: std::sync::Arc<str>,
@@ -1069,7 +1068,7 @@ impl Compiler {
     pub fn discover() -> Self {
         static SELECTED: OnceLock<(PathBuf, Option<PathBuf>)> = OnceLock::new();
         let (executable, installation) = SELECTED.get_or_init(|| Self::resolve_executable(None));
-        Self { callback_module: None, compute_bindings: Default::default(), stage_module: None, surface_bindings: Default::default(), executable: executable.clone(), installation: installation.clone(), expected: None, captured: None }
+        Self { callback_module: None, stage_module: None, surface_bindings: Default::default(), executable: executable.clone(), installation: installation.clone(), expected: None, captured: None }
     }
 
     pub fn with_surface_bindings(&self, bindings: &str) -> Self {
@@ -1095,7 +1094,7 @@ impl Compiler {
     }
 
     fn from_executable(executable: PathBuf) -> Self {
-        Self { callback_module: None, compute_bindings: Default::default(), stage_module: None, surface_bindings: Default::default(), executable, installation: None, expected: None, captured: None }
+        Self { callback_module: None, stage_module: None, surface_bindings: Default::default(), executable, installation: None, expected: None, captured: None }
     }
 
     fn bundled_root() -> Option<PathBuf> {
@@ -1886,13 +1885,16 @@ impl Compiler {
         } else if precise {
             let (output, snapshot) = identity::capture_command(work, &mut command, &depfile)?;
             (output, Some(snapshot))
-        } else { (filesystem::compile(&command, None)?.0, None) };
+        } else {
+            let (output, files) = filesystem::compile(&command, None)?;
+            if !output.status.success() {
+                let diagnostics = String::from_utf8_lossy(&output.stderr);
+                let hint = compute::extent_hint(&diagnostics, &work.0, &files);
+                bail!("slangc {}: {diagnostics}{hint}", output.status);
+            }
+            (output, None)
+        };
         let diagnostics = String::from_utf8_lossy(&output.stderr).into_owned();
-        ensure!(
-            output.status.success(),
-            "slangc {}: {diagnostics}",
-            output.status
-        );
         let dependencies = snapshot.as_ref().map(|s| s.dependencies())
             .unwrap_or(depfile_paths(&read_compiler_text(&depfile)?));
         let mut medium_dependencies_stable = true;
@@ -1999,20 +2001,10 @@ fn write_modules(work: &Workspace, abi: &Abi, source: &str) -> Result<()> {
     Ok(())
 }
 
-// Release 0.8.0 saved the solver wrappers in the document, with these
-// include paths. Keep their buffer and numerical contracts at compilation.
-macro_rules! released_smoke_includes {
-    ($($stage:literal),+) => { [$( (concat!("smoke/", $stage), include_str!(concat!(
-        "../../../libraries/sim/smoke/saved-0.8.0/", $stage, ".slang"))) ),+] };
-}
-const SAVED_SMOKE_INCLUDES: &[(&str,&str)] = &released_smoke_includes!(
-    "grid", "advect", "sources", "forces", "divergence", "pressure", "project");
-
 fn program_modules<'a>(root: &'a str, constants: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
     std::iter::once(("vork", root))
         .chain(library_modules().map(|module| (module.name, module.source)))
         .chain(KERNEL_MODULES.iter().copied())
-        .chain(SAVED_SMOKE_INCLUDES.iter().copied())
         .chain([("openpbr_core", module_source("std/openpbr_core").unwrap()),
                 ("vork_openpbr_constants", constants)])
 }
@@ -2561,6 +2553,16 @@ mod ast_tests {
     }
 
     #[test]
+    fn compiler_workspace_only_supplies_current_smoke_includes() -> Result<()> {
+        let work = Workspace::new()?;
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        write_modules(&work, &abi, "")?;
+        assert!(work.0.join("sim/smoke/grid.slang").is_file());
+        assert!(!work.0.join("smoke").exists());
+        Ok(())
+    }
+
+    #[test]
     fn private_constant_tables_are_safe_but_writes_are_refused() -> Result<()> {
         let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
         let table = "var<private> table: array<f32,2> = array<f32,2>(1.,2.);";
@@ -2763,8 +2765,6 @@ pub struct InputField {
     #[serde(default)]
     pub enumeration: Option<InputEnum>,
     #[serde(default)]
-    pub cases: Option<InputCases>,
-    #[serde(default)]
     pub range: Option<InputRange>,
     pub name: String,
     pub ty: Type,
@@ -2953,7 +2953,6 @@ impl InputLayout {
                 .transpose()?;
             fields.push(InputField {
                 enumeration: None,
-                cases: None,
                 name,
                 ty,
                 offset,
@@ -3094,9 +3093,6 @@ impl InputLayout {
         }
         for field in &self.fields {
             ensure!(!matches!(field.ty,Type::Attribute(..)) || values.contains_key(&field.name),"input {}: Attribute requires an attribute binding",field.name);
-            if let Some(cases) = &field.cases {
-                cases.admit(&field.name, values.get(&field.name))?;
-            }
             ensure!(field.ty!=Type::Geometry || values.contains_key(&field.name),"input {}: Geometry requires {{geometry: mesh-node-name}}",field.name);
         }
         // Aliased handles share a local accumulator, preserving last-write order.
@@ -3236,7 +3232,7 @@ mod lifecycle_tests {
             assert!(child.wait().unwrap().success());
             return;
         }
-        let first = long_compile();
+        let mut first = long_compile();
         let group: libc::pid_t = stat_field(first.id(), 2).unwrap().parse().unwrap();
         // SAFETY: the guard is a private child of this test process.
         unsafe { libc::kill(group, libc::SIGKILL); }
@@ -3246,6 +3242,7 @@ mod lifecycle_tests {
         let mut second = long_compile();
         assert_ne!(stat_field(second.id(), 2).unwrap(), group.to_string());
         assert_dies(first.id(), "guard replaced");
+        first.wait().unwrap();
         second.kill().unwrap();
         second.wait().unwrap();
         println!("replaced");
@@ -3260,7 +3257,7 @@ mod range_diagnostic_tests {
         for (min_closed, max_closed) in [(true,true),(true,false),(false,true),(false,false)] {
             let mut layout = InputLayout { words: 4, fields: vec![InputField {
                 name: "size".into(), ty: Type::Vector(3), offset: 1,
-                enumeration: None, cases: None,
+                enumeration: None,
                 range: Some(InputRange { min: 0., max: 1., min_closed, max_closed }),
             }] };
             for value in [-1., 0., 0.5, 1., 6.] {

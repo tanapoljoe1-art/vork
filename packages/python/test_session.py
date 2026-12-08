@@ -81,6 +81,24 @@ class SessionProtocol(unittest.TestCase):
             self.assertEqual((requests[-2]["frame_start"], requests[-2]["frame_end"]), (0, 1))
             self.assertGreaterEqual(requests[0]["document"]["render"]["duration"], 1)
 
+    def test_binary_destinations_are_refused_before_submission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = Path(directory) / 'vork'
+            capture = Path(directory) / 'requests.json'
+            write_executable(executable, WORKER)
+            with patch.dict(os.environ, {'VORK_BIN': str(executable), 'VORK_ARGS_CAPTURE': str(capture)}):
+                with Session() as session:
+                    session.open('scene.json')
+                    for out in ({'reply': 'rgba8'}, {'reply': 'object_index'},
+                                [{'file': 'frame.png'}, {'reply': 'rgba8'}],
+                                [{'reply': 'rgba8'}, {'reply': 'object_index'}]):
+                        with self.assertRaisesRegex(TypeError, 'file destinations'):
+                            session.render(out)
+                    self.assertEqual(session.render('still.png')['revision'], 1)
+            requests = json.loads(capture.read_text())['requests']
+            self.assertEqual([r['op'] for r in requests], ['open', 'render', 'close'])
+            self.assertEqual(requests[1]['out'], ['still.png'])
+
     def test_invalid_json_input_preserves_error_and_worker(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = os.path.join(directory, 'vork')
@@ -221,11 +239,13 @@ class SessionProtocol(unittest.TestCase):
             executable = os.path.join(directory, 'vork')
             write_executable(executable, "#!/usr/bin/env python3\nimport sys\nfrom vork._version import VERSION\nif '--version' in sys.argv: print(f'vork {VERSION} (commit abcdef123456; API v2)'); sys.exit(0)\nsys.stdin.readline()\nsys.exit(3)\n")
             with patch.dict(os.environ, {'VORK_BIN': executable}):
-                s = Session()
                 with self.assertRaisesRegex(RuntimeError, 'ended .*before replying to open'):
-                    s.open('shot.json')
-                with self.assertRaises(RuntimeError):
-                    s.close()
+                    with Session() as session:
+                        session.open('shot.json')
+                self.assertEqual(session._process.returncode, 3)
+                self.assertTrue(session._process.stdin.closed)
+                self.assertTrue(session._process.stdout.closed)
+                session.close()
 
 
 if __name__ == '__main__':

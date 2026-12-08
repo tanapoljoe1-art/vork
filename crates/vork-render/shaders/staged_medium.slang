@@ -178,6 +178,7 @@ struct PathMediumInterval {
     uint input_bases[VORK_PATH_MEDIUM_BOUNDS+1];
     uint component_objects[VORK_PATH_MEDIUM_BOUNDS+1];
     float majorant;
+    uint tracking_proposals;
 #ifdef VORK_SPATIAL_MAJORANTS
     uint spatial_directory;
     uint spatial_object;
@@ -633,15 +634,16 @@ PathMediumInterval medium_interval(float3 origin,float3 direction,float after,fl
         let world=i==carriers;
         if(!world && i<32u && (candidates&(1u<<i))==0u) continue;
         MediumInstance instance;
-        if(!world && after>=bounded_end) {
+        // An invisible boundary cannot end a shadow interval. Keep the empty
+        // binding so the last carrier in an overflow word still flushes its mask.
+        if(!world && (after>=bounded_end ||
+            (shadow_ray && (objects[medium_word(volume_descriptor(i))].metadata.y&REG_RAY_SHADOW)==0u))) {
             instance=volume_instance_binding(i,false);
         } else if(saved_membership!=~0u) {
             bool occupied=world;
             if(!world) occupied=(path_pixels[membership_address(medium_path_slot,saved_membership,i>>5u)]&(1u<<(i&31u)))!=0u;
             instance=volume_instance_binding(i,occupied);
         } else instance=volume_instance(i,origin,direction,after,bounded_end,inside_object,camera_ray,result.end);
-        // A light's shadow ray skips a carrier with visible_shadow: false, as it skips such a surface.
-        if(shadow_ray && instance.object!=0xffffffffu && (objects[instance.object].metadata.y&REG_RAY_SHADOW)==0u) instance.program=0xffffffffu;
         if(!world && instance.program!=~0u && volume_matches_owner(volume_descriptor(i),inside_object)) result.contains_owner=true;
         if(!world && i<32u && instance.program!=~0u) result.occupied_mask|=1u<<(i&31u);
         if(!world && i>=VORK_PATH_MEDIUM_BOUNDS) {

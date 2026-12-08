@@ -70,11 +70,6 @@ material_record! {
     values: f32 => float4[VALUE_WORDS];
 }
 impl MaterialRecord {
-    /// Screen exits have no attributes for evaluating spatial glTF base colour.
-    pub(crate) fn screen_exit_needs_color(&self, vertex_color: bool) -> bool {
-        self.tag[2] & constants::FLAG_VERTEX_COLOR != 0
-            && (vertex_color || self.bound("base_color"))
-    }
     pub(crate) fn has_constant_dielectric_transmission(&self) -> bool {
         self.tag[0] == 0
             && !self.bound("transmission_weight") && self.get("transmission_weight")[0] > 0.
@@ -633,7 +628,7 @@ pub(crate) struct Material {
     /// A closure can require a solid screen-receiver query. Thin sheets only sample colour.
     pub(crate) solid_transmission: bool,
     /// Whether a single closure may use the rough, thin-film solid-glass return.
-    pub(crate) coated_glass_return: CoatedGlassReturn,
+    pub(crate) coated_glass_return: bool,
     /// May absorb over a straight occupied light connection.
     pub(crate) solid_absorption: bool,
     /// May produce a thin sheet, including program or animated closures.
@@ -659,28 +654,6 @@ pub(crate) struct Material {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CoatedGlassReturn {
-    /// Constant inputs exclude `film_glass_deficits` under every integrator.
-    None,
-    /// Constant zero roughness with no normal map: reachable only when path
-    /// specular antialiasing broadens primary roughness on curved hits.
-    Broadened,
-    /// Reachable without path specular antialiasing (nonzero or bound
-    /// roughness, bound normal map, animated material, or authored program).
-    Direct,
-}
-
-impl CoatedGlassReturn {
-    pub(crate) fn active(self, path_specular_aa: bool) -> bool {
-        match self {
-            Self::None => false,
-            Self::Broadened => path_specular_aa,
-            Self::Direct => true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoverageInputs { Table, Attribute, Program }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -690,6 +663,16 @@ impl Material {
     /// A light connection can pass through a geometrically full surface.
     pub(crate) fn may_filter_connection(&self) -> bool {
         self.surface_coverage || self.transmissive
+    }
+
+    pub(crate) fn camera_shadow_caster_program(&self, ray_refraction: bool) -> bool {
+        self.program != 0 && if ray_refraction {
+            self.may_filter_connection() || self.hair
+        } else {
+            // install_program_zero_coverage stores geometry_opacity = 0 for empty programs.
+            self.closest_coverage != ClosestCoverage::Empty
+                && (self.closest_coverage == ClosestCoverage::Filtered || self.transmissive)
+        }
     }
 }
 
@@ -755,11 +738,11 @@ impl PendingMaterial {
                 .iter().any(|name| self.record.bound(name) || self.record.get(name)[0] != 0.)
     }
 
-    /// Vertex colour multiplication uses the imported record flag directly. Only
-    /// transmission and unlit emission need the optional glTF closure state.
+    /// Transmission, unlit emission and dielectric-only specular use glTF shading semantics.
     pub(crate) fn gltf_tint(&self) -> bool {
         self.record.tag[2] & constants::FLAG_VERTEX_COLOR != 0
-            && (self.transmissive || self.record.tag[2] & vork_slang::registry::FLAG_GLTF_UNLIT != 0)
+            && (self.transmissive || self.record.tag[2] &
+                (vork_slang::registry::FLAG_GLTF_UNLIT | vork_slang::registry::FLAG_GLTF_DIELECTRIC_SPECULAR) != 0)
     }
 
     /// Static unbound zero coverage needs no draw. Vertex-alpha draws retain
@@ -918,7 +901,8 @@ impl PendingMaterial {
 
         // The straight null connection already owns clear, index-matched interfaces.
         let fixed = |input, value| !self.record.bound(input) && self.record.get(input)[0] == value;
-        let index_matched = fixed("specular_ior", 1.) || fixed("specular_weight", 0.);
+        let index_matched = fixed("specular_ior", 1.)
+            || self.weighted_optical_ior() && fixed("specular_weight", 0.);
         if index_matched && (fixed("transmission_depth", 0.) ||
             !self.record.bound("transmission_color") && self.record.get("transmission_color") == [1.; 3]) {
             return false;
@@ -948,7 +932,7 @@ impl PendingMaterial {
     /// weight, no dispersion and a constant index other than one always
     /// refracts, so it blocks. Programs, tracks and bound inputs stay possible.
     pub(crate) fn null_connection(&self) -> bool {
-        self.wall_transmission(true) || self.transmissive && (self.weighted_ior()
+        self.wall_transmission(true) || self.transmissive && (self.weighted_optical_ior()
             || self.record.bound("specular_ior") || self.record.get("specular_ior")[0]==1.
             || self.record.bound("transmission_dispersion_scale") || self.record.get("transmission_dispersion_scale")[0]>0.)
     }
@@ -989,6 +973,11 @@ impl PendingMaterial {
             && self.record.get("coat_weight")[0] == 0.
             && self.record.get("fuzz_weight")[0] == 0.
             && self.response_animated & (FEATURE_COAT | FEATURE_FUZZ) == 0)
+    }
+
+    fn weighted_optical_ior(&self) -> bool {
+        self.record.tag[2] & vork_slang::registry::FLAG_GLTF_DIELECTRIC_SPECULAR == 0
+            && self.weighted_ior()
     }
 
     pub(crate) fn weighted_ior(&self) -> bool {
@@ -1049,28 +1038,14 @@ impl PendingMaterial {
             }
         }
         if features & FEATURE_COAT_ANISOTROPY != 0 {features |= FEATURE_ANISOTROPY;}
-        // Constant table inputs can rule out the return. Authored programs
-        // and tracks can change the closure after installation. Path specular
-        // antialiasing can still broaden constant zero roughness on curved
-        // solid hits, so distinguish broadened-only coated glass from direct.
-        let coated_glass_return = if !(solid_transmission && features & FEATURE_FILM != 0) {
-            CoatedGlassReturn::None
-        } else if self.record.tag[0] != 0 || self.unique.is_some() {
-            CoatedGlassReturn::Direct
-        } else if (value("thin_film_thickness") > 0. || self.record.bound("thin_film_thickness"))
-            && (value("base_metalness") < 1. || self.record.bound("base_metalness"))
-        {
-            if value("specular_roughness") != 0.
-                || self.record.bound("specular_roughness")
-                || self.record.bound("geometry_normal")
-            {
-                CoatedGlassReturn::Direct
-            } else {
-                CoatedGlassReturn::Broadened
-            }
-        } else {
-            CoatedGlassReturn::None
-        };
+        // Only rough solid film interfaces sample the coated scattering atlas.
+        // Programs and animation can change these inputs after installation.
+        let coated_glass_return = solid_transmission && features & FEATURE_FILM != 0
+            && (self.record.tag[0] != 0 || self.unique.is_some()
+                || ((value("thin_film_thickness") > 0. || self.record.bound("thin_film_thickness"))
+                    && (value("base_metalness") < 1. || self.record.bound("base_metalness"))
+                    && (value("specular_roughness") != 0. || self.record.bound("specular_roughness")
+                        || self.record.bound("geometry_normal"))));
         // The same three sources as the responses above. A material fact, not a
         // key bit: only a transport kernel's scene union reads it (installed_features).
         let subsurface = (self.response_animated | self.response_program) & FEATURE_SUBSURFACE != 0
@@ -2564,9 +2539,18 @@ pub(crate) fn install_gltf_surface(
     let double_sided = volume_boundary || mat.is_some_and(|m| m.double_sided());
     b.set("alpha_cutoff", &[cutoff]);
     b.record.extra = extra;
-    b.record.tag[2] = u32::from(double_sided) * FLAG_DOUBLE_SIDED
-        | u32::from(alpha) * FLAG_VERTEX_ALPHA
-        | constants::FLAG_VERTEX_COLOR
+    let dielectric_specular = !clay && !unlit && fbx.is_none() && !usd
+        && (b.record.get("specular_weight")[0] != 1.
+            || b.record.get("specular_color")[..3] != [1.; 3]
+            || b.record.bound("specular_weight")
+            || b.record.bound("specular_color"));
+    // FBX exports the color layer as mesh data. Its supported material channels
+    // do not implicitly bind that layer to diffuse color or coverage.
+    let vertex_color = fbx.is_none();
+    b.record.tag[2] = u32::from(dielectric_specular) * vork_slang::registry::FLAG_GLTF_DIELECTRIC_SPECULAR
+        | u32::from(double_sided) * FLAG_DOUBLE_SIDED
+        | u32::from(alpha && vertex_color) * FLAG_VERTEX_ALPHA
+        | u32::from(vertex_color) * constants::FLAG_VERTEX_COLOR
         | if unlit { vork_slang::registry::FLAG_GLTF_UNLIT } else { 0 };
     // An occlusion-only texture varies across covered samples too.
     if b.record.inputs[..=OCCLUSION_INPUT].iter().any(|v| v & constants::MATERIAL_TAP_INDEX_MASK != 0) {
@@ -4346,9 +4330,13 @@ import path_boundary;
                 let b=state.at(i);
                 if(b.object!=id.x*64u+removed+i || b.ior!=1.+float(removed+i)/64.) good=0u;
             }
-            while(state.count>0u) state.remove(state.count-1u);
+            // Alternate popping all entries and clearing a live spill chain.
+            if((repeat&1u)==0u) {
+                while(state.count>0u) state.remove(state.count-1u);
+            }
         }
         state.clear();
+        if(state.count!=0u || state.spill!=0u) good=0u;
     }
     results[id.x]=good;
 }"#;

@@ -1,8 +1,8 @@
 import vork_constants;
 
 // One 16-byte record per receiver, then two per 2x2 receiver tile.
-// The prefix stores pilot mean, beauty visibility variance, beauty count and
-// whether a narrow spread source guided the beauty estimate.
+// The prefix stores pilot mean, beauty visibility variance, signed beauty
+// count (positive for direct consumers), and the pilot second moment.
 // The tail stores full-radiance and continuation-residual winners as (point, score).
 struct GiGuideRecord {
     // Scalar members let beauty update variance/count while its neighbors read
@@ -39,6 +39,14 @@ float gi_budget_score(float4 budget, float3 position, float3 normal) {
     let delta = budget.xyz - position;
     let distance2 = dot(delta, delta);
     return distance2 > 0. ? budget.w * max(dot(normal, delta * rsqrt(distance2)), 0.) : 0.;
+}
+
+bool gi_pilot_needs_samples(float mean,float second,float peak,uint base_rays) {
+    // Forecast variance of the mean at the cheaper budget. The residual
+    // discovery peak also catches patches missed by the cosine observations.
+    let variance=max(second-mean*mean,0.);
+    return variance*REG_GI_CONCENTRATION>float(base_rays)*max(mean*mean,1.e-24) ||
+        peak>REG_GI_CONCENTRATION*max(mean,1.e-12);
 }
 
 float3 gi_receiver_direction(bool light_pilot, float3 direction, float3 hit, float3 receiver) {

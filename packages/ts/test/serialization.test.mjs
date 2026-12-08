@@ -74,17 +74,21 @@ test('SDK writes node extras as authored', async () => {
 
 test('SDK rebases an inline program origin so its local imports still resolve', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'vork-sdk-origin-'));
-  const absolute = join(directory, 'lib/abs.slang');
+  const project = join(directory, 'project');
+  const alias = join(directory, 'alias');
+  const absolute = join(alias, 'lib/abs.slang');
   const scene = { version: 2, nodes: [], programs: {
     relative: { source: 'import vork;', source_origin: 'shaders/main.slang' },
     absolute: { source: 'import vork;', source_origin: absolute },
     unanchored: { source: 'import vork;' },
   } };
   try {
-    const path = await sdk.writeScene(scene, join(directory, 'out/nested/shot.json'), directory);
+    await mkdir(project);
+    await symlink(project, alias, 'junction');
+    const path = await sdk.writeScene(scene, join(alias, 'out/nested/shot.json'), alias);
     const saved = JSON.parse(await readFile(path, 'utf8'));
     assert.equal(saved.programs.relative.source_origin, '../../shaders/main.slang');
-    assert.equal(resolve(dirname(path), saved.programs.absolute.source_origin), resolve(await realpath(directory), 'lib/abs.slang'));
+    assert.equal(resolve(await realpath(dirname(path)), saved.programs.absolute.source_origin), resolve(await realpath(project), 'lib/abs.slang'));
     assert.equal(saved.programs.unanchored.source_origin, undefined);
     assert.equal(scene.programs.relative.source_origin, 'shaders/main.slang');
   } finally { await rm(directory, { recursive: true, force: true }); }
@@ -254,6 +258,10 @@ test('SDK render options map to vork render flags', () => {
   assert.deepEqual(renderArguments('shot.json', {out: 'a.png', channels: ['all']}), ['render', 'shot.json', '--out', 'a.png', '--channels', 'all']);
   assert.deepEqual(renderArguments('shot.json', {out: 'a.png', at: 0, set: {'resolution': [64, 32]}}),
     ['render', 'shot.json', '--out', 'a.png', '--at', '0', '--set', 'resolution=[64,32]']);
+  for (const size of ['16x24', '16,24']) {
+    assert.deepEqual(renderArguments('shot.json', {out: 'a.png', set: {resolution: size}}).slice(-2),
+      ['--set', 'resolution=' + size]);
+  }
   for (const key of ['resolution','samples','previs']) assert.throws(() => renderArguments('shot.json', {out:'a.png', [key]:1}), /unknown option/);
   assert.deepEqual(renderArguments('shot.json', {out: 'a.png', set: {samples: 7}}),
     ['render', 'shot.json', '--out', 'a.png', '--set', 'samples=7']);

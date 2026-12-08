@@ -2,13 +2,20 @@
 use crate::*;
 use vork_scene::v2;
 
-/// Raster applies view membership while recording draws. Path camera rays still
-/// use the whole-scene TLAS, so accepting a subtree can render excluded objects
-/// (including a monitor reading its own initially empty capture).
-pub(crate) fn require_supported_roots(input: &v2::Scene, order: &[String]) -> Result<()> {
+/// Resolve the delivery view before planning image dependencies and lighting.
+pub(crate) fn resolve_main_root(scene: &mut v2::Scene) {
+    if scene.render.settings.integrator.is_path() {
+        if let Some(root) = scene.render.root.take() {
+            crate::warnings::dropped("path_render_root",
+                serde_json::json!({"render.root":root}),
+                format!("render.root {root:?}: path transport renders the whole scene; select std/final or std/previs for subtree selection"));
+        }
+    }
+}
+
+/// A capture may read its own output if expanded to the whole scene.
+pub(crate) fn require_supported_capture_roots(input: &v2::Scene, order: &[String]) -> Result<()> {
     if !input.render.settings.integrator.is_path() { return Ok(()); }
-    ensure!(input.render.root.is_none(),
-        "render.root: path transport does not support subtree renders; request raster transport with depth of field and path-only effects disabled, or put the selected content in a separate scene and remove root");
     for name in order {
         ensure!(input.images[name].render.as_ref().unwrap().root.is_none(),
             "images[{name:?}].render.root: path transport does not support subtree renders; request raster transport with depth of field and path-only effects disabled, or render the capture from a separate scene without root");
@@ -21,7 +28,7 @@ mod subtree_tests {
     use super::*;
 
     #[test]
-    fn path_subtrees_refuse_without_a_rendering_device() -> Result<()> {
+    fn path_main_root_warns_and_capture_roots_require_isolation() -> Result<()> {
         let mut value = serde_json::json!({"version":2,
             "render":{"settings":{"integrator":"path"}},
             "images":{"feed":{"render":{"root":"content"}}},
@@ -30,20 +37,28 @@ mod subtree_tests {
         let live = vec!["feed".to_owned()];
         let input = scene(value.clone())?;
         // Unused captures must not restrict the main view.
-        require_supported_roots(&input, &[])?;
-        let error = require_supported_roots(&input, &live).unwrap_err().to_string();
+        require_supported_capture_roots(&input, &[])?;
+        let error = require_supported_capture_roots(&input, &live).unwrap_err().to_string();
         assert!(error.contains("images[\"feed\"].render.root"), "{error}");
         assert!(error.contains("path transport does not support subtree renders"), "{error}");
         value["render"]["root"] = "monitor".into();
-        let error = require_supported_roots(&scene(value.clone())?, &[]).unwrap_err().to_string();
-        assert_eq!(error,
-            "render.root: path transport does not support subtree renders; request raster transport with depth of field and path-only effects disabled, or put the selected content in a separate scene and remove root");
+        let mut path = scene(value.clone())?;
+        let notices = crate::warnings::Collector::quiet();
+        let scope = notices.enter();
+        resolve_main_root(&mut path);
+        drop(scope);
+        assert!(path.render.root.is_none());
+        assert!(notices.snapshot().iter().any(|warning| warning.code == "path_render_root"
+            && warning.requested["render.root"] == "monitor"));
         vork_scene::v2::replace_integrator(&mut value, serde_json::json!({"integrator":"raster"}));
-        require_supported_roots(&scene(value.clone())?, &live)?;
+        let mut raster = scene(value.clone())?;
+        resolve_main_root(&mut raster);
+        assert_eq!(raster.render.root.as_deref(), Some("monitor"));
+        require_supported_capture_roots(&raster, &live)?;
         vork_scene::v2::replace_integrator(&mut value, serde_json::json!({"integrator":"path"}));
         value["render"]["root"] = serde_json::Value::Null;
         value["images"]["feed"]["render"]["root"] = serde_json::Value::Null;
-        require_supported_roots(&scene(value)?, &live)?;
+        require_supported_capture_roots(&scene(value)?, &live)?;
         Ok(())
     }
 }

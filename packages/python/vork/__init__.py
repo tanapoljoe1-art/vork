@@ -64,7 +64,11 @@ def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict
     for key, value in (set or {}).items():
         if key not in _CALL_KEYS:
             raise TypeError('unknown render-call field: ' + key)
-        args += ['--set', key + '=' + json.dumps(value, allow_nan=False, separators=(',', ':'))]
+        if key == 'resolution' and isinstance(value, str):
+            encoded = value
+        else:
+            encoded = json.dumps(value, allow_nan=False, separators=(',', ':'))
+        args += ['--set', key + '=' + encoded]
     if channels:
         args += ['--channels', ','.join(channels)]
     return args

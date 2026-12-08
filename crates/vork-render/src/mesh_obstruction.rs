@@ -185,12 +185,7 @@ impl Mesh<'_> {
 
     fn triangle_ranges(&self, eligible: impl Fn(&Draw) -> bool) -> Option<Vec<(&Geometry, &[u32])>> {
         self.draws.iter().map(|&draw| {
-            if draw.evaluated() || !eligible(draw) {
-                return None;
-            }
-            let geometry = draw.exit_geometry.as_ref().filter(|g| g.point_centers.is_empty())?;
-            let start = draw.primitive_start as usize * 3;
-            Some((geometry.as_ref(), geometry.indices.get(start..start + draw.count as usize)?))
+            eligible(draw).then(|| triangle_range(draw)).flatten()
         }).collect()
     }
 
@@ -206,6 +201,36 @@ impl Mesh<'_> {
                 && objects[row].metadata[1] & ray == ray
         })
     }
+}
+
+fn triangle_range(draw: &Draw) -> Option<(&Geometry, &[u32])> {
+    if draw.evaluated() { return None; }
+    let geometry = draw.exit_geometry.as_ref().filter(|g| g.point_centers.is_empty())?;
+    let start = draw.primitive_start as usize * 3;
+    Some((geometry, geometry.indices.get(start..start + draw.count as usize)?))
+}
+
+/// Material slots and BLAS partitions of one placement share local coordinates.
+pub(crate) fn coplanar_surfaces(draws: &[&Draw]) -> bool {
+    let ranges: Option<Vec<_>> = draws.iter().map(|draw| {
+        if draw.curves.is_some() || draw.pulled_points || draw.procedural_points.is_some()
+            || draw.implicit.is_some() { return None; }
+        triangle_range(draw)
+    }).collect();
+    let Some(ranges) = ranges else { return false; };
+    let faces = || triangles(&ranges).map(|face| face.map(|p| Vec3::from_array(p).as_dvec3()));
+    coplanar_faces(faces)
+}
+
+fn coplanar_faces<I: Iterator<Item = [DVec3; 3]>>(faces: impl Fn() -> I) -> bool {
+    // Prefer the largest face so tiny or degenerate leading triangles cannot set the normal.
+    let Some((origin, normal)) = faces().map(|[a, b, c]| (a, (b - a).cross(c - a)))
+        .max_by(|a, b| a.1.length_squared().total_cmp(&b.1.length_squared())) else { return true; };
+    let tolerance = 4. * f64::from(f32::EPSILON) * normal.length();
+    faces().flatten().all(|point| {
+        let delta = point - origin;
+        normal.dot(delta).abs() <= tolerance * delta.length()
+    })
 }
 
 fn triangles<'a>(ranges: &'a [(&Geometry, &[u32])]) -> impl Iterator<Item = [[f32; 3]; 3]> + 'a {
@@ -380,7 +405,8 @@ pub(crate) fn sealed_lights(
         let NodeKind::Light { shape, radius, size, size_y, energy, color, .. } = &node.kind else {
             return None;
         };
-        if matches!(shape, LightShape::Sun | LightShape::Environment)
+        if nodes[id].dynamic
+            || matches!(shape, LightShape::Sun | LightShape::Environment)
             || !node.kind.casts_shadows()
             || (!links.illuminates(id).all && links.illuminates(id).mask == 0)
             || !powered(shape, *energy, *color)
@@ -402,7 +428,7 @@ pub(crate) fn sealed_lights(
     let mut shades = std::collections::BTreeMap::new();
     let mut remaining = LIGHT_TRIANGLE_BUDGET;
     'meshes: for ((node, imported), mesh) in meshes(draws, roots, included) {
-        if crate::compute::places_instances(scene, &nodes[node].node) {
+        if nodes[node].dynamic || crate::compute::places_instances(scene, &nodes[node].node) {
             continue;
         }
         let thin_scattering = final_records.is_some_and(|records| mesh.draws.iter().all(|draw| {
@@ -561,6 +587,17 @@ pub(crate) fn warn_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn axis_aligned_panel_tolerates_one_ulp_at_a_corner() {
+        let at = |x, y, z: f32| Vec3::new(x, y, z).as_dvec3();
+        let faces = |z| [
+            [at(0., 0., 1.), at(2., 0., 1.), at(0., 2., 1.)],
+            [at(2., 0., 1.), at(2., 1., z), at(0., 2., 1.)],
+        ];
+        assert!(coplanar_faces(|| faces(1.0f32.next_up()).into_iter()));
+        assert!(!coplanar_faces(|| faces(1.01).into_iter()));
+    }
 
     #[test]
     fn only_closed_outward_shells_contain_solid_material() {

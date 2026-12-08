@@ -246,3 +246,40 @@ fn plain_renders_print_no_compiler_warnings() {
         assert!(warnings.is_empty(), "{profile}: compiler warnings in a plain render:\n{}", warnings.join("\n"));
     }
 }
+
+#[test]
+fn a_closed_stderr_preserves_clap_usage_errors() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_vork")).arg("--invalid-option")
+        .stderr(writer).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn a_consumer_can_close_after_a_binary_session_header() {
+    use std::io::{BufRead, BufReader, Write};
+    use serde_json::json;
+
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let scene = dir.path().join("scene.json");
+    std::fs::write(&scene, r#"{"version":2,"nodes":[{"type":"camera"}],"render":{"resolution":[1024,1024]}}"#).unwrap();
+    for kind in ["rgba8", "object_index"] {
+        let mut child = Command::new(support::binary()).arg("session")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        for request in [
+            json!({"id":1,"op":"open","scene":scene}),
+            json!({"id":2,"op":"render","profile":"std/final","out":{"reply":kind},"set":{"samples":1,"denoise":false}}),
+        ] {
+            writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+            let mut header = String::new();
+            stdout.read_line(&mut header).unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&header).unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+        }
+        drop(stdout);
+        assert!(child.wait().unwrap().success(), "{kind}");
+    }
+}

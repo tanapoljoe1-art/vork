@@ -11,7 +11,7 @@ import sys
 from ._version import VERSION, WINDOWS_FALLBACK_VERSION
 
 
-def engine():
+def resolve_renderer():
     target = {
         ('linux', 'x86_64'): 'linux_x64',
         ('darwin', 'arm64'): 'darwin_arm64',
@@ -21,6 +21,9 @@ def engine():
     if spec is not None:
         executable = str(Path(spec.origin).parent / 'runtime' /
                          ('vork.exe' if os.name == 'nt' else 'vork'))
+    elif not os.environ.get('VORK_BIN') and Path(__file__).with_name('install.sh').is_file():
+        from ._cli import installed_renderer
+        executable = installed_renderer()
     else:
         requested = os.environ.get('VORK_BIN') or 'vork'
         # Resolve PATHEXT on Windows, including npm's vork.CMD launcher.
@@ -30,6 +33,11 @@ def engine():
         executable = os.path.abspath(executable)
         if os.name == 'nt' and Path(executable).suffix.lower() in ('.cmd', '.bat'):
             executable = _npm_engine(executable)
+    return executable
+
+
+def engine():
+    executable = resolve_renderer()
     try:
         result = subprocess.run([executable, '--version'], capture_output=True,
                                 text=True, encoding='utf-8', timeout=30, check=False)
@@ -100,6 +108,9 @@ def run_engine(args, **kwargs):
     if kwargs.get('text'):
         kwargs.setdefault('encoding', 'utf-8')
     try:
-        return subprocess.run([executable, *args], **kwargs)
+        result = subprocess.run([executable, *args], **kwargs)
     except FileNotFoundError:
         raise _missing(executable) from None
+    if result.returncode == 0 and result.stderr and sys.stderr is not None:
+        sys.stderr.write(result.stderr)
+    return result

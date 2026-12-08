@@ -36,12 +36,11 @@ struct ShaderUnit<'a> {
     path: PathBuf,
     entry: &'a str,
     stage: &'a str,
-    procedural_hits: bool,
 }
 
 impl<'a> ShaderUnit<'a> {
     fn new(name: String, path: PathBuf, entry: &'a str, stage: &'a str) -> Self {
-        Self { name, path, entry, stage, procedural_hits: false }
+        Self { name, path, entry, stage }
     }
 }
 
@@ -445,10 +444,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                     defines.extend(["VORK_HIT_ATTRIBUTE_TABLE".into(), "VORK_PACKED_SECONDARY_HITS".into(), "VORK_NO_FILM".into()]);
                     fs::write(packed.with_extension("defines"), defines.join(" ")).unwrap();
                     fs::write(packed.with_extension("targets"), "spirv").unwrap();
-                    units.push(ShaderUnit {
-                        procedural_hits: true,
-                        ..ShaderUnit::new(name.clone(), packed, "surface_main", "compute")
-                    });
+                    units.push(ShaderUnit::new(name.clone(), packed, "surface_main", "compute"));
                     surfaces.push((SurfaceInterface { packed_attributes: true, ..interface }, name));
                 }
             }}}
@@ -576,7 +572,7 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                     (&slangc, &dir, &include, &jobs, &next, &failed);
                 scope.spawn(move || -> Result<(), String> {
                     while !failed.load(Ordering::Relaxed) {
-                        let Some(&(ShaderUnit { name, path, entry, stage, procedural_hits }, (ext, target, flags))) =
+                        let Some(&(ShaderUnit { name, path, entry, stage }, (ext, target, flags))) =
                             jobs.get(next.fetch_add(1, Ordering::Relaxed))
                         else {
                             break;
@@ -598,11 +594,9 @@ pub fn compile(out: &Path, closure_dir: &Path) -> (String, blake3::Hash) {
                             .args(["-target", target, "-entry", entry, "-stage", stage])
                             .args(SLANG_FLAGS)
                             .arg("-zero-initialize")
-                            .arg(NATIVE_OPTIMIZATION);
-                        if !procedural_hits {
-                            command.arg("-DVORK_NO_PROCEDURAL_HITS");
-                        }
-                        command.args(["-warnings-as-errors", "all"])
+                            .arg(NATIVE_OPTIMIZATION)
+                            .arg("-DVORK_NO_PROCEDURAL_HITS")
+                            .args(["-warnings-as-errors", "all"])
                             .args(flags)
                             .arg("-o")
                             .arg(&stem)

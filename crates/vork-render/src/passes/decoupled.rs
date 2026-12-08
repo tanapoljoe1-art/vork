@@ -143,6 +143,12 @@ fn reflection_field_bytes(records: u64) -> u64 {
 fn view_bindings(limits: &wgpu::Limits, shape: ViewShape, extent: [u32; 2], samples: u32) -> [(&'static str, u64); 5] {
     view_bindings_with_pool(shape, extent, samples, visibility_pool(limits, shape, extent, samples))
 }
+// At one visibility sample the camera sample table already contains every
+// occupied slot's centroid and lens offset. Its footprint has zero variance.
+fn metadata_words(samples: u32) -> u64 {
+    u64::from(if samples == 1 { vork_slang::registry::CAMERA_SINGLE_METADATA_WORDS }
+        else { vork_slang::registry::CAMERA_EVALUATION_METADATA_WORDS })
+}
 /// Byte sizes of a view's whole-frame storage bindings and minimum containment
 /// band. The metadata binding must leave room for at least one tile row.
 fn view_bindings_with_pool(shape: ViewShape, [w, h]: [u32; 2], samples: u32, pool: u64) -> [(&'static str, u64); 5] {
@@ -158,7 +164,7 @@ fn view_bindings_with_pool(shape: ViewShape, [w, h]: [u32; 2], samples: u32, poo
     // Slot records, then (transparent scenes) per-sample transmittance (CameraTransmittance);
     // one table evaluation per pixel needs neither (decoupled.slang direct_evaluations).
     let metadata = if direct_keys && shape.table_only {4} else {
-        records * u64::from(vork_slang::registry::CAMERA_EVALUATION_METADATA_WORDS) * 4
+        records * metadata_words(samples) * 4
             + if shape.transparent {pixels * u64::from(samples) * 4} else {0}
     };
     // Twelve packed words per existing dense/pool slot; no fixed object limit.
@@ -1027,15 +1033,7 @@ impl KernelPlan {
         }
         // A full-coverage surface can still tint the shadow reaching a screen receiver.
         let tags: std::collections::BTreeSet<u32> = materials.iter()
-            .filter(|m| {
-                let authored_coverage = m.coverage_inputs == crate::materials::CoverageInputs::Program;
-                if scene.ray_refraction {
-                    authored_coverage && (m.may_filter_connection() || m.hair || m.null_connection)
-                } else {
-                    (authored_coverage && m.closest_coverage == crate::materials::ClosestCoverage::Filtered)
-                        || (m.program != 0 && m.transmissive && m.closest_coverage != crate::materials::ClosestCoverage::Empty)
-                }
-            })
+            .filter(|m| m.camera_shadow_caster_program(scene.ray_refraction))
             .map(|m| m.program).collect();
         let casters = if let Some(programs) = programs.filter(|p| p.native.is_some() && fixed_draws && (scene.ray_refraction || !tags.is_empty())) {
             if scene.ray_refraction && boundary_capacity > 0 {
@@ -1830,7 +1828,7 @@ impl View {
         let sampled_capacity=if !split {0} else if installed.per_sample || samples==1 {evaluation_capacity} else {centroid_capacity};
         let sampled_block=vork_slang::registry::CAMERA_INDIRECT_SAMPLE_BLOCK;
         #[cfg(test)]
-        if std::env::var_os("VORK_PROBE_COST_SCENE").is_some() {eprintln!("camera indirect layout: per_sample={} transparent={} evaluation_capacity={evaluation_capacity} centroid_capacity={centroid_capacity} sampled_capacity={sampled_capacity} bands={bands} work_words={work_words}",installed.per_sample,s.plan.transparent);}
+        if std::env::var_os("VORK_PROBE_COST_SCENE").is_some() {diagnostic!("camera indirect layout: per_sample={} transparent={} evaluation_capacity={evaluation_capacity} centroid_capacity={centroid_capacity} sampled_capacity={sampled_capacity} bands={bands} work_words={work_words}",installed.per_sample,s.plan.transparent);}
         let indirect_dispatch=if camera_probe_work && r.adapter_info.backend!=wgpu::Backend::Metal {
             let centroids=centroid_capacity.div_ceil(vork_slang::registry::CAMERA_INDIRECT_BLOCK);
             let blocks=centroids+sampled_capacity.div_ceil(sampled_block);
@@ -1890,9 +1888,9 @@ impl View {
                 materials:installed.materials, material, samples, direct:u32::from(direct_keys),
                 diffusion:u32::from(s.plan.effects.subsurface), aovs:s.render.aovs.len() as u32,
                 capacity:page_capacity, words:installed.evaluation_words,
-                ray_shadows:u32::from(s.pipelines.ray_shadows), lit:u32::from(!screen), screen:if screen && s.render.settings.staged_refraction {2} else {u32::from(screen)},
+                ray_shadows:u32::from(s.pipelines.ray_shadows), lit:u32::from(!screen), screen:u32::from(screen),
                 flags:installed.composition_flags | (u32::from(spatial_incident)*vork_slang::registry::CAMERA_SPATIAL_INCIDENT) | (u32::from(spatial_incident && hemisphere)*vork_slang::registry::CAMERA_SLOT_HEMISPHERE), transparent:u32::from(s.plan.transparent),
-                transmittance_offset:u32::try_from(slot_records*u64::from(vork_slang::registry::CAMERA_EVALUATION_METADATA_WORDS))?,
+                transmittance_offset:u32::try_from(slot_records*metadata_words(samples))?,
                 fibre_light_count:if s.fibre.is_some() {s.light_plan.nodes.len() as u32} else {0},
                 band:work.start,
                 receiver_record_offset:if screen && s.plan.effects.subsurface {u32::try_from(capture_bytes / 8)?} else {0},
@@ -2151,7 +2149,7 @@ fn visibility_region(
 
 #[cfg(test)]
 pub(crate) fn indirect_work_counts(v:&View,r:&Renderer)->Result<[u32;2]> {
-    eprintln!("camera indirect reservation: bytes={} recorded_blocks={}",v.evaluation_allocator.size(),v.indirect_offsets.iter().flatten().map(Vec::len).sum::<usize>());
+    diagnostic!("camera indirect reservation: bytes={} recorded_blocks={}",v.evaluation_allocator.size(),v.indirect_offsets.iter().flatten().map(Vec::len).sum::<usize>());
     use vork_slang::registry::{CAMERA_CENTROID_COUNT, CAMERA_COVERED_SAMPLES, CAMERA_SAMPLED_COUNT};
     let first=CAMERA_CENTROID_COUNT;
     let bytes=4*u64::from(CAMERA_SAMPLED_COUNT-first+1);
@@ -2477,7 +2475,10 @@ pub(crate) fn shade(encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewSta
     let composition_span = if v.packets {
         None
     } else {
-        evaluations.report_span(r, f, SHADE_SPAN, false);
+        // A single band reports evaluation alone. Its independent start marker
+        // can overlap earlier visibility work on Metal. Multiple bands include
+        // classification before evaluation, so retain their original start.
+        evaluations.report_span(r, f, SHADE_SPAN, v.bands == 1);
         Some(if v.bands == 1 {
             CompositionSpan { name: "material compose", begins_here: true }
         } else {
@@ -3096,7 +3097,7 @@ mod tests {
             let capacity=centroid_capacity+sampled_capacity-1;
             let centroids=centroid_capacity.div_ceil(block);
             let blocks=centroids+sampled_capacity.div_ceil(sampled_block);let bytes=u64::from(blocks)*12;
-            let mut header=[0u32;vork_slang::registry::CAMERA_INDIRECT_HEADER_WORDS as usize];header[1]=capacity;
+            let mut header=[0u32;vork_slang::registry::CAMERA_INDIRECT_HEADER_WORDS as usize];header[vork_slang::registry::CAMERA_EVALUATION_CAPACITY as usize]=capacity;
             let allocator=gpu_memory::buffer_init(d,"argument-test allocator",bytemuck::cast_slice(&header),wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_DST);
             let arguments=gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:None,size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
             let read=gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:None,size:bytes+4,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
@@ -3107,7 +3108,10 @@ mod tests {
             // combined storage shortage whose separate queues both fit.
             for centroid_count in [centroid_capacity+1,centroid_capacity,block+1,block,1,0] {
             for sampled_count in [sampled_capacity+1,sampled_capacity,sampled_block+1,sampled_block,1,0] {
-                r.queue.write_buffer(&allocator,8,bytemuck::cast_slice(&[centroid_count,0,sampled_count]));
+                for (word, count) in [(vork_slang::registry::CAMERA_CENTROID_COUNT, centroid_count),
+                    (vork_slang::registry::CAMERA_SAMPLED_COUNT, sampled_count)] {
+                    r.queue.write_buffer(&allocator, 4 * u64::from(word), bytemuck::bytes_of(&count));
+                }
                 r.queue.write_buffer(&errors,12,bytemuck::bytes_of(&0u32));
                 let mut encoder=d.create_command_encoder(&Default::default());
                 {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(blocks.div_ceil(group),1,1);}
@@ -3324,8 +3328,16 @@ mod tests {
         // Compact one-sample program metadata fits 4K, but remains bounded by the binding limit.
         let programs=ViewShape {mesh_corners:None,transparent:false,diffusion:false,reflections:false,screen_refraction:false,boundaries:0,table_only:false,reserved:0};
         check_view(&small,[3840,2160],1,programs).unwrap();
-        assert!(check_view(&small,[7680,4320],1,programs).unwrap_err().to_string().contains("camera evaluation metadata"));
+        check_view(&small,[7680,4320],1,programs).unwrap();
+        assert!(check_view(&small,[15360,8640],1,programs).unwrap_err().to_string().contains("camera evaluation metadata"));
         check_view(&small,[3840,2160],1,ViewShape {table_only:true,..programs}).unwrap();
+    }
+    #[test]
+    fn transparent_single_sample_camera_fits_lavapipe_at_1080p() {
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 128 << 20, ..Default::default() };
+        let shape = ViewShape { mesh_corners: None, transparent: true, diffusion: false,
+            reflections: false, screen_refraction: true, boundaries: 2, table_only: false, reserved: 0 };
+        check_view(&limits, [1920, 1080], 1, shape).unwrap();
     }
     #[test]
     fn evaluation_budget_is_the_band_target_within_device_limits() {

@@ -9,8 +9,6 @@ import dielectric_interface;
 import closure;
 #ifdef VORK_RASTER_FILM
 import frame;
-#else
-import vork_spectrum;
 #endif
 // The renderer's illuminated observer (spectral_response times
 // spectral_illuminant) as nine Gaussians in wavenumber, three for each CIE
@@ -47,11 +45,19 @@ static const uint FILM_HARMONICS=3u;
 // conductor interfaces share it. A reversed round trip adds pi per bounce,
 // which only changes the sign of odd harmonics.
 struct FilmSpectrum {float3 harmonic[FILM_HARMONICS];};
+// Slang drops the ordinary unroll hint in generated Metal. Expand these
+// fixed sums before emission so Path's per-angle observer has no indexed
+// thread arrays. Other stages keep their existing loop lowering.
+#if defined(VORK_METAL) && defined(VORK_QUEUED_PATH)
+#define VORK_FILM_OBSERVER_UNROLL ForceUnroll
+#else
+#define VORK_FILM_OBSERVER_UNROLL unroll
+#endif
 FilmSpectrum film_spectrum_at(float opd) {
     float3 xyz[FILM_HARMONICS];
-    [unroll] for(uint m=0u;m<FILM_HARMONICS;m++) xyz[m]=float3(0.);
+    [VORK_FILM_OBSERVER_UNROLL] for(uint m=0u;m<FILM_HARMONICS;m++) xyz[m]=float3(0.);
     // Unrolled, every term's constants are immediates.
-    [unroll] for(uint k=0u;k<9u;k++) {
+    [VORK_FILM_OBSERVER_UNROLL] for(uint k=0u;k<9u;k++) {
         let term=film_observer_terms[k];
         let g=exp(-term.v*opd*opd);
         // A vanished envelope contributes nothing, whatever a large-argument
@@ -61,17 +67,18 @@ FilmSpectrum film_spectrum_at(float opd) {
         // multiplying in g^(2m-1).
         var previous=1.;var current=c1;var envelope=g*term.amplitude;var step=g;
         let g2=g*g;
-        [unroll] for(uint m=0u;m<FILM_HARMONICS;m++) {
+        [VORK_FILM_OBSERVER_UNROLL] for(uint m=0u;m<FILM_HARMONICS;m++) {
             xyz[m][k/3u]+=current*envelope;
             let next=2.*c1*current-previous;previous=current;current=next;
             step*=g2;envelope*=step;
         }
     }
     FilmSpectrum spectrum={};
-    [unroll] for(uint m=0u;m<FILM_HARMONICS;m++)
+    [VORK_FILM_OBSERVER_UNROLL] for(uint m=0u;m<FILM_HARMONICS;m++)
         spectrum.harmonic[m]=float3(dot(film_observer_red,xyz[m]),dot(film_observer_green,xyz[m]),dot(film_observer_blue,xyz[m]));
     return spectrum;
 }
+#undef VORK_FILM_OBSERVER_UNROLL
 FilmSpectrum film_spectrum(float cosine,float film_ior,float thickness) {
     let c=clamp(cosine,0.,1.);let s2=max(1.-c*c,0.);
     let cf2=1.-s2/(film_ior*film_ior);
@@ -183,6 +190,13 @@ float2 film_layer_power(float c,float eta,float cb,float film_ior,float q2,float
     let reflected=real*real+imaginary*imaginary;
     return reflected/(reflected+4.*incident*substrate);
 }
+// Normal wavevector squared. Keep the smaller square intact when the
+// larger of the index and incident cosine approaches unity.
+float film_normal_q2(float c,float index) {
+    let hi=max(c,index);
+    let lo=min(c,index);
+    return lo*lo+(hi-1.)*(hi+1.);
+}
 #ifdef VORK_RASTER_FILM
 // The matched Airy response depends on signed optical path and one gain per
 // polarization. Factoring sin(phase)/phase (or sinh for an evanescent layer)
@@ -244,12 +258,6 @@ static const float3 film_wavenumber_observer[20]={
     float3(0.0167494563,-0.0158537663,0.11101935),float3(0.00710154607,-0.00484948469,0.0294041574),
     float3(0.000698892171,-0.00077350595,0.00716283975),float3(-0.000494555544,1.30100939e-05,0.00213307637)
 };
-// Raster bakes the matched air-film-air stack into a table (above); only it
-// reads this flag. Every other evaluation uses one Fourier observer at every
-// substrate index, so its colour is continuous through index matching.
-bool film_is_matched(float eta) {
-    return eta==1.;
-}
 // The film's reflectance integrated directly over the 20 wavenumbers above.
 // Each is exact, so at zero optical path every channel is the bare
 // interface's Fresnel reflectance between the outside and the substrate.
@@ -284,18 +292,15 @@ float3 film_direct(float c,float eta,float cb,float film_ior,float q2,float thic
 // dense wavelength integral the worst grazing error below 200 nm falls from
 // 0.69 to 0.0014; at grazing incidence the series keeps up to 0.11 between 200 and
 // 900 nm, as before. The weight is continuous in every input.
+static const float FILM_DIRECT_MAX_NM = 400.;
 float film_direct_weight(float opd,float2 attenuation) {
-    let reach=100.+300.*smoothstep(.15,.3,max(attenuation.x,attenuation.y));
+    let reach=100.+(FILM_DIRECT_MAX_NM-100.)*smoothstep(.15,.3,max(attenuation.x,attenuation.y));
     return 1.-smoothstep(.45*reach,reach,opd);
 }
-float3 film_layer<let cached:bool>(float cosine,float eta,float film_ior,float thickness,FilmSpectrum spectrum,bool matched) {
+float3 film_layer<let cached:bool, let series_only:bool=false>(float cosine,float eta,float film_ior,float thickness,FilmSpectrum spectrum,bool dielectric) {
     let c=clamp(cosine,0.,1.);
     let s2=1.-c*c;
-#ifdef VORK_RASTER_FILM
-    let cb2=matched ? c*c : 1.-s2/(eta*eta);
-#else
-    let cb2=1.-s2/(eta*eta);
-#endif
+    let cb2=film_normal_q2(c,eta)/(eta*eta);
     if(cb2<=0. || c==0.) return float3(1.);
     let q2=film_ior*film_ior-s2;
     let cf=sqrt(max(1.-s2/(film_ior*film_ior),0.));
@@ -305,16 +310,17 @@ float3 film_layer<let cached:bool>(float cosine,float eta,float film_ior,float t
     let thickness_nm=thickness*1000.;
     var lookup_weight=0.;
     var lookup=float3(0.);
-    if(matched) {
-        // Combine the unit term with the larger operand before squaring the
-        // smaller one. This keeps both near-grazing and near-normal critical
-        // angles well conditioned, including when the film IOR is very low.
-        let hi=max(c,film_ior);
-        let lo=min(c,film_ior);
-        let matched_q2=lo*lo+(hi-1.)*(hi+1.);
+    // The atlas assumes equal external optical admittances. Fade it out
+    // with their relative mismatch (the bare Fresnel amplitude), which
+    // includes the rapid change near grazing and total internal reflection.
+    let exit_q=eta*cb;
+    let mismatch=max(abs(c-exit_q)/(c+exit_q),abs(eta*eta*c-exit_q)/(eta*eta*c+exit_q));
+    let matched_weight=dielectric ? 1.-smoothstep(0.,.05,mismatch) : 0.;
+    if(matched_weight>0.) {
+        let matched_q2=film_normal_q2(c,film_ior);
         let matched_opd=sign(matched_q2)*sqrt(abs(matched_q2))*(2.*thickness_nm);
-        lookup_weight=1.-max(smoothstep(2700.,REG_FILM_LUT_PROPAGATING_LIMIT_NM,matched_opd),
-                              smoothstep(440.,REG_FILM_LUT_EVANESCENT_LIMIT_NM,-matched_opd));
+        lookup_weight=matched_weight*(1.-max(smoothstep(2700.,REG_FILM_LUT_PROPAGATING_LIMIT_NM,matched_opd),
+                              smoothstep(440.,REG_FILM_LUT_EVANESCENT_LIMIT_NM,-matched_opd)));
         if(lookup_weight>0.) {
             lookup=film_matched_lookup(c,film_ior,thickness_nm,matched_opd);
             if(lookup_weight==1.) return lookup;
@@ -323,13 +329,14 @@ float3 film_layer<let cached:bool>(float cosine,float eta,float film_ior,float t
 #endif
     // An evanescent film has no series; integrate it directly.
     let f=film_interface(c,eta,film_ior,cf,cb);
+    if (series_only) return film_series<cached>(f,opd,spectrum);
     let direct=q2<=0. ? 1. : film_direct_weight(opd,f.attenuation);
     var rgb=float3(0.);
     if(direct>0.) rgb=film_direct(c,eta,cb,film_ior,q2,thickness);
     if(direct<1.) rgb=lerp(film_series<cached>(f,opd,spectrum),rgb,direct);
 #ifdef VORK_RASTER_FILM
     let response=lerp(rgb,lookup,lookup_weight);
-    return matched ? saturate(response) : response;
+    return lerp(response,saturate(response),matched_weight);
 #else
     return rgb;
 #endif
@@ -339,7 +346,7 @@ float3 film_layer<let cached:bool>(float cosine,float eta,float film_ior,float t
 #endif
 float3 film_dielectric(float cosine,float eta,float film_ior,float thickness) {
     FilmSpectrum unused={};
-    return film_layer<false>(cosine,eta,film_ior,thickness,unused,film_is_matched(eta));
+    return film_layer<false>(cosine,eta,film_ior,thickness,unused,true);
 }
 
 struct FilmReflectance {float3 dielectric;float3 metal;};
@@ -356,7 +363,7 @@ FilmReflectance film_metal_interfaces(float cosine,float eta,float film_ior,floa
     FilmReflectance result={};
     [loop] for(uint i=0u;i<4u;i++) {
         let channel=i==0u ? 0u : i-1u;
-        let reflectance=film_layer<true>(cosine,i==0u ? eta : metal_eta[channel],film_ior,thickness,spectrum,i==0u && film_is_matched(eta));
+        let reflectance=film_layer<true>(cosine,i==0u ? eta : metal_eta[channel],film_ior,thickness,spectrum,i==0u);
         if(i==0u) result.dielectric=reflectance;
         else result.metal[channel]=reflectance[channel];
     }
@@ -376,20 +383,52 @@ float3 sheet_film_reflectance(Closure c,float3 film) {
     return dielectric_ior(c)==1. ? film : 2.*film/(1.+film);
 }
 
-float3 dielectric_reflectance(Closure c,float cosine,bool sheet,out float3 single) {
+// Fresnel endpoints for the glTF dielectric. Total internal reflection still
+// owns the full energy of a ray that cannot refract into the next medium.
+float3 gltf_dielectric_f0(Closure c,float eta) {
+    return saturate(fresnel(1.,eta)*c.specular_color)*c.specular_weight;
+}
+float gltf_dielectric_grazing(Closure c,float eta) {
+    return eta==1. ? 0. : c.specular_weight;
+}
+float3 gltf_dielectric_fresnel(Closure c,float cosine,float eta) {
+    if (eta==1.) return float3(0.);
+    if (eta<1.) {
+        // Evaluate Schlick in the lower-index medium on either traversal.
+        let transmitted_cosine_squared=1.-(1.-cosine*cosine)/(eta*eta);
+        if (transmitted_cosine_squared<=0.) return float3(1.);
+        cosine=sqrt(transmitted_cosine_squared);
+    }
+    return lerp(gltf_dielectric_f0(c,eta),float3(gltf_dielectric_grazing(c,eta)),pow(1.-saturate(cosine),5.));
+}
+float3 dielectric_reflection_tint(Closure c) {
+    return dielectric_specular_only(c) ? float3(1.) : c.specular_color;
+}
+float3 dielectric_sheet_reflectance(float3 f) {return 2.*f/(1.+f);}
+
+float3 coated_dielectric_reflectance(Closure c,float cosine,bool sheet,float3 film,out float3 single) {
     let eta=dielectric_ior(c);
     let bare=fresnel(cosine,eta);
-    let uncoated=float3(sheet ? sheet_reflectance(bare) : bare);
-    single=float3(bare);
+    let gltf=dielectric_specular_only(c);
+    single=gltf ? gltf_dielectric_fresnel(c,cosine,eta) : float3(bare);
+    let uncoated=sheet ? dielectric_sheet_reflectance(single) : single;
 #ifndef VORK_NO_FILM
     let coverage=film_coverage(c);
     if(coverage>0.) {
-        let film=film_dielectric(cosine,eta,c.thin_film_ior,c.thin_film_thickness);
+        if (gltf) film*=c.specular_weight;
         single=lerp(single,film,coverage);
         return sheet ? lerp(uncoated,sheet_film_reflectance(c,film),coverage) : single;
     }
 #endif
     return uncoated;
+}
+
+float3 dielectric_reflectance(Closure c,float cosine,bool sheet,out float3 single) {
+    float3 film=float3(0.);
+#ifndef VORK_NO_FILM
+    if (film_coverage(c)>0.) film=film_dielectric(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness);
+#endif
+    return coated_dielectric_reflectance(c,cosine,sheet,film,single);
 }
 
 float3 dielectric_reflectance(Closure c,float cosine,bool sheet) {
@@ -430,12 +469,34 @@ float3 film_reflection(Closure c,float cosine,float3 original) {
     return film_reflection(c,cosine,original,dielectric);
 }
 
+float metal_specular_weight(Closure c) {
+    return dielectric_specular_only(c) ? 1. : c.specular_weight;
+}
+float3 metal_specular_color(Closure c) {
+    return dielectric_specular_only(c) ? float3(1.) : c.specular_color;
+}
+
 // The opaque dielectric and metal lobes keep their single-interface responses.
 // Only the transmitting fraction needs the additional sheet response.
 float3 surface_reflection(Closure c, float cosine) {
-    let original=reflection_fresnel_at_ior(c.base_color,c.base_weight,c.base_metalness,c.specular_weight,c.specular_color,cosine,dielectric_ior(c));
+    let eta=dielectric_ior(c);
+    let gltf=dielectric_specular_only(c);
+    var substrate=c;
+    if (gltf) {
+        // glTF specular factors affect only the dielectric. Keep the dielectric
+        // interface from the same film evaluation used for the metallic lobe.
+        substrate.base_metalness=c.base_metalness>0. ? 1. : 0.;
+        substrate.specular_weight=1.;
+        substrate.specular_color=float3(1.);
+    }
+    let original=reflection_fresnel_at_ior(c.base_color,c.base_weight,substrate.base_metalness,substrate.specular_weight,substrate.specular_color,cosine,eta);
     float3 dielectric_film;
-    var reflected=film_reflection(c,cosine,original,dielectric_film);
+    var reflected=film_reflection(substrate,cosine,original,dielectric_film);
+    if (gltf) {
+        float3 single;
+        let sheet=coated_dielectric_reflectance(c,cosine,c.geometry_thin_walled,dielectric_film,single);
+        return lerp(lerp(single,sheet,c.transmission_weight),reflected,c.base_metalness);
+    }
     if(c.geometry_thin_walled && c.transmission_weight>0.) {
         let bare=fresnel(cosine,dielectric_ior(c));
         let film_extra=sheet_film_reflectance(c,dielectric_film)-dielectric_film;

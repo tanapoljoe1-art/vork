@@ -37,7 +37,7 @@ fn catalogue() -> Option<&'static Catalogue> {
     match cached_catalogue(&CATALOGUE, shaders) {
         Ok(catalogue) => catalogue,
         Err(error) => {
-            WARNING.call_once(|| eprintln!("warning: could not read packaged Metal shader manifest {}: {error}; compiling from source",
+            WARNING.call_once(|| diagnostic!("warning: could not read packaged Metal shader manifest {}: {error}; compiling from source",
                 shaders.join("manifest.json").display()));
             None
         }

@@ -39,9 +39,9 @@ def run(args, cwd=ROOT):
 
 dist = a.work / 'dist'
 run([sys.executable, ROOT / 'scripts/package-registries', '--tree', tree,
-     '--platform', a.platform, '--output', dist])
+     '--qualification-wheel', '--platform', a.platform, '--output', dist])
 run([sys.executable, ROOT / 'scripts/check-registry-bytes', '--tree', tree,
-     '--platform', a.platform, '--dist', dist])
+     '--qualification-wheel', '--platform', a.platform, '--dist', dist])
 # Missing companion must be rejected, not silently produce unusable packages.
 companion = tree / ('vork-slang-filesystem.exe' if a.platform == 'windows-x64' else 'vork-slang-filesystem')
 companion.rename(companion.with_suffix('.hidden'))
