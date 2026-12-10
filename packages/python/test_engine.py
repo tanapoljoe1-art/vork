@@ -112,19 +112,6 @@ class EngineDiscovery(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'renderer.*SDK'):
             engine()
 
-    def test_native_precedes_override_and_path(self):
-        expected = self.binary('native/runtime/vork')
-        init = self.root / 'native/__init__.py'
-        init.touch()
-        with patch('vork._engine.find_spec', return_value=SimpleNamespace(origin=str(init))), patch.dict(os.environ, {'VORK_BIN': '/missing'}):
-            self.assertEqual(engine(), expected)
-
-    def test_broken_native_does_not_fall_back(self):
-        self.binary('vork')
-        with patch('vork._engine.find_spec', return_value=SimpleNamespace(origin=str(self.root / 'native/__init__.py'))):
-            with self.assertRaisesRegex(RuntimeError, 'not found'):
-                engine()
-
     def test_wrong_identity_and_api_are_refused(self):
         path = Path(self.binary('vork'))
         for output in (f'other {VERSION}', f'vork {VERSION} (commit abcdef; API v1)'):
@@ -144,7 +131,7 @@ class EngineDiscovery(unittest.TestCase):
             engine()
 
     def test_windows_extension_resolution_is_used(self):
-        with patch('vork._engine.find_spec', return_value=None), patch('vork._engine.shutil.which', return_value=str(self.root / 'vork.CMD')) as which, patch('vork._engine.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=f'vork {VERSION} (commit abcdef; API v2)')) as run:
+        with patch('vork._engine.shutil.which', return_value=str(self.root / 'vork.CMD')) as which, patch('vork._engine.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=f'vork {VERSION} (commit abcdef; API v2)')) as run:
             self.assertEqual(engine(), str(self.root / 'vork.CMD'))
             which.assert_called_once_with('vork')
             self.assertEqual(run.call_args.args[0], [str(self.root / 'vork.CMD'), '--version'])
@@ -175,7 +162,6 @@ class EngineMismatch(unittest.TestCase):
                 patch('vork._engine.sys.platform', platform),
                 patch('vork._engine.VERSION', version),
                 patch('vork._engine.WINDOWS_FALLBACK_VERSION', fallback),
-                patch('vork._engine.find_spec', return_value=None),
                 patch('vork._engine.shutil.which', return_value=executable),
                 patch('vork._engine.subprocess.run', return_value=SimpleNamespace(returncode=0, stdout=stdout)),
                 self.assertRaises(RuntimeError) as error,
@@ -237,7 +223,7 @@ fn main() {
                 record = root / 'args.txt'
                 env = {'PATH': str(launcher.parent) + os.pathsep + os.environ['PATH'],
                        'VORK_BIN': '', 'VORK_TEST_ARGS': str(record)}
-                with patch.dict(os.environ, env), patch('vork._engine.find_spec', return_value=None):
+                with patch.dict(os.environ, env):
                     self.assertEqual(Path(engine()), native)
                     for name in ('a&b', 'a^b', 'a%b', 'a!b', 'a(b)', 'a&b é with spaces'):
                         scene = str(root / (name + '.json'))
@@ -261,7 +247,7 @@ fn main() {
                         engine()
 
     def test_native_override_does_not_require_node(self):
-        with patch.dict(os.environ, {'PATH': '', 'VORK_BIN': str(self.binary)}), patch('vork._engine.find_spec', return_value=None):
+        with patch.dict(os.environ, {'PATH': '', 'VORK_BIN': str(self.binary)}):
             self.assertEqual(Path(engine()), self.binary)
 
 

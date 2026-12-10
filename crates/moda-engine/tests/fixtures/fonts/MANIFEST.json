@@ -1,5 +1,5 @@
 {
- "_comment": "Vendored fonts (TTFs per catalog key, plus the fallback and emoji faces) for the native text tests and the degraded tier. Originally fetched by tools/oracle/fetch-fonts.mjs; the MSDF atlases and metrics it also vendored were dropped with the MSDF lane.",
+ "_comment": "Vendored fonts (TTFs per catalog key, plus the fallback and emoji faces) for the native text tests and the degraded tier.",
  "source": "http://localhost:8001 canvas=7d8c1049-ed78-4889-9e99-fda865cb2ee5 team=7020ddb3-8c1b-49dc-8027-dbee1dcd80b6",
  "fetchedAt": "2026-06-11T08:17:43.029Z",
  "keys": {
@@ -1584,5 +1584,5 @@
  "_common_family_weights_note": "Additional common-weight TTFs (files-only, no keys[] entry — like the Fraunces-700 variant-gap TTF) vendored byte-identically from the platform CDN (cdn.moda.app, the same bytes the browser loads) so the warm vector lane resolves the full common-weight range (400/500/600/700 + 400 italic) of the baked common families in NATIVE_RENDER_BAKED_FONT_FAMILIES (Inter, Noto Sans, Montserrat, Lato) directly from /opt/moda/native/fonts — no per-canvas fetch.",
  "_faces_note": "explicit faces merged by --faces (from-json local_catalog.json) at 2026-09-11T05:59:37.512Z",
  "_cjk_subset_note": "Noto Sans JP/KR/SC/TC 400 TTFs are vendored as glyph-id-preserving SUBSETS (files[].subsetOf records the full CDN file's sha256/bytes): the glyphs oracle-vector/glyph-curves.json pins plus the scene corpus's characters, so the repo stays small. Regenerate with scripts/oracle/subset-cjk-fonts.py <dir of full CDN TTFs>. Their MSDF metrics JSONs are the full CDN files.",
- "_stix_two_math_note": "STIX Two Math 2.13 b171 (OFL-1.1, stix-two-math/OFL.txt), the unmodified upstream TTF at stipub/stixfonts tag v2.13b171, vendored TTF-only (vectorOnly, no MSDF): the last face of the symbol fallback chains (scriptFallback.ts / script_fallback.rs), for symbols neither Noto Sans Math nor Noto Sans Symbols 2 has (U+2301, U+2613, ...). The same bytes as packages/editor/public/fonts/stix/."
+ "_stix_two_math_note": "STIX Two Math 2.13 b171 (OFL-1.1, stix-two-math/OFL.txt), the unmodified upstream TTF at stipub/stixfonts tag v2.13b171, vendored TTF-only (vectorOnly, no MSDF): the last face of the symbol fallback chains (script_fallback.rs), for symbols neither Noto Sans Math nor Noto Sans Symbols 2 has (U+2301, U+2613, ...)."
 }

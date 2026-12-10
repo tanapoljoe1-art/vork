@@ -67,6 +67,7 @@ def check_take_export(binary, root, env):
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('archive', type=Path)
 p.add_argument('--starter-only', action='store_true', help='install and render one small starter frame')
+p.add_argument('--unsigned', action='store_true', help='with --starter-only, skip macOS notarization verification for unsigned rehearsals')
 p.add_argument('--skip-setup', action='store_true',
                help='install with VORK_SKIP_SETUP=1')
 p.add_argument('--skip-render', action='store_true', help='GPU-free hosted check: verify installed assets/tools, without rendering')
@@ -74,10 +75,14 @@ p.add_argument('--converter', type=Path, help='install the tested OpenVDB archiv
 p.add_argument('--usd-mirror', type=Path, help='test USD using the exact final download mirror and checksums')
 p.add_argument('--usd-only', action='store_true', help='only install, test the USD reader and render the composed USD scene')
 p.add_argument('--usd-output', type=Path, help='retain the composed USD render here')
+p.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1],
+               help='product source checkout (defaults to this repository)')
 a = p.parse_args()
+if a.unsigned and not a.starter_only:
+    p.error('--unsigned requires --starter-only')
 if a.converter and a.skip_setup:
     p.error('--converter requires setup')
-repo = Path(__file__).resolve().parents[1]
+repo = a.source.resolve()
 version, os_name, arch_suffix = a.archive.name.removeprefix('vork-').rsplit('-', 2)
 platform = f'{os_name}-{arch_suffix.split(".")[0]}'
 reader_name = f'vork-usd-{version}-{platform}.tar.gz'
@@ -94,7 +99,7 @@ if a.converter:
     if a.converter.name != name:
         p.error(f'expected converter archive {name}')
     check_vdb_asset(a.converter, version, platform)
-with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
+with tempfile.TemporaryDirectory(prefix='vork-release-', ignore_cleanup_errors=(os.name == 'nt')) as tmp:
     root = Path(tmp)
     mirror = a.usd_mirror.resolve() if a.usd_mirror else root
     if a.usd_mirror:
@@ -159,7 +164,7 @@ with tempfile.TemporaryDirectory(prefix='vork-release-') as tmp:
         package = root / 'installed/lib/vork'
         binary = root / 'installed/bin/vork'
     if a.starter_only:
-        if host.system() == 'Darwin':
+        if host.system() == 'Darwin' and not a.unsigned:
             subprocess.run(['codesign', '--verify', '--strict', '--check-notarization',
                             package / 'vork'], check=True)
         frame = root / 'starter.png'

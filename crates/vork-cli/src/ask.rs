@@ -11,29 +11,22 @@ pub struct Args {
     set: Vec<(String, serde_json::Value)>,
 }
 
+#[derive(Debug)]
+pub(crate) struct AskDiagnostic(String);
+
+impl std::fmt::Display for AskDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 pub(crate) fn single_line(error: anyhow::Error) -> anyhow::Error {
-    use vork_render::failure::{FailureKind, exit_code, suggests_setup};
-    let category = match exit_code(&error) {
-        2 => Some(FailureKind::Usage),
-        3 => Some(FailureKind::Scene),
-        5 => None,
-        _ => Some(FailureKind::Device),
-    };
-    // The category is attached again below; its own line of the chain is not said twice.
-    let label = category.map(|category| category.to_string());
-    let mut message = error.chain().map(|cause| cause.to_string())
-        .filter(|cause| Some(cause) != label.as_ref())
-        .collect::<Vec<_>>().join(": ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if suggests_setup(&error) {
+    let mut message = crate::output::diagnostic(&error)
+        .split_whitespace().collect::<Vec<_>>().join(" ");
+    if vork_render::failure::suggests_setup(&error) {
         message.push_str("; run vork setup to check the required tools");
     }
-    match category {
-        Some(category) => anyhow::anyhow!(message).context(category),
-        None => std::io::Error::other(message).into(),
-    }
+    error.context(AskDiagnostic(message))
 }
 
 impl Args {
@@ -63,5 +56,27 @@ impl Args {
         .map_err(single_line)?;
         output!("{}", serde_json::to_string(&result)?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_line;
+    use vork_render::failure::{FailureKind, GpuLost, kind};
+
+    #[test]
+    fn single_line_preserves_the_cause_for_classification_and_recovery() {
+        for category in [
+            FailureKind::InvalidView,
+            FailureKind::NoOpenScene,
+            FailureKind::Requires3dScene,
+            FailureKind::BufferValue,
+            FailureKind::Output,
+        ] {
+            let error = single_line(anyhow::anyhow!("first\nsecond").context(category));
+            assert_eq!(kind(&error), Some(category));
+            assert!(crate::output::diagnostic(&error).contains("first second"));
+        }
+        assert!(single_line(anyhow::Error::new(GpuLost)).is::<GpuLost>());
     }
 }

@@ -1,39 +1,29 @@
 //! A shape node's outline as path points, node-local (origin top-left): the
 //! rectangle, ellipse, star and polygon converters.
 //!
-//! Moved here from `moda-engine` (`shape_to_path.rs`, `tess/shape_paths.rs`,
-//! which now delegate) so that moda-scene can read any shape's outline: the
-//! live geometry effects (`live_effects.rs`) resolve a shape to a path at scene
-//! resolution time, before any render lane sees it. The math is unchanged, op
-//! for op, so every lane that drew these shapes before draws them the same.
-//!
-//! Ports:
-//! - `utils/rectangleToPath.ts` (`rectangleToPathPoints`, KAPPA corners) and
-//!   `utils/roundedRectRadii.ts` (`normalizeRoundedRectRadii`: CSS-like
-//!   proportional scaling, the export / tessellation behaviour; the per-corner
-//!   clamp without pairwise scaling belongs to the SDF fast path).
-//! - `utils/ellipseToPath.ts` (`ellipseDimensionsToPathPoints`: quadrant
-//!   beziers, wedges, rings, annular sectors).
-//! - `utils/starToPath.ts` / `utils/polygonToPath.ts` with the vertices of
-//!   `utils/geometryHelpers.ts` and `roundClosedVertexRing`
-//!   (`utils/path/closedShapePath.ts`).
+//! Lives in `moda-scene` (with `moda-engine` delegating) so scene resolution
+//! can read any shape's outline before rendering:
+//! - Rectangles: quarter-circle (`KAPPA`) rounded corners with CSS-like
+//!   proportional radius scaling (the SDF fast path uses per-corner clamping
+//!   without pairwise scaling), plus styled and smoothed corners.
+//! - Ellipses: quadrant beziers, wedges, rings, and annular sectors.
+//! - Stars and polygons: stretched ellipse-sampled vertices with optional
+//!   closed-ring corner rounding.
 
 use crate::blend::BlendPathPoint;
 use crate::path_geom::round_corners::round_path_corners;
 use crate::types::RawNode;
 use crate::value::Value;
 
-/// `KAPPA` (`utils/path/constants.ts:9`).
+/// Quarter-circle cubic Bezier handle factor (`4 * (sqrt(2) - 1) / 3`).
 pub const KAPPA: f64 = 0.5522847498;
 
-/// Below this the fillets are hairlines that read as rendering noise rather than
-/// as a rounded corner, so the shape stays sharp. Mirrors
-/// `MIN_VISIBLE_CORNER_RADIUS` in `utils/path/closedShapePath.ts`.
+/// Below this threshold, fillets are hairlines that read as rendering noise
+/// rather than a rounded corner, so the shape stays sharp.
 pub const MIN_VISIBLE_CORNER_RADIUS: f64 = 0.1;
 
-/// Most star points / polygon sides drawn. A deliberate divergence from the TS
-/// for absurd inputs: an unclamped `numPoints` of 1e20 overflowed the capacity
-/// (a panic = WASM `unreachable`, demoting the renderer) and 1e7 took minutes.
+/// Maximum star points / polygon sides drawn, preventing runaway allocation
+/// or long hangs on extreme `numPoints`/`sides` inputs.
 pub const MAX_SHAPE_VERTICES: usize = 4096;
 
 type P = [f64; 2];
@@ -48,8 +38,8 @@ fn ln(x: f64, y: f64) -> BlendPathPoint {
 
 // --- rectangle ---
 
-/// `expandCornerRadii` (roundedRectRadii.ts:14-25). Note the quirky shorthand:
-/// `[tl, tr, br] → [tl, tr, br, tr]` and `bl` defaults to `tr`.
+/// Expand a scalar or CSS-shorthand corner radius array into `[tl, tr, br, bl]`.
+/// Note the shorthand: `[tl, tr, br] -> [tl, tr, br, tr]` (`bl` defaults to `tr`).
 pub fn expand_corner_radii(corner_radius: Option<&Value>) -> [f64; 4] {
     match corner_radius {
         Some(Value::Number(n)) => {
@@ -68,7 +58,8 @@ pub fn expand_corner_radii(corner_radius: Option<&Value>) -> [f64; 4] {
     }
 }
 
-/// `normalizeRoundedRectRadii` (roundedRectRadii.ts:32-62).
+/// Normalize rectangle corner radii `[tl, tr, br, bl]` by clamping to half the
+/// short side and proportionally scaling down any overlapping edge pairs.
 pub fn normalize_rounded_rect_radii(
     width: f64,
     height: f64,
@@ -101,11 +92,10 @@ pub fn normalize_rounded_rect_radii(
     }
 }
 
-/// `rectangleToPathPoints` (rectangleToPath.ts) with x = y = 0, rotation 0.
-/// A rectangle's outline with `cornerStyle` (live corners: `crate::rect_corners`) or
-/// `cornerSmoothing` (E7.11): styled corners, else Figma's smoothed corners
-/// (`crate::corner_smoothing`) when smoothing is on and a corner is rounded, else
-/// [`rectangle_outline`]. The live geometry effects reshape what the body draws.
+/// A rectangle's outline in node-local space (origin top-left, rotation 0)
+/// with `cornerStyle` (live corners: `crate::rect_corners`) or `cornerSmoothing`:
+/// uses styled corners, else Figma's smoothed corners (`crate::corner_smoothing`)
+/// when smoothing is on and a corner is rounded, else [`rectangle_outline`].
 pub fn smoothed_or_plain_rectangle_outline(
     width: f64,
     height: f64,
@@ -211,7 +201,7 @@ pub fn rectangle_outline(
     out
 }
 
-// --- ellipse (ellipseToPath.ts) ---
+// --- ellipse ---
 
 const MAX_SWEEP_DEGREES: f64 = 360.0;
 
@@ -270,8 +260,9 @@ fn build_arc_path(rx: f64, ry: f64, start: f64, sweep: f64) -> Vec<BlendPathPoin
     out
 }
 
-/// `ellipseDimensionsToPathPoints` (ellipseToPath.ts:212-227): node-local
-/// (top-left origin), center (w/2, h/2), radii (w/2, h/2), rotation 0.
+/// Ellipse outline in node-local space (top-left origin, center `(w/2, h/2)`,
+/// radii `(w/2, h/2)`, rotation 0), supporting full ellipses, rings, wedges,
+/// and annular sectors.
 pub fn ellipse_outline(
     width: f64,
     height: f64,
@@ -327,8 +318,8 @@ pub fn ellipse_outline(
 
 // --- star / polygon ---
 
-/// `getEllipseVertexAtAngle` (geometryHelpers.ts:39-42): rotate (1,0) by
-/// `angleDegrees`, then scale by (rx, ry).
+/// Point on an axis-aligned ellipse at `angle_degrees` (rotate `(1, 0)` by
+/// `angle_degrees`, then scale by `(rx, ry)`).
 pub fn ellipse_vertex_at_angle(angle_degrees: f64, rx: f64, ry: f64) -> P {
     if angle_degrees == 0.0 {
         return [rx, 0.0];
@@ -338,8 +329,8 @@ pub fn ellipse_vertex_at_angle(angle_degrees: f64, rx: f64, ry: f64) -> P {
     [rx * cos, ry * sin]
 }
 
-/// `getStretchedStarVertices` (geometryHelpers.ts:105-123). Outer/inner
-/// alternate, starting at 12 o'clock (angle −90°), clockwise.
+/// Stretched star vertices: outer and inner vertices alternate, starting at
+/// 12 o'clock (angle `-90°`), clockwise.
 fn stretched_star_vertices(
     num_points: f64,
     outer_rx: f64,
@@ -348,7 +339,7 @@ fn stretched_star_vertices(
     inner_ry: f64,
 ) -> Vec<P> {
     if !num_points.is_finite() {
-        return Vec::new(); // JS Math.max(3, NaN) = NaN → zero loop iterations
+        return Vec::new();
     }
     let n = num_points.floor().clamp(3.0, MAX_SHAPE_VERTICES as f64) as usize;
     let angle_step = 180.0 / n as f64;
@@ -363,7 +354,7 @@ fn stretched_star_vertices(
     vertices
 }
 
-/// `getStretchedPolygonVertices` (geometryHelpers.ts:85-94).
+/// Stretched regular polygon vertices starting at 12 o'clock (`-90°`), clockwise.
 fn stretched_polygon_vertices(sides: f64, rx: f64, ry: f64) -> Vec<P> {
     if !sides.is_finite() {
         return Vec::new();
@@ -390,9 +381,8 @@ fn simple_ring(vertices: &[P]) -> Vec<BlendPathPoint> {
     out
 }
 
-/// `roundClosedVertexRing` (`utils/path/closedShapePath.ts`): round every corner
-/// of a closed vertex ring through the shared rounder. Radii below
-/// `MIN_VISIBLE_CORNER_RADIUS` stay sharp.
+/// Round every corner of a closed vertex ring through the shared rounder.
+/// Radii below [`MIN_VISIBLE_CORNER_RADIUS`] stay sharp.
 pub fn rounded_ring(vertices: &[P], corner_radius: f64) -> Vec<BlendPathPoint> {
     if !(corner_radius >= MIN_VISIBLE_CORNER_RADIUS) {
         return simple_ring(vertices);
@@ -421,10 +411,9 @@ pub fn rounded_ring(vertices: &[P], corner_radius: f64) -> Vec<BlendPathPoint> {
     rounded
 }
 
-/// `convertStarToPathNode` geometry (`starToPathPoints` with x = w/2,
-/// y = h/2, rotation 0). `inner_radius_ratio` non-finite → 0.5 (the TS
-/// `Number.isFinite` guard); clamped [0,1]. `corner_radius` is the TS
-/// `star.cornerRadius || 0` value.
+/// Star outline in node-local space (center `(w/2, h/2)`, rotation 0).
+/// Non-finite `inner_radius_ratio` defaults to `0.5` and finite values clamp to
+/// `[0, 1]`. Empty vertices (non-finite `num_points`) produce an empty path.
 pub fn star_outline(
     width: f64,
     height: f64,
@@ -445,8 +434,8 @@ pub fn star_outline(
     translate(rounded_ring(&vertices, corner_radius), rx, ry)
 }
 
-/// `convertPolygonToPathNode` geometry (`polygonToPathPoints` with center
-/// (w/2, h/2), rotation 0). Empty vertices (non-finite sides) → empty path.
+/// Polygon outline in node-local space (center `(w/2, h/2)`, rotation 0).
+/// Non-finite `sides` produces an empty path.
 pub fn polygon_outline(
     width: f64,
     height: f64,
@@ -506,7 +495,7 @@ pub fn translate(points: Vec<BlendPathPoint>, dx: f64, dy: f64) -> Vec<BlendPath
 pub fn node_outline(node: &RawNode) -> Option<Vec<BlendPathPoint>> {
     let w = node.f64("width").unwrap_or(0.0);
     let h = node.f64("height").unwrap_or(0.0);
-    // `x.cornerRadius || 0` (JS falsy: 0/NaN/missing → 0).
+    // Non-finite or absent cornerRadius defaults to 0.
     let cr = || {
         node.f64("cornerRadius")
             .filter(|v| v.is_finite())

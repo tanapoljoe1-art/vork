@@ -1,27 +1,18 @@
-//! gradient.rs — gradient model and GPU instance layout (M3b).
+//! gradient.rs — gradient model and GPU instance layout.
 //!
-//! Based on:
-//! - `WebGPUGradientSystem.{validateGradientParams, parseGradientStops,
-//!   createLinearGradient, createRadialGradient, createConicGradient}`
-//!   (`renderers/webgpu/rendering/systems/WebGPUGradientSystem.ts:345-580`),
-//! - `buildFillGradientPaint` / `buildStrokeGradientPaint`
-//!   (`renderers/webgpu/rendering/systems/shapes/gradientPaintBuilders.ts`),
-//! - the `PathGradientData` WGSL struct layout (extracted
-//!   `wgsl/path-gradient.wgsl`; 328 words / 1312 bytes, the last 272 the
-//!   freeform gradient's points, colours, slopes and reaches, E8.18).
+//! Packs gradient parameters and stops into the `PathGradientData` WGSL struct
+//! layout (`wgsl/path-gradient.wgsl`; 328 words / 1312 bytes, with the last 272
+//! words holding freeform gradient points, colors, slopes, and reaches).
 //!
-//! COPY THE BUGS (quirk ledger Q-18/Q-19 + new entries this milestone):
+//! Semantics:
 //! - the gradient a node draws is its top fill's paint (`moda_scene::paint`);
-//!   this module builds the paint it is handed,
+//!   this module builds the paint it is handed;
 //! - conic gradient strokes are not drawn yet (`strokeGradientMeta.x` ∈
-//!   {0,1,2}); a conic, image, video or shader stroke paints nothing,
-
-//! - stops are clamped to [0,1] and sorted, keeping their positions: two stops
-//!   at one position are a hard stop (the shaders step there, as CSS and the
-//!   SVG/PDF exports do);
-//! - stop colors parse via `colorToNormalizedRgba` (no 'transparent' keyword,
-//!   no lowercase retry — unlike the fill/stroke solid-color path), parse
-//!   failure → opaque white.
+//!   {0,1,2}); a conic, image, video, or shader stroke paints nothing;
+//! - stops are clamped to `[0, 1]` and sorted, preserving duplicate positions
+//!   for hard stops (matching CSS and SVG/PDF);
+//! - stop colors parse via `color_to_normalized_rgba` (no `"transparent"`
+//!   keyword, no lowercase retry), falling back to opaque white on parse failure.
 
 use bytemuck::{Pod, Zeroable};
 use moda_scene::paint::{
@@ -117,7 +108,7 @@ impl std::ops::DerefMut for GradientBody {
 }
 
 // ---------------------------------------------------------------------------
-// Gradient model (WebGPUGradientSystem port)
+// Gradient model
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -128,8 +119,7 @@ pub struct GradientStop {
 
 /// How far outside its box a gradient point may sit, and the largest radial radius, in percent of the box (a
 /// safety bound against overflow, not a design limit: one gradient spread over several layers places each layer's
-/// ends and radii far outside it, `gradientAcross.ts`). The WGSL (`path-gradient`, `shape-gradient`,
-/// `mask-coverage`) and the SVG / PDF exports (`svgPaint.ts`) use the same bound.
+/// ends and radii far outside it). The WGSL (`path-gradient`, `shape-gradient`, `mask-coverage`) uses the same bound.
 pub const MAX_POINT_PERCENTAGE: f64 = 100_000.0;
 const MAX_RADIAL_RADIUS: f64 = 100_000.0;
 
@@ -140,7 +130,7 @@ fn clamp_point(p: (f64, f64)) -> (f64, f64) {
     )
 }
 
-/// rotation normalization: `((r % 360) + 360) % 360` (`:399-407`).
+/// Normalize rotation angle in degrees to `[0, 360)`.
 fn normalize_rotation_degrees(r: f64) -> f64 {
     let mut normalized = r % 360.0;
     if normalized < 0.0 {
@@ -149,8 +139,7 @@ fn normalize_rotation_degrees(r: f64) -> f64 {
     normalized
 }
 
-/// `parseGradientStops` (`WebGPUGradientSystem.ts:418-481`). `color_stops` is
-/// the raw `[offset, color, offset, color, …]` JSON array.
+/// Parse gradient stops from a raw `[offset, color, offset, color, …]` JSON array.
 pub fn parse_gradient_stops(color_stops: Option<&Vec<Value>>) -> Vec<GradientStop> {
     match color_stops {
         None => parse_stop_pairs(std::iter::empty()),
@@ -187,7 +176,7 @@ fn parse_stop_pairs<'a>(pairs: impl Iterator<Item = (f64, Option<&'a str>)>) -> 
         let validated_offset = if offset.is_finite() { offset.clamp(-limit, limit) } else { 0.0 };
         let color = match color_value {
             Some(s) => color_to_normalized_rgba(s).unwrap_or(white),
-            None => white, // variable refs / non-strings → white (TODO in TS)
+            None => white, // unresolved variable refs / non-string stop colors fall back to white
         };
         let clamped = Rgba {
             r: color.r.clamp(0.0, 1.0),
@@ -322,7 +311,7 @@ pub fn stroke_gradient_type(node: &RawNode) -> Option<StrokeGradientType> {
     moda_scene::paint::with_top_stroke(node, |s| s.and_then(stroke_gradient_type_of))
 }
 
-/// `hasVisibleGradientStroke` (`WebGPUPathRenderer.ts:154-156`).
+/// Returns true if the node's top stroke is a supported gradient with positive width.
 pub fn has_visible_gradient_stroke(node: &RawNode) -> bool {
     moda_scene::paint::with_top_stroke(node, |s| s.is_some_and(|s| stroke_gradient_type_of(s).is_some() && s.width > 0.0))
 }
@@ -363,7 +352,8 @@ pub fn gradient_has_transparency(node: &RawNode) -> bool {
     }
 }
 
-/// `strokeGradientHasTransparency` (`utils/gradientHelpers.ts:120-137`).
+/// Returns true if the node's top stroke is a gradient with at least one
+/// translucent stop.
 pub fn stroke_gradient_has_transparency(node: &RawNode) -> bool {
     moda_scene::paint::with_top_stroke(node, |s| {
         s.is_some_and(|s| {
@@ -374,7 +364,7 @@ pub fn stroke_gradient_has_transparency(node: &RawNode) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Paint builders (gradientPaintBuilders.ts ports)
+// Paint builders
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -408,7 +398,8 @@ fn pt(p: &PaintPoint) -> (f64, f64) {
     (p.x, p.y)
 }
 
-/// `createLinearGradient` (`WebGPUGradientSystem.ts:484-516`).
+/// Validate and clamp a linear gradient's endpoints and stops (degenerate
+/// `< 1%` spans fall back to `+50%` along X).
 fn create_linear(l: &LinearGradientPaint) -> ((f64, f64), (f64, f64), Vec<GradientStop>) {
     let valid_start = clamp_point(pt(&l.start));
     let mut valid_end = clamp_point(pt(&l.end));
@@ -420,7 +411,8 @@ fn create_linear(l: &LinearGradientPaint) -> ((f64, f64), (f64, f64), Vec<Gradie
     (valid_start, valid_end, parse_paint_stops(&l.stops))
 }
 
-/// `createRadialGradient` (`WebGPUGradientSystem.ts:521-553`).
+/// Validate and clamp a radial/diamond gradient's center, radii (zero defaults
+/// to `50%`), rotation (radians), and stops.
 fn create_radial(r: &RadialGradientPaint) -> ((f64, f64), (f64, f64), f64, Vec<GradientStop>) {
     let valid_center = clamp_point(pt(&r.center));
     let mut final_rx = r.radius_x.max(0.0).min(MAX_RADIAL_RADIUS);
@@ -440,7 +432,7 @@ fn create_radial(r: &RadialGradientPaint) -> ((f64, f64), (f64, f64), f64, Vec<G
     )
 }
 
-/// `createConicGradient` (`WebGPUGradientSystem.ts:560-580`).
+/// Validate and clamp a conic gradient's center, start angle (radians), and stops.
 fn create_conic(c: &ConicGradientPaint) -> ((f64, f64), f64, Vec<GradientStop>) {
     let valid_center = clamp_point(pt(&c.center));
     let angle_radians = normalize_rotation_degrees(c.angle).to_radians();
@@ -467,14 +459,13 @@ fn point_color(color: &Value) -> Rgba {
     }
 }
 
-/// A freeform gradient packed for `calculateFreeformColor`
-/// (path-gradient.wgsl): `(count, points, colours)`. The first
-/// [`MAX_FREEFORM_POINTS`] points count (as `placeFreeform` in
-/// `core/scene/freeformGradient.ts`): lone points first, then each line of
-/// two or more points (by first appearance), its points in array order,
-/// linked to the next (`link` 1) up to the last (`link` 2). A line of one
-/// point is a lone point. Positions stay in the 0-100 box space and spread
-/// in % (the shader scales both by the gradient box).
+/// Pack a freeform gradient for `calculateFreeformColor` (`path-gradient.wgsl`):
+/// `(count, points, colors)`. Only the first [`MAX_FREEFORM_POINTS`] points are
+/// included: lone points first, then each line of two or more points (by first
+/// appearance), its points in array order, linked to the next (`link = 1`) up
+/// to the last (`link = 2`). A line of one point is treated as a lone point.
+/// Positions stay in `0..=100` box percent and spread in `%` (the shader scales
+/// both by the gradient box).
 pub fn pack_freeform(
     f: &FreeformGradientPaint,
 ) -> (
@@ -522,11 +513,11 @@ pub fn pack_freeform(
     (ordered.len() as u32, points, colors)
 }
 
-/// Each packed freeform point's colour slope (box px) and reach, as
-/// `withSlopes` in `core/scene/freeformGradient.ts`: the least-squares fit
-/// (weights `1/d⁴`, ridge `1e-3` of the trace) of the colour change to every
-/// other packed point; the reach is twice the nearest other point's distance.
-/// Line points (`link` > 0) keep no slope. `size` is the gradient box's size.
+/// Compute each packed freeform point's color slope (in box px) and reach:
+/// the least-squares fit (weights `1/d⁴`, ridge `1e-3` of the trace) of the
+/// color change to every other packed point; reach is twice the nearest other
+/// point's distance. Line points (`link > 0`) keep no slope. `size` is the
+/// gradient box's size.
 pub fn freeform_slopes(
     count: u32,
     points: &[[f32; 4]; MAX_FREEFORM_POINTS],
@@ -590,9 +581,9 @@ pub fn freeform_slopes(
     (slopes, reach)
 }
 
-/// `buildFillGradientPaint` (`gradientPaintBuilders.ts:72-140`) for one fill
-/// paint. `transparent_solid_fill` mirrors `options.transparentSolidFill` (the
-/// pattern/shader gradient-stroke overlay case).
+/// Build GPU fill-gradient paint data for one fill paint.
+/// `transparent_solid_fill` zeros out solid fills for the pattern/shader
+/// gradient-stroke overlay case.
 pub fn fill_gradient_paint(
     paint: Option<&Paint>,
     transparent_solid_fill: bool,
@@ -700,8 +691,8 @@ pub fn build_fill_gradient_paint(
     fill_gradient_paint(fill_paint(node).as_ref(), transparent_solid_fill)
 }
 
-/// `buildStrokeGradientPaint` (`gradientPaintBuilders.ts:148-196`) for one
-/// stroke (`None`: no stroke, transparent).
+/// Build GPU stroke-gradient paint data for one stroke (`None`: no stroke,
+/// transparent).
 pub fn stroke_gradient_paint(stroke: Option<&Stroke>) -> StrokeGradientPaint {
     let white = Rgba {
         r: 1.0,
@@ -799,10 +790,9 @@ pub fn gradient_box(
     [x as f32, y as f32, w as f32, h as f32]
 }
 
-/// Pack the full `PathGradientData` instance for one node
-/// (`WebGPUPathRenderer.renderGradientPathInstances`,
-/// `WebGPUPathRenderer.ts:1670-1805`). `vertex_offset`/`vertex_count` are
-/// executor-time values; pass 0 at plan time and fix up at upload.
+/// Pack the full `PathGradientData` instance for one node.
+/// `vertex_offset`/`vertex_count` are executor-time values; pass 0 at plan time
+/// and fix up at upload.
 #[allow(clippy::too_many_arguments)]
 pub fn build_gradient_instance(
     node: &RawNode,

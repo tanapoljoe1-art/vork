@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+mozjpeg = "0.10.13"
 num-traits = "0.2"
 base64 = "0.22"
 num-bigint = "0.4"
@@ -16,7 +17,9 @@ vork-audio = { path = "../vork-audio" }
 urlencoding = "2"
 vork-time = { path = "../vork-time" }
 vork-take = { path = "../vork-take" }
-getrandom = "0.4"
+# Keep proptest's getrandom features unified with release builds so `cargo test`
+# does not recompile getrandom -> tempfile -> 15 workspace crates.
+getrandom = { version = "0.4", features = ["std", "sys_rng"] }
 vork-std = { path = "../vork-std" }
 vork-mesh = { path = "../vork-mesh" }
 vork-splat = { path = "../vork-splat" }
@@ -40,7 +43,7 @@ bytemuck = { version = "1", features = ["derive"] }
 gltf = { version = "1.4", features = ["extras", "KHR_lights_punctual", "KHR_texture_transform", "extensions", "KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_ior", "KHR_materials_emissive_strength"] }
 blake3 = "1"
 url = "2.5"
-sha2 = "0.10"
+ring = "0.17"
 # Avoid zero-filling worst-case compression output; retain checked, safe cache reads.
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "checked-decode"] }
 memmap2 = "0.9"
@@ -63,7 +66,6 @@ lzma-rs = { version = "0.3", default-features = false }
 [dev-dependencies]
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 texture2ddecoder = "0.1.2"
-serde = { version = "1", features = ["derive"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]

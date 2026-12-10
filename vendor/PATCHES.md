@@ -9,7 +9,7 @@ Each row says why a patch exists and when it can be removed.
 | Worker GPU memory admission | wgpu-hal Vulkan and Metal allocation, including interop resources | `worker_memory_paths` and heavy shared-GPU render checks. Remove when upstream offers a shared worker allowance with allocation-time refusal. |
 | Passthrough MSL invariance | wgpu-hal, metal/device.rs | `scripts/check-metal --gpu`; remove when upstream preserves invariance for passthrough MSL |
 | Safe-math Naga MSL (WGSL modules) | wgpu-hal, metal/device.rs | `compute::tests::ray_techniques_match_authored_compute_instances` on Metal; remove when upstream compiles Naga MSL without fast math |
-| Safe-math passthrough MSL uses precise library functions | wgpu-hal, metal/device.rs | `pipelines::tests::frame_pixels_do_not_depend_on_variant_compile_timing` on Metal; remove when upstream exposes per-module MTLCompileOptions math settings |
+| Safe-math passthrough MSL uses precise library functions | wgpu-types shader.rs; wgpu-core device/resource.rs; wgpu-hal lib.rs, metal/{mod,device}.rs | `metal::device::compute_pipeline_tests::passthrough_safe_math_policy_applies_without_leading_pragmas` and `pipelines::tests::frame_pixels_do_not_depend_on_variant_compile_timing` on Metal; remove when upstream exposes per-module MTLCompileOptions math settings |
 | All Metal completions checked; failed teardown quarantined | wgpu-hal, metal/{completion,mod,device}.rs; wgpu-core device/queue.rs | `metal::completion::tests`, gpu_memory tests; remove when upstream checks every buffer before fence success and reports failed drains without destroying in-flight resources |
 | Native resource-limit error | wgpu-hal DeviceError::ResourceLimit and Metal pipeline layout; wgpu-core DeviceError conversion without device loss | `medium::tests::native_buffer_slot_limit_is_a_validation_error_not_device_loss` on Metal; remove when upstream reports per-stage Metal slot exhaustion as a validation error |
 | Shadow device-loss reason extension | wgpu-hal DeviceError::LostWithReason and Metal wait; wgpu-core device error conversion, loss delivery and queue teardown | `scripts/check-metal-contracts`, gpu_memory tests; remove when upstream carries native failed-buffer error and command label to the device-loss callback |
@@ -43,7 +43,7 @@ Each row says why a patch exists and when it can be removed.
 | Incremental Vulkan pipeline cache publication | wgpu-hal Vulkan pipeline_cache.rs and native executable creation | Keep until upstream can capture newly compiled recipes and release completed source caches on failed publication. |
 | Bounded native submission backlog | wgpu-hal Vulkan native_backlog.rs | Vulkan backlog tests check the shared pending-buffer limit and waiting for the necessary queue prefix. |
 | NVIDIA depth attachment alignment | wgpu-hal Vulkan device.rs | Keep while suballocated depth attachments need 64 KiB alignment on NVIDIA. |
-| Packaged Metal shader libraries | wgpu-hal Metal library_from_metallib.rs and device.rs | Keep until upstream accepts packaged metallib bytes for passthrough shaders. |
+| Packaged Metal shader libraries | wgpu-hal Metal library_from_metallib.rs, device.rs, metal_shader.rs, noop/{mod,metal_capture}.rs | Keep until upstream accepts packaged metallib bytes for passthrough and Naga-lowered shaders and captures finalized MSL on noop. |
 | Failed Vulkan pipeline creation cleanup | wgpu-hal Vulkan device.rs | Keep until upstream releases temporary shader modules on every failure and propagates driver device loss. |
 | Imported managed buffer accounting | wgpu-hal Vulkan device | Keep while OIDN imports managed allocations and their destruction debits the device counters. |
 | Runtime descriptor arrays for bindless Slang | wgpu-hal Vulkan adapter | Remove when upstream reports and requests runtimeDescriptorArray for this binding contract. |
@@ -52,7 +52,7 @@ Each row says why a patch exists and when it can be removed.
 | Thread-scoped external encoder signals | wgpu-hal Vulkan queue | Keep until upstream can reserve a signal for the producer’s next submit. |
 | Optional allocation scopes and targeted Vulkan placement | wgpu, wgpu-core, wgpu-hal Vulkan allocator | Keep while disposable render jobs need recoverable admission and large resources need size-aware placement. |
 | Native texture allocation sizes and submission callbacks | wgpu, wgpu-core, wgpu-hal Vulkan/Metal/D3D12 | Capture scheduling needs backend allocation sizes and the actual submission index. |
-| Installed Slang MSL capture | wgpu-hal noop and metal_shader.rs | Keep while macci-capture uses native Metal slot assignment and flexible-array specialization off device. |
+| Installed MSL capture | wgpu-hal noop and metal_shader.rs | Keep while macci-capture and macOS release shader preparation share native Metal slot assignment, flexible-array specialization, and Naga-to-MSL lowering off device. |
 | Material map component count ABI | ufbx generated Rust binding | Keep until the generated field matches the vendored C header’s byte width. |
 | Host allocator for triangulation and solid ingest | manifold native sources and Rust bridge | Keep until upstream can charge actual allocation sizes and transfer the live solid charge to the caller. |
 

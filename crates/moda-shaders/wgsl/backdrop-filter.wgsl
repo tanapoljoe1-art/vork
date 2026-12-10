@@ -1,18 +1,16 @@
-// backdrop-filter — (native-only; hand-authored, no TS-renderer twin).
+// backdrop-filter — hand-authored backdrop filter pass.
 //
-// The backdrop filter kinds of live-nodes stage 7b: grain, vignette, glaze,
-// displace and grade, one per pass over a backdrop split's copied region
-// (moda-engine backdrop/exec.rs, `BackdropOp::Filter`). Their parameters are
-// defined once in moda-scene's `backdrop_kinds.json` (moving to moda-code);
-// the planner (backdrop/plan.rs `filter_op`) resolves them to the uniforms
-// below in target pixels. The result goes back through the ordinary backdrop
-// composite (coverage / SDF, the frame's clip), like pixelate's.
+// Backdrop filter kinds: grain, vignette, glaze, displace and grade, one per
+// pass over a backdrop split's copied region (moda-engine backdrop/exec.rs,
+// `BackdropOp::Filter`). Their parameters are defined once in moda-scene's
+// `backdrop_kinds.json`; the planner (backdrop/plan.rs `filter_op`) resolves
+// them to the uniforms below in target pixels. The result goes back through
+// the ordinary backdrop composite (coverage / SDF, the frame's clip), like pixelate's.
 //
-// Colour: the layer stack is 8-bit gamma sRGB, premultiplied (motion-model
-// §12.7). The kinds whose working space is linear (grain, vignette, grade)
-// un-premultiply, decode sRGB to linear light, compute, and encode back at
-// their edges; glaze and displace work on the stored values (glaze is the W3C
-// blend formula, as CSS mix-blend-mode, so SVG / PDF can write it natively).
+// Colour: the layer stack is 8-bit gamma sRGB, premultiplied. The kinds whose
+// working space is linear (grain, vignette, grade) un-premultiply, decode sRGB
+// to linear light, compute, and encode back at their edges; glaze and displace
+// work on the stored values (glaze is the W3C blend formula).
 //
 // Coordinates: `nodeRect` is the node's rotated AABB in sample-texture px and
 // `shape` its local frame (rotation, local half-size, mirrored-y sign), the
@@ -89,27 +87,19 @@ fn valueNoise(q: vec2<f32>, salt: u32) -> f32 {
 }
 
 // ---- colour -------------------------------------------------------------------
-
-fn srgbToLinear(c: vec3<f32>) -> vec3<f32> {
-  return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-
-fn linearToSrgb(c: vec3<f32>) -> vec3<f32> {
-  let x = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
-  return select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308));
-}
+// #include "srgb.wgsl"
 
 // Premultiplied gamma pixel -> straight linear colour.
 fn toLinear(p: vec4<f32>) -> vec3<f32> {
   if (p.a <= 0.0) {
     return vec3<f32>(0.0);
   }
-  return srgbToLinear(clamp(p.rgb / p.a, vec3<f32>(0.0), vec3<f32>(1.0)));
+  return iecSrgbToLinear(clamp(p.rgb / p.a, vec3<f32>(0.0), vec3<f32>(1.0)));
 }
 
 // Straight linear colour at alpha `a` -> premultiplied gamma pixel.
 fn fromLinear(c: vec3<f32>, a: f32) -> vec4<f32> {
-  return vec4<f32>(linearToSrgb(c) * a, a);
+  return vec4<f32>(iecLinearToSrgb(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0))) * a, a);
 }
 
 // ---- W3C blend modes (Compositing and Blending Level 1 §10; the blend split's, backdrop/blend.rs) ----
@@ -263,7 +253,7 @@ fn vignette(p: vec2<f32>, src: vec4<f32>) -> vec4<f32> {
   let end = max(mix(mid, 1.41421356, u.p0.w), mid + 1e-3);
   let col = u.colors[0];
   let k = u.p0.x * smoothstep(mid, end, d) * col.a;
-  let c = mix(toLinear(src), srgbToLinear(col.rgb), k);
+  let c = mix(toLinear(src), iecSrgbToLinear(col.rgb), k);
   return fromLinear(c, src.a);
 }
 
@@ -356,7 +346,7 @@ fn grade(src: vec4<f32>) -> vec4<f32> {
   }
   let lifted = clamp(toLinear(src) * u.p0.rgb + vec3<f32>(u.p0.w), vec3<f32>(0.0), vec3<f32>(1.0));
   let curved = pow(lifted, vec3<f32>(u.p1.x));
-  let y = dot(curved, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let y = dot(curved, REC709_LUMINANCE);
   let graded = clamp(vec3<f32>(y) + (curved - vec3<f32>(y)) * u.p1.y, vec3<f32>(0.0), vec3<f32>(1.0));
   return fromLinear(graded, src.a);
 }

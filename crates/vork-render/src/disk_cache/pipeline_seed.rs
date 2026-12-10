@@ -3,7 +3,7 @@
 use std::io::Write as _;
 use anyhow::Context as _;
 use super::{Store, device_identity, entry_hasher, lock_store, read_pipeline};
-use sha2::{Digest, Sha256};
+use crate::sha256::Sha256;
 use std::{
     collections::HashSet,
     fs,
@@ -12,50 +12,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::SystemTime,
 };
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Index {
-    version: u32,
-    seeds: std::collections::BTreeMap<String, SeedAsset>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SeedAsset {
-    pub name: String,
-    pub sha256: String,
-}
-
-#[cfg(target_os = "linux")]
-pub const SEED_PLATFORM: &str = "linux-x64";
-#[cfg(windows)]
-pub const SEED_PLATFORM: &str = "windows-x64";
-#[cfg(target_os = "macos")]
-pub const SEED_PLATFORM: &str = "darwin-arm64";
-
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub fn pipeline_seed_asset(bytes: &[u8], key: &str) -> anyhow::Result<SeedAsset> {
-    use anyhow::{Context, ensure};
-    let mut index: Index = serde_json::from_slice(bytes)?;
-    ensure!(index.version == 1, "unsupported cache index");
-    let asset = index
-        .seeds
-        .remove(key)
-        .context("no matching GPU and driver")?;
-    let version = env!("CARGO_PKG_VERSION");
-    ensure!(
-        asset.name == format!("vork-seed-{version}-{}-{key}.tar.gz", SEED_PLATFORM),
-        "invalid cache asset name"
-    );
-    ensure!(
-        asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid cache digest"
-    );
-    Ok(asset)
-}
 
 pub(super) fn backend_key(device: &wgpu::Device) -> Option<Vec<u8>> {
     // SAFETY: only query the validation key of the live device, through its guard.
@@ -88,6 +44,16 @@ fn vulkan_key(properties: &ash::vk::PhysicalDeviceProperties) -> [u8; 32] {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn probe_driver_cache_families<T>(
+    path_supported: bool,
+    mut admit: impl FnMut(PipelineFamily) -> Option<T>,
+) -> Option<T> {
+    let general = admit(PipelineFamily::General)?;
+    if path_supported { admit(PipelineFamily::QueuedPath)?; }
+    Some(general)
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn probe_seed_families<T>(
     prepare: Option<impl FnOnce()>,
     mut admit: impl FnMut(PipelineFamily) -> Option<T>,
@@ -110,6 +76,9 @@ pub(crate) fn pending_seed_download(
     device: &wgpu::Device,
     adapter: &wgpu::AdapterInfo,
 ) -> Option<(String, PathBuf)> {
+    if cloud_seed_base().is_none() {
+        return None;
+    }
     let key = seed_identity(device_identity(adapter), &backend_key(device)?);
     let key = key.to_hex().to_string();
     let (directory, from_download_cache) = seed_directory(super::shipped_shaders()?, &key)?;
@@ -118,13 +87,18 @@ pub(crate) fn pending_seed_download(
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn has_pipeline_seed_candidate(adapter: &wgpu::Adapter, fetch: bool) -> bool {
+pub(crate) fn vulkan_adapter_seed_key(adapter: &wgpu::Adapter) -> Option<blake3::Hash> {
     // SAFETY: query properties through the live HAL adapter's instance.
-    let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else { return false; };
+    let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
     let properties = unsafe {
         hal.shared_instance().raw_instance().get_physical_device_properties(hal.raw_physical_device())
     };
-    let key = seed_identity(device_identity(&adapter.get_info()), &vulkan_key(&properties));
+    Some(seed_identity(device_identity(&adapter.get_info()), &vulkan_key(&properties)))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn has_pipeline_seed_candidate(adapter: &wgpu::Adapter, fetch: bool) -> bool {
+    let Some(key) = vulkan_adapter_seed_key(adapter) else { return false; };
     let key_hex = key.to_hex();
     let local = || {
         let root = super::cache_root();
@@ -138,21 +112,16 @@ pub(crate) fn has_pipeline_seed_candidate(adapter: &wgpu::Adapter, fetch: bool) 
     let Some(shaders) = super::shipped_shaders() else { return local(); };
     let Some((directory, from_download_cache)) = seed_directory(shaders, &key_hex) else { return local(); };
     if from_download_cache {
-        let index = shaders.join("pipeline-seed-index.json");
-        (fetch && cloud_seed_base().is_some()) || downloaded_seed_candidate(&directory, &index, &key_hex, fetch) || local()
+        (fetch && cloud_seed_base().is_some()) || has_complete_seed_pair(&directory, &key_hex) || local()
     } else {
         downloaded_seed_files(&directory, &key_hex).iter().any(|file| file.is_file()) || local()
     }
 }
 
-#[cfg(target_os = "linux")]
-fn downloaded_seed_candidate(directory: &Path, index: &Path, key: &str, fetch: bool) -> bool {
-    has_complete_seed_pair(directory, key)
-        || (fetch && fs::read(index).ok().is_some_and(|bytes| pipeline_seed_asset(&bytes, key).is_ok()))
-}
-
-// The exporter reads this literal from a target binary without executing it.
+// Build metadata and `vork release-cache-inputs --portable` expose these identities
+// directly without scanning executable bytes.
 const PORTABLE_CATALOGUE: &str = concat!("vork-portable-catalogue-v1/", env!("VORK_PORTABLE_CATALOGUE"), "/");
+const NATIVE_CATALOGUE_PROTOCOL: &str = env!("VORK_NATIVE_CATALOGUE_PROTOCOL");
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,10 +141,11 @@ pub(crate) struct RasterCapabilities {
     pub(crate) enabled_features: wgpu::wgt::FeatureBits,
     pub(crate) downlevel: u32,
     pub(crate) formats: std::collections::BTreeMap<String, u32>,
+    pub(crate) unorm16_mips: u8,
 }
 
 impl RasterCapabilities {
-    fn capture(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+    pub(crate) fn capture(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
         let formats = std::cell::RefCell::new(std::collections::BTreeMap::new());
         let downlevel = adapter.get_downlevel_capabilities().flags;
         moda_engine::device::SampleCounts::from_target(device.features(), downlevel, |format| {
@@ -183,8 +153,10 @@ impl RasterCapabilities {
             formats.borrow_mut().insert(format!("{format:?}"), flags.bits());
             flags
         });
+        let unorm16_mips = crate::materials::Unorm16MipSupport::query(adapter, device).bits();
         Self { adapter: adapter.get_info(), limits: adapter.limits(), features: adapter.features().bits(),
-            enabled_features: device.features().bits(), downlevel: downlevel.bits(), formats: formats.into_inner() }
+            enabled_features: device.features().bits(), downlevel: downlevel.bits(),
+            formats: formats.into_inner(), unorm16_mips }
     }
 
     pub(crate) fn sample_counts(&self, features: wgpu::Features) -> anyhow::Result<moda_engine::device::SampleCounts> {
@@ -196,6 +168,15 @@ impl RasterCapabilities {
         });
         anyhow::ensure!(!missing.get(), "target receipt lacks current texture format query");
         Ok(counts)
+    }
+
+    pub(crate) fn unorm16_mips(&self, features: wgpu::Features) -> anyhow::Result<crate::materials::Unorm16MipSupport> {
+        let support = crate::materials::Unorm16MipSupport::from_bits(self.unorm16_mips)?;
+        anyhow::ensure!(
+            support.bits() == 0 || crate::materials::Unorm16MipSupport::device_supported(features),
+            "target receipt claims 16-bit unorm mip support without required device features",
+        );
+        Ok(support)
     }
 }
 
@@ -211,17 +192,30 @@ struct Target {
 
 impl Target {
     fn current(device: &wgpu::Device, info: &wgpu::AdapterInfo) -> anyhow::Result<Self> {
-        #[cfg(target_os = "macos")]
-        let output = std::process::Command::new("sysctl").args(["-n", "kern.osversion"]).output()?;
-        #[cfg(target_os = "windows")]
-        let output = std::process::Command::new("cmd").args(["/c", "ver"]).output()?;
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let output = std::process::Command::new("uname").arg("-r").output()?;
-        let os_build = std::str::from_utf8(&output.stdout)?.trim().to_owned();
-        anyhow::ensure!(output.status.success() && !os_build.is_empty(), "cannot identify operating system build");
+        let os_build = Self::os_build()?;
         Ok(Self { backend: format!("{:?}", info.backend), adapter: device_identity(info).to_hex().to_string(),
             driver_validation: backend_key(device).map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect()).ok_or_else(|| anyhow::anyhow!("missing driver validation key"))?,
             os: std::env::consts::OS.to_owned(), os_build })
+    }
+
+    fn os_build() -> anyhow::Result<String> {
+        // On Linux Vulkan, native pipeline cache compatibility depends on
+        // driver_validation (driver_version + pipeline_cache_uuid) and adapter,
+        // not the host kernel patch release (uname -r).
+        #[cfg(target_os = "linux")]
+        return Ok("linux".to_owned());
+        #[cfg(not(target_os = "linux"))]
+        {
+            #[cfg(target_os = "macos")]
+            let output = std::process::Command::new("sysctl").args(["-n", "kern.osversion"]).output()?;
+            #[cfg(target_os = "windows")]
+            let output = std::process::Command::new("cmd").args(["/c", "ver"]).output()?;
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let output = std::process::Command::new("uname").arg("-r").output()?;
+            let os_build = std::str::from_utf8(&output.stdout)?.trim().to_owned();
+            anyhow::ensure!(output.status.success() && !os_build.is_empty(), "cannot identify operating system build");
+            Ok(os_build)
+        }
     }
 
     fn identity(&self) -> anyhow::Result<String> {
@@ -231,8 +225,9 @@ impl Target {
 
 impl CapabilityReceipt {
     fn capture(device: &wgpu::Device, adapter: &wgpu::Adapter, prepare: bool) -> anyhow::Result<(Self, Vec<blake3::Hash>)> {
-        let (path, stages) = crate::passes::path::PathCapabilities::capture(device, prepare)?;
-        Ok((Self { version: 1, target: Target::current(device, &adapter.get_info())?,
+        let info = adapter.get_info();
+        let (path, stages) = crate::passes::path::PathCapabilities::capture(device, &info, prepare)?;
+        Ok((Self { version: 1, target: Target::current(device, &info)?,
             raster: RasterCapabilities::capture(adapter, device),
             path }, stages))
     }
@@ -242,7 +237,7 @@ impl CapabilityReceipt {
         anyhow::ensure!(self.target.os == std::env::consts::OS, "recipe enumeration requires a target-platform executable");
         anyhow::ensure!(self.target.adapter == device_identity(&self.raster.adapter).to_hex().as_str()
             && self.target.backend == format!("{:?}", self.raster.adapter.backend), "target receipt adapter mismatch");
-        let stages = self.path.recipes(None, false)?;
+        let stages = self.path.recipes(None, &self.raster.adapter, false)?;
         setup_catalogue(expected_target, &self.raster, true, stages)
     }
 }
@@ -253,7 +248,7 @@ fn setup_catalogue(
     let mut hash = blake3::Hasher::new();
     // Each stage already identifies its compiled bytes. The build-cache
     // proxy and its installation layout are not native pipeline inputs.
-    hash.update(b"vork-native-catalogue-v2");
+    hash.update(concat!("vork-native-catalogue-", env!("VORK_NATIVE_CATALOGUE_PROTOCOL")).as_bytes());
     hash.update(vork_slang::VERSION.as_bytes());
     hash.update(expected_target.as_bytes());
     hash.update(crate::Renderer::common_raster_recipes(raster, path)?.as_bytes());
@@ -279,18 +274,24 @@ pub fn capture_release_capabilities() -> anyhow::Result<serde_json::Value> {
 }
 
 #[doc(hidden)]
+pub fn portable_cache_inputs() -> serde_json::Value {
+    serde_json::json!({"portable": PORTABLE_CATALOGUE, "native_protocol": NATIVE_CATALOGUE_PROTOCOL})
+}
+
+#[doc(hidden)]
 pub fn release_cache_inputs(path: &Path, target: &str) -> anyhow::Result<serde_json::Value> {
     let mut receipt: CapabilityReceipt = serde_json::from_slice(&fs::read(path)?)?;
-    let native = format!("vork-native-catalogue-v2/{}/", receipt.recipe(target)?);
+    let native = format!("vork-native-catalogue-{NATIVE_CATALOGUE_PROTOCOL}/{}/", receipt.recipe(target)?);
     Ok(serde_json::json!({"native": native, "portable": PORTABLE_CATALOGUE}))
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn setup_recipe(device: &wgpu::Device, adapter: &wgpu::Adapter, path: bool) -> anyhow::Result<blake3::Hash> {
-    let target = Target::current(device, &adapter.get_info())?;
+    let info = adapter.get_info();
+    let target = Target::current(device, &info)?;
     let raster = RasterCapabilities::capture(adapter, device);
     let stages = if path {
-        crate::passes::path::PathCapabilities::capture(device, false)?.1
+        crate::passes::path::PathCapabilities::capture(device, &info, false)?.1
     } else {
         Vec::new()
     };
@@ -327,6 +328,8 @@ pub(crate) struct NativeWriter {
 struct Generation {
     digest: Option<[u8; 32]>,
     keys: Vec<u8>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    absorbed_segments: std::collections::BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -416,9 +419,10 @@ impl NativeWriter {
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    pub(crate) fn read_segments(&self, mut import: impl FnMut(&[u8], &[[u8; 32]])) {
+    pub(crate) fn list_segment_paths(&self) -> Vec<PathBuf> {
         let prefix = self.segment_prefix();
-        let Ok(entries) = fs::read_dir(self.blob.parent().unwrap()) else { return; };
+        let Ok(entries) = fs::read_dir(self.blob.parent().unwrap()) else { return Vec::new(); };
+        let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(_) = path.file_name().and_then(|name| name.to_str())
@@ -426,31 +430,141 @@ impl NativeWriter {
                 .and_then(|name| name.strip_suffix(".entry"))
                 .and_then(|digest| blake3::Hash::from_hex(digest).ok())
             else { continue; };
-            let Some(bytes) = super::read_mapped(&path) else { continue; };
-            let Some((count, payload)) = bytes.split_first_chunk::<8>() else { continue; };
-            let Some(size) = usize::try_from(u64::from_le_bytes(*count)).ok().and_then(|count| count.checked_mul(32))
-            else { continue; };
-            let Some((keys, data)) = payload.split_at_checked(size) else { continue; };
-            // The entry checksum already binds these bytes to this exact filename.
-            if data.is_empty() {
+            let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            found.push((mtime, path));
+        }
+        // Newest first so recent scene segments take precedence and stale ones stay untouched.
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        found.into_iter().map(|(_, path)| path).collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn load_segment(&self, path: &Path, mut import: impl FnMut(&[u8], &[[u8; 32]]) -> bool) -> Option<usize> {
+        let expected_tag = current_segment_header_tag();
+        let bytes = super::read_mapped(path)?;
+        let (header, payload) = bytes.split_first_chunk::<8>()?;
+        let count = decode_segment_header(*header, expected_tag)?;
+        let size = count.checked_mul(32)?;
+        let (keys, data) = payload.split_at_checked(size)?;
+        // The entry checksum already binds these bytes to this exact filename.
+        if data.is_empty() {
+            return None;
+        }
+        let (keys, []) = keys.as_chunks::<32>() else { unreachable!("recipe alignment") };
+        if import(data, keys) {
+            self.generation.lock().unwrap().absorbed_segments.insert(path.to_path_buf());
+            Some(data.len())
+        } else {
+            None
+        }
+    }
+
+    /// Scan segment headers newest-first without hashing full payloads or
+    /// touching mtimes. Keyed segments are returned as a recipe -> path index
+    /// for on-demand loading so stale segments from previous builds/scenes are
+    /// never merged into the live driver cache; unkeyed segments (and a small
+    /// unseeded budget when no prepared archive exists) are imported eagerly.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn index_segments(
+        &self,
+        prepared_keys: &HashSet<[u8; 32]>,
+        prepared_empty: bool,
+        mut import: impl FnMut(&[u8], &[[u8; 32]]) -> bool,
+    ) -> std::collections::HashMap<[u8; 32], PathBuf> {
+        const MAX_EAGER_UNKEYED_SEGMENTS: usize = 16;
+        const MAX_EAGER_UNKEYED_BYTES: usize = 32 * 1024 * 1024;
+        const MAX_EAGER_UNSEEDED_SEGMENTS: usize = 8;
+        const MAX_EAGER_UNSEEDED_BYTES: usize = 24 * 1024 * 1024;
+
+        let mut deferred = std::collections::HashMap::new();
+        let mut eager_loaded = HashSet::new();
+        let (mut unkeyed_count, mut unkeyed_bytes) = (0usize, 0usize);
+        let (mut unseeded_count, mut unseeded_bytes) = (0usize, 0usize);
+
+        for path in self.list_segment_paths() {
+            let Some(keys) = peek_segment_keys(&path) else { continue; };
+            if keys.is_empty() {
+                if unkeyed_count < MAX_EAGER_UNKEYED_SEGMENTS && unkeyed_bytes < MAX_EAGER_UNKEYED_BYTES {
+                    if let Some(bytes) = self.load_segment(&path, &mut import) {
+                        unkeyed_count += 1;
+                        unkeyed_bytes += bytes;
+                    }
+                }
                 continue;
             }
-            let (keys, []) = keys.as_chunks::<32>() else { unreachable!("recipe alignment") };
-            import(data, keys);
+            if keys.iter().all(|key| prepared_keys.contains(key) || eager_loaded.contains(key)) {
+                continue;
+            }
+            if prepared_empty && unseeded_count < MAX_EAGER_UNSEEDED_SEGMENTS && unseeded_bytes < MAX_EAGER_UNSEEDED_BYTES {
+                if let Some(bytes) = self.load_segment(&path, &mut import) {
+                    unseeded_count += 1;
+                    unseeded_bytes += bytes;
+                    eager_loaded.extend(keys);
+                    continue;
+                }
+            }
+            for key in keys {
+                if !prepared_keys.contains(&key) && !eager_loaded.contains(&key) {
+                    deferred.entry(key).or_insert_with(|| path.clone());
+                }
+            }
+        }
+        deferred
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+    pub(crate) fn read_segments(&self, mut import: impl FnMut(&[u8], &[[u8; 32]]) -> bool) {
+        for path in self.list_segment_paths() {
+            let _ = self.load_segment(&path, &mut import);
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn publish_segment(&self, data: &[u8], recipes: &[[u8; 32]]) -> io::Result<bool> {
         let keys = recipes.as_flattened();
-        let count = (recipes.len() as u64).to_le_bytes();
-        let id = blake3::Hasher::new().update(&count).update(keys).update(data).finalize();
+        let header = encode_segment_header(recipes.len(), current_segment_header_tag())
+            .expect("segment recipe count fits in u32");
+        let id = blake3::Hasher::new().update(&header).update(keys).update(data).finalize();
         let path = self.blob.with_file_name(format!("{}{id}.entry", self.segment_prefix()));
-        if super::read_mapped(&path).is_some() {
-            return Ok(true);
-        }
         // A failed segment publication must leave all prior cache data available.
-        super::publish_entry(&path, &[&count, keys, data], false)
+        let written = super::read_mapped(&path).is_some()
+            || super::publish_entry(&path, &[&header, keys, data], false)?;
+        if written {
+            self.generation.lock().unwrap().absorbed_segments.insert(path);
+        }
+        Ok(written)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn has_absorbed_segments(&self) -> bool {
+        !self.generation.lock().unwrap().absorbed_segments.is_empty()
+    }
+
+    /// Publish a consolidated native archive and its recipe ledger under one
+    /// store lock, crediting segments already absorbed into this generation
+    /// and unlinking only those superseded segment files after both land.
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) fn publish_consolidated(&self, payload: &[u8], keys: &[u8]) -> io::Result<bool> {
+        let mut state = self.generation.lock().unwrap();
+        let root = self.blob.parent().unwrap();
+        let _guard = lock_store(root)?;
+        let mut replaced: Vec<&Path> = Vec::with_capacity(2 + state.absorbed_segments.len());
+        replaced.push(&self.blob);
+        replaced.push(&self.ledger);
+        replaced.extend(state.absorbed_segments.iter().map(PathBuf::as_path));
+        if !super::reserve(root, payload.len() as u64 + keys.len() as u64 + 96, &replaced, &[], true)? {
+            return Ok(false);
+        }
+        // Between the renames readers reject the preceding ledger's digest,
+        // while absorbed segments remain intact until both files land.
+        let digest = super::publish_locked(&self.blob, &[payload])?;
+        super::publish_locked(&self.ledger, &[digest.as_bytes(), keys])?;
+        state.digest = Some(*digest.as_bytes());
+        state.keys = keys.to_vec();
+        for segment in std::mem::take(&mut state.absorbed_segments) {
+            let _ = fs::remove_file(segment);
+        }
+        Ok(true)
     }
 
     pub(crate) fn publish_keys(&self, payload: &[u8]) -> io::Result<bool> {
@@ -605,6 +719,11 @@ impl Store {
         Some(opened)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_writer(&self) -> Option<Arc<NativeWriter>> {
+        self.native.clone()
+    }
+
     fn select_pipeline(
         &self,
         blob: &Path,
@@ -671,6 +790,7 @@ impl Store {
         *writer.generation.lock().unwrap() = Generation {
             digest: Some(input.digest()),
             keys: input.keys().to_vec(),
+            ..Default::default()
         };
     }
 
@@ -892,14 +1012,15 @@ fn snapshot_has_declared_size(path: &Path) -> io::Result<bool> {
     let mut prefix = [0; 36];
     file.read_exact(&mut prefix)?;
     let len = u32::from_le_bytes(prefix[32..].try_into().unwrap()) as usize;
-    if len > MAX_MANIFEST_BYTES || size < 36 + len as u64 {
+    if len == 0 || len > MAX_MANIFEST_BYTES || size < 36 + len as u64 {
         return Ok(false);
     }
     let mut header = vec![0; len];
     file.read_exact(&mut header)?;
-    let manifest: Manifest = serde_json::from_slice(&header)?;
-    Ok(manifest.version == 3 && manifest.entries.len() >= 2 &&
-        manifest.entries.iter().try_fold(36 + len as u64, |total, (_, bytes)| total.checked_add(*bytes as u64)) == Some(size))
+    let Ok(manifest) = Manifest::parse(&header) else {
+        return Ok(false);
+    };
+    Ok(manifest.entries.iter().try_fold(36 + len as u64, |total, (_, bytes)| total.checked_add(*bytes)) == Some(size))
 }
 
 pub(super) fn downloaded_seed_directories(dir: &Path) -> impl Iterator<Item = (SystemTime, u64, PathBuf)> {
@@ -979,11 +1100,13 @@ fn seed_directory_for_blob(blob: &Path) -> Option<PathBuf> {
 pub fn cloud_seed_build() -> Option<&'static str> {
     static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     BUILD.get_or_init(|| {
-        let mut binary = fs::File::open(std::env::current_exe().ok()?).ok()?;
-        let mut hash = blake3::Hasher::new();
-        std::io::copy(&mut binary, &mut hash).ok()?;
-        Some(hash.finalize().to_hex().to_string())
+        let binary = fs::File::open(std::env::current_exe().ok()?).ok()?;
+        Some(blake3::Hasher::new().update_reader(binary).ok()?.finalize().to_hex().to_string())
     }).as_deref()
+}
+
+pub fn explicit_cloud_seed_url() -> bool {
+    std::env::var_os("VORK_NATIVE_CACHE_URL").is_some_and(|value| !value.is_empty())
 }
 
 pub fn cloud_seed_base() -> Option<String> {
@@ -993,36 +1116,166 @@ pub fn cloud_seed_base() -> Option<String> {
     (!base.is_empty()).then_some(base)
 }
 
-fn seed_directory(shaders: &Path, _key: &str) -> Option<(PathBuf, bool)> {
+fn downloaded_seed_directory(key: &str) -> Option<PathBuf> {
+    if !super::disk_cache_enabled() {
+        return None;
+    }
+    let build = cloud_seed_build()?;
+    Some(super::cache_root().join("pipeline-seeds").join(format!("{key}-{build}")))
+}
+
+fn seed_directory(shaders: &Path, key: &str) -> Option<(PathBuf, bool)> {
     let imported = shaders.join("pipeline-seeds");
-    if std::env::var_os("VORK_NATIVE_CACHE_URL").is_none() && has_complete_seed_pair(&imported, _key) {
+    if !explicit_cloud_seed_url() && has_complete_seed_pair(&imported, key) {
         return Some((imported, false));
     }
-    if super::disk_cache_enabled() && cloud_seed_base().is_some() {
-        let build = cloud_seed_build()?;
-        return Some((super::cache_root().join("pipeline-seeds").join(format!("{_key}-{build}")), true));
-    }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    if shaders.join("pipeline-seed-index.json").is_file()
-        && !has_complete_seed_pair(&imported, _key)
+    if let Some(downloaded) = downloaded_seed_directory(key)
+        && (cloud_seed_base().is_some() || has_complete_seed_pair(&downloaded, key))
     {
-        if !super::disk_cache_enabled() {
-            return None;
-        }
-        let root = super::cache_root();
-        let index = fs::read(shaders.join("pipeline-seed-index.json")).ok()?;
-        let asset = pipeline_seed_asset(&index, _key).ok()?;
-        return Some((root.join("pipeline-seeds").join(format!("{_key}-{}", asset.sha256)), true));
+        return Some((downloaded, true));
     }
     Some((imported, false))
 }
 
-#[derive(serde::Deserialize)]
-struct Manifest<'a> {
+#[cfg(target_os = "linux")]
+pub fn has_local_pipeline_seed(binary: &Path) -> bool {
+    has_local_pipeline_seed_in(binary, &super::cache_root(), super::disk_cache_enabled(), cloud_seed_build())
+}
+
+#[cfg(target_os = "linux")]
+fn has_local_pipeline_seed_in(binary: &Path, cache_root: &Path, cache_enabled: bool, build: Option<&str>) -> bool {
+    if binary.parent().is_some_and(|root| root.join("shaders/pipeline-seeds").is_dir()) {
+        return true;
+    }
+    if !cache_enabled {
+        return false;
+    }
+    if let Some(build) = build {
+        let suffix = format!("-{build}");
+        if fs::read_dir(cache_root.join("pipeline-seeds")).into_iter().flatten().flatten().any(|entry| {
+            entry.path().is_dir()
+                && entry.file_name().to_str().is_some_and(|name| name.ends_with(&suffix))
+        }) {
+            return true;
+        }
+    }
+    fs::read_dir(cache_root).into_iter().flatten().flatten().any(|entry| {
+        entry.file_name().to_str().is_some_and(|name| name.ends_with(".pipeline-v3.donor.entry"))
+    })
+}
+
+const SEED_MANIFEST_VERSION: u32 = 3;
+#[cfg(test)]
+const SEED_SUFFIX: &str = ".pipeline-v3.vorkseed";
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_portable_catalogue(s: &str) -> bool {
+    s.strip_prefix("vork-portable-catalogue-v1/")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .is_some_and(is_lower_hex_64)
+}
+
+#[cfg(test)]
+fn seed_target_names(name: &str) -> anyhow::Result<(String, String)> {
+    let stem = name
+        .strip_suffix(SEED_SUFFIX)
+        .ok_or_else(|| anyhow::anyhow!("invalid pipeline seed name: {name}"))?;
+    let identity = stem.strip_suffix(".queued-path").unwrap_or(stem);
+    anyhow::ensure!(is_lower_hex_64(identity), "invalid pipeline seed name: {name}");
+    Ok((format!("{stem}{LEDGER_SUFFIX}"), format!("{stem}{BLOB_SUFFIX}")))
+}
+
+struct Manifest {
     version: u32,
-    portable_catalogue: Option<&'a str>,
-    #[serde(borrow)]
-    entries: Vec<(&'a str, usize)>,
+    portable_catalogue: Option<String>,
+    entries: Vec<(String, u64)>,
+}
+
+impl<'de> serde::Deserialize<'de> for Manifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Manifest;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a pipeline seed manifest JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                use serde::de::Error as _;
+
+                let mut version = None;
+                let mut portable_catalogue = None;
+                let mut entries = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "version" => {
+                            if version.is_some() {
+                                return Err(A::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value::<u32>()?);
+                        }
+                        "portable_catalogue" => {
+                            if portable_catalogue.is_some() {
+                                return Err(A::Error::duplicate_field("portable_catalogue"));
+                            }
+                            portable_catalogue = Some(map.next_value::<Option<String>>()?);
+                        }
+                        "entries" => {
+                            if entries.is_some() {
+                                return Err(A::Error::duplicate_field("entries"));
+                            }
+                            entries = Some(map.next_value::<Vec<(String, u64)>>()?);
+                        }
+                        unknown => {
+                            return Err(A::Error::unknown_field(
+                                unknown,
+                                &["version", "portable_catalogue", "entries"],
+                            ));
+                        }
+                    }
+                }
+                Ok(Manifest {
+                    version: version.ok_or_else(|| A::Error::missing_field("version"))?,
+                    portable_catalogue: portable_catalogue
+                        .ok_or_else(|| A::Error::missing_field("portable_catalogue"))?,
+                    entries: entries.ok_or_else(|| A::Error::missing_field("entries"))?,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+impl Manifest {
+    fn parse(header: &[u8]) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !header.is_empty() && header.len() <= MAX_MANIFEST_BYTES,
+            "invalid pipeline seed manifest size"
+        );
+        let manifest: Self = serde_json::from_slice(header)
+            .map_err(|error| anyhow::anyhow!("invalid pipeline seed manifest: {error}"))?;
+        anyhow::ensure!(
+            manifest.version == SEED_MANIFEST_VERSION,
+            "pipeline seed manifest version must be the integer {SEED_MANIFEST_VERSION}"
+        );
+        if let Some(catalogue) = manifest.portable_catalogue.as_deref() {
+            anyhow::ensure!(
+                is_portable_catalogue(catalogue),
+                "invalid portable catalogue identity"
+            );
+        }
+        anyhow::ensure!(
+            manifest.entries.len() >= 2,
+            "pipeline seed manifest requires ledger and blob entries"
+        );
+        Ok(manifest)
+    }
 }
 
 const DONOR_REJECTION_BYTES: u64 = 32 + 32 + 32;
@@ -1076,66 +1329,229 @@ impl DonorRecord {
 // The outer digest binds the ledger to this particular snapshot of the driver blob.
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
+struct ParsedSeed {
+    entries: Vec<(String, std::ops::Range<usize>)>,
+    portable_matches: bool,
+    #[cfg(test)]
+    body_digest: [u8; 32],
+    #[cfg(test)]
+    blob_digest: [u8; 32],
+}
+
+fn parse_seed_members(
+    data: &[u8],
+    blob: &str,
+    ledger: &str,
+    require_keys: bool,
+) -> anyhow::Result<ParsedSeed> {
+    let (digest, payload) = data
+        .split_at_checked(32)
+        .ok_or_else(|| anyhow::anyhow!("truncated pipeline seed"))?;
+    let body_digest: [u8; 32] = Sha256::digest(payload).into();
+    anyhow::ensure!(body_digest == digest, "damaged pipeline seed");
+    let (len, rest) = payload
+        .split_at_checked(4)
+        .ok_or_else(|| anyhow::anyhow!("truncated pipeline seed manifest size"))?;
+    let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+    anyhow::ensure!(
+        len > 0 && len <= MAX_MANIFEST_BYTES,
+        "invalid pipeline seed manifest size"
+    );
+    let (header, mut rest) = rest
+        .split_at_checked(len)
+        .ok_or_else(|| anyhow::anyhow!("truncated pipeline seed manifest"))?;
+    let manifest = Manifest::parse(header)?;
+    let mut entries = Vec::with_capacity(manifest.entries.len());
+    let mut names = HashSet::with_capacity(manifest.entries.len());
+    for (name, count) in manifest.entries {
+        anyhow::ensure!(
+            count > blake3::OUT_LEN as u64,
+            "invalid pipeline seed entry size: {name}"
+        );
+        let entry_len = usize::try_from(count)
+            .map_err(|_| anyhow::anyhow!("invalid pipeline seed entry size: {name}"))?;
+        anyhow::ensure!(
+            names.insert(name.clone()),
+            "duplicate pipeline seed entry: {name}"
+        );
+        anyhow::ensure!(
+            name == blob || name == ledger || super::portable_name(&name),
+            "pipeline seed name and inventory disagree"
+        );
+        let (bytes, tail) = rest
+            .split_at_checked(entry_len)
+            .ok_or_else(|| anyhow::anyhow!("truncated pipeline seed entry: {name}"))?;
+        let (entry_digest, content) = bytes
+            .split_at_checked(blake3::OUT_LEN)
+            .ok_or_else(|| anyhow::anyhow!("invalid pipeline seed entry size: {name}"))?;
+        anyhow::ensure!(
+            !content.is_empty()
+                && entry_hasher(Path::new(&name))
+                    .update(content)
+                    .finalize()
+                    .as_bytes()
+                    == entry_digest,
+            "damaged pipeline seed entry: {name}"
+        );
+        if name == ledger {
+            anyhow::ensure!(
+                content.len() >= 32 && content.len() % 32 == 0,
+                "invalid pipeline key ledger: {name}"
+            );
+            anyhow::ensure!(
+                !require_keys || content.len() > 32,
+                "empty pipeline key ledger: {name}"
+            );
+        }
+        let start = data.len() - rest.len();
+        entries.push((name, start..start + entry_len));
+        rest = tail;
+    }
+    let [(key_name, keys), (blob_name, native)] = entries
+        .last_chunk::<2>()
+        .ok_or_else(|| anyhow::anyhow!("pipeline seed name and inventory disagree"))?;
+    anyhow::ensure!(
+        rest.is_empty() && key_name == ledger && blob_name == blob,
+        "pipeline seed name and inventory disagree"
+    );
+    let blob_digest: [u8; 32] = data[native.clone()][..32].try_into().unwrap();
+    anyhow::ensure!(
+        &data[keys.clone()][32..64] == &blob_digest,
+        "ledger belongs to a different driver blob"
+    );
+    Ok(ParsedSeed {
+        entries,
+        portable_matches: manifest.portable_catalogue.as_deref() == Some(PORTABLE_CATALOGUE),
+        #[cfg(test)]
+        body_digest,
+        #[cfg(test)]
+        blob_digest,
+    })
+}
+
 fn seed_members(
     data: &[u8],
     blob: &str,
     ledger: &str,
 ) -> Option<(Vec<(String, std::ops::Range<usize>)>, bool)> {
-    let (digest, payload) = data.split_at_checked(32)?;
-    if &Sha256::digest(payload)[..] != digest {
+    let parsed = parse_seed_members(data, blob, ledger, false).ok()?;
+    Some((parsed.entries, parsed.portable_matches))
+}
+
+#[cfg(test)]
+fn validate_seed_bytes(data: &[u8], name: &str, require_keys: bool) -> anyhow::Result<ParsedSeed> {
+    let (ledger, blob) = seed_target_names(name)?;
+    parse_seed_members(data, &blob, &ledger, require_keys)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const SEGMENT_HEADER_TAG_MASK: u64 = 0xffff_ffff_0000_0000;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const SEGMENT_HEADER_V2_IMPLICIT_OFF: u64 = 0x5632_0001_u64 << 32;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const SEGMENT_HEADER_V2_IMPLICIT_ON: u64 = 0x5632_0002_u64 << 32;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn current_segment_header_tag() -> u64 {
+    if std::env::var_os("__GL_SHADER_DISK_CACHE").is_some_and(|value| value == "0") {
+        SEGMENT_HEADER_V2_IMPLICIT_OFF
+    } else {
+        SEGMENT_HEADER_V2_IMPLICIT_ON
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn encode_segment_header(count: usize, tag: u64) -> Option<[u8; 8]> {
+    let count = u32::try_from(count).ok()?;
+    Some((tag | u64::from(count)).to_le_bytes())
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn decode_segment_header(raw: [u8; 8], expected_tag: u64) -> Option<usize> {
+    let word = u64::from_le_bytes(raw);
+    if (word & SEGMENT_HEADER_TAG_MASK) != expected_tag {
         return None;
     }
-    let (len, rest) = payload.split_at_checked(4)?;
-    let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
-    if len > MAX_MANIFEST_BYTES {
+    usize::try_from(word & 0xffff_ffff).ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn peek_segment_keys(path: &Path) -> Option<Vec<[u8; 32]>> {
+    const MAX_HEADER_KEYS: usize = 65_536;
+    let expected_tag = current_segment_header_tag();
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut prefix = [0u8; blake3::OUT_LEN + 8];
+    file.read_exact(&mut prefix).ok()?;
+    let count = decode_segment_header(prefix[blake3::OUT_LEN..].try_into().unwrap(), expected_tag)?;
+    if count > MAX_HEADER_KEYS {
         return None;
     }
-    let (header, mut rest) = rest.split_at_checked(len)?;
-    let manifest: Manifest = serde_json::from_slice(header).ok()?;
-    if manifest.version != 3 || manifest.entries.len() < 2 {
+    let key_bytes = count.checked_mul(32)?;
+    let header_len = (prefix.len() as u64).checked_add(key_bytes as u64)?;
+    if header_len >= file_len {
         return None;
     }
-    let mut entries = Vec::new();
-    let mut names = HashSet::new();
-    for (name, len) in manifest.entries {
-        if !names.insert(name) {
-            return None;
-        }
-        if name != blob && name != ledger && !super::portable_name(name) {
-            return None;
-        }
-        let (bytes, tail) = rest.split_at_checked(len)?;
-        let (digest, content) = bytes.split_at_checked(blake3::OUT_LEN)?;
-        if content.is_empty()
-            || entry_hasher(Path::new(name))
-                .update(content)
-                .finalize()
-                .as_bytes()
-                != digest
-        {
-            return None;
-        }
-        if name == ledger && content.len() % 32 != 0 {
-            return None;
-        }
-        let start = data.len() - rest.len();
-        entries.push((name.to_owned(), start..start + len));
-        rest = tail;
-    }
-    let [(key_name, keys), (blob_name, native)] = entries.last_chunk::<2>()?;
-    if !rest.is_empty()
-        || key_name != ledger
-        || blob_name != blob
-        || data[keys.clone()].get(32..64)? != data[native.clone()].get(..32)?
-    {
-        return None;
-    }
-    Some((entries, manifest.portable_catalogue == Some(PORTABLE_CATALOGUE)))
+    let mut raw = vec![0u8; key_bytes];
+    file.read_exact(&mut raw).ok()?;
+    let (keys, []) = raw.as_chunks::<32>() else { unreachable!("recipe alignment") };
+    Some(keys.to_vec())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn index_segments_defers_keyed_skips_prepared_and_loads_on_demand() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::for_test(dir.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"lazy segment driver");
+        let writer = NativeWriter::new(blob.clone(), ledger.clone());
+        let prepared_key = [0xAA; 32];
+        let shared_key = [0xBB; 32];
+        let stale_key = [0xCC; 32];
+
+        assert!(writer.publish_segment(b"already-in-prepared", &[prepared_key])?);
+        assert!(writer.publish_segment(b"older-shared", &[shared_key])?);
+        let old_path = writer.list_segment_paths().into_iter()
+            .find(|p| peek_segment_keys(p).as_deref() == Some(&[shared_key]))
+            .unwrap();
+        let old_time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new().write(true).open(&old_path)?
+            .set_times(fs::FileTimes::new().set_modified(old_time))?;
+        assert!(writer.publish_segment(b"newer-shared", &[shared_key])?);
+        assert!(writer.publish_segment(b"stale-scene", &[stale_key])?);
+        assert!(writer.publish_segment(b"unkeyed-pipeline", &[])?);
+
+        let reader = NativeWriter::new(blob, ledger);
+        let prepared_keys = HashSet::from([prepared_key]);
+        let mut eager = Vec::new();
+        let deferred = reader.index_segments(&prepared_keys, false, |data, keys| {
+            eager.push((data.to_vec(), keys.to_vec()));
+            true
+        });
+
+        // Unkeyed segments import eagerly; keyed segments stay deferred; prepared-only segments are skipped.
+        assert_eq!(eager, vec![(b"unkeyed-pipeline".to_vec(), vec![])]);
+        assert!(!deferred.contains_key(&prepared_key));
+        assert!(deferred.contains_key(&shared_key));
+        assert!(deferred.contains_key(&stale_key));
+        assert_ne!(deferred[&shared_key], old_path, "newest segment must win for a shared recipe");
+        // Indexing must not refresh mtimes of untouched older segments.
+        assert_eq!(fs::metadata(&old_path)?.modified()?, old_time);
+
+        // On-demand load verifies and imports only the requested segment.
+        let mut loaded = Vec::new();
+        let bytes = reader.load_segment(&deferred[&shared_key], |data, keys| {
+            loaded.push((data.to_vec(), keys.to_vec()));
+            true
+        });
+        assert_eq!(bytes, Some(b"newer-shared".len()));
+        assert_eq!(loaded, vec![(b"newer-shared".to_vec(), vec![shared_key])]);
+        Ok(())
+    }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     #[test]
@@ -1162,7 +1578,10 @@ mod tests {
         // An interrupted publication may leave an unfinished staging file.
         fs::write(dir.path().join("store-killed.tmp"), b"incomplete")?;
         let mut entries = Vec::new();
-        second.read_segments(|bytes, recipes| entries.push((bytes.to_vec(), recipes.to_vec())));
+        second.read_segments(|bytes, recipes| {
+            entries.push((bytes.to_vec(), recipes.to_vec()));
+            true
+        });
         entries.sort();
         assert_eq!(entries, vec![
             (b"first".to_vec(), vec![[1; 32]]),
@@ -1170,6 +1589,58 @@ mod tests {
         ]);
         assert_eq!(fs::read(&blob)?, prepared);
         assert_eq!(fs::read(&ledger)?, keys);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn publish_consolidated_removes_only_absorbed_segments_and_preserves_others() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::for_test(dir.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"consolidated segment driver");
+        let prior = NativeWriter::new(blob.clone(), ledger.clone());
+        assert!(prior.publish_segment(b"imported-ok", &[[1; 32]])?);
+        assert!(prior.publish_segment(b"imported-rejected", &[[2; 32]])?);
+
+        let active = NativeWriter::new(blob.clone(), ledger.clone());
+        active.read_segments(|bytes, _| bytes == b"imported-ok");
+        assert!(active.publish_segment(b"self-published", &[[3; 32]])?);
+
+        // Another writer publishes a new segment that `active` has not absorbed.
+        let concurrent = NativeWriter::new(blob.clone(), ledger.clone());
+        assert!(concurrent.publish_segment(b"concurrent-unabsorbed", &[[4; 32]])?);
+
+        assert!(active.has_absorbed_segments());
+        let mut keys = Vec::new();
+        keys.extend_from_slice(&[1; 32]);
+        keys.extend_from_slice(&[3; 32]);
+
+        // A budget refusal must leave every absorbed segment intact on disk.
+        crate::disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = Some(Box::new(|_| 0)));
+        let refused = active.publish_consolidated(b"consolidated-archive", &keys);
+        crate::disk_cache::TEST_AVAILABLE_SPACE.with(|space| *space.borrow_mut() = None);
+        assert!(!refused?);
+        assert!(active.has_absorbed_segments());
+
+        // Succeeding consolidation writes the archive and ledger, removes the
+        // two absorbed segments, and leaves the rejected and concurrent ones.
+        assert!(active.publish_consolidated(b"consolidated-archive", &keys)?);
+        assert!(!active.has_absorbed_segments());
+        let (saved_blob, saved_keys) = read_pair(&blob, &ledger).expect("consolidated pair");
+        assert_eq!(&saved_blob[..], b"consolidated-archive");
+        assert_eq!(saved_keys, keys);
+
+        let mut remaining = Vec::new();
+        let inspector = NativeWriter::new(blob, ledger);
+        inspector.read_segments(|bytes, recipes| {
+            remaining.push((bytes.to_vec(), recipes.to_vec()));
+            true
+        });
+        remaining.sort();
+        assert_eq!(remaining, vec![
+            (b"concurrent-unabsorbed".to_vec(), vec![[4; 32]]),
+            (b"imported-rejected".to_vec(), vec![[2; 32]]),
+        ]);
         Ok(())
     }
 
@@ -1181,8 +1652,12 @@ mod tests {
         )
     }
 
+    const FOREIGN_CATALOGUE: &str =
+        "vork-portable-catalogue-v1/0000000000000000000000000000000000000000000000000000000000000000/";
+
     fn snapshot(files: &[(&str, &[u8])]) -> Vec<u8> {
-        valid_snapshot_with_catalogue(files, "foreign catalogue")
+        assert_ne!(FOREIGN_CATALOGUE, PORTABLE_CATALOGUE);
+        valid_snapshot_with_catalogue(files, FOREIGN_CATALOGUE)
     }
 
     fn valid_snapshot_with_catalogue(files: &[(&str, &[u8])], catalogue: &str) -> Vec<u8> {
@@ -1641,35 +2116,161 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn seed_probe_requires_the_exact_adapter_key() {
+    fn complete_seed_pair_requires_both_valid_snapshots() {
         let temp = tempfile::tempdir().unwrap();
-        let index = temp.path().join("pipeline-seed-index.json");
-        let key = "a".repeat(64);
-        let unknown = "b".repeat(64);
-        let name = format!("vork-seed-{}-linux-x64-{key}.tar.gz", env!("CARGO_PKG_VERSION"));
-        let contents = serde_json::json!({
-            "version": 1,
-            "seeds": {key.clone(): {"name": name, "sha256": "0".repeat(64)}},
-        });
-        fs::write(&index, contents.to_string()).unwrap();
-        assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, true));
-        assert!(downloaded_seed_candidate(temp.path(), &index, &key, true));
-        assert!(!downloaded_seed_candidate(temp.path(), &index, &key, false));
-
-        let [general, queued] = downloaded_seed_files(temp.path(), &unknown);
-        assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, false));
+        let key = "b".repeat(64);
+        let [general, queued] = downloaded_seed_files(temp.path(), &key);
+        assert!(!has_complete_seed_pair(temp.path(), &key));
         fs::write(general, []).unwrap();
-        assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, false));
+        assert!(!has_complete_seed_pair(temp.path(), &key));
         fs::create_dir(&queued).unwrap();
-        assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, false));
+        assert!(!has_complete_seed_pair(temp.path(), &key));
         fs::remove_dir(&queued).unwrap();
         fs::write(&queued, []).unwrap();
-        assert!(!downloaded_seed_candidate(temp.path(), &index, &unknown, false));
+        assert!(!has_complete_seed_pair(temp.path(), &key));
         let complete = snapshot(&[("ledger", &[0; 32]), ("blob", b"native")]);
-        for file in downloaded_seed_files(temp.path(), &unknown) {
+        for file in downloaded_seed_files(temp.path(), &key) {
             fs::write(file, &complete).unwrap();
         }
-        assert!(downloaded_seed_candidate(temp.path(), &index, &unknown, false));
+        assert!(has_complete_seed_pair(temp.path(), &key));
+    }
+
+    #[test]
+    fn seed_directory_preserves_downloaded_exact_build_pair_offline() {
+        const WORKER: &str = "VORK_TEST_SEED_ROUTING";
+        const NAME: &str = "disk_cache::pipeline_seed::tests::seed_directory_preserves_downloaded_exact_build_pair_offline";
+        let key = "a".repeat(64);
+        if std::env::var_os(WORKER).is_none() {
+            for case in ["unset", "explicit_url", "offline", "cache_disabled"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", NAME]).env(WORKER, case);
+                match case {
+                    "unset" => { cmd.env_remove("VORK_NATIVE_CACHE_URL").env_remove("VORK_CACHE_BYTES"); }
+                    "explicit_url" => { cmd.env("VORK_NATIVE_CACHE_URL", "http://127.0.0.1:1").env_remove("VORK_CACHE_BYTES"); }
+                    "offline" => { cmd.env("VORK_NATIVE_CACHE_URL", "").env_remove("VORK_CACHE_BYTES"); }
+                    "cache_disabled" => { cmd.env("VORK_NATIVE_CACHE_URL", "").env("VORK_CACHE_BYTES", "0"); }
+                    _ => unreachable!(),
+                }
+                let root = tempfile::tempdir().unwrap();
+                cmd.env("VORK_CACHE_DIR", root.path().join("cache"));
+                assert!(cmd.status().unwrap().success(), "case {case}");
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let shaders = temp.path().join("shaders");
+        let imported = shaders.join("pipeline-seeds");
+        fs::create_dir_all(&shaders).unwrap();
+        // A legacy index beside the binary must never redirect exact-build routing.
+        fs::write(
+            shaders.join("pipeline-seed-index.json"),
+            serde_json::json!({
+                "version": 1,
+                "seeds": {key.clone(): {"name": format!("vork-seed-{}-linux-x64-{key}.tar.gz", env!("CARGO_PKG_VERSION")), "sha256": "0".repeat(64)}},
+            }).to_string(),
+        ).unwrap();
+        let complete = snapshot(&[("ledger", &[0; 32]), ("blob", b"native")]);
+        let write_pair = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            for file in downloaded_seed_files(dir, &key) {
+                fs::write(file, &complete).unwrap();
+            }
+        };
+        let build = cloud_seed_build().unwrap();
+        let downloaded = super::super::cache_root().join("pipeline-seeds").join(format!("{key}-{build}"));
+        match std::env::var(WORKER).unwrap().as_str() {
+            "unset" => {
+                assert_eq!(seed_directory(&shaders, &key), Some((downloaded.clone(), true)));
+                write_pair(&imported);
+                assert_eq!(seed_directory(&shaders, &key), Some((imported, false)));
+            }
+            "explicit_url" => {
+                write_pair(&imported);
+                assert_eq!(seed_directory(&shaders, &key), Some((downloaded, true)));
+            }
+            "offline" => {
+                // Without a downloaded pair, offline falls back to the imported directory.
+                assert_eq!(seed_directory(&shaders, &key), Some((imported.clone(), false)));
+                // An incomplete downloaded pair is ignored offline.
+                fs::create_dir_all(&downloaded).unwrap();
+                fs::write(&downloaded_seed_files(&downloaded, &key)[0], &complete).unwrap();
+                assert_eq!(seed_directory(&shaders, &key), Some((imported.clone(), false)));
+                // A complete exact-build download remains readable when VORK_NATIVE_CACHE_URL="".
+                write_pair(&downloaded);
+                assert_eq!(seed_directory(&shaders, &key), Some((downloaded.clone(), true)));
+                // Complete imported seeds still take precedence offline, matching unset behavior.
+                write_pair(&imported);
+                assert_eq!(seed_directory(&shaders, &key), Some((imported, false)));
+            }
+            "cache_disabled" => {
+                write_pair(&downloaded);
+                assert_eq!(seed_directory(&shaders, &key), Some((imported, false)));
+            }
+            other => panic!("unexpected case {other}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn has_local_pipeline_seed_tracks_imported_downloaded_and_donor_caches() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("bin/vork");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"vork").unwrap();
+        let cache = temp.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let key = "a".repeat(64);
+        let build = "b".repeat(64);
+        let other_build = "c".repeat(64);
+
+        assert!(!has_local_pipeline_seed_in(&binary, &cache, true, Some(&build)));
+        // Legacy index alone does not count as a local seed.
+        fs::create_dir_all(binary.parent().unwrap().join("shaders")).unwrap();
+        fs::write(binary.parent().unwrap().join("shaders/pipeline-seed-index.json"), "{}").unwrap();
+        assert!(!has_local_pipeline_seed_in(&binary, &cache, true, Some(&build)));
+
+        // Different build in cache/pipeline-seeds does not match this binary.
+        fs::create_dir_all(cache.join("pipeline-seeds").join(format!("{key}-{other_build}"))).unwrap();
+        assert!(!has_local_pipeline_seed_in(&binary, &cache, true, Some(&build)));
+
+        // Matching exact-build downloaded seed is found when cache is enabled, ignored when disabled.
+        let exact = cache.join("pipeline-seeds").join(format!("{key}-{build}"));
+        fs::create_dir_all(&exact).unwrap();
+        assert!(has_local_pipeline_seed_in(&binary, &cache, true, Some(&build)));
+        assert!(!has_local_pipeline_seed_in(&binary, &cache, false, Some(&build)));
+        fs::remove_dir_all(&exact).unwrap();
+
+        // A local donor record in cache_root is also detected.
+        let donor = cache.join(format!("{key}.pipeline-v3.donor.entry"));
+        fs::write(&donor, b"donor").unwrap();
+        assert!(has_local_pipeline_seed_in(&binary, &cache, true, Some(&build)));
+        assert!(!has_local_pipeline_seed_in(&binary, &cache, false, Some(&build)));
+        fs::remove_file(&donor).unwrap();
+
+        // Imported shaders/pipeline-seeds beside the binary is detected regardless of cache budget.
+        fs::create_dir_all(binary.parent().unwrap().join("shaders/pipeline-seeds")).unwrap();
+        assert!(has_local_pipeline_seed_in(&binary, &cache, false, Some(&build)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_target_os_build_ignores_kernel_patch_release() {
+        assert_eq!(Target::os_build().unwrap(), "linux");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn driver_cache_mode_requires_current_coverage_for_each_supported_family() {
+        for general in [false, true] {
+            for queued in [false, true] {
+                let admit = |family| match family {
+                    PipelineFamily::General => general.then_some(()),
+                    PipelineFamily::QueuedPath => queued.then_some(()),
+                };
+                assert_eq!(probe_driver_cache_families(true, admit).is_some(), general && queued);
+                assert_eq!(probe_driver_cache_families(false, admit).is_some(), general);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1771,5 +2372,254 @@ mod tests {
         let (active, keys) = read_pair(&blob, &ledger).unwrap();
         assert_eq!(&*active, payload);
         assert_eq!(keys, [5; 32]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn segment_header_tag_skips_legacy_and_opposite_mode_segments() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::for_test(root.path().to_owned());
+        let (blob, ledger) = fixture_paths(&store, b"driver-v2-tag");
+        let writer = NativeWriter::new(blob.clone(), ledger.clone());
+
+        let legacy_key = [11u8; 32];
+        let opposite_key = [22u8; 32];
+        let current_key = [33u8; 32];
+
+        // Legacy v1 segment (high 32 bits == 0).
+        let legacy_header = 1u64.to_le_bytes();
+        let legacy_data = b"legacy-segment-bytes";
+        let legacy_id = blake3::Hasher::new().update(&legacy_header).update(&legacy_key).update(legacy_data).finalize();
+        let legacy_path = blob.with_file_name(format!("{}{legacy_id}.entry", writer.segment_prefix()));
+        super::super::publish_entry(&legacy_path, &[&legacy_header, &legacy_key, legacy_data], false).unwrap();
+
+        // Opposite implicit-cache mode v2 segment.
+        let opposite_tag = if current_segment_header_tag() == SEGMENT_HEADER_V2_IMPLICIT_OFF {
+            SEGMENT_HEADER_V2_IMPLICIT_ON
+        } else {
+            SEGMENT_HEADER_V2_IMPLICIT_OFF
+        };
+        let opposite_header = encode_segment_header(1, opposite_tag).unwrap();
+        let opposite_data = b"opposite-mode-bytes";
+        let opposite_id = blake3::Hasher::new().update(&opposite_header).update(&opposite_key).update(opposite_data).finalize();
+        let opposite_path = blob.with_file_name(format!("{}{opposite_id}.entry", writer.segment_prefix()));
+        super::super::publish_entry(&opposite_path, &[&opposite_header, &opposite_key, opposite_data], false).unwrap();
+
+        // Current mode v2 segment.
+        assert!(writer.publish_segment(b"current-mode-bytes", &[current_key]).unwrap());
+
+        let indexed = writer.index_segments(&HashSet::new(), false, |_, _| {
+            panic!("keyed segments must not be eagerly imported when prepared is seeded")
+        });
+        assert_eq!(indexed.len(), 1);
+        assert!(indexed.contains_key(&current_key));
+        assert!(!indexed.contains_key(&legacy_key));
+        assert!(!indexed.contains_key(&opposite_key));
+
+        assert!(writer.load_segment(&legacy_path, |_, _| true).is_none());
+        assert!(writer.load_segment(&opposite_path, |_, _| true).is_none());
+        assert_eq!(writer.load_segment(&indexed[&current_key], |data, keys| {
+            assert_eq!(data, b"current-mode-bytes");
+            assert_eq!(keys, &[current_key]);
+            true
+        }), Some(b"current-mode-bytes".len()));
+    }
+
+    #[test]
+    fn shared_manifest_contract_fixtures_match_runtime_reader() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            identity: String,
+            catalogue: String,
+            catalogue_escaped: String,
+            portable_hex: String,
+            metal_hex: String,
+            portable_kinds: Vec<String>,
+            portable_payload: String,
+            blob_payload: String,
+            metal_payload: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Case {
+            id: String,
+            payload: String,
+            manifest: Option<String>,
+            manifest_hex: Option<String>,
+            prefix_hex: Option<String>,
+            utf16: Option<bool>,
+            deep_nesting: Option<usize>,
+            seed_name: Option<String>,
+            require_keys: Option<bool>,
+            valid: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct Corpus {
+            version: u32,
+            fixture: Fixture,
+            cases: Vec<Case>,
+        }
+
+        fn decode_hex(hex: &str) -> Vec<u8> {
+            assert_eq!(hex.len() % 2, 0);
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        fn envelope(name: &str, payload: &[u8]) -> Vec<u8> {
+            let digest = entry_hasher(Path::new(name)).update(payload).finalize();
+            [digest.as_bytes().as_slice(), payload].concat()
+        }
+
+        fn wrap_seed(manifest: &[u8], payload: &[u8]) -> Vec<u8> {
+            let mut body = (manifest.len() as u32).to_le_bytes().to_vec();
+            body.extend_from_slice(manifest);
+            body.extend_from_slice(payload);
+            [Sha256::digest(&body).as_slice(), &body].concat()
+        }
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/pipeline-seed-manifest-cases.json");
+        let corpus: Corpus = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(corpus.version, SEED_MANIFEST_VERSION);
+        let f = &corpus.fixture;
+        let default_seed_name = format!("{}{SEED_SUFFIX}", f.identity);
+        let blob_name = format!("{}{BLOB_SUFFIX}", f.identity);
+        let ledger_name = format!("{}{LEDGER_SUFFIX}", f.identity);
+        let portable_name = format!("{}.slang-variant-v1.entry", f.portable_hex);
+        let metal_name = format!("{}.metal-library-v1.entry", f.metal_hex);
+
+        let portable_escaped = format!("\\u0046{}.slang-variant-v1.entry", &f.portable_hex[1..]);
+        let ledger_escaped = format!("\\u0061{}{LEDGER_SUFFIX}", &f.identity[1..]);
+        let blob_escaped = format!("\\u0061{}{BLOB_SUFFIX}", &f.identity[1..]);
+
+        let blob_entry = envelope(&blob_name, f.blob_payload.as_bytes());
+        let ledger_entry = envelope(&ledger_name, &[&blob_entry[..32], &[0u8; 32]].concat());
+        let ledger_empty_entry = envelope(&ledger_name, &blob_entry[..32]);
+        let portable_entry = envelope(&portable_name, f.portable_payload.as_bytes());
+        let metal_entry = envelope(&metal_name, f.metal_payload.as_bytes());
+
+        let mut all_portable_payload = Vec::new();
+        let mut all_portable_rows: Vec<(String, usize)> = Vec::new();
+        for (i, kind) in f.portable_kinds.iter().enumerate() {
+            let name = format!("{:064x}.{kind}.entry", i + 1);
+            let entry = envelope(&name, f.portable_payload.as_bytes());
+            all_portable_rows.push((name, entry.len()));
+            all_portable_payload.extend_from_slice(&entry);
+        }
+        all_portable_rows.push((ledger_name.clone(), ledger_entry.len()));
+        all_portable_payload.extend_from_slice(&ledger_entry);
+        all_portable_rows.push((blob_name.clone(), blob_entry.len()));
+        all_portable_payload.extend_from_slice(&blob_entry);
+        let all_portable_entries_json = serde_json::to_string(&all_portable_rows).unwrap();
+
+        let expand = |template: &str| -> String {
+            template
+                .replace("{{CATALOGUE}}", &f.catalogue)
+                .replace("{{CATALOGUE_ESCAPED}}", &f.catalogue_escaped)
+                .replace("{{PORTABLE}}", &portable_name)
+                .replace("{{PORTABLE_ESCAPED}}", &portable_escaped)
+                .replace("{{PORTABLE_LEN}}", &portable_entry.len().to_string())
+                .replace("{{LEDGER}}", &ledger_name)
+                .replace("{{LEDGER_ESCAPED}}", &ledger_escaped)
+                .replace("{{LEDGER_LEN}}", &ledger_entry.len().to_string())
+                .replace("{{LEDGER_EMPTY_LEN}}", &ledger_empty_entry.len().to_string())
+                .replace("{{BLOB}}", &blob_name)
+                .replace("{{BLOB_ESCAPED}}", &blob_escaped)
+                .replace("{{BLOB_LEN}}", &blob_entry.len().to_string())
+                .replace("{{METAL}}", &metal_name)
+                .replace("{{METAL_LEN}}", &metal_entry.len().to_string())
+                .replace("{{ALL_PORTABLE_ENTRIES}}", &all_portable_entries_json)
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        for case in &corpus.cases {
+            let payload: Vec<u8> = match case.payload.as_str() {
+                "standard" => [&portable_entry[..], &ledger_entry[..], &blob_entry[..]].concat(),
+                "native_only" => [&ledger_entry[..], &blob_entry[..]].concat(),
+                "zero_key_ledger" => [&ledger_empty_entry[..], &blob_entry[..]].concat(),
+                "duplicate_portable" => [
+                    &portable_entry[..],
+                    &portable_entry[..],
+                    &ledger_entry[..],
+                    &blob_entry[..],
+                ]
+                .concat(),
+                "metal_prefix" => [
+                    &metal_entry[..],
+                    &portable_entry[..],
+                    &ledger_entry[..],
+                    &blob_entry[..],
+                ]
+                .concat(),
+                "all_portable_kinds" => all_portable_payload.clone(),
+                "empty" => Vec::new(),
+                other => panic!("unknown fixture payload {other:?} in case {}", case.id),
+            };
+            let manifest_bytes: Vec<u8> = if let Some(hex) = &case.manifest_hex {
+                decode_hex(hex)
+            } else if let Some(depth) = case.deep_nesting {
+                format!("{{\"entries\":{}0{}}}", "[".repeat(depth), "]".repeat(depth)).into_bytes()
+            } else {
+                let expanded = expand(case.manifest.as_deref().unwrap());
+                if case.utf16.unwrap_or(false) {
+                    let mut out = vec![0xff, 0xfe];
+                    for unit in expanded.encode_utf16() {
+                        out.extend_from_slice(&unit.to_le_bytes());
+                    }
+                    out
+                } else {
+                    let mut out = case.prefix_hex.as_deref().map(decode_hex).unwrap_or_default();
+                    out.extend_from_slice(expanded.as_bytes());
+                    out
+                }
+            };
+            let seed = wrap_seed(&manifest_bytes, &payload);
+            let seed_name = case.seed_name.as_deref().unwrap_or(&default_seed_name);
+            let require_keys = case.require_keys.unwrap_or(false);
+            let validated = validate_seed_bytes(&seed, seed_name, require_keys);
+            assert_eq!(
+                validated.is_ok(),
+                case.valid,
+                "case {} (require_keys={require_keys}) expected valid={}, got {:?}",
+                case.id,
+                case.valid,
+                validated.err()
+            );
+            if !require_keys && seed_target_names(seed_name).is_ok() {
+                let file_path = temp.path().join(format!("{}.vorkseed", case.id));
+                fs::write(&file_path, &seed).unwrap();
+                let opened = Seed::open(
+                    &fs::File::open(&file_path).unwrap(),
+                    Path::new(&blob_name),
+                    Path::new(&ledger_name),
+                    None,
+                );
+                assert_eq!(
+                    opened.is_some(),
+                    case.valid,
+                    "Seed::open disagreed on case {}",
+                    case.id
+                );
+            }
+        }
+
+        // Verify JSON-escaped portable_catalogue decodes to PORTABLE_CATALOGUE and matches at runtime.
+        let escaped_current = PORTABLE_CATALOGUE.replace('/', "\\/");
+        let header = format!(
+            "{{\"version\":3,\"portable_catalogue\":\"{escaped_current}\",\"entries\":[[\"{portable_escaped}\",{}],[\"{ledger_escaped}\",{}],[\"{blob_escaped}\",{}]]}}",
+            portable_entry.len(),
+            ledger_entry.len(),
+            blob_entry.len(),
+        );
+        let seed = wrap_seed(
+            header.as_bytes(),
+            &[&portable_entry[..], &ledger_entry[..], &blob_entry[..]].concat(),
+        );
+        let parsed = validate_seed_bytes(&seed, &default_seed_name, true).unwrap();
+        assert!(parsed.portable_matches);
+        assert_eq!(parsed.blob_digest, blob_entry[..32]);
+        assert_eq!(parsed.body_digest, seed[..32]);
     }
 }

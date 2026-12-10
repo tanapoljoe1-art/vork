@@ -176,7 +176,7 @@ exit 1
     }
     let archive = tar.into_inner()?.finish()?;
     let name = concat!("vork-vdb-", env!("CARGO_PKG_VERSION"), "-linux-x64.tar.gz");
-    let digest = <sha2::Sha256 as sha2::Digest>::digest(&archive);
+    let digest = vork_render::sha256::Sha256::digest(&archive);
     fs::write(mirror.join(name), archive)?;
     fs::write(mirror.join("SHA256SUMS"), format!("{digest:x}  {name}\n"))?;
 

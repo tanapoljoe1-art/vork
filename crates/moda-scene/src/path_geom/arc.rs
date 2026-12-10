@@ -1,9 +1,7 @@
-//! M2 — faithful port of `core/svg/arcUtils.ts` (W3C SVG endpoint→center
-//! parameterization + arc→cubic conversion). Line citations are to that file.
-//! COPY THE BUGS: degenerate conditions, clamps, and segment counts must match
-//! the TS exactly — the vertex oracle diffs every flattened coordinate.
+//! W3C SVG elliptical arc endpoint-to-center parameterization and arc-to-cubic
+//! Bezier conversion.
 
-/// `ArcCenterParams` (arcUtils.ts:15-23).
+/// Center-parameterized elliptical arc.
 pub struct ArcCenterParams {
     pub cx: f64,
     pub cy: f64,
@@ -26,8 +24,8 @@ pub struct ArcParams {
     pub y: f64,
 }
 
-/// `arcEndpointToCenter` (arcUtils.ts:36-138). Returns None for degenerate
-/// arcs (identical endpoints, zero radius).
+/// Convert SVG endpoint arc parameters to center parameterization. Returns
+/// `None` for degenerate arcs (identical endpoints or zero radius).
 pub fn arc_endpoint_to_center(x1: f64, y1: f64, arc: &ArcParams) -> Option<ArcCenterParams> {
     let mut rx = arc.rx;
     let mut ry = arc.ry;
@@ -35,11 +33,11 @@ pub fn arc_endpoint_to_center(x1: f64, y1: f64, arc: &ArcParams) -> Option<ArcCe
 
     let phi = arc.x_axis_rotation * std::f64::consts::PI / 180.0;
 
-    // Identical endpoints → skip (strict equality, :44).
+    // Identical endpoints -> skip (strict equality).
     if x1 == x2 && y1 == y2 {
         return None;
     }
-    // Zero radius → line (:49).
+    // Zero radius -> degenerate line.
     if rx == 0.0 || ry == 0.0 {
         return None;
     }
@@ -61,7 +59,7 @@ pub fn arc_endpoint_to_center(x1: f64, y1: f64, arc: &ArcParams) -> Option<ArcCe
     let rx_sq = rx * rx;
     let ry_sq = ry * ry;
 
-    // Radii correction (:75-81).
+    // Scale radii up if they are too small to span the endpoints.
     let lambda = x1p_sq / rx_sq + y1p_sq / ry_sq;
     if lambda > 1.0 {
         let sqrt_lambda = lambda.sqrt();
@@ -117,14 +115,15 @@ pub fn arc_endpoint_to_center(x1: f64, y1: f64, arc: &ArcParams) -> Option<ArcCe
     })
 }
 
-/// One cubic from `arcToBeziers` output: `{cp1, cp2, end}`.
+/// One cubic segment from [`arc_to_beziers`]: `{cp1, cp2, end}`.
 pub struct ArcBezier {
     pub cp1: [f64; 2],
     pub cp2: [f64; 2],
     pub end: [f64; 2],
 }
 
-/// `arcToBeziers` (arcUtils.ts:202-283). Empty Vec = degenerate (caller
+/// Approximate an SVG elliptical arc with cubic Bezier segments (at most 90
+/// degrees per cubic). Returns an empty `Vec` for degenerate arcs (caller
 /// treats as a line to the endpoint).
 pub fn arc_to_beziers(x1: f64, y1: f64, arc: &ArcParams) -> Vec<ArcBezier> {
     let Some(center) = arc_endpoint_to_center(x1, y1, arc) else {
@@ -140,7 +139,7 @@ pub fn arc_to_beziers(x1: f64, y1: f64, arc: &ArcParams) -> Vec<ArcBezier> {
         phi,
     } = center;
 
-    // ≤90° per cubic (:221).
+    // At most 90 degrees per cubic segment.
     let num_curves = (dtheta.abs() / (std::f64::consts::PI / 2.0)).ceil();
     if num_curves == 0.0 {
         return Vec::new();
@@ -164,7 +163,7 @@ pub fn arc_to_beziers(x1: f64, y1: f64, arc: &ArcParams) -> Vec<ArcBezier> {
         let start_theta = current_theta;
         let end_theta = current_theta + segment_angle;
 
-        // (4/3)·tan(θ/4) handle (:251).
+        // (4/3) * tan(theta / 4) cubic Bezier arc handle length.
         let alpha = (4.0 / 3.0) * (segment_angle / 4.0).tan();
 
         let cos_start = start_theta.cos();

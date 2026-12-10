@@ -9,10 +9,16 @@ pub(crate) struct Native {
 pub(crate) fn prepare(r:&Renderer,scene:&vork_scene::v2::Scene,base:&Path)->Result<Option<Native>> {
     let Some(p)=&scene.propagation else {return Ok(None);};
     ensure!(p.bounds.iter().flatten().all(|v|v.is_finite()) && (0..3).all(|i|p.bounds[0][i]<p.bounds[1][i]), "propagation.bounds must have finite ordered endpoints");
-    let (source,origin)=programs::program_source(base,&p.program,scene.programs.get(&p.program).context("unknown propagation program")?)?;
-    let abi=programs::abi();let mut hash=blake3::Hasher::new();
-    hash.update(b"authored-segments-v1");hash.update(include_str!("../../vork-slang/src/propagation.rs").as_bytes());hash.update(abi.cache_identity()?.as_bytes());hash.update(source.as_bytes());hash.update(origin.to_string_lossy().as_bytes());
-    let key=hash.finalize();let tag=key.to_hex();
+    let (source, origin, _) = programs::resolve_program_source(scene, base, &p.program, "propagation")?;
+    let abi = programs::abi();
+    let key = programs::stage_key(
+        b"authored-segments-v1",
+        include_str!("../../vork-slang/src/propagation.rs").as_bytes(),
+        &abi,
+        &source,
+        &origin,
+    )?;
+    let tag = key.to_hex();
     let program=programs::cached(r,key,&vork_slang::Compiler::discover(),
         &abi, &source, &origin,
         |compiler|compiler.compile_propagation(&abi,&source,&origin,&tag[..12]))?;

@@ -1,9 +1,7 @@
 {
  "_comment": [
   "TeX hyphenation patterns (hyph-fr.tex from hyph-utf8), converted to JSON for Liang's algorithm.",
-  "Read by both text lanes so they hyphenate identically: moda-text src/hyphenate.rs (include_str!) and",
-  "packages/editor/src/utils/richtext/hyphenation.ts (JSON import). Regenerate with:",
-  "node scripts/hyphenation/build-patterns.mjs <dir with hyph-*.tex>. The notice below is the source file's",
+  "Read by moda-text src/hyphenate.rs via include_str!. The notice below is the source file's",
   "header, kept as its licence requires (used under: MIT)."
  ],
  "lang": "fr",

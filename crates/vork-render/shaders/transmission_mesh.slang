@@ -37,7 +37,7 @@ SolidExit mesh_solid_exit<G:IHitGeometry>(G g,uint draw,uint object,uint primiti
     let base=uint2(1u,1u+count*REG_EXIT_NODE_VEC4S*4u);
     let compact=hit_points<G>(g,record)!=REG_HIT_TRIANGLE_POINTS_NONE;
     // A whole pulled draw's primitive ordinal carries its point row.
-    let point=hit_shared_shape<G>(g,record) ? primitive*3u/max(positions.z,1u) : 0u;
+    let point=hit_shared_shape<G>(g,record) ? hit_point_row_vertex<G>(g,record,primitive*3u).x : 0u;
     let geometry=SolidGeometry<G>(g,buffer,positions,deformed,compact,base,point);
     let hit=mesh_exit<SolidGeometry<G>>(geometry,count,p,d,REG_FP32_MAX,0.);
     if (!hit.found) {return SolidExit(hit.distance,float3(0.),false);}

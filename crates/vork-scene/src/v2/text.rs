@@ -80,9 +80,6 @@ impl FontFiles {
     pub fn files(&self) -> &[String] {
         match self { Self::File(file) => std::slice::from_ref(file), Self::List(files) => files }
     }
-    pub fn files_mut(&mut self) -> Vec<&mut String> {
-        match self { Self::File(file) => vec![file], Self::List(files) => files.iter_mut().collect() }
-    }
 }
 /// CSS `font-weight`: a numeric weight, `normal` (400) or `bold` (700).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

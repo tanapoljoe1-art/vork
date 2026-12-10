@@ -1,6 +1,6 @@
 // Sample one rigid transform on the scene clock. Store the previous endpoint
 // before replacing it. At initialization both endpoints are the initial pose.
-struct Inputs { Geometry collider; uint body; };
+struct Inputs { uint body; };
 
 float4 orientation(float3 x, float3 y, float3 z) {
     // Select the largest quaternion component to avoid division by a small
@@ -59,15 +59,15 @@ void compute(ComputeContext tick, Inputs inputs) {
     uint lane = tick.id.x, body = inputs.body + lane;
     float3 centre;
     float4 q;
-    uint failure = samplePose(collider_for_lane(inputs.collider,lane), body, centre, q);
+    uint failure = samplePose(colliders_at(lane), body, centre, q);
     if (failure != 0) {
         // Write the earliest failing collider just as in the ordered sampler.
         // Only the error path revisits earlier poses. Fixed triangles share a pose.
-        if (lane != 0 && !distinct_colliders()) return;
+        if (lane != 0 && colliders_count() <= 1u) return;
         for (uint i = 0; i < lane; ++i) {
             float3 unusedCentre;
             float4 unusedRotation;
-            if (samplePose(collider_for_lane(inputs.collider,i), inputs.body+i, unusedCentre, unusedRotation) != 0) return;
+            if (samplePose(colliders_at(i), inputs.body+i, unusedCentre, unusedRotation) != 0) return;
         }
         ccd_status_store(RIGID_FAIL_BODY, body);
         ccd_status_store(RIGID_FAIL_CODE, failure);

@@ -52,6 +52,9 @@ impl Links {
     }
     pub fn illuminates(&self, node: usize) -> Selection {self.illuminates.get(node).copied().unwrap_or(ALL)}
     pub fn shadowed_by(&self, node: usize) -> Selection {self.shadowed_by.get(node).copied().unwrap_or(ALL)}
+    pub fn has_shadow_filters(&self) -> bool {
+        self.shadowed_by.iter().any(|s| !s.all && self.bits(s.mask).iter().any(|&w| w != 0))
+    }
     pub fn casts_on(&self, light: usize, groups: u32) -> bool {
         let selection = self.shadowed_by(light);
         selection.all || self.intersects(selection.mask, groups)

@@ -4,25 +4,47 @@ members = ["crates/*"]
 exclude = ["vendor/manifold", "vendor/ufbx", "vendor/wgpu", "vendor/wgpu-core", "vendor/wgpu-hal", "vendor/wgpu-types", "vendor/basisu_c_sys", "vendor/exr", "vendor/harfrust", "vendor/flo_curves", "vendor/opensubdiv-rs"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 license = "LicenseRef-vork-Preview"
 publish = false
 
 [profile.release]
-debug = "line-tables-only"
+# Keep full .symtab/.strtab function symbols for gdb and RUST_BACKTRACE=1
+# without emitting ~450 MiB of DWARF debuginfo on every release build and link.
+# Pass CARGO_PROFILE_RELEASE_DEBUG=line-tables-only when DWARF line tables are needed.
+debug = 0
+
+# LLVM's O2/O3 inliner reordered values in moda-assets's SIMD resize code on VM1.
+# Keep this in the workspace profile so central, lanes, and vork-bin share one profile.
+[profile.release.package.moda-assets]
+opt-level = 1
+codegen-units = 1
 
 # Optimized builds for local lanes and merge-train checks.
 [profile.lane]
 inherits = "release"
 debug = 0
 
-# Keep renderer development usable without paying release optimization on edits.
+# Fast-compile test profile for light-tier checks: keep third-party dependencies
+# optimized while skipping release optimization and debug info on workspace units.
+[profile.light]
+inherits = "dev"
+debug = 0
+debug-assertions = false
+overflow-checks = false
+
+[profile.light.package."*"]
+opt-level = 3
+debug = 0
+
+# Keep renderer development usable without paying release optimization or DWARF bloat on edits.
 [profile.dev]
-debug = "line-tables-only"
+debug = 0
 
 [profile.dev.package."*"]
 opt-level = 3
+debug = 0
 
 [patch.crates-io]
 # Preserve invariant positions in Metal passthrough shaders; see vendor/wgpu-hal/PROVENANCE.md.

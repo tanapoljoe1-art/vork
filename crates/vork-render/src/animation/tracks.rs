@@ -1235,6 +1235,35 @@ impl Plan {
     pub fn material_inputs(&self) -> Vec<(String, String)> {
         Self::material_track_index(&self.material_tracks, &self.layers).keys().cloned().collect()
     }
+
+    /// Whether any track targets `(material, input)`.
+    pub(crate) fn has_material_track(&self, material: &str, input: &str) -> bool {
+        Self::material_track_index(&self.material_tracks, &self.layers)
+            .contains_key(&(material.to_owned(), input.to_owned()))
+    }
+
+    /// Evaluate a material input from already-sampled `samples`, blending all matching tracks
+    /// over `base` in layer order (matching `sample_track`).
+    pub(crate) fn evaluate_material_input(
+        &self,
+        samples: &Samples,
+        material: &str,
+        input: &str,
+        mut base: Sample,
+    ) -> Sample {
+        let index = Self::material_track_index(&self.material_tracks, &self.layers);
+        if let Some(tracks) = index.get(&(material.to_owned(), input.to_owned())) {
+            for &(layer, track) in tracks {
+                let flat = self.layer_starts[layer] + track;
+                let weight = samples.weights[flat];
+                if weight != 0. {
+                    let additive = matches!(self.layers[layer].source.blend, v2::Blend::Add);
+                    blend_sample(&mut base, &samples.values[flat], weight, additive);
+                }
+            }
+        }
+        base
+    }
     pub fn bind_material(
         &mut self,
         field: &(String, String),

@@ -119,7 +119,7 @@ fn catalog_matches_generated_compute_interface() -> Result<()> {
         "version":2,"nodes":[{"type":"camera"},{"type":"mesh","name":"mesh","geometry":"proxy"}],"render":{},
         "buffers":{"proxy_positions":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}},
         "programs":{"all":{"source":"struct Inputs { Geometry mesh; }; Closure surface(ShadingContext c,Inputs i){return unlit(float3(.2,.4,.6));} void compute(ComputeContext c,Inputs i){}", "schedule":"install","dispatch":1}},
-        "materials":{"all":{"program":"all","inputs":{"mesh":{"geometry":"mesh"}}}},
+        "materials":{"all":{"program":"all","inputs":{"mesh":{"geometry":"mesh"},"meshes":{"geometries":["mesh"]}}}},
         "geometry":{"proxy":{"attributes":{"POSITION":"proxy_positions"}},"shape":{"attributes":{"POSITION":"v3","NORMAL":"v3","TANGENT":"v4","TEXCOORD_0":"v2","COLOR_1":"v4","JOINTS_2":"u4","WEIGHTS_3":"v4","TEXCOORD_bad":"f"},"widths":"f","ids":"u","count":"u"}}
     });
     use v2::BufferType::*;
@@ -198,6 +198,8 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
     let decoded = buffers::SceneBuffers::decode(&scene, base)?;
     let named = ProgramBuffers::install(r, &scene, &decoded)?;
     let declarations = stage_declarations(&scene, &scene.materials["all"])?;
+    let sim_index = PrepareSimIndex::new(&scene);
+    let cache = PrepareCache::default();
     let expected = prepare_program(
         r,
         &scene,
@@ -208,6 +210,8 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
         false,
         &scene.materials["all"],
         &scene.programs["all"],
+        &sim_index,
+        &cache,
     )?;
     let actual = interface(&declarations);
     eprintln!(
@@ -299,6 +303,8 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
                 constants::SCENE_BUFFER_PAGE_BYTES,
                 features,
             )?;
+            let sim_index = PrepareSimIndex::new(&scene);
+            let cache = PrepareCache::default();
             let prepared = prepare_program_inner(
                 r,
                 features,
@@ -310,6 +316,8 @@ fn check_case(r: &Renderer, base: &Path, value: serde_json::Value) -> Result<()>
                 false,
                 &scene.materials["all"],
                 &scene.programs["all"],
+                &sim_index,
+                &cache,
             )?;
             let compute = prepared.artifact.slang.replacen(
                 vork_slang::COMPUTE_PAGE_INTERFACE, &prepared.native_pages, 1,
@@ -359,7 +367,9 @@ fn multi_page_compute_reflects_only_the_read_history_page() -> Result<()> {
     }), base)?;
     let decoded = buffers::SceneBuffers::decode(&scene, base)?;
     let named = ProgramBuffers::install_with_page_limit(&r, &scene, &decoded, 256)?;
-    let prepared = prepare_program(&r,&scene,base,&named,&named,None,false,&scene.materials["step"],&scene.programs["step"])?;
+    let sim_index = PrepareSimIndex::new(&scene);
+    let cache = PrepareCache::default();
+    let prepared = prepare_program(&r,&scene,base,&named,&named,None,false,&scene.materials["step"],&scene.programs["step"],&sim_index,&cache)?;
     assert_eq!(prepared.used.len(), 3);
     let reflected = used_compute_bindings(&prepared.artifact.wgsl)?;
     let history: Vec<_> = prepared.implicit.iter().filter_map(|binding| match binding.input {
@@ -367,5 +377,227 @@ fn multi_page_compute_reflects_only_the_read_history_page() -> Result<()> {
         _ => None,
     }).collect();
     assert_eq!(history, [named.bindings["b"].spans[0].page]);
+    Ok(())
+}
+
+#[test]
+fn geometry_array_uses_one_shader_and_installs_empty_arrays() -> Result<()> {
+    use serde_json::json;
+    let renderer = pollster::block_on(Renderer::create(
+        crate::DeviceNeeds::ALL,
+        crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: true }),
+    ))?;
+    let base = Path::new(".");
+    let make_scene = |handles: &[&str], extra_unused_geometry: bool| {
+        let mut nodes = vec![json!({"type": "camera", "name": "camera", "translation": [0, 0, 4]})];
+        for i in 0..5 {
+            nodes.push(json!({
+                "type": "mesh",
+                "name": format!("m{i}"),
+                "geometry": "surface",
+                "materials": ["mat"],
+                "translation": [i as f32 + 1.0, 0.0, 0.0]
+            }));
+        }
+        let mut materials = json!({
+            "mat": {},
+            "sample": {"program": "sample", "inputs": {
+                "out": {"buffer": "out"},
+                "colliders": {"geometries": handles}
+            }}
+        });
+        let mut programs = json!({
+            "sample": {
+                "schedule": "install",
+                "dispatch": 8,
+                "source": "import vork; struct Inputs {}; void compute(ComputeContext c, Inputs i) { uint lane = c.id.x; if (lane == 0u) out_store(0u, float(colliders_count())); else out_store(lane, geometry_to_world(colliders_at(lane - 1u), float3(0.)).x); }"
+            }
+        });
+        if extra_unused_geometry {
+            programs["other"] = json!({
+                "schedule": "install",
+                "dispatch": 1,
+                "source": "import vork; struct Inputs { Geometry unused; }; void compute(ComputeContext c, Inputs i) { unused_out_store(0u, 1.0); }"
+            });
+            materials["other"] = json!({
+                "program": "other",
+                "inputs": {"unused_out": {"buffer": "unused_out"}, "unused": {"geometry": "m0"}}
+            });
+        }
+        json!({
+            "version": 2,
+            "buffers": {
+                "out": {"type": "f32", "data": vec![0.0; 8]},
+                "unused_out": {"type": "f32", "data": [0.0]},
+                "points": {"type": "vec3", "data": [[0,0,0], [1,0,0], [0,1,0]]},
+                "normals": {"type": "vec3", "data": [[0,0,1], [0,0,1], [0,0,1]]}
+            },
+            "geometry": {"surface": {"attributes": {"POSITION": "points", "NORMAL": "normals"}}},
+            "materials": materials,
+            "programs": programs,
+            "nodes": nodes
+        })
+    };
+
+    let mut shader_key = None;
+    for (handles, extra_unused) in [
+        (&[][..], false),
+        (&[][..], true),
+        (&["m0"][..], false),
+        (&["m0", "m1", "m2", "m3", "m4"][..], false),
+    ] {
+        let value = make_scene(handles, extra_unused);
+        let scene = v2::from_test_value(value.clone())?;
+        let decoded = buffers::SceneBuffers::decode(&scene, base)?;
+        let named = ProgramBuffers::install(&renderer, &scene, &decoded)?;
+        let prepared = prepare(&renderer, &scene, base, Some(&named), &[])?;
+        let unit = &prepared[&("sample".to_owned(), None)];
+        if let Some((expected_key, expected_header)) = &shader_key {
+            assert_eq!(*expected_key, unit.key, "handle count {} must reuse one compiled shader", handles.len());
+            assert_eq!(expected_header, &unit.header, "handle count {} must keep identical generated header", handles.len());
+        } else {
+            shader_key = Some((unit.key, unit.header.clone()));
+        }
+        if handles.is_empty() {
+            // Even when another program has an unused Geometry input, empty
+            // Geometries keeps count_record.x == 0 so no reference table read can occur.
+            assert_eq!(unit.layout[2][0], 0, "empty Geometries must zero count_record.x");
+            assert_eq!(unit.layout[3][3], 0, "empty Geometries must encode descriptor.w == 0");
+        }
+        let installed = renderer.install(v2::from_test_value(value)?, base)?;
+        assert!(installed.compute.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn writable_binding_macro_applies_to_any_writable_alias() -> Result<()> {
+    use serde_json::json;
+    let renderer = pollster::block_on(Renderer::create(
+        crate::DeviceNeeds::ALL,
+        crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: true }),
+    ))?;
+    let scene = json!({
+        "version": 2,
+        "buffers": {
+            "custom_receipt": {"type": "u32", "data": [0]},
+            "readonly_input": {"type": "u32", "data": [7]}
+        },
+        "materials": {
+            "sim_step": {
+                "program": "sim_step",
+                "inputs": {"readonly_input": {"buffer": "readonly_input"}}
+            },
+            "step": {
+                "program": "step",
+                "inputs": {
+                    "custom_receipt": {"buffer": "custom_receipt"},
+                    "readonly_input": {"buffer": "readonly_input"}
+                }
+            }
+        },
+        "programs": {
+            "sim_step": {
+                "schedule": "simulation",
+                "dispatch": 1,
+                "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { readonly_input_store(0u, readonly_input_load(0u)); }"
+            },
+            "step": {
+                "schedule": "frame",
+                "dispatch": 1,
+                "source": "struct Inputs {};\nvoid compute(ComputeContext c, Inputs i) {\n#ifndef VORK_BOUND_custom_receipt\n#error missing generic VORK_BOUND_ macro on writable binding\n#endif\n#ifdef VORK_BOUND_readonly_input\n#error read-only binding must not define VORK_BOUND_\n#endif\ncustom_receipt_store(0u, readonly_input_load(0u));\n}"
+            }
+        },
+        "simulation": {
+            "t0": 0,
+            "dt": "1/8",
+            "seed": 0,
+            "state": ["readonly_input"],
+            "init": ["sim_step"],
+            "steps": ["sim_step"]
+        },
+        "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0, 4]}]
+    });
+    let parsed = v2::from_test_value(scene)?;
+    let decls = stage_declarations(&parsed, &parsed.materials["step"])?;
+    assert!(decls.contains("#define VORK_BOUND_custom_receipt 1"), "{decls}");
+    assert!(!decls.contains("VORK_BOUND_readonly_input"), "{decls}");
+    assert!(!decls.contains("VORK_FLUID_STATUS_BOUND"), "{decls}");
+    let installed = renderer.install(parsed, Path::new("."))?;
+    assert!(installed.compute.is_some());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang"]
+fn geometry_array_executes_empty_single_and_multi_slot_handles() -> Result<()> {
+    use serde_json::json;
+    let r = crate::test_renderer()?;
+    let base = Path::new(".");
+    for (handles, expected) in [
+        (&[][..], vec![0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        (&["m0"][..], vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+        (&["m0", "m1", "m2", "m3", "m4"][..], vec![5.0, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 5.0]),
+    ] {
+        let mut nodes = vec![json!({"type": "camera", "name": "camera", "translation": [0, 0, 4]})];
+        for i in 0..5 {
+            nodes.push(json!({
+                "type": "mesh",
+                "name": format!("m{i}"),
+                "geometry": "surface",
+                "materials": ["mat"],
+                "translation": [i as f32 + 1.0, 0.0, 0.0]
+            }));
+        }
+        let value = json!({
+            "version": 2,
+            "buffers": {
+                "out": {"type": "f32", "data": vec![-1.0; 8]},
+                "points": {"type": "vec3", "data": [[0,0,0], [1,0,0], [0,1,0]]},
+                "normals": {"type": "vec3", "data": [[0,0,1], [0,0,1], [0,0,1]]}
+            },
+            "geometry": {"surface": {"attributes": {"POSITION": "points", "NORMAL": "normals"}}},
+            "materials": {
+                "mat": {},
+                "sample": {"program": "sample", "inputs": {
+                    "out": {"buffer": "out"},
+                    "colliders": {"geometries": handles}
+                }}
+            },
+            "programs": {
+                "sample": {
+                    "schedule": "simulation",
+                    "dispatch": 8,
+                    "source": "import vork; struct Inputs {}; void compute(ComputeContext c, Inputs i) { uint lane = c.id.x; if (lane == 0u) out_store(0u, float(colliders_count())); else out_store(lane, geometry_to_world(colliders_at(lane - 1u), float3(0.)).x); }"
+                }
+            },
+            "simulation": {
+                "t0": 0,
+                "dt": "1/8",
+                "seed": 0,
+                "state": ["out"],
+                "init": ["sample"],
+                "steps": ["sample"]
+            },
+            "nodes": nodes
+        });
+        let installed = r.install(v2::from_test_value(value)?, base)?;
+        let mut frame = installed.create_frame_slot(&r, Default::default())?;
+        frame.submit_outputs(
+            &installed,
+            &r,
+            vork_time::Request::Frame(0, vork_time::Time::integer(24)),
+            ReadbackOutputs::default(),
+        )?;
+        frame.collect(&r)?;
+        let compute = installed.compute.as_ref().context("missing compute")?;
+        let cursor = compute.cursor.lock().unwrap();
+        let mut words = Vec::new();
+        for (buf, offset, size) in compute.committed_column(&cursor, "out")? {
+            words.extend(read_words(&r, buf, offset, (size / 4) as usize)?);
+        }
+        let actual: Vec<f32> = words.into_iter().map(f32::from_bits).collect();
+        assert_eq!(actual, expected, "geometries {handles:?}");
+    }
     Ok(())
 }

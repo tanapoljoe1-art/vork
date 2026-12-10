@@ -1,7 +1,4 @@
-//! E6.3 text wrap: CSS `text-wrap` on a paragraph, `auto` (greedy),
-//! `balance` or `pretty`, like Figma's and Paper's Wrap options. Mirrored by
-//! `utils/richtext/textWrap.ts` (same search, same constants), so the editor
-//! measures what the engine draws.
+//! CSS `text-wrap` on a paragraph: `auto` (greedy), `balance`, or `pretty`.
 //!
 //! Both run the greedy wrap (`crate::wrap`) again with narrower line widths:
 //!

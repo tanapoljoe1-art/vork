@@ -1,6 +1,6 @@
 //! Optional process progress, enabled by the CLI. No output or observer thread in library users.
 use std::io::Write;
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,20 +38,45 @@ pub struct State {
 }
 #[derive(Default)]
 struct Storage {
+    generation: u64,
+    completed: usize,
     snapshot: State,
     simulations: Vec<(std::thread::ThreadId, f64, f64)>,
     install_stages: Vec<(std::thread::ThreadId, &'static str)>,
 }
 
 static STATE: OnceLock<Mutex<Storage>> = OnceLock::new();
-static COMPLETED: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-pub fn enable(phase: Phase) {
-    *STATE.get_or_init(Default::default).lock().unwrap() = Storage {
+/// Skip locking on unobserved renders. Recheck under the lock before publishing work.
+fn active() -> Option<MutexGuard<'static, Storage>> {
+    if !ACTIVE.load(Ordering::Acquire) { return None; }
+    let storage = STATE.get()?.lock().unwrap();
+    ACTIVE.load(Ordering::Relaxed).then_some(storage)
+}
+
+/// Owns collection until the observer exits, including error returns.
+#[must_use]
+pub struct Collection(u64);
+impl Drop for Collection {
+    fn drop(&mut self) {
+        let mut storage = STATE.get().unwrap().lock().unwrap();
+        if storage.generation == self.0 {
+            ACTIVE.store(false, Ordering::Release);
+            storage.snapshot.medium_majorants.clear();
+        }
+    }
+}
+
+pub fn enable(phase: Phase) -> Collection {
+    let mut storage = STATE.get_or_init(Default::default).lock().unwrap();
+    *storage = Storage {
+        generation: storage.generation + 1,
         snapshot: State { phase, ..Default::default() },
         ..Default::default()
     };
-    COMPLETED.store(0, Ordering::Relaxed);
+    ACTIVE.store(true, Ordering::Release);
+    Collection(storage.generation)
 }
 pub fn phase(phase: Phase, total: usize) {
     update_phase(phase, Some(total));
@@ -61,14 +86,13 @@ pub fn output_phase(phase: Phase) {
     update_phase(phase, None);
 }
 fn update_phase(phase: Phase, total: Option<usize>) {
-    if let Some(state) = STATE.get() {
-        let mut storage = state.lock().unwrap();
+    if let Some(mut storage) = active() {
+        if let Some(total) = total {
+            storage.completed = 0;
+            storage.snapshot.total = total;
+        }
         let state = &mut storage.snapshot;
         state.phase = phase;
-        if let Some(total) = total {
-            state.total = total;
-            COMPLETED.store(0, Ordering::Relaxed);
-        }
         state.samples_recorded = 0;
         state.samples_total = 0;
     }
@@ -76,7 +100,7 @@ fn update_phase(phase: Phase, total: Option<usize>) {
 /// A nested scene install describes its work without resetting the outer
 /// setup configuration or frame counters. Return the enclosing stage on entry.
 pub fn install_stage(stage: Option<&'static str>) -> Option<&'static str> {
-    let mut state = STATE.get()?.lock().unwrap();
+    let mut state = active()?;
     // Setup runs several installs concurrently. A worker restores only its
     // own enclosing stage, even when another worker finishes out of order.
     let thread = std::thread::current().id();
@@ -89,16 +113,17 @@ pub fn install_stage(stage: Option<&'static str>) -> Option<&'static str> {
 }
 /// Publish the scene clock while replay is running. Dropping the guard clears
 /// the label on success, refusal, or a retry.
-pub struct SimulationProgress(std::thread::ThreadId);
+pub struct SimulationProgress(std::thread::ThreadId, u64);
 pub fn simulation(current: f64, target: f64) -> Option<SimulationProgress> {
-    let mut storage = STATE.get()?.lock().unwrap();
+    let mut storage = active()?;
     let id = std::thread::current().id();
     storage.simulations.push((id, current, target));
-    Some(SimulationProgress(id))
+    Some(SimulationProgress(id, storage.generation))
 }
 impl SimulationProgress {
     pub fn at(&self, seconds: f64) {
-        let mut storage = STATE.get().unwrap().lock().unwrap();
+        let Some(mut storage) = active() else { return };
+        if storage.generation != self.1 { return; }
         if let Some(entry) = storage.simulations.iter_mut().rev().find(|entry| entry.0 == self.0) {
             entry.1 = seconds;
         }
@@ -106,7 +131,8 @@ impl SimulationProgress {
 }
 impl Drop for SimulationProgress {
     fn drop(&mut self) {
-        let mut storage = STATE.get().unwrap().lock().unwrap();
+        let Some(mut storage) = active() else { return };
+        if storage.generation != self.1 { return; }
         if let Some(index) = storage.simulations.iter().rposition(|entry| entry.0 == self.0) {
             storage.simulations.remove(index);
         }
@@ -114,8 +140,8 @@ impl Drop for SimulationProgress {
 }
 /// An install names every medium majorant it tracks with, replacing the previous scene's.
 pub fn medium_majorants(majorants: impl IntoIterator<Item = (String, f32)>) {
-    if let Some(state) = STATE.get() {
-        state.lock().unwrap().snapshot.medium_majorants = majorants.into_iter().collect();
+    if let Some(mut storage) = active() {
+        storage.snapshot.medium_majorants = majorants.into_iter().collect();
     }
 }
 /// Three significant figures, in exponent form outside 0.001..1e6.
@@ -129,14 +155,13 @@ pub fn significant(value: f32) -> String {
 }
 /// A per-frame recertification updates one material's majorant.
 pub fn medium_majorant(material: &str, majorant: f32) {
-    if let Some(state) = STATE.get() {
-        state.lock().unwrap().snapshot.medium_majorants.insert(material.to_owned(), majorant);
+    if let Some(mut storage) = active() {
+        storage.snapshot.medium_majorants.insert(material.to_owned(), majorant);
     }
 }
 /// Recording progress is distinct from completed GPU work; never call it samples rendered.
 pub fn sample_pass(recorded: usize, total: usize) {
-    if let Some(state) = STATE.get() {
-        let mut storage = state.lock().unwrap();
+    if let Some(mut storage) = active() {
         let state = &mut storage.snapshot;
         if recorded == 0 { state.samples_done = Arc::default(); }
         state.samples_recorded = recorded;
@@ -145,10 +170,12 @@ pub fn sample_pass(recorded: usize, total: usize) {
 }
 /// A frame-local counter: callbacks from older frames cannot update a newer frame.
 pub fn sample_counter() -> Option<Arc<AtomicUsize>> {
-    STATE.get().map(|state| state.lock().unwrap().snapshot.samples_done.clone())
+    active().map(|storage| storage.snapshot.samples_done.clone())
 }
-/// One atomic update per delivered frame/setup configuration; never called in a sample or GPU loop.
-pub fn completed(count: usize) { COMPLETED.fetch_max(count, Ordering::Relaxed); }
+/// One update per delivered frame/setup configuration; never called in a sample or GPU loop.
+pub fn completed(count: usize) {
+    if let Some(mut storage) = active() { storage.completed = storage.completed.max(count); }
+}
 pub fn snapshot() -> (State, usize) {
     let (state, done, _) = snapshot_with_install_stage();
     (state, done)
@@ -159,7 +186,7 @@ pub fn snapshot_with_install_stage() -> (State, usize, Option<&'static str>) {
     let stage = storage.install_stages.last().map(|&(_, name)| name);
     let mut snapshot = storage.snapshot.clone();
     snapshot.simulation = storage.simulations.last().map(|&(_, current, target)| (current, target));
-    (snapshot, COMPLETED.load(Ordering::Relaxed), stage)
+    (snapshot, storage.completed, stage)
 }
 /// Creation events belong to the CLI's process. Producers enqueue a complete
 /// begin/end line at the job boundary; one writer publishes them immediately,
@@ -307,7 +334,7 @@ fn json_string(text: &str) -> String {
 
 /// Count Slang invocations and driver pipeline creations, including driver-only work.
 /// Slang jobs also enter the pass timeline, whether or not progress is enabled.
-pub struct Job { driver: bool, enabled: bool, pass: Option<(Pass, Instant)>, announced: Option<Announced> }
+pub struct Job { driver: bool, generation: Option<u64>, pass: Option<(Pass, Instant)>, announced: Option<Announced> }
 
 fn kill_pipeline() -> Option<&'static std::ffi::OsStr> {
     KILL_PIPELINE.get_or_init(|| std::env::var_os("VORK_TEST_KILL_PIPELINE")).as_deref()
@@ -338,13 +365,12 @@ impl Job {
         Self::begin(false, Some(Pass::FrontEnd))
     }
     fn begin(driver: bool, pass: Option<Pass>) -> Self {
-        let enabled = STATE.get().is_some();
-        if let Some(state) = STATE.get() {
-            let mut storage = state.lock().unwrap();
+        let generation = active().map(|mut storage| {
             let state = &mut storage.snapshot;
             if driver { state.pipelines_started += 1; } else { state.shaders_started += 1; }
-        }
-        Self { driver, enabled, pass: pass.map(|pass| (pass, Instant::now())), announced: None }
+            storage.generation
+        });
+        Self { driver, generation, pass: pass.map(|pass| (pass, Instant::now())), announced: None }
     }
     /// Name the job, which announces it (see `events`): a Slang front end, a
     /// Slang code generation or a driver pipeline, by what it is.
@@ -363,8 +389,9 @@ impl Drop for Job {
         if let Some((pass, start)) = self.pass {
             record(pass, start, Instant::now());
         }
-        if self.enabled {
-            let mut storage = STATE.get().unwrap().lock().unwrap();
+        if let Some(generation) = self.generation
+            && let Some(mut storage) = active()
+            && storage.generation == generation {
             let state = &mut storage.snapshot;
             if self.driver { state.pipelines_done += 1; } else { state.shaders_done += 1; }
         }
@@ -476,7 +503,7 @@ mod tests {
 
     #[test]
     fn recording_does_not_count_as_a_delivered_frame_and_resets_at_phase_changes() {
-        enable(Phase::Render("test"));
+        let _collection = enable(Phase::Render("test"));
         phase(Phase::Render("Rendering frames"), 2);
         sample_pass(32, 64);
         let (state, done) = snapshot();

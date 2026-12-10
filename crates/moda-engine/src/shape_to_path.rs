@@ -1,17 +1,11 @@
-//! shape_to_path.rs — export-mode shape → cubic-path conversion (M1: rect,
-//! ellipse; M2's star/polygon converters landed in `tess/shape_paths.rs`, not here).
+//! shape_to_path.rs — shape → cubic-path conversion for rectangles and ellipses
+//! (star/polygon converters live in `tess/shape_paths.rs`).
 //!
-//! Ports:
-//! - `renderers/webgpu/utils/shapeToPathNodeUtils.ts`
-//!   (`convertRectangleToPathNode` / `convertEllipseToPathNode`)
-//! - `utils/rectangleToPath.ts` (`rectangleToPathPoints`, KAPPA corners)
-//! - `utils/roundedRectRadii.ts` (`normalizeRoundedRectRadii` — CSS-like
-//!   proportional scaling; note this is the EXPORT/tessellation behavior. The
-//!   per-corner clamp WITHOUT pairwise scaling described in
-//!   render-semantics §3.1 belongs to the SDF fast path, which is disabled
-//!   for exports.)
-//! - `utils/ellipseToPath.ts` (`ellipseDimensionsToPathPoints` — quadrant
-//!   beziers, wedges, rings, annular sectors).
+//! Includes:
+//! - rounded-rectangle paths with cubic KAPPA corners and CSS-like proportional
+//!   corner-radius scaling (note: the SDF fast path uses per-corner clamping
+//!   without pairwise scaling instead),
+//! - ellipse paths (quadrant beziers, wedges, rings, annular sectors).
 //!
 //! All output is in node-local space (origin top-left); the model matrix
 //! positions it.
@@ -21,8 +15,8 @@ use moda_scene::value::Value;
 
 pub use moda_scene::shape_outline::{expand_corner_radii, normalize_rounded_rect_radii, KAPPA};
 
-/// `rectangleToPathPoints` (rectangleToPath.ts:32-...) with x=y=0, rotation 0
-/// (the converter always calls it that way; transform comes from the model).
+/// Convert a rectangle at `(0, 0)` with rotation 0 into cubic path commands
+/// (transform comes from the model matrix).
 pub fn rectangle_to_path_cmds(
     width: f64,
     height: f64,
@@ -87,8 +81,8 @@ pub fn rect_outline_cmds(
         .collect()
 }
 
-/// `ellipseDimensionsToPathPoints` (ellipseToPath.ts:212-227) — node-local
-/// (top-left origin), center (w/2, h/2), radii (w/2, h/2), rotation 0.
+/// Convert an ellipse into node-local cubic path commands (top-left origin,
+/// center `(w/2, h/2)`, radii `(w/2, h/2)`, rotation 0).
 pub fn ellipse_to_path_cmds(
     width: f64,
     height: f64,

@@ -28,9 +28,6 @@
 //!   turn 90° clockwise, their em box (ascender to descender) centred on the column. A combined piece advances one em
 //!   down the column; its horizontal text is centred on the column and on that em, squeezed to one em wide when wider.
 //! - A baseline shift moves glyphs toward the column's right (positive) or left.
-//!
-//! Mirrored in `utils/richtext/verticalText.ts`: the parse, [`is_upright`], [`split_text`], the metrics fallbacks and
-//! [`place`] are pinned against each other by `native/fixtures/vertical-text/cases.json`.
 
 use crate::font_features::FontFeature;
 use crate::vector::measure::ShapedGlyph;

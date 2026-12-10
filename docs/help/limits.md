@@ -34,10 +34,10 @@ Canvas frames with more than 335,544 ordered items use additional depth passes.
 Volume carriers, world media and fog transport limits: vork help fog.
 Use one environment light; combine contributions in one program or precomposite maps.
 
-For indirect-light omissions and profile budgets see vork help profiles. For glass shadows see vork help lights --all.
+For indirect-light omissions and profile budgets see vork help profiles. For glass shadows and photon caustics see vork help lights --all.
 std/path still has finite depth, adaptive sampling and denoising. It clamps each
 indirect contribution to mean absolute RGB 10 after accounting for bundled view
-exposure. Custom views and render images use unit gain. Direct contributions are unclamped. The clamp matches Cycles’ brightness measure and preserves
+exposure. Custom views and render images use unit gain. Direct contributions and automatic photon caustics are unclamped. The clamp matches Cycles’ brightness measure and preserves
 hue, but bright indirect light can lose energy.
 With `render.root`, path transport renders the whole scene and reports the
 omitted subtree selection. A reachable 3D capture with `image.render.root`

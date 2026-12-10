@@ -1,0 +1,93 @@
+vork sim particles JSON|FILE|- [--output FILE]
+Supply {"scene":{...},"options":{"name":"sparks","rate":120,"lifetime":2}}.
+Relative resource paths resolve against the request FILE's folder, or the current working directory for stdin (-) and inline JSON.
+--output FILE writes the {"scene":...,"result":...} reply with resource paths rebased once relative to FILE's directory and buffer sidecars beside FILE;
+save reply["scene"] as a JSON file in the same directory to render (see vork help sim/rigid). To chain a saved reply, pass a request file in its folder, run from its folder, or chain stdout replies until the final --output.
+rate is births per second (positive integer). lifetime is seconds. velocity is a world-space triple. gravity defaults to [0,-9.81,0] and drag
+is a nonnegative rate per second. size is constant particle radius in scene units (default 0.01,
+positive finite; uniform instance scale when geometry is set; omit when source is set, since
+source sets ParticleBirth.size). dt is seconds per tick as a number or fraction string (e.g. "1/120"); when omitted, it inherits the shared simulation clock or 1/240.
+Each live row has id, position, velocity, age, size, color, temperature and
+emission. Bind <name>_<column> to read it. alive is 1 for live rows. A reused
+row gets a new u32 birth ID (modulo 2^32).
+emitter defaults to {"type":"point"}. Use
+{"type":"vertices"|"surface","node":"mesh"} for world-space mesh samples.
+Surface samples are uniform per unit of world-space triangle area. Meshes with
+zero total area emit no surface particles. Birth ID and simulation seed select
+samples. See examples/sim-particles/box-source.slang and sphere-source.slang
+for uniform volume emission from a source hook.
+
+The generated <name>_points node and <name>_surface material are read-only, except
+<name>_points.materials, placement transforms, and render-look fields (light_link_tags,
+visibility flags, pass_index, is_holdout, is_shadow_catcher). To set a constant colour, glow or
+surface without writing Slang, set size in options and bind your own material (for example
+std/openpbr) to node <name>_points's materials, matching sim/smoke's <name>_volume.
+Example orange embers without Slang:
+  1. Run vork sim particles with options:
+     {"name":"embers","rate":120,"lifetime":1.5,"size":0.008,"velocity":[0,0.4,0],"gravity":[0,0.2,0],"drag":0.3}
+  2. Add a std/openpbr material to reply["scene"]["materials"]:
+     "ember": {"inputs":{"base_color":[1.0,0.35,0.04],"emission_color":[1.0,0.35,0.04],"emission_luminance":6.0}}
+  3. Set node "embers_points" to "materials": ["ember"].
+
+For per-particle variation (random size, colour, velocity jitter, turbulence or volume emission),
+supply source and/or force as {"program":"name","inputs":{...}} where name is a key in scene.programs.
+In Slang, `import sim;`, declare `public struct Inputs`, and export
+`public ParticleBirth source(Point p, Inputs i)` and/or `public float3 force(Point p, Inputs i)`.
+Callback structs (note: Point has time and dt, not age):
+  Point { float3 position; float3 velocity; uint id; float time; float dt; }
+  ParticleBirth { bool active; float3 position; float3 velocity; float size = 0.01;
+                  float3 color = float3(1.); float temperature; float emission; }
+Set active=false to skip a candidate. emission sets emission_luminance (scene-linear radiance
+multiplying color on the generated surface; under std/standard, high values clip to white).
+Example source program (per-particle ember glow):
+  import sim;
+  public struct Inputs {};
+  export public ParticleBirth source(Point p, Inputs i) {
+    ParticleBirth b; b.active = true; b.position = p.position; b.velocity = p.velocity;
+    b.size = 0.008; b.color = float3(1.0, 0.35, 0.04); b.emission = 6.0; return b;
+  }
+The solver runs after earlier solvers on the shared clock. For sparse fields,
+field_stencil(p.position, origin, cell_size, dims) gives eight cell corners,
+weights and offsets for the bound page table and scalar or vector column.
+
+collider selects a static triangle object by pass_index, e.g.
+{"object":10,"response":"bounce","restitution":0.5}. Other responses are
+stick and die. Multiple static meshes can share one pass_index, including hidden
+collider proxies (visible:false). Collision traces the particle centre along its
+tick displacement.
+Particles render as spheres by default. Set geometry to an existing triangle
+geometry name to instance it at each particle. Spheres publish point takes.
+Meshes publish counted instance takes with the live IDs (vork help take).
+Each published point or instance on <name>_points carries tint, radiance, age,
+temperature and velocity attributes (plus POSITION/widths or TRANSLATION/SCALE
+and ids). Bind your own surface material to <name>_points's materials, transform
+it to place the system, or set visible:false when a post-step compute pass draws
+custom streak geometry from <name>_position and <name>_velocity. With
+render.motion_blur.shutter > 0, simulation-clocked points interpolate sub-tick
+motion along velocity.
+
+Fire embers (Houdini Pyro/POPs, Blender Particle Info + Fluid Flow):
+- Bind <smoke>_domain ([origin, cell_size]), <smoke>_shape ([dims]),
+  <smoke>_page, <smoke>_flame (or <smoke>_temperature) and
+  <smoke>_velocity_centred into source and force inputs; sample all needed fields
+  in one field_stencil loop.
+- In source: accept candidates where flame or temperature is hot, inherit smoke
+  velocity plus jitter, and set size (0.001..0.003 m) and temperature (1300..2100 K).
+- In force: drag toward smoke velocity k*(wind - p.velocity) with per-particle
+  drag variation and 3D curl turbulence so embers swirl out of the plume.
+- Bind a blackbody cooling shader on <name>_points reading age and temperature:
+  T = 293.15 + (T0 - 293.15) * exp(-cooling * age), emission_color = blackbody(T)
+  (import std.color), emission_luminance ~ pow(T/1500, 4) * smoothstep(650,950,T)
+  with dark charcoal base_color. Use collider response "stick" to land and cool
+  on surfaces, or "die" to extinguish on contact.
+
+Impact and grinding sparks (fast streaks with motion blur):
+- Emit a burst cone in source (speed 3..10 m/s, temperature 2400..3600 K),
+  gravity [0,-9.81,0], low drag (0.3..0.8), collider response "bounce".
+- Hide <name>_points (visible:false) and add one post-step simulation pass that
+  reads <name>_alive, <name>_position, <name>_velocity, <name>_size, <name>_age
+  and <name>_temperature to instance a tapered prism stretched along velocity
+  (or 2-3 previous-tick segments so streaks bend cleanly at bounces). Combine
+  with render.motion_blur.shutter (0.5) and std/bloom for continuous glowing
+  streaks in both std/path and std/final.
+See examples/pyro-embers/ for campfire, forge and burning-building scenes.

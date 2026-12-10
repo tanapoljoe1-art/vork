@@ -1,4 +1,6 @@
 use super::*;
+pub use super::SimReceipt;
+pub use super::sim_callback::SimCallback;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Image {
@@ -187,10 +189,6 @@ pub enum MinFilter {
     #[default]
     LinearMipmapLinear,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SimCallback { SmokeSource, SmokeModifier, SmokeForce, RigidForce }
-
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Program {
@@ -205,8 +203,11 @@ pub struct Program {
     #[serde(skip)]
     pub callback_origin: Option<String>,
     #[serde(default, skip_serializing_if="Option::is_none")]
-    #[schemars(extend("x-source" = "simulation invocation", "x-help-path" = "program.sim_callback", "x-help" = "smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder"))]
+    #[schemars(extend("x-source" = "simulation invocation", "x-help-path" = "program.sim_callback", "x-help" = "typed entry selected by the simulation builder"))]
     pub sim_callback: Option<SimCallback>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    #[schemars(extend("x-source" = "simulation invocation", "x-help-path" = "program.sim_receipt", "x-help" = "rigid|smoke_open_floor; typed diagnostic receipt selected by the simulation builder"))]
+    pub sim_receipt: Option<SimReceipt>,
     #[serde(default, skip_serializing_if="Option::is_none")]
     #[schemars(extend("x-source" = "vork bundled compute programs", "x-help-path" = "program.program", "x-help" = "named compute source, e.g. sim/smoke_advect; XOR file or source"))]
     pub program: Option<String>,
@@ -339,12 +340,17 @@ impl Program {
     }
     /// Whether this compute program writes the buffer bound to its input
     /// `alias`; `simulation_state` when the scene's simulation owns that
-    /// buffer. A simulation callback writes only its role's slots; a frame
-    /// program only reads simulation state.
+    /// buffer. A simulation callback writes only its role's slots; a simulation
+    /// pass writes only simulation state and reads non-state buffers read-only;
+    /// a frame or install program only reads simulation state.
     pub fn binding_writes(&self, alias: &str, simulation_state: bool) -> bool {
         match self.sim_callback {
             Some(role) => role.writes_binding(alias),
-            None => self.schedule != Some(ComputeSchedule::Frame) || !simulation_state,
+            None => match self.schedule {
+                Some(ComputeSchedule::Simulation) => simulation_state,
+                Some(ComputeSchedule::Frame | ComputeSchedule::Install) => !simulation_state,
+                None => false,
+            },
         }
     }
 }
@@ -379,6 +385,10 @@ pub struct Material {
     #[serde(default)]
     #[schemars(extend("x-source" = "vork surface presence semantics", "x-help-path" = "material.opacity", "x-help" = "coverage|transmittance|null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration"))]
     pub opacity: Option<Opacity>,
+    /// Source light group name for an emitting surface, hair or medium material on `std/path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-source" = "Blender Object/World lightgroup", "x-help-path" = "material.lightgroup", "x-help" = "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped"))]
+    pub lightgroup: Option<String>,
 }
 /// The implementation selected by a material binding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +425,7 @@ pub enum Input {
     Bool(bool),
     Buffer(BufferBinding),
     Geometry(GeometryBinding),
+    Geometries(GeometryArrayBinding),
     Texture(TextureBinding),
     Attribute(AttributeBinding),
     Grid(GridBinding),
@@ -440,6 +451,13 @@ pub struct GeometryBinding {
     #[schemars(extend("x-source" = "vork geometry chain", "x-help-path" = "material.geometry.geometry", "x-help" = "mesh-node name; read-only geometry at the program's canonical sample time"))]
     pub geometry: String,
 }
+/// Read-only evaluated geometry array of named mesh objects, sampled by the compute clock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GeometryArrayBinding {
+    #[schemars(extend("x-source" = "vork geometry chain", "x-help-path" = "material.geometries.geometries", "x-help" = "mesh-node names; read-only geometry array at the program's canonical sample time"))]
+    pub geometries: Vec<String>,
+}
 /// An earlier named compositor entry, local to this graph.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -455,24 +473,16 @@ pub struct GridBinding {
     #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.grid.grid", "x-help" = "buffer-name|inline buffer; buffer with a grid"))]
     pub grid: String,
 }
-/// A render.aovs entry: an Aov handle for surface programs, or the AOV image in compositor programs.
+/// A render.aovs write handle for surface and hair programs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AovBinding {
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.aov.aov", "x-help" = "render.aovs name"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.aov.aov", "x-help" = "render.aovs name; surface/hair Aov write handle (compositor programs use {channel: \"aov:<name>\"})"))]
     pub aov: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("x-help-path" = "material.aov.resolve", "x-help" = "coverage; raster compositor scalar mask integrated over camera visibility samples"))]
-    pub resolve: Option<AovResolve>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AovResolve { Coverage }
-impl AovBinding {
-    pub fn image_key(&self) -> String {
-        format!("{}:{}", if self.resolve.is_some() { "coverage_aov" } else { "aov" }, self.aov)
-    }
-}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CoverageBinding {
@@ -490,35 +500,111 @@ impl CoverageBinding {
         format!("coverage_ids:{}", ids.join(","))
     }
 }
-/// A kernel image channel read by a compositor program.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// A render channel read by a compositor program (`color`, `noisy_image`, `aov:<name>`, `lightgroup:<name>`, or control channel).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelBinding {
-    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.channel.channel", "x-help" = "color|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher; compositor programs"))]
+    #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "material.channel.channel", "x-help" = "color|noisy_image|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher|aov:<name>|lightgroup:<name>; compositor programs"))]
     pub channel: KernelChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("x-help-path" = "material.channel.resolve", "x-help" = "coverage; raster compositor scalar mask for aov:<name> integrated over camera visibility samples"))]
+    pub resolve: Option<AovResolve>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+impl ChannelBinding {
+    pub fn image_key(&self) -> String {
+        match (&self.channel, self.resolve) {
+            (KernelChannel::Aov(name), Some(AovResolve::Coverage)) => format!("coverage_aov:{name}"),
+            _ => self.channel.token().into_owned(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelChannel {
     Color,
+    NoisyImage,
     Depth,
     ViewNormal,
     ObjectIndex,
     ObjectIndexCoverage,
     Motion,
     ShadowCatcher,
+    Aov(String),
+    LightGroup(String),
 }
 impl KernelChannel {
-    pub fn token(self) -> &'static str {
+    pub fn token(&self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Color => "color",
-            Self::Depth => "depth",
-            Self::ViewNormal => "view_normal",
-            Self::ObjectIndex => "object_index",
-            Self::ObjectIndexCoverage => "object_index_coverage",
-            Self::Motion => "motion",
-            Self::ShadowCatcher => "shadow_catcher",
+            Self::Color => "color".into(),
+            Self::NoisyImage => "noisy_image".into(),
+            Self::Depth => "depth".into(),
+            Self::ViewNormal => "view_normal".into(),
+            Self::ObjectIndex => "object_index".into(),
+            Self::ObjectIndexCoverage => "object_index_coverage".into(),
+            Self::Motion => "motion".into(),
+            Self::ShadowCatcher => "shadow_catcher".into(),
+            Self::Aov(name) => format!("aov:{name}").into(),
+            Self::LightGroup(name) => format!("lightgroup:{name}").into(),
         }
+    }
+}
+impl std::str::FromStr for KernelChannel {
+    type Err = String;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        if let Some(name) = value.strip_prefix("aov:") {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+                return Err("aov:<name> requires ASCII letters, digits, _ or -".into());
+            }
+            if super::constants::is_reserved_aov_name(name) {
+                return Err(format!("AOV {name:?} collides with a reserved channel or EXR layer"));
+            }
+            return Ok(Self::Aov(name.to_owned()));
+        }
+        if let Some(name) = value.strip_prefix("lightgroup:") {
+            if name != super::constants::LIGHTGROUP_UNGROUPED && !super::constants::is_valid_lightgroup_name(name) {
+                return Err(format!("lightgroup:{name} requires name matching [A-Za-z_][A-Za-z0-9_]* or ungrouped"));
+            }
+            return Ok(Self::LightGroup(name.to_owned()));
+        }
+        Ok(match value {
+            "color" => Self::Color,
+            "noisy_image" => Self::NoisyImage,
+            "depth" => Self::Depth,
+            "view_normal" => Self::ViewNormal,
+            "object_index" => Self::ObjectIndex,
+            "object_index_coverage" => Self::ObjectIndexCoverage,
+            "motion" => Self::Motion,
+            "shadow_catcher" => Self::ShadowCatcher,
+            _ => return Err(format!("unknown compositor channel {value:?}; expected color, noisy_image, depth, view_normal, object_index, object_index_coverage, motion, shadow_catcher, aov:<name> or lightgroup:<name>")),
+        })
+    }
+}
+impl Serialize for KernelChannel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.token())
+    }
+}
+impl<'de> Deserialize<'de> for KernelChannel {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+impl JsonSchema for KernelChannel {
+    fn schema_name() -> std::borrow::Cow<'static, str> { "KernelChannel".into() }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "oneOf": [
+                {
+                    "type": "string",
+                    "enum": [
+                        "color", "noisy_image", "depth", "view_normal",
+                        "object_index", "object_index_coverage", "motion", "shadow_catcher"
+                    ]
+                },
+                { "type": "string", "pattern": "^aov:[A-Za-z0-9_-]+$" },
+                { "type": "string", "pattern": "^lightgroup:[A-Za-z_][A-Za-z0-9_]*$" }
+            ]
+        })
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

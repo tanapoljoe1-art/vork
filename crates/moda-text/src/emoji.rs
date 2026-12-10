@@ -1,8 +1,8 @@
-//! Emoji segmentation — port of `utils/msdf/emoji.ts:40-61`.
+//! Emoji cluster segmentation.
 //!
 //! A cluster is either a keycap sequence or a run of ZWJ-joined elements, where
 //! each element is a pictograph optionally trailed by a skin-tone modifier
-//! (U+1F3FB–1F3FF) and/or a variation selector (emoji.ts:6). Skin-tone
+//! (U+1F3FB–1F3FF) and/or a variation selector. Skin-tone
 //! modifiers and the keycap combiner (U+20E3) are NOT `Extended_Pictographic`,
 //! so they are matched explicitly here — otherwise a cluster breaks mid-sequence
 //! (e.g. 🕵🏻‍♀️ shatters into base face + stray text + a lone ♀).
@@ -34,7 +34,7 @@ fn is_keycap_base(c: char) -> bool {
 }
 
 /// Regional indicators (U+1F1E6–1F1FF) — not Extended_Pictographic; pairs are
-/// matched explicitly (emoji.ts `RI_PAIR`).
+/// matched explicitly.
 fn is_regional_indicator(cp: u32) -> bool {
     (0x1F1E6..=0x1F1FF).contains(&cp)
 }
@@ -47,8 +47,7 @@ pub(crate) fn regional_pair(s: &str) -> bool {
 }
 
 /// Tag characters (U+E0020–E007F) — the payload of a tag-sequence subdivision
-/// flag. Not Extended_Pictographic, so matched explicitly (emoji.ts
-/// `TAG_SEQUENCE`).
+/// flag. Not Extended_Pictographic, so matched explicitly.
 fn is_tag_char(cp: u32) -> bool {
     (0xE0020..=0xE007F).contains(&cp)
 }
@@ -122,9 +121,9 @@ fn emoji_presentation(cluster: &str) -> bool {
     }
 }
 
-/// `splitTextIntoSegments` (emoji.ts:40-61): scan for regex matches; each
-/// match becomes an emoji segment unless the ©/®/™ override demotes it back to
-/// text. Non-matching spans become text segments.
+/// Scan `input` for emoji clusters; each match becomes an emoji segment unless
+/// the ©/®/™ override or shipped-SVG gate demotes it back to text.
+/// Non-matching spans become text segments.
 pub fn split_text_into_segments(input: &str) -> Vec<Segment> {
     split_text_into_segments_with_ranges(input).into_iter().map(|(_, segment)| segment).collect()
 }
@@ -197,8 +196,8 @@ pub(crate) fn split_text_into_segments_with_ranges(input: &str) -> Vec<(std::ops
         // match start
         let start = i;
         i += 1;
-        // Tag-sequence subdivision flag (🏴󠁧󠁢󠁳󠁣󠁴󠁿 = U+1F3F4 + a terminated tag run;
-        // emoji.ts `TAG_SEQUENCE`). Tag chars are not Extended_Pictographic, so
+        // Tag-sequence subdivision flag (🏴󠁧󠁢󠁳󠁣󠁴󠁿 = U+1F3F4 + a terminated tag run).
+        // Tag chars are not Extended_Pictographic, so
         // without this the cluster stopped at the base and the run leaked into the
         // next TEXT segment. Keyed off a well-formed run rather than the base alone,
         // so 🏴 and 🏴‍☠️ — both with their own shipped SVG — fall through to the
@@ -408,8 +407,7 @@ mod tests {
     #[test]
     fn lone_pictograph_with_vs15_is_text() {
         // ✈ + VS15 asks for text presentation. On the image lane the colour face mapped no
-        // glyph for the selector, so the cluster drew nothing and failed export. Mirrors
-        // emojiPresentationSelector.test.ts.
+        // glyph for the selector, so the cluster drew nothing and failed export.
         assert_eq!(
             split_text_into_segments("Airport \u{2708}\u{FE0E}"),
             vec![
@@ -644,11 +642,9 @@ mod tests {
                 "{cluster:?} must not be routed to the emoji lane"
             );
         }
-        // Adjacent demoted pictographs stay SEPARATE text segments — each was
-        // its own regex match before the gate demoted it. That is the shape the
-        // TS lane produces for the same input (and the shape the unshipped-RI
-        // rule already produces, see `invalid_pairs_and_lone_regional_indicators
-        // _stay_text`), so parity, not coalescing, is the correct behaviour.
+        // Adjacent demoted pictographs stay separate text segments — each was
+        // its own cluster match before the gate demoted it (consistent with the
+        // unshipped-RI rule, see `invalid_pairs_and_lone_regional_indicators_stay_text`).
         assert_eq!(
             split_text_into_segments("\u{2691}\u{2605}\u{266A}"),
             vec![

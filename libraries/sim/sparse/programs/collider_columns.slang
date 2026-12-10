@@ -10,6 +10,11 @@ void compute(ComputeContext c,Inputs i) {
         end+=end_crossings_load(tile);
         uint occupied=(flags!=0u || incoming!=0u || end!=0u) ? 1u : 0u;
         mask_store(tile,occupied);
-        if(occupied!=0u) support_atomic_or(tile,1u);
+        if(occupied!=0u) {
+            support_atomic_or(tile,1u);
+#ifdef SMOKE_FIXED
+            fixed_mask_atomic_or(tile,1u);
+#endif
+        }
     }
 }

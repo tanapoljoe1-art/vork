@@ -1,12 +1,10 @@
 //! Path points that come beside a scene feed instead of inside its JSON.
 //!
-//! The editor holds a path's points packed (packages/editor/src/core/scene/pathPoints.ts): per point a shape id,
-//! and every coordinate in one float array. A 100k-layer vector document's points are more text than one JavaScript
-//! string can hold, so the feed carries a packed path's points as a placeholder, `"points": {"$pts": <id>}`, and the
-//! host hands them over when a node is hydrated ([`set_feed_points_resolver`]). [`resolve_feed_points`] turns a
-//! placeholder back into exactly the JSON array the text would have parsed to: the same keys in the same order, a
-//! whole number as an integer and anything else as a float, a non-finite number as `null`, a key whose value was
-//! `undefined` left out (as `JSON.stringify` does).
+//! Packed path points store a shape id per point and every coordinate in one float array. Large vector
+//! documents carry a packed path's points as a placeholder, `"points": {"$pts": <id>}`, and the host hands
+//! them over when a node is hydrated ([`set_feed_points_resolver`]). [`resolve_feed_points`] turns a
+//! placeholder back into the exact JSON array the text would have parsed to: the same keys in the same order, a
+//! whole number as an integer and anything else as a float, a non-finite number as `null`, and skipped keys omitted.
 
 use crate::path_points::{CompactKind, CompactPoints};
 use crate::types::RawNode;

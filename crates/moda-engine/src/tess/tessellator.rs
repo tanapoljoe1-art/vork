@@ -1,28 +1,20 @@
-//! M2 — the faithful port of
-//! `renderers/webgpu/geometry/WebGPUPathTessellator.ts` (line citations are to
-//! that file) for flattening, strokes and dashes, gated by the vertex oracle
-//! (`fixtures/oracle/*/tessellation.json`, `tools/oracle/diff_vertices.py`,
-//! STROKE vertices only).
+//! Path flattening, stroke expansion, dashing, and fill tessellation.
 //!
-//! FILLS ARE NOT A PORT. The TS ear clipper (and its containment-tree hole
-//! bridging) assumed a simple polygon, so a self-intersecting outline lost
-//! points under nonzero and filled solid under evenodd. `tessellate_path`
-//! feeds the same flattened contours to lyon's sweep-line fill tessellator,
-//! which applies the fill rule to the actual winding. Fill vertices therefore
-//! differ from the TS stream and are excluded from the oracle; the fill's
-//! OUTLINE vertices are still the shared flattening, so a filled shape's edge
-//! lands on the same pixels either way.
+//! `tessellate_path` flattens contours via De Casteljau subdivision and feeds
+//! them to lyon's sweep-line fill tessellator, which applies the fill rule
+//! (evenodd / nonzero) to the actual winding — handling self-intersecting
+//! outlines and holes accurately.
 //!
-//! COPY THE BUGS (each pinned by tests or the oracle):
-//! - Combined bounds always spread the fill bounds even when the fill is
-//!   empty (`{minX:0,…}`), so stroke-only paths get bounds that include the
-//!   origin (:177-183). Quirk Q-49.
+//! Key behaviors:
+//! - Combined bounds always include the fill bounds even when the fill is
+//!   empty (`[0, 0, 0, 0]`), so stroke-only paths get bounds that include the
+//!   origin.
 //! - Dashed strokes are dashed per sub-path with one running phase (a dash
 //!   runs through a vertex and takes the join there), a closed sub-path's
 //!   wrapping dash is stitched through the seam, and a dash that never turns
-//!   off strokes as the closed contour. Stroke alignment still only reaches
-//!   that last case: an open dash piece has no interior, so it stays centered.
-//! - Open subpaths are filled as if closed (:478-497). Quirk Q-51.
+//!   off strokes as the closed contour. Stroke alignment only applies in that
+//!   last case: an open dash piece has no interior, so it stays centered.
+//! - Open subpaths are filled as if closed.
 
 use moda_scene::path_length::{distance_tolerance, elevated_controls};
 use super::memory;
@@ -175,8 +167,7 @@ const EPS: f64 = 1e-6;
 
 type P = Pt;
 
-/// Oracle-precision result: f32 vertex stream (the GPU/oracle contract is a
-/// Float32Array on both sides) + f64 bounds (the TS bounds object stays f64).
+/// High-precision tessellation result: f32 vertex stream plus f64 bounds.
 pub struct OracleGeometry {
     pub positions: Vec<f32>,
     pub vertex_types: Vec<f32>,
@@ -189,7 +180,7 @@ pub struct OracleGeometry {
     pub stroke_dropped: Option<String>,
 }
 
-/// Frozen M1 seam signature (SEAMS.md §1) — no dash. Delegates.
+/// Tessellate fill and undashed stroke geometry for a path.
 pub fn tessellate_combined(
     points: &[PathCmd],
     stroke_width: f64,
@@ -798,7 +789,7 @@ fn stroke_geometry(
             let mut previous = None;
             let mut begin = [0; 4];
             dash_contours(contours, d, stroke_width, dash_offset, line_cap, parameterized,
-                |id, clipped, closed, head, points, coordinates| {
+                |id, clipped, closed, head, points, coordinates, remaining| {
                     if previous != Some(id) {
                         begin = std::array::from_fn(|i| meshes[i].0.len());
                         previous = Some(id);
@@ -809,7 +800,7 @@ fn stroke_geometry(
                     let mark = tris.len();
                     let (width, align) = if clipped { (stroke_width * 2., StrokeAlign::Center) } else { (stroke_width, stroke_align) };
                     stroke_polyline(points, closed, width, line_cap, line_join, align, stroke_uv,
-                        tris, bounds, parameterized.then_some(&mut *uvs), coordinates)?;
+                        tris, bounds, parameterized.then_some(&mut *uvs), coordinates, Some(remaining))?;
                     // The final dash can wrap across the seam. It is the contour's first draw.
                     if head {
                         let count = tris.len() - mark;
@@ -1483,7 +1474,7 @@ fn dash_contours<'a>(
     dash_offset: f64,
     line_cap: LineCap,
     parameterized: bool,
-    mut emit: impl FnMut(usize, bool, bool, bool, &mut Vec<P>, StrokeCoordinates<'_>) -> Result<(), String>,
+    mut emit: impl FnMut(usize, bool, bool, bool, &mut Vec<P>, StrokeCoordinates<'_>, &mut usize) -> Result<(), String>,
 ) -> Result<(), String> {
     let aligned = dash_alignment_now();
     let static_pattern;
@@ -1520,7 +1511,7 @@ fn dash_contours<'a>(
         + 3 * std::mem::size_of::<f32>()
         + if parameterized { 2 * std::mem::size_of::<f32>() } else { 0 };
     let mut walked_steps: usize = 0;
-    let mut emitted_dash_vertices: usize = 0;
+    let mut remaining = MAX_DASH_VERTICES;
     for (id, (Contour { points, closed }, clip_aligned, window)) in contours.enumerate() {
         let raw = path_points_to_segments(points, closed);
         let total: f64 = raw.iter().map(|s| s.arc_length).sum();
@@ -1534,7 +1525,7 @@ fn dash_contours<'a>(
             if on && line_cap != LineCap::Butt && (closed || points.len() >= 2) {
                 let mut point = subpath_to_line_segments(points, closed, Flat::fill())?;
                 point.truncate(1);
-                emit(id, clip_aligned, false, false, &mut point, StrokeCoordinates::default())?;
+                emit(id, clip_aligned, false, false, &mut point, StrokeCoordinates::default(), &mut remaining)?;
             }
             continue;
         }
@@ -1562,7 +1553,7 @@ fn dash_contours<'a>(
             let interior_dashes = (whole_periods - 1.0).max(0.0) * on_per_period as f64;
             if interior_dashes > 0.0 {
                 let per_dash = vpd()?;
-                let total_vertices = emitted_dash_vertices as f64 + interior_dashes * per_dash as f64;
+                let total_vertices = (MAX_DASH_VERTICES - remaining) as f64 + interior_dashes * per_dash as f64;
                 if !total_vertices.is_finite() || total_vertices > MAX_DASH_VERTICES as f64 {
                     return Err(dash_vertex_error());
                 }
@@ -1585,7 +1576,7 @@ fn dash_contours<'a>(
                 let intervals = aligned_dash_intervals(total, &corners, closed, normalized)?;
                 if !intervals.is_empty() {
                     let per_dash = vpd()?;
-                    let total_vertices = emitted_dash_vertices
+                    let total_vertices = (MAX_DASH_VERTICES - remaining)
                         .saturating_add(intervals.len().saturating_mul(per_dash));
                     if total_vertices > MAX_DASH_VERTICES {
                         return Err(dash_vertex_error());
@@ -1615,14 +1606,7 @@ fn dash_contours<'a>(
         let end = seg_end(&last.seg);
         let mut at_start = true;
         let mut emit_piece = |id, clip_aligned, looped: bool, head, pts: &mut Vec<P>, along_slice: &[f64]| -> Result<(), String> {
-            if !looped {
-                let per_dash = vpd()?;
-                emitted_dash_vertices = emitted_dash_vertices.saturating_add(per_dash);
-                if emitted_dash_vertices > MAX_DASH_VERTICES {
-                    return Err(dash_vertex_error());
-                }
-            }
-            emit(id, clip_aligned, looped, head, pts, StrokeCoordinates { along: along_slice, ..coordinates })
+            emit(id, clip_aligned, looped, head, pts, StrokeCoordinates { along: along_slice, ..coordinates }, &mut remaining)
         };
         {
             let mut sink = |cmd, distance: f64| -> Result<(), String> {
@@ -2930,7 +2914,7 @@ pub fn last_fill_cell_count() -> usize {
 /// lyon geometry sink that refuses the sweep the moment it crosses `cap` on
 /// either count: the UNIQUE vertices (`add_fill_vertex`) or the EXPANDED
 /// triangle stream (`add_triangle`, three references per triangle — the
-/// count the renderer consumes and the TS cap measured). lyon emits both as
+/// count the renderer consumes). lyon emits both as
 /// its sweep processes events, so a self-crossing outline whose intersections
 /// multiply (a 10,000-segment star polygon crosses itself tens of millions of
 /// times) is stopped inside the sweep; a large SIMPLE outline (a 20,000-point
@@ -3429,6 +3413,7 @@ fn generate_stroke_geometry<'a>(
             &mut bounds,
             generated_uv.as_deref_mut(),
             StrokeCoordinates { along: &[], window },
+            None,
         )?;
     }
 
@@ -3452,7 +3437,15 @@ fn stroke_polyline(
     bounds: &mut [f64; 4],
     mut generated_uv: Option<&mut Vec<f32>>,
     coordinates: StrokeCoordinates<'_>,
+    mut dash_remaining: Option<&mut usize>,
 ) -> Result<(), String> {
+    let max_sections = dash_remaining.as_deref().map_or(usize::MAX, |remaining| remaining / 6);
+    let mut reserve = |tris: &mut Vec<f64>, triangles: usize| -> Result<(), String> {
+        if let Some(remaining) = dash_remaining.as_deref_mut() {
+            *remaining = remaining.checked_sub(triangles.saturating_mul(3)).ok_or_else(dash_vertex_error)?;
+        }
+        Ok(reserve_stroke(tris, triangles)?)
+    };
     segments.dedup();
     if segments.is_empty() {
         return Ok(());
@@ -3468,14 +3461,14 @@ fn stroke_polyline(
             let cap_bounds = [x - half, y - half, x + half, y + half];
             if line_cap == LineCap::Square {
                 let [left, top, right, bottom] = cap_bounds;
-                reserve_stroke(tris, 2)?;
+                reserve(tris, 2)?;
                 tris.extend_from_slice(&[
                     left, top, right, top, left, bottom, left, bottom, right, top, right, bottom,
                 ]);
             } else {
                 let sweep = std::f64::consts::TAU;
                 let count = round_arc_segments(half, sweep, 20)?.next_multiple_of(4);
-                reserve_stroke(tris, count)?;
+                reserve(tris, count)?;
                 let point = |i| {
                     let (sin, cos) = (sweep * (i % count) as f64 / count as f64).sin_cos();
                     [x + half * cos, y + half * sin]
@@ -3526,6 +3519,7 @@ fn stroke_polyline(
     let section_map = generated_uv.is_some().then_some(&mut sections);
     let (left, right) = generate_stroke_offsets(
         effective, left_off, right_off, is_closed_loop, line_join, section_map,
+        max_sections.saturating_add(usize::from(!is_closed_loop)),
     )?;
     let mut distance = Vec::new();
     let mut length = 0.0;
@@ -3567,7 +3561,7 @@ fn stroke_polyline(
         coordinates.window.map_or(fraction, |window| window.along(fraction)) as f32
     };
     let segment_count = left.len();
-    reserve_stroke(tris, 2 * (segment_count - usize::from(!is_closed_loop)))?;
+    reserve(tris, 2 * (segment_count - usize::from(!is_closed_loop)))?;
     for i in 0..segment_count {
         let next_i = if i + 1 >= segment_count {
             if is_closed_loop {
@@ -3619,10 +3613,9 @@ fn stroke_polyline(
         if let Some(start_t) = endpoint_tangent(effective, true) {
             let center = effective[0];
             let outward = [-start_t[0], -start_t[1]];
-            let arc = round_cap_arc(center, left[0], right[0], outward, half, cap_segments)?;
+            let arc = round_cap_arc(center, left[0], right[0], outward, half, cap_segments, |count| reserve(tris, count))?;
             if arc.len() >= 2 {
                 *bounds = union_bounds(*bounds, calc_bounds(&arc));
-                reserve_stroke(tris, arc.len() - 1)?;
                 for i in 0..arc.len() - 1 {
                     tris.extend_from_slice(&[
                         center[0],
@@ -3641,10 +3634,9 @@ fn stroke_polyline(
         if let Some(end_t) = endpoint_tangent(effective, false) {
             let center = effective[effective.len() - 1];
             let last = left.len() - 1;
-            let arc = round_cap_arc(center, left[last], right[last], end_t, half, cap_segments)?;
+            let arc = round_cap_arc(center, left[last], right[last], end_t, half, cap_segments, |count| reserve(tris, count))?;
             if arc.len() >= 2 {
                 *bounds = union_bounds(*bounds, calc_bounds(&arc));
-                reserve_stroke(tris, arc.len() - 1)?;
                 for i in 0..arc.len() - 1 {
                     tris.extend_from_slice(&[
                         center[0],
@@ -3749,7 +3741,8 @@ fn round_cap_arc(
     outward: P,
     radius: f64,
     segments: usize,
-) -> Result<Vec<P>, &'static str> {
+    mut reserve_triangles: impl FnMut(usize) -> Result<(), String>,
+) -> Result<Vec<P>, String> {
     let start_angle = (a[1] - center[1]).atan2(a[0] - center[0]);
     let end_angle = (b[1] - center[1]).atan2(b[0] - center[0]);
     let mut delta = normalize_angle(end_angle - start_angle);
@@ -3767,6 +3760,7 @@ fn round_cap_arc(
         };
     }
     let segments = round_arc_segments(radius, delta, segments)?;
+    reserve_triangles(segments)?;
     let mut pts = Vec::new();
     memory::reserve(&mut pts, segments + 1)?;
     for i in 0..=segments {
@@ -3800,8 +3794,8 @@ fn round_join_segments(delta: f64) -> usize {
     (ceil.max(4.0).min(16.0)) as usize
 }
 
-/// Segments for a round cap or join of `radius` turning `sweep` radians: at least `legacy` (the TS
-/// port's fixed count, what 1× thin strokes draw), and enough that each chord sags at most a quarter
+/// Segments for a round cap or join of `radius` turning `sweep` radians: at least `legacy` (the fixed
+/// baseline count used for 1× thin strokes), and enough that each chord sags at most a quarter
 /// of the band's flatness tolerance — a quarter of a device pixel or less anywhere in the zoom band,
 /// so a cap or join stays round at any zoom or export scale.
 fn round_arc_segments(radius: f64, sweep: f64, legacy: usize) -> Result<usize, &'static str> {
@@ -3836,13 +3830,17 @@ fn generate_stroke_offsets(
     closed: bool,
     line_join: LineJoin,
     mut sections: Option<&mut Vec<usize>>,
-) -> Result<(Vec<P>, Vec<P>), &'static str> {
+    max_sections: usize,
+) -> Result<(Vec<P>, Vec<P>), String> {
     let mut left: Vec<P> = Vec::new();
     let mut right: Vec<P> = Vec::new();
     if segments.is_empty() {
         return Ok((left, right));
     }
     let n = segments.len();
+    if n > max_sections {
+        return Err(dash_vertex_error());
+    }
     memory::reserve(&mut left, n)?;
     memory::reserve(&mut right, n)?;
     for i in 0..n {
@@ -3855,7 +3853,7 @@ fn generate_stroke_offsets(
                     right.push([curr[0] - nx * right_offset, curr[1] - ny * right_offset]);
                 }
                 None => {
-                    return Err("non-finite stroke direction");
+                    return Err("non-finite stroke direction".into());
                 }
             }
             if let Some(sections) = sections.as_deref_mut() {
@@ -3870,6 +3868,8 @@ fn generate_stroke_offsets(
             .ok_or("non-finite stroke direction")?;
         let cross = dir1[0] * dir2[1] - dir1[1] * dir2[0];
 
+        // Keep at least one section available for each subsequent point.
+        let join_limit = max_sections - left.len() - (n - i - 1);
         // Collapsed-side shortcut (:1795-1807).
         let mut left_join = if left_offset <= 0.0 {
             vec![curr]
@@ -3883,6 +3883,7 @@ fn generate_stroke_offsets(
                 line_join,
                 cross,
                 len1.min(len2),
+                join_limit,
             )?
         };
         let mut right_join = if right_offset <= 0.0 {
@@ -3897,9 +3898,13 @@ fn generate_stroke_offsets(
                 line_join,
                 cross,
                 len1.min(len2),
+                join_limit,
             )?
         };
         let target = left_join.len().max(right_join.len());
+        if target > join_limit {
+            return Err(dash_vertex_error());
+        }
         let left_pad = target - left_join.len();
         let right_pad = target - right_join.len();
         memory::reserve(&mut left_join, left_pad)?;
@@ -3930,7 +3935,8 @@ fn compute_join_points(
     cross: f64,
     // The shorter adjacent leg: how far along a leg the inner crossing may lie.
     leg_room: f64,
-) -> Result<Vec<P>, &'static str> {
+    max_sections: usize,
+) -> Result<Vec<P>, String> {
     let m = if left_side { 1.0 } else { -1.0 };
     let n1 = [-dir1[1] * m, dir1[0] * m];
     let n2 = [-dir2[1] * m, dir2[0] * m];
@@ -3994,6 +4000,9 @@ fn compute_join_points(
                 return Ok(vec![p1]);
             }
             let segs = round_arc_segments(offset.abs(), delta, round_join_segments(delta))?;
+            if segs >= max_sections {
+                return Err(dash_vertex_error());
+            }
             let mut pts = Vec::new();
             memory::reserve(&mut pts, segs + 1)?;
             for i in 0..=segs {
@@ -4181,7 +4190,7 @@ mod trim_tests {
         let mut last = None;
         let mut begin = 0;
         dash_contours(PathContours::new(points, closed).iter().map(|c| (c, false, None)), ContourDash::Static(dash), width, offset, LineCap::Butt, false,
-            |id,_,closed,head,points,_| {
+            |id,_,closed,head,points,_,_| {
                 if last != Some(id) { begin=result.open.len(); last=Some(id); }
                 let target=if closed { &mut result.closed } else { &mut result.open };
                 let mark=target.len();
@@ -4621,13 +4630,51 @@ mod stroke_cap_tests {
             0.0,
             LineCap::Butt,
             false,
-            |_, _, looped, _, points, _| {
+            |_, _, looped, _, points, _, _| {
                 runs.push((looped, points.clone()));
                 Ok(())
             },
         )
         .unwrap();
         runs
+    }
+
+    #[test]
+    fn dashed_strokes_charge_the_vertices_written_across_contours() {
+        // A two-leg dash, a closed triangle and a zero-length dot. Square UV caps
+        // add two body sections to the open dash. The loop has no caps.
+        let mv = |x, y| PathCmd::Move { x, y };
+        let line = |x, y| PathCmd::Line { x, y };
+        let closed = [false, true, false].map(moda_scene::value::Value::Bool);
+        let path = [
+            mv(0., 0.), line(8., 0.), line(8., 8.),
+            mv(0., 0.), line(8., 0.), line(0., 8.),
+            mv(1., 1.), line(1., 1.),
+        ];
+        let run = |budget: usize, cap| {
+            let mut tris = Vec::new();
+            let mut bounds = [0.; 4];
+            let mut counts = Vec::new();
+            dash_contours(PathContours::new(&path, PathClosure::PerContour(&closed)).iter().map(|c| (c, false, None)),
+                ContourDash::Static(&[100., 10.]), 2., 0., cap, false,
+                |_, _, closed, _, points, coordinates, remaining| {
+                    if counts.is_empty() {
+                        *remaining = budget;
+                    }
+                    let mark = tris.len();
+                    stroke_polyline(points, closed, 2., cap, LineJoin::Miter, StrokeAlign::Center,
+                        true, &mut tris, &mut bounds, None, coordinates, Some(remaining))?;
+                    counts.push((tris.len() - mark) / 2);
+                    assert_eq!(budget - *remaining, tris.len() / 2);
+                    Ok(())
+                })?;
+            Ok::<_, String>(counts)
+        };
+        assert_eq!(run(48, LineCap::Square).unwrap(), [24, 18, 6]);
+        assert_eq!(run(47, LineCap::Square).unwrap_err(), dash_vertex_error());
+        let round = run(MAX_DASH_VERTICES, LineCap::Round).unwrap();
+        assert!(round[2] > 6);
+        assert_eq!(run(round.iter().sum::<usize>() - 1, LineCap::Round).unwrap_err(), dash_vertex_error());
     }
 
     #[test]
@@ -5413,8 +5460,8 @@ mod band_cap_tests {
     }
 
     /// Round caps, round joins and round dash caps stay round at any zoom: at 1×, 16× and 64× each arc's
-    /// chords sag at most a quarter of a device pixel (they were fixed 10-segment fans and 22.5° joins,
-    /// faceted from about 8× up). 1× thin strokes keep the TS port's counts.
+    /// chords sag at most a quarter of a device pixel (previously fixed 10-segment fans and 22.5° joins
+    /// faceted from about 8× up). 1× thin strokes keep the baseline segment counts.
     #[test]
     fn round_caps_and_joins_stay_round_at_64x() {
         let open = |pts: &[(f64, f64)]| -> Vec<PathCmd> {
@@ -5459,7 +5506,7 @@ mod band_cap_tests {
                 }
             }
         }
-        // 1×: the TS port's fan (11 points on a cap of this size).
+        // 1×: baseline fan (11 points on a cap of this size).
         assert_eq!(arc_sag_px(&at(&line, 1.0, LineCap::Round, LineJoin::Miter, None), (12.0, 12.0), 8.0, 1.0).0, 11);
     }
 

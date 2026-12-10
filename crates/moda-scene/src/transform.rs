@@ -1,8 +1,6 @@
-//! Affine-transform helpers — line-for-line port of
-//! `core/scene/affineTransform.ts:43-179` plus path bounds
-//! (`utils/geometryHelpers.ts`: boundsFromPath :692-849, arc bounds :864-971).
+//! 2D affine-transform helpers and path bounding-box calculation.
 //!
-//! All math in f64 (the TS engine is f64 — DECISION.md §1.4 rationale).
+//! All math uses `f64` for full precision across deep transform hierarchies.
 
 use crate::types::{Affine, Transform2D};
 use crate::value::Value;
@@ -52,7 +50,7 @@ pub fn identity() -> Affine {
     }
 }
 
-/// `translateAffine` (affineTransform.ts:47-49).
+/// Construct a pure translation affine `(tx, ty)`.
 pub fn translate(tx: f64, ty: f64) -> Affine {
     Affine {
         a: 1.0,
@@ -64,7 +62,7 @@ pub fn translate(tx: f64, ty: f64) -> Affine {
     }
 }
 
-/// `affineFromTRS` (affineTransform.ts:55-73). Rotation in DEGREES.
+/// Build an affine matrix from translation, rotation (in degrees), and scale.
 pub fn from_trs(t: Transform2D) -> Affine {
     let rad = t.rotation * std::f64::consts::PI / 180.0;
     let cos = rad.cos();
@@ -79,9 +77,9 @@ pub fn from_trs(t: Transform2D) -> Affine {
     }
 }
 
-/// `affineFromTRS` with a shear (affineTransform.ts): `T · R · Shear(tan skewX) · S`. `skew_x_deg`
-/// leans the local y axis along the local x axis before the rotation (nodes.ts `skewX`), which
-/// makes every 2×3 matrix a node transform.
+/// Build an affine matrix with shear: `T · R · Shear(tan skewX) · S`. `skew_x_deg`
+/// leans the local y axis along the local x axis before rotation, which
+/// makes every 2×3 matrix representable as a node transform.
 pub fn from_trsk(t: Transform2D, skew_x_deg: f64) -> Affine {
     if skew_x_deg == 0.0 || !skew_x_deg.is_finite() {
         return from_trs(t);
@@ -100,8 +98,7 @@ pub fn from_trsk(t: Transform2D, skew_x_deg: f64) -> Affine {
     }
 }
 
-/// `composeAffine` (affineTransform.ts:81-90): apply(compose(A,B), p) ==
-/// apply(A, apply(B, p)).
+/// Compose two affines so `apply_point(p, compose(a, b)) == apply_point(apply_point(p, b), a)`.
 pub fn compose(a: Affine, b: Affine) -> Affine {
     Affine {
         a: a.a * b.a + a.c * b.b,
@@ -113,12 +110,12 @@ pub fn compose(a: Affine, b: Affine) -> Affine {
     }
 }
 
-/// `applyAffineToPoint` (affineTransform.ts:92-97).
+/// Apply an affine transform to a 2D point.
 pub fn apply_point(p: (f64, f64), t: Affine) -> (f64, f64) {
     (t.a * p.0 + t.c * p.1 + t.e, t.b * p.0 + t.d * p.1 + t.f)
 }
 
-/// `transformedAABB` (affineTransform.ts:156-179).
+/// Compute the axis-aligned bounding box of a local `(x, y, w, h)` rect under `t`.
 pub fn transformed_aabb(local: (f64, f64, f64, f64), t: Affine) -> (f64, f64, f64, f64) {
     let (x, y, w, h) = local;
     let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
@@ -137,18 +134,17 @@ pub fn transformed_aabb(local: (f64, f64, f64, f64), t: Affine) -> (f64, f64, f6
 }
 
 // ---------------------------------------------------------------------------
-// boundsFromPath (utils/geometryHelpers.ts:692-849) — path bounds for the
-// display list, masks and the v3 animation evaluator.
+// Path bounds — for the display list, masks, and animation evaluation.
 // ---------------------------------------------------------------------------
 
 pub use crate::path_geom::bounds::Bounds;
 
-/// `boundsFromPath` over raw JSON path points (geometryHelpers.ts:692-849).
+/// Compute tight bounding box over raw JSON path points.
 pub fn bounds_from_path(points: &[Value]) -> Option<Bounds> {
     bounds_from_points(crate::path_points::PathPoints::Json(points))
 }
 
-/// `boundsFromPath` over a node's points ([`crate::types::RawNode::points`]).
+/// Compute tight bounding box over a node's points ([`crate::types::RawNode::points`]).
 pub fn bounds_from_points(points: crate::path_points::PathPoints<'_>) -> Option<Bounds> {
     crate::path_geom::bounds::path_bounds(points.draw_commands())
 }
@@ -225,7 +221,7 @@ mod tests {
 
     #[test]
     fn compose_matches_apply_order() {
-        // affineTransform.ts:75-90 contract.
+        // apply(compose(a, b), p) == apply(a, apply(b, p)).
         let a = from_trs(Transform2D {
             x: 10.0,
             y: 5.0,
@@ -248,7 +244,7 @@ mod tests {
 
     #[test]
     fn from_trsk_is_rotate_shear_scale() {
-        // T · R · Shear(tan skew) · S, the TS `affineFromTRS` with `skewX`.
+        // Verify T · R · Shear(tan skew) · S decomposition.
         let t = Transform2D {
             x: 7.0,
             y: -3.0,
@@ -302,7 +298,7 @@ mod tests {
 
     #[test]
     fn bounds_from_path_cubic_extrema() {
-        // geometryHelpers.ts:754-779 — bounds must include the curve bulge.
+        // Bounds must include the cubic curve bulge, not just endpoints.
         let pts = vec![
             json!({"type":"move","x":0,"y":0}),
             json!({"type":"curve","x":100,"y":0,"cp1":{"x":0,"y":100},"cp2":{"x":100,"y":100}}),

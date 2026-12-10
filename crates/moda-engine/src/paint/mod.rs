@@ -1,32 +1,28 @@
-//! paint/ — gradients, patterns, filters, perspective. OWNED BY M3b.
+//! paint/ — gradients, patterns, filters, and perspective warps.
 //!
 //! Submodules:
 //! - `gradient` — gradient model, `PathGradientData`, bounds including stroke,
 //!   and conic CSS parity (conic strokes remain unsupported).
 //! - `pattern` — `PathPatternData` packing (repeat encode, HSV/colorChange/
-//!   overlay chain data, inverse-homography perspective, placeholder
-//!   constants Q-22),
-//! - `homography` — `core/scene/projectiveTransform.ts` port,
-//! - `image_source` — minimal data-URI texture sourcing (SEAM: replaced by
-//!   moda-assets at M3c/M4 integration),
+//!   overlay chain data, inverse-homography perspective, placeholder constants),
+//! - `homography` — 2D projective transforms and distort matrix validation,
+//! - `image_source` — pattern texture sourcing (`data:` URIs and `moda-assets`
+//!   bindings),
 //! - `draw` — GPU-side helpers (pattern texture upload + bind-group cache).
 //!
-//! The extracted WGSL (`wgsl/path-gradient.wgsl`, `wgsl/path-pattern.wgsl`)
-//! does ALL the paint math — this module only packs data and routes draws
-//! (DECISION §1.1). Blend/depth state comes from the manifest pipeline
-//! descriptors, never hand-coded.
+//! The WGSL shaders (`wgsl/path-gradient.wgsl`, `wgsl/path-pattern.wgsl`)
+//! perform the paint math; this module packs instance data and routes draws.
+//! Blend/depth state comes from the shader manifest pipeline descriptors.
 //!
-//! ## Paint routing (`WebGPUPathRenderer.renderUnifiedPathBatch`,
-//! `WebGPUPathRenderer.ts:1076-1133` — order is normative, copy the bugs)
+//! ## Paint routing (order is significant)
 //!
 //! The fill is the node's top visible layer (`moda_scene::paint::node_fills`):
-//! its paint `type` is the route. Every visible layer draws (E3.1 P6): a
+//! its paint `type` determines the route. Every visible layer draws: a paint
 //! stack draws one clone of the node per layer (`layers`), so each clone's
 //! top layer is the layer it draws.
-
 //!
 //! 1. custom shader fill (a renderable `shader` effect, or a shader paint) →
-//!    shader pipeline (M3f),
+//!    shader pipeline,
 //! 2. a gradient paint → gradient pipeline,
 //! 3. an image or video paint → pattern pipeline; a visible gradient
 //!    stroke adds a second, stroke-only gradient overlay draw,
@@ -117,7 +113,7 @@ pub use gradient::{
     stroke_gradient_has_transparency, GradientInstance,
 };
 pub use image_source::{
-    resolve_pattern_source, resolve_video_source, DecodedImage, ExternalTextureRef, PatternTexture,
+    resolve_pattern_source, DecodedImage, ExternalTextureRef, PatternTexture,
     PatternTextureState,
 };
 pub use pattern::{
@@ -199,12 +195,8 @@ pub enum FillRoute {
 /// layer down: the first visible layer's paint type names the pipeline (a
 /// paint stack routes each layer's clone, `layers`).
 pub fn classify_fill(node: &RawNode) -> FillRoute {
-    // M4e: the custom-shader route gate is `getRenderableSourceMaskShaderEffect
-    // || a shader fill` (WebGPUPathRenderer.ts:
-    // 1076, 605-608) — a renderable source-mask EFFECT beats every fill
-
-    // (including pattern); a stale self-asset effect falls through to the
-    // underlying fill.
+    // A renderable shader fill beats lower fills (including pattern); a stale
+    // or invalid shader effect falls through to the underlying fill.
 
     for fill in moda_scene::paint::node_fills_shared(node).iter().rev() {
         // Use the same eligibility as the layer plan, including programs evaluated before opacity.

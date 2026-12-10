@@ -5,20 +5,23 @@ pub struct QueryFilter {
     pub mask: u8,
     /// None selects every public object identity.
     pub object: Option<u32>,
+    /// Include static targets whose visibility mask is zero (hidden collider proxies).
+    #[serde(default)]
+    pub include_hidden: bool,
 }
 
 pub(crate) fn module(native: bool) -> String {
     // Queries are opaque resource operations: reachable calls retain work
     // accounting and diagnostics even when the caller ignores hit data.
     if native {
-        return "__exported import program_trace;\ninternal extern TraceHit native_geometric_trace(float3 origin,float3 direction,float minimum,float maximum,uint mask,uint object);\npublic TraceHit trace(float3 origin,float3 direction,float minimum,float maximum,uint mask=255u,uint object=0xffffffffu) {return native_geometric_trace(origin,direction,minimum,maximum,mask,object);}\n".into();
+        return "__exported import program_trace;\ninternal extern TraceHit native_geometric_trace(float3 origin,float3 direction,float minimum,float maximum,uint mask,uint object);\npublic TraceHit trace(float3 origin,float3 direction,float minimum,float maximum,uint mask=255u,uint object=0xffffffffu) {return native_geometric_trace(origin,direction,minimum,maximum,mask&255u,object);}\npublic TraceHit _vork_trace_collider(float3 origin,float3 direction,float minimum,float maximum,uint object) {return native_geometric_trace(origin,direction,minimum,maximum,0x1ffu,object);}\n".into();
     }
     let mut source = include_str!("trace_types.slang").to_owned();
     source.push_str(r#"
 float4 trace_field(float3 origin,float3 direction,float minimum,float maximum,uint mask,uint object,uint field) {
     __target_switch { case wgsl: __intrinsic_asm "vork_trace_field($0,$1,$2,$3,$4,$5,$6)"; }
 }
-public TraceHit trace(float3 origin,float3 direction,float minimum,float maximum,uint mask=255u,uint object=0xffffffffu) {
+TraceHit vork_trace_dispatch(float3 origin,float3 direction,float minimum,float maximum,uint mask,uint object) {
     TraceHit h;
     let a=trace_field(origin,direction,minimum,maximum,mask,object,0u);
     let b=trace_field(origin,direction,minimum,maximum,mask,object,1u);
@@ -30,6 +33,12 @@ public TraceHit trace(float3 origin,float3 direction,float minimum,float maximum
     h.position=b.xyz;h.geometric_normal=c.xyz;h.shading_normal=d.xyz;
     h.object_id=asuint(e.x);h.instance_index=asuint(e.y);h.primitive_id=asuint(e.z);
     h.barycentrics=f.xyz;h.uv=float2(b.w,c.w);return h;
+}
+public TraceHit trace(float3 origin,float3 direction,float minimum,float maximum,uint mask=255u,uint object=0xffffffffu) {
+    return vork_trace_dispatch(origin,direction,minimum,maximum,mask&255u,object);
+}
+public TraceHit _vork_trace_collider(float3 origin,float3 direction,float minimum,float maximum,uint object) {
+    return vork_trace_dispatch(origin,direction,minimum,maximum,0x1ffu,object);
 }
 "#);
     source

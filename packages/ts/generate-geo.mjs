@@ -1,27 +1,96 @@
-// Generate scene-taking SDK calls and their public help signatures together.
-import {readFileSync, writeFileSync} from 'node:fs';
+// Generate scene-taking geo SDK calls and their public help signatures from
+// packages/ts/builders.schema.json (emitted by vork-scene Rust types).
+import { readFileSync, writeFileSync } from 'node:fs';
 
-const builders = {
-  terrain: [
-    ['height','number[][]'], ['spacing','number'], ['origin','[number, number]','(0, 0)'],
-    ['noise','TerrainNoise','None'], ['erode','TerrainErode','None'],
-    ['strata','TerrainStrata','None'], ['cliffs','TerrainCliffs','None'],
-    ['height_mask','[number, number]','None'], ['slope_mask','[number, number]','None'],
-  ],
-  boolean: [
-    ['operation',"'union' | 'difference' | 'intersection'"], ['inputs','GeometryOperand[]'],
-  ],
-  bevel: [
-    ['input','GeometryOperand'], ['width','number'], ['segments','number','1'], ['angle','number','_pi / 6'],
-  ],
-  scatter: [
-    ['geometry','string'], ['instance','string | { instance: string; weight?: number }[]'], ['density','number'],
-    ['distance_min','number','0'], ['seed','number','0'], ['density_mask','string | Buffer','None'],
-    ['rotation',"{ yaw?: [number, number] | true; align?: 'normal' | 'up'; up?: [number, number, number]; tilt?: number }",'None'],
-    ['scale','number | [number, number]','None'], ['scale_mask','string | Buffer','None'],
-  ],
-};
+const checkMode = process.argv.includes('--check');
+const buildersDoc = JSON.parse(readFileSync(new URL('builders.schema.json', import.meta.url), 'utf8'));
+const geo = buildersDoc.geo;
+
+// Types already exported by ../schema.js so geo reuses them by name.
+const SHARED_SCHEMA_TYPES = new Set([
+  'Buffer',
+  'TerrainNoise',
+  'TerrainErode',
+  'TerrainStrata',
+  'TerrainCliffs',
+  'GeometryOperand',
+]);
+
 const camel = key => key.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
+
+function stripNull(schema) {
+  if (!schema || typeof schema !== 'object') return schema;
+  if (Array.isArray(schema.type)) {
+    const nonNull = schema.type.filter(t => t !== 'null');
+    if (nonNull.length === 1) return { ...schema, type: nonNull[0] };
+    return { ...schema, type: nonNull };
+  }
+  if (Array.isArray(schema.anyOf)) {
+    const nonNull = schema.anyOf.filter(s => s.type !== 'null');
+    if (nonNull.length === 1) return nonNull[0];
+    return { ...schema, anyOf: nonNull };
+  }
+  return schema;
+}
+
+function refName(ref) {
+  return ref.slice('#/$defs/'.length);
+}
+
+function tsType(raw, defs, imported) {
+  const s = stripNull(raw);
+  if (!s || typeof s !== 'object') return 'unknown';
+  if (s.$ref) {
+    const name = refName(s.$ref);
+    if (SHARED_SCHEMA_TYPES.has(name)) {
+      imported.add(name);
+      return name;
+    }
+    return tsType(defs[name], defs, imported);
+  }
+  if ('const' in s) return JSON.stringify(s.const).replaceAll('"', "'");
+  if (Array.isArray(s.enum)) {
+    return s.enum.map(v => JSON.stringify(v).replaceAll('"', "'")).join(' | ');
+  }
+  for (const key of ['anyOf', 'oneOf']) {
+    if (Array.isArray(s[key])) {
+      return s[key].map(branch => tsType(branch, defs, imported)).join(' | ');
+    }
+  }
+  if (s.type === 'array') {
+    const item = tsType(s.items, defs, imported);
+    if (s.minItems !== undefined && s.minItems === s.maxItems) {
+      return `[${Array(s.minItems).fill(item).join(', ')}]`;
+    }
+    return item.includes(' | ') ? `(${item})[]` : `${item}[]`;
+  }
+  if (s.type === 'object' && s.properties) {
+    const req = new Set(s.required ?? []);
+    const entries = Object.entries(s.properties).map(
+      ([k, v]) => `${k}${req.has(k) ? '' : '?'}: ${tsType(v, defs, imported)}`,
+    );
+    return `{ ${entries.join('; ')} }`;
+  }
+  if (s.type === 'string') return 'string';
+  if (s.type === 'number' || s.type === 'integer') return 'number';
+  if (s.type === 'boolean') return 'boolean';
+  return 'unknown';
+}
+
+function pythonDefault(prop, isRequired) {
+  if (isRequired) return undefined;
+  if (!('default' in prop)) return 'None';
+  const val = prop.default;
+  if (val === null) return 'None';
+  if (typeof val === 'number') {
+    if (Math.abs(val - Math.PI / 6) < 1e-12) return '_pi / 6';
+    return String(val);
+  }
+  if (typeof val === 'boolean') return val ? 'True' : 'False';
+  if (Array.isArray(val)) return `(${val.map(v => String(v)).join(', ')})`;
+  return JSON.stringify(val);
+}
+
 function pythonLiteral(value) {
   if (value === null) return 'None';
   if (typeof value === 'boolean') return value ? 'True' : 'False';
@@ -31,6 +100,36 @@ function pythonLiteral(value) {
   }
   return JSON.stringify(value);
 }
+
+const importedSharedTypes = new Set(['Scene']);
+const builderSpecs = geo.order.map(builder => {
+  const entry = geo.builders[builder];
+  const schema = entry.schema;
+  const volumeSchema = entry.volume_schema ?? null;
+  const defs = { ...(volumeSchema?.$defs ?? {}), ...(schema.$defs ?? {}) };
+  const required = new Set(schema.required ?? []);
+  const volumeRequired = new Set(volumeSchema?.required ?? []);
+
+  const fields = entry.fields.map(key => {
+    const prop = schema.properties[key] ?? volumeSchema?.properties[key];
+    // For dual-mode scatter, fields required only in one mode are optional in the unified signature.
+    const isRequired = volumeSchema
+      ? required.has(key) && volumeRequired.has(key)
+      : required.has(key);
+    const type = tsType(prop, defs, importedSharedTypes);
+    const pyDefault = pythonDefault(prop, isRequired);
+    return {
+      key,
+      type,
+      pyDefault,
+      requiredInSurface: required.has(key),
+      requiredInVolume: volumeRequired.has(key),
+      inVolume: Boolean(volumeSchema?.properties[key]),
+    };
+  });
+  return { builder, readsScene: entry.reads_scene, fields };
+});
+
 let python = `"""Generated by packages/ts/generate-geo.mjs."""
 import json as _json
 from math import pi as _pi
@@ -38,20 +137,23 @@ from math import pi as _pi
 from .._engine import run_engine as _run_engine
 from .._assembly import assemble as _assemble
 `;
+
+const sortedImports = [...importedSharedTypes].sort();
 let typescript = `// Generated by packages/ts/generate-geo.mjs.
-import type { Buffer, Scene, TerrainNoise, TerrainErode, TerrainStrata, TerrainCliffs, GeometryOperand } from '../schema.js';
+import type { ${sortedImports.join(', ')} } from '../schema.js';
 import { assemble, type Fragment } from '../assembly.js';
 import { stdCommand } from '../lib/cli.js';
 import { checkOptions } from '../lib/validate.js';
 `;
+
 let help = 'geo builds geometry and fields from scene inputs.\n';
-for (const [builder, fields] of Object.entries(builders)) {
+
+for (const { builder, readsScene, fields } of builderSpecs) {
   const cliHelp = readFileSync(new URL(`../../libraries/geo/${builder}/HELP.txt`, import.meta.url), 'utf8');
   const example = JSON.parse(readFileSync(new URL(`../../libraries/geo/${builder}/example.json`, import.meta.url), 'utf8'));
-  const {name, scene: exampleScene, ...exampleOptions} = example;
+  const { name, scene: exampleScene, ...exampleOptions } = example;
   const pythonOptions = Object.entries(exampleOptions).map(([key, value]) => `${key}=${pythonLiteral(value)}`).join(', ');
   const tsOptions = Object.entries(exampleOptions).map(([key, value]) => `${camel(key)}: ${JSON.stringify(value)}`).join(', ');
-  const readsScene = builder !== 'terrain';
   const exampleInput = [
     ...Object.keys(exampleScene.geometry ?? {}),
     ...Object.keys(exampleScene.buffers ?? {}),
@@ -70,45 +172,70 @@ for (const [builder, fields] of Object.entries(builders)) {
  * snapshot must contain their current definitions. Results are added to scene.
  * @example
  * // With ${exampleInput} defined in scene.` : '\n * @example';
-  const params = fields.map(([key,,value]) => key + (value === undefined ? '' : '=' + value)).join(', ');
+  const params = fields.map(({ key, pyDefault }) => key + (pyDefault === undefined ? '' : '=' + pyDefault)).join(', ');
   help += `${builder}(scene, name, ${params.replace('_pi / 6', 'π/6')})\n`;
   python += `
 
 def ${builder}(scene, name, *, ${params}${readsScene ? ', scene_path=None' : ''}):
     """${cliHelp.split('\n')[1].split('. ')[0].replace(/\.$/, '')}.${pythonDocs}
     """
-    argument = dict(name=name, ${fields.map(([key]) => key+'='+key).join(', ')})
-    command = ['geo', '${builder}', '-', '--inline']
+    argument = dict(name=name, ${fields.map(({ key }) => `${key}=${key}`).join(', ')})
+${builder === 'scatter' ? `    if volume_count is None:
+        del argument['volume_count']
+    else:
+        argument = {k: v for k, v in argument.items() if v is not None and (k != 'distance_min' or v != 0)}
+` : ''}    command = ['geo', '${builder}', '-', '--inline']
 ${readsScene ? `    if scene_path is None:
         argument['scene'] = scene
     else:
         command.extend(['--scene', scene_path])` : `    argument['scene'] = {'version': scene.get('version'),
                          'nodes': [] if isinstance(scene.get('nodes'), list) else None}`}
-    result = _run_engine(command, input=_json.dumps(argument), text=True, capture_output=True)
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.strip())
-    return _assemble(scene, name, _json.loads(result.stdout))
+${builder === 'fracture' ? `    fragment = _json.loads(result.stdout)
+    pieces, adjacency = fragment.pop('pieces'), fragment.pop('adjacency')
+    return dict(_assemble(scene, name, fragment), pieces=pieces, adjacency=adjacency)` : builder === 'scatter' ? `    fragment = _json.loads(result.stdout)
+    if volume_count is not None:
+        return fragment['points']
+    return _assemble(scene, name, fragment)` : '    return _assemble(scene, name, _json.loads(result.stdout))'}
 `;
+  const volumeFields = fields.filter(f => f.inVolume);
+  const surfaceFields = fields.filter(f => f.key !== 'volume_count');
   typescript += `
 /**${tsDocs}
  * geo.${builder}(scene, ${JSON.stringify(name)}, { ${tsOptions} });
  */
-export function ${builder}(scene: Scene, name: string, options: {
-${fields.map(([key,type,value]) => `  ${camel(key)}${value === undefined ? '' : '?'}: ${type};`).join('\n')}${readsScene ? '\n  scenePath?: string;' : ''}
+${builder === 'scatter' ? `export function scatter(scene: Scene, name: string, options: { ${volumeFields.map(f => `${camel(f.key)}${f.requiredInVolume ? '' : '?'}: ${f.type}`).join('; ')}; scenePath?: string }): [number, number, number][];
+export function scatter(scene: Scene, name: string, options: {
+${surfaceFields.map(f => `  ${camel(f.key)}${f.requiredInSurface ? '' : '?'}: ${f.type};`).join('\n')}
+  scenePath?: string;
+}): ReturnType<typeof assemble>;
+` : ''}export function ${builder}(scene: Scene, name: string, options: {
+${fields.map(f => `  ${camel(f.key)}${f.pyDefault === undefined ? '' : '?'}: ${f.type};`).join('\n')}${readsScene ? '\n  scenePath?: string;' : ''}
 }) {
-  checkOptions(options, ${JSON.stringify([...fields.map(([key]) => camel(key)), ...(readsScene ? ['scenePath'] : [])])});
+  checkOptions(options, ${JSON.stringify([...fields.map(f => camel(f.key)), ...(readsScene ? ['scenePath'] : [])])});
   const fragment = stdCommand('${builder}', {scene: ${readsScene ? 'options.scenePath === undefined ? scene : undefined' : '{version: scene.version, nodes: Array.isArray(scene.nodes) ? [] : undefined}'}, name,
-${fields.map(([key]) => `    ${key}: options.${camel(key)},`).join('\n')}
-  }, 'geo'${readsScene ? ", options.scenePath === undefined ? ['--inline'] : ['--inline', '--scene', options.scenePath]" : ", ['--inline']"}) as Fragment;
-  return assemble(scene, name, fragment);
+${fields.map(f => `    ${f.key}: options.${camel(f.key)},`).join('\n')}
+  }, 'geo'${readsScene ? ", options.scenePath === undefined ? ['--inline'] : ['--inline', '--scene', options.scenePath]" : ", ['--inline']"}) as Fragment${builder === 'fracture' ? ' & { pieces: { name: string; center: number[]; volume: number; vertices: number[][] }[]; adjacency: { a: string; b: string; area: number; centroid: number[]; normal: number[] }[] }' : ''};
+${builder === 'fracture' ? `  const { pieces, adjacency, ...resources } = fragment;
+  return { ...assemble(scene, name, resources), pieces, adjacency };` : builder === 'scatter' ? `  if (options.volumeCount !== undefined) return (fragment as unknown as { points: [number, number, number][] }).points;
+  return assemble(scene, name, fragment);` : '  return assemble(scene, name, fragment);'}
 }
 `;
 }
+
+help += 'name prefixes every generated resource: ocean, terrain, boolean and bevel emit geometry <name>_mesh (boolean and bevel emit geometry only; terrain also adds node <name>_mesh); fracture emits <name>_piece_000, ...; scatter emits <name>_instances.\n';
+
 for (const [path, contents] of Object.entries({
-  '../python/vork/geo/__init__.py': python, 'src/geo/index.ts': typescript, '../../libraries/geo/HELP.txt': help,
+  '../python/vork/geo/__init__.py': python,
+  'src/geo/index.ts': typescript,
+  '../../libraries/geo/HELP.txt': help,
 })) {
   const target = new URL(path, import.meta.url);
-  if (process.argv.includes('--check')) {
+  if (checkMode) {
     if (readFileSync(target, 'utf8') !== contents) throw new Error('stale ' + path);
-  } else writeFileSync(target, contents);
+  } else {
+    writeFileSync(target, contents);
+  }
 }

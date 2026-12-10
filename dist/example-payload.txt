@@ -9,10 +9,16 @@ examples/quickstart/preview.profile.json
 examples/quickstart/rigid-drop.json
 examples/quickstart/striped-surface.json
 examples/quickstart/stripes.slang
+examples/sim-particles/box-source.slang
+examples/sim-particles/plume-force.slang
+examples/sim-particles/plume-source.slang
+examples/sim-particles/prepare.py
+examples/sim-particles/sphere-source.slang
 examples/smoke-fire/README.md
 examples/smoke-fire/fog.slang
 examples/smoke-fire/generate.py
 examples/smoke-fire/puff.slang
+examples/smoke-fire/surface_plume.py
 examples/smoke-fire/swirl.slang
 skills/vork/SKILL.md
 skills/vork/references/shot.md

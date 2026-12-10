@@ -1,5 +1,4 @@
-//! E6.3 text case: CSS `text-transform` on a run (`none | uppercase |
-//! lowercase | capitalize`), mirrored by `utils/richtext/textCase.ts`.
+//! CSS `text-transform` on a run (`none | uppercase | lowercase | capitalize`).
 //!
 //! The transform is non-destructive: `htmlContent` keeps the typed text and
 //! the parse (`parser::parse_rich_text_to_paragraphs`) rewrites each run's text
@@ -11,8 +10,7 @@
 //! (`crate::small_caps`).
 //!
 //! Upper and lower case use the full Unicode mappings of `str::to_uppercase` /
-//! `str::to_lowercase` (JS `toUpperCase`/`toLowerCase` agree: `ß` → `SS`,
-//! final sigma in context). Capitalize upper-cases the first letter of each
+//! `str::to_lowercase` (`ß` → `SS`, final sigma in context). Capitalize upper-cases the first letter of each
 //! word, like CSS: a letter starts a word unless the character before it (in
 //! the same paragraph, across runs) is a letter, digit, mark or apostrophe, so
 //! `don't` stays `Don't` and `e-mail` becomes `E-Mail`.
@@ -45,8 +43,8 @@ pub enum TextTransform {
 }
 
 impl TextTransform {
-    /// Parse a CSS `text-transform` value. Unknown values (`full-width`, …)
-    /// read as `none`, like the TS twin.
+    /// Parse a CSS `text-transform` value; unknown values (`full-width`, …)
+    /// read as `none`.
     pub fn parse(value: &str) -> TextTransform {
         match value.trim().to_ascii_lowercase().as_str() {
             "uppercase" => TextTransform::Uppercase,

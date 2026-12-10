@@ -15,7 +15,7 @@ fn check(root: &Path, program: &str, args: &[&str], preparation: &str) {
 fn committed_generated_artifacts_are_current() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // generate.mjs checks scene docs/defaults, JSON Schema and SDK types by
-    // running the Rust generator and generate-std.mjs for runtime JS and help.
+    // running the Rust generator and generate-std.mjs for std builder help.
     check(
         &root,
         "node",

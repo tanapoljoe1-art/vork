@@ -1,12 +1,9 @@
-//! `Paragraph[]` → MSDF runs → layout paragraphs — ports of
-//! `utils/msdf/parserRuns.ts`, `utils/msdf/runsToParagraphs.ts`,
-//! `utils/msdf/resolveRunVariant.ts` and `utils/msdf/msdfFontMetrics.ts`'s
-//! `styleToFontKey`.
+//! `Paragraph[]` → MSDF/vector runs → layout paragraphs, variant resolution,
+//! and style-to-font-key mapping.
 //!
-//! Deviation (parity-irrelevant, documented): run colors are carried as raw
-//! CSS strings instead of normalized `[r,g,b,a]` floats — color participates
-//! in zero layout decisions (the measure-cache key at `layout.ts:33-34`
-//! excludes it) and never appears in `linebox.json`.
+//! Note: run colors are carried as raw CSS strings instead of normalized
+//! `[r, g, b, a]` floats — color does not participate in layout decisions
+//! (the measure-cache key excludes it).
 
 use crate::catalog::Catalog;
 use crate::emoji::{split_text_into_segments, split_text_into_segments_with_ranges, text_segment, Segment};
@@ -15,10 +12,10 @@ use crate::parser::parse_rich_text_to_paragraphs;
 use crate::types::{FontKey, InlineRun, InlineStyle, Paragraph};
 use std::collections::BTreeMap;
 
-/// `EMOJI_PLACEHOLDER` (`runsToParagraphs.ts:6`).
+/// Placeholder character standing in for an emoji run during line wrapping.
 pub const EMOJI_PLACEHOLDER: char = '\u{200D}';
 
-/// `MsdfTextRun` / `MsdfEmojiRun` (`utils/msdf/types.ts`), merged.
+/// A text or emoji run extracted from a parsed paragraph.
 #[derive(Debug, Clone)]
 pub struct MsdfRun {
     pub source: crate::types::SourceIndices,
@@ -78,7 +75,7 @@ pub struct MsdfRun {
     /// E7.16: the item's number (ol) and marker style.
     pub list_index: Option<i64>,
     pub list_style: Option<crate::list_markers::ListStyle>,
-    /// resolved variant — set by the snapping pass (dump-linebox.mjs:118-132)
+    /// Resolved catalog variant, set by the variant-snapping pass.
     pub font_key: Option<FontKey>,
 }
 
@@ -88,8 +85,8 @@ pub enum RunKind {
     Emoji,
 }
 
-/// `decodeHtmlEntities` (parserRuns.ts:10-18) — case-insensitive for the
-/// named entities (`/gi`), exact for the numeric ones.
+/// Decode HTML entities — case-insensitive for named entities, exact for
+/// numeric ones.
 fn decode_html_entities(s: &str) -> String {
     let mut out = replace_ci(s, "&quot;", "\"");
     out = out.replace("&#34;", "\"");
@@ -117,7 +114,7 @@ fn replace_ci(haystack: &str, needle: &str, replacement: &str) -> String {
     out
 }
 
-/// `normalizeFontFamily` (parserRuns.ts:27-41).
+/// Pick the first usable font family name from a CSS `font-family` stack.
 pub(crate) fn normalize_font_family(raw: &str, catalog: &Catalog) -> String {
     let decoded = decode_html_entities(raw);
     let decoded = decoded.trim();
@@ -162,11 +159,10 @@ pub(crate) fn normalize_font_family(raw: &str, catalog: &Catalog) -> String {
     parts[0].clone()
 }
 
-/// `isSerifFamilyName` (`msdfFallbacks.ts:4-10`). Treats names containing
-/// "serif" or "slab" as serif, but keeps the CSS generic "sans-serif" / "sans
-/// serif" (and the richtext default family) classified as sans — mirrors the TS
-/// negative lookbehind `(?<!sans[\s-])serif|slab`: a "serif" match preceded by
-/// "sans" + a space/hyphen does not count.
+/// Classify serif-like family names: treats names containing "serif" or "slab"
+/// as serif, while keeping CSS generic `"sans-serif"` / `"sans serif"` (and
+/// the richtext default family) classified as sans (equivalent to
+/// `(?<!sans[\s-])serif|slab`).
 pub(crate) fn is_serif_family_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     if lower.contains("slab") {
@@ -183,16 +179,16 @@ pub(crate) fn is_serif_family_name(name: &str) -> bool {
     false
 }
 
-/// `isRenderableFamily` (parserRuns.ts): the vector/MSDF engine can draw the
-/// family — it has a baked MSDF atlas or a TTF in the catalog.
+/// Whether the vector/MSDF engine can draw `fam` (it has a baked MSDF atlas or
+/// a TTF in the catalog).
 fn is_renderable_family(fam: &str, catalog: &Catalog) -> bool {
     catalog.is_msdf_family(fam) || catalog.has_ttf_family(fam)
 }
 
-/// `resolveRenderableFamily` (parserRuns.ts): pick the family a run should
-/// actually render with so text is NEVER dropped — the run's own family if
-/// renderable, else the paragraph/node baseStyle family if renderable, else the
-/// default fallback (Noto Serif for serif-looking names when the catalog has it,
+/// Pick the family a run should actually render with so text is never dropped:
+/// the run's own family if renderable, else the paragraph/node `base_style`
+/// family if renderable, else the default fallback (Noto Serif for serif-looking
+/// names when the catalog has it,
 /// else Noto Sans). The serif decision keys off the run's own `fam`, not the
 /// baseStyle family.
 fn resolve_renderable_family(fam: &str, base_style_fam: Option<&str>, catalog: &Catalog) -> String {
@@ -213,8 +209,7 @@ fn resolve_renderable_family(fam: &str, base_style_fam: Option<&str>, catalog: &
     }
 }
 
-/// What every run consumer reads an absent `font_weight` as (`DEFAULT_RUN_FONT_WEIGHT`,
-/// `parserRuns.ts`).
+/// Default weight when a run has no explicit `font_weight`.
 const DEFAULT_RUN_FONT_WEIGHT: f64 = 400.0;
 
 /// Resolve CSS's registered weight axis before face matching can replace the
@@ -231,9 +226,8 @@ fn weight_variations(
     variations
 }
 
-/// `resolveRunFont` (`parserRuns.ts`): fully resolve a run's font identity — the
-/// CANONICAL catalog family plus the weight/style the family NAME encoded
-/// (`Open Sans Light` → Open Sans at 300).
+/// Fully resolve a run's font identity — the canonical catalog family plus the
+/// weight/style encoded in the family name (`Open Sans Light` → Open Sans at 300).
 ///
 /// This is the ONE seam where a normalized name becomes a catalog name. Every key
 /// derived downstream (`style_to_font_key`, `measurer_font_key`, the atlas key from
@@ -259,7 +253,7 @@ fn resolve_run_font(
     (catalog.canonical_family_name(&render_fam), emitted, s)
 }
 
-/// `mapParagraphsToMsdfRuns` (parserRuns.ts:50-161).
+/// Convert parsed paragraphs into flat text/emoji runs with resolved families.
 pub fn map_paragraphs_to_msdf_runs(paras: &[Paragraph], catalog: &Catalog) -> Vec<MsdfRun> {
     let mut out: Vec<MsdfRun> = Vec::new();
     for (p_idx, para) in paras.iter().enumerate() {
@@ -277,8 +271,8 @@ pub fn map_paragraphs_to_msdf_runs(paras: &[Paragraph], catalog: &Catalog) -> Ve
         let list_level = list_meta.map(|m| m.level);
         let list_index = list_meta.and_then(|m| m.index);
         let list_style = list_meta.map(|m| m.style);
-        // baseStyle family is the second-choice renderable family for every run
-        // in this paragraph (parserRuns.ts:96 passes it to resolveRenderableFamily).
+        // `base_style` family is the second-choice renderable family for every
+        // run in this paragraph.
         let base_style_fam = para
             .base_style
             .as_ref()
@@ -333,7 +327,7 @@ pub fn map_paragraphs_to_msdf_runs(paras: &[Paragraph], catalog: &Catalog) -> Ve
             };
             let td = run.style.text_decoration.clone().filter(|d| d != "none");
 
-            // parserRuns.ts:73 — captured once per run
+            // Captured once per run before emoji splitting.
             let para_break = !out.is_empty() && !emitted_in_para;
             // Never drop text: resolve to a renderable family (the run's own,
             // else the node baseStyle's, else the default fallback) — the MSDF
@@ -439,7 +433,7 @@ pub fn map_paragraphs_to_msdf_runs(paras: &[Paragraph], catalog: &Catalog) -> Ve
             }
         }
 
-        // Empty paragraph carrying baseStyle (parserRuns.ts:123-158)
+        // Empty paragraph carrying `base_style`.
         if !emitted_in_para {
             if let Some(bs) = &para.base_style {
                 let base_fam = normalize_font_family(&bs.font_family, catalog);
@@ -463,7 +457,7 @@ pub fn map_paragraphs_to_msdf_runs(paras: &[Paragraph], catalog: &Catalog) -> Ve
                     line_height_multiple: bs.line_height,
                     line_height_auto: bs.line_height_auto,
                     paragraph_break_before: {
-                        // out is non-empty ⇒ true (parserRuns.ts:144)
+                        // Non-empty `out` implies a preceding paragraph break.
                         !out.is_empty()
                     },
                     paragraph_index: p_idx,
@@ -498,18 +492,15 @@ pub fn map_paragraphs_to_msdf_runs(paras: &[Paragraph], catalog: &Catalog) -> Ve
     out
 }
 
-/// `extractMsdfRunsByParagraph` (parserRuns.ts:163-166).
+/// Parse `html` into paragraphs and map them to flat text/emoji runs.
 pub fn extract_msdf_runs_by_paragraph(html: &str, catalog: &Catalog) -> Vec<MsdfRun> {
     let paras = parse_rich_text_to_paragraphs(html);
     map_paragraphs_to_msdf_runs(&paras, catalog)
 }
 
-/// Families with actual text content in `html` whose runs were REJECTED at
-/// extraction because `is_msdf_family` said no (`mapParagraphsToMsdfRuns`
-/// only emits text runs for MSDF families — parserRuns.ts:95). These never
-/// reach the variant-snapping `dropped` list, so fallback decisions could not
-/// name them and the vendor-sanity check could not catch a stale/incomplete
-/// vendored catalog (the wasm-editor font bug). First-seen order, deduped.
+/// Families with actual text content in `html` that are not MSDF-ready in
+/// `catalog` (first-seen order, deduped), so fallback diagnostics can name
+/// them accurately.
 pub fn extraction_rejected_families(html: &str, catalog: &Catalog) -> Vec<String> {
     let paras = parse_rich_text_to_paragraphs(html);
     let mut out: Vec<String> = Vec::new();
@@ -530,8 +521,8 @@ pub fn extraction_rejected_families(html: &str, catalog: &Catalog) -> Vec<String
                 emitted_text = true;
             }
         }
-        // Empty paragraph carrying baseStyle (parserRuns.ts:123-158) — its
-        // family also routes the node when rejected.
+        // Empty paragraph carrying `base_style` — its family also routes the
+        // node when rejected.
         if !emitted_text {
             if let Some(bs) = &para.base_style {
                 consider(&bs.font_family, &mut out);
@@ -603,7 +594,7 @@ pub fn substituted_families(html: &str, catalog: &Catalog) -> Vec<(String, Strin
     out
 }
 
-/// `resolveMsdfRunVariant` (`resolveRunVariant.ts:24-33`).
+/// Resolve the nearest MSDF-ready catalog variant for a text run.
 pub fn resolve_msdf_run_variant(run: &MsdfRun, catalog: &Catalog) -> Option<FontKey> {
     if run.kind != RunKind::Text {
         return None;
@@ -630,10 +621,10 @@ pub fn resolve_msdf_run_variant(run: &MsdfRun, catalog: &Catalog) -> Option<Font
     })
 }
 
-/// `resolveVectorRunVariant` (`resolveRunVariant.ts`): the MSDF variant for an
-/// atlas-baked family (so both engines draw the same face), otherwise the nearest
-/// TTF-backed variant. The vector engine reads outlines straight from the TTF, so a
-/// family with no MSDF atlas (every installed font in the desktop app) still resolves.
+/// Resolve a vector text run's font variant: the MSDF variant for an
+/// atlas-baked family (so both lanes draw the same face), otherwise the nearest
+/// TTF-backed variant. The vector engine reads outlines straight from the TTF,
+/// so a family with no MSDF atlas still resolves.
 pub fn resolve_vector_run_variant(run: &MsdfRun, catalog: &Catalog) -> Option<FontKey> {
     if let Some(key) = resolve_msdf_run_variant(run, catalog) {
         return Some(key);
@@ -659,15 +650,13 @@ pub fn resolve_vector_run_variant(run: &MsdfRun, catalog: &Catalog) -> Option<Fo
     })
 }
 
-/// `convertMsdfRunsToParagraphs` (`runsToParagraphs.ts:15-122`).
-/// The emoji map (placeholder → run) is unused by Gate-1 numerics; allocation
-/// order is preserved implicitly by run order.
+/// Convert flat `MsdfRun`s back into grouped `Paragraph`s for line layout.
+/// Emoji placeholder allocation order is preserved implicitly by run order.
 pub fn convert_msdf_runs_to_paragraphs(runs: &[MsdfRun]) -> Vec<Paragraph> {
     if runs.is_empty() {
         return Vec::new();
     }
-    // Group by paragraphIndex; JS Map keeps insertion order, then keys are
-    // sorted numerically (runsToParagraphs.ts:40) — BTreeMap gives sorted.
+    // Group by paragraph_index in sorted numerical order.
     let mut groups: BTreeMap<usize, Vec<(usize, &MsdfRun)>> = BTreeMap::new();
     for (index, run) in runs.iter().enumerate() {
         groups.entry(run.paragraph_index).or_default().push((index, run));
@@ -766,7 +755,7 @@ pub fn convert_msdf_runs_to_paragraphs(runs: &[MsdfRun]) -> Vec<Paragraph> {
                                 1.2
                             },
                             line_height_auto: run.line_height_auto,
-                            // emoji style omits textDecoration (runsToParagraphs.ts:78-86)
+                            // Emoji runs omit text_decoration.
                             text_decoration: None,
                             decoration: Default::default(),
                             font_features: Vec::new(),
@@ -810,7 +799,7 @@ pub fn convert_msdf_runs_to_paragraphs(runs: &[MsdfRun]) -> Vec<Paragraph> {
     paragraphs
 }
 
-/// `styleToFontKey` (`utils/msdf/msdfFontMetrics.ts:18-28`).
+/// Build a [`FontKey`] from an [`InlineStyle`]'s family, weight, and style.
 pub fn style_to_font_key(style: &InlineStyle) -> FontKey {
     let parsed = crate::jsnum::js_parse_int(&style.font_weight);
     let weight = match parsed {
@@ -834,9 +823,8 @@ pub fn style_to_font_key(style: &InlineStyle) -> FontKey {
     }
 }
 
-/// The measurer's font key (`layoutCore.ts:20-24`):
-/// `parseInt(style.fontWeight, 10) || 400` — note `|| 400` (0 → 400), unlike
-/// styleToFontKey's NaN-only fallback.
+/// Build the measurer's [`FontKey`]: `parse_int(font_weight) || 400`
+/// (treats `0` as `400`, unlike [`style_to_font_key`]'s parse-failure-only fallback).
 pub fn measurer_font_key(style: &InlineStyle) -> FontKey {
     let weight = crate::jsnum::js_parse_int(&style.font_weight)
         .filter(|w| *w != 0)
@@ -918,9 +906,8 @@ mod tests {
         assert_eq!(substituted_families(with_base, &c), vec![("Gone".to_string(), drawn)]);
     }
 
-    /// Mirrors "the run mapper is the single seam that canonicalizes" and "the atlas
-    /// key and the measurer key are the same string"
-    /// (`tests/vitest/utils/fontStoreResolution.test.ts`).
+    /// The run mapper is the single seam that canonicalizes family names so
+    /// atlas keys and measurer keys always match.
     #[test]
     fn the_run_mapper_emits_the_canonical_family_and_the_implied_weight() {
         let c = catalog();

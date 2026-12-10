@@ -155,7 +155,8 @@ mod tests {
                 "renderer_pixel_readback encoder_pixel_readback encoder_open_ms encoder_prepare_ms encoder_attach_ms pipeline_ms
                  environment_install_ms material_bind_ms asset_decode_ms texture_upload_ms texture_cache_hits device_stages_ms
                  geometry_vertex_bytes frames_in_flight transient_bytes gpu_timing_readback png_workers simulation_ms take_load_ms
-                 shader_creation install_stages_ms frame_redos frame_redo_ms deferred_variants invalid_pixel_count"
+                 shader_creation install_stages_ms frame_redos frame_redo_ms deferred_variants
+                 vm_native_fallback_count vm_native_fallbacks invalid_pixel_count"
             });
             let rows = meta["frames"].as_array().unwrap();
             assert_eq!(rows.len(), 1);
@@ -168,6 +169,111 @@ mod tests {
                 assert_eq!(camera["frames"].as_array().unwrap().len(), 4);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan or Metal and pinned Slang"]
+    fn light_groups_meta_tracks_animated_stills_and_sequences() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let doc = json!({
+            "version": 2,
+            "render": {"resolution": [32, 32], "fps": 4, "duration": 1, "background": "environment"},
+            "materials": {
+                "panel_mat": {
+                    "program": "std/openpbr",
+                    "lightgroup": "panel",
+                    "inputs": {
+                        "base_color": [0.1, 0.1, 0.1],
+                        "emission_color": [1.0, 1.0, 0.0],
+                        "emission_luminance": 2.0
+                    }
+                }
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 1.5, 4]},
+                {"type": "light", "name": "key", "shape": "point", "translation": [-1, 2, 1], "color": [1.0, 0.5, 0.25], "energy": 10.0, "lightgroup": "key"},
+                {"type": "light", "name": "fill", "shape": "point", "translation": [1, 2, 1], "color": [1.0, 1.0, 1.0], "energy": 5.0, "lightgroup": "fill"},
+                {"type": "light", "name": "sky", "shape": "environment", "color": [0.4, 0.6, 0.8], "energy": 0.5, "lightgroup": "sky"},
+                {"type": "mesh", "name": "panel_mesh", "translation": [0, 1, -1], "geometry": {"std": "box", "size": [1, 1, 0.1]}, "materials": ["panel_mat"]}
+            ],
+            "animation": [{
+                "name": "lights",
+                "tracks": [
+                    {"path": ["nodes", "key", "energy"], "keys": [[0.0, 10.0], [1.0, 40.0]]},
+                    {"path": ["nodes", "key", "color"], "keys": [[0.0, [1.0, 0.5, 0.25]], [1.0, [0.25, 0.5, 1.0]]]},
+                    {"path": ["nodes", "sky", "energy"], "keys": [[0.0, 0.5], [1.0, 2.0]]},
+                    {"path": ["materials", "panel_mat", "inputs", "emission_luminance"], "keys": [[0.0, 2.0], [1.0, 8.0]]},
+                    {"path": ["materials", "panel_mat", "inputs", "emission_color"], "keys": [[0.0, [1.0, 1.0, 0.0]], [1.0, [0.0, 1.0, 1.0]]]}
+                ]
+            }]
+        });
+        let doc_bytes = serde_json::to_vec(&doc)?;
+        let channels = vec![
+            Output::Color,
+            Output::LightGroup("key".into()),
+            Output::LightGroup("fill".into()),
+            Output::LightGroup("panel".into()),
+            Output::LightGroup("sky".into()),
+            Output::LightGroup("ungrouped".into()),
+        ];
+        let profile = vork_scene::Profile::load("std/path")?;
+        let settings: serde_json::Map<String, Value> = serde_json::from_value(json!({"samples": 1, "denoise": false}))?;
+
+        // Two stills from the same animated scene at t=0.0 and t=1.0.
+        for (tag, at, expected_key_e, expected_key_em, expected_panel_l, expected_panel_em, expected_sky_e) in [
+            ("t0", "0", 10.0, [10.0, 5.0, 2.5], 2.0, [2.0, 2.0, 0.0], 0.5),
+            ("t1", "1", 40.0, [10.0, 20.0, 40.0], 8.0, [0.0, 8.0, 8.0], 2.0),
+        ] {
+            let shot = Shot {
+                scene: root.join("scene.json"),
+                document: Some(doc_bytes.clone()),
+                out: vec![root.join(format!("{tag}_%06d.exr")).into()],
+                at: Some(at.parse()?),
+                outputs: channels.clone(),
+                profile: Some(profile.clone()),
+                settings: settings.clone(),
+                ..Default::default()
+            };
+            let _render = shot.render()?;
+            let meta = load(root, &format!("{tag}.exr.meta.json"))?;
+            assert_eq!(meta["light_groups"]["key"][0]["energy"], expected_key_e);
+            assert_eq!(meta["light_groups"]["key"][0]["emission"], json!(expected_key_em));
+            assert_eq!(meta["light_groups"]["panel"][0]["emission_luminance"], expected_panel_l);
+            assert_eq!(meta["light_groups"]["panel"][0]["emission"], json!(expected_panel_em));
+            assert_eq!(meta["light_groups"]["sky"][0]["energy"], expected_sky_e);
+            assert_eq!(meta["light_groups"]["fill"][0]["energy"], 5.0);
+            assert!(meta["frames"][0].get("light_groups").is_none());
+        }
+
+        // Animated sequence: varying members marked "animated" at top level, exact values per frame.
+        let seq_shot = Shot {
+            scene: root.join("scene.json"),
+            document: Some(doc_bytes),
+            out: vec![root.join("seq_%06d.exr").into()],
+            frame_start: Some(0),
+            frame_end: Some(2),
+            outputs: channels,
+            profile: Some(profile),
+            settings,
+            ..Default::default()
+        };
+        let _render = seq_shot.render()?;
+        let seq_meta = load(root, "seq_000000-000002.exr.meta.json")?;
+        assert_eq!(seq_meta["light_groups"]["fill"][0]["energy"], 5.0);
+        assert_eq!(seq_meta["light_groups"]["key"][0]["emission"], "animated");
+        assert!(seq_meta["light_groups"]["key"][0].get("energy").is_none());
+        assert_eq!(seq_meta["light_groups"]["panel"][0]["emission"], "animated");
+        assert!(seq_meta["light_groups"]["panel"][0].get("emission_luminance").is_none());
+        assert_eq!(seq_meta["light_groups"]["sky"][0]["emission"], "animated");
+        let frames = seq_meta["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["light_groups"]["key"][0]["energy"], 10.0);
+        assert_eq!(frames[1]["light_groups"]["key"][0]["energy"], 17.5);
+        assert_eq!(frames[2]["light_groups"]["key"][0]["energy"], 25.0);
+        assert_eq!(frames[0]["light_groups"]["panel"][0]["emission_luminance"], 2.0);
+        assert_eq!(frames[2]["light_groups"]["panel"][0]["emission_luminance"], 5.0);
         Ok(())
     }
 }

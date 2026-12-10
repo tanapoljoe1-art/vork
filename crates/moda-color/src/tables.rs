@@ -1,7 +1,6 @@
-//! The adjustments' 256-entry lookup tables, over encoded 8-bit values (gamma sRGB, as Photoshop applies them).
+//! The adjustments' 256-entry lookup tables, over encoded 8-bit values (gamma sRGB).
 //! Built once per request (never per pixel) with deterministic maths only, so every target computes the same bytes.
-//! Callers pass parameters already validated (clamped and quantised): moda-paint quantises to 1/65536 when it parses
-//! a request, the engine when it reads a backdrop kind.
+//! Callers pass parameters already validated (clamped and quantised to 1/65536).
 
 use crate::fmath;
 
@@ -109,24 +108,6 @@ pub fn brightness_contrast_table(brightness: f64, contrast: f64) -> Table {
         } else {
             1.0 - 0.5 * fmath::pow(2.0 * (1.0 - v), k)
         }
-    })
-}
-
-/// Exposure in linear light: stops (−20..20), an offset (−0.5..0.5) and a gamma (0.01..9.99).
-pub fn exposure_table(exposure: f64, offset: f64, gamma: f64) -> Table {
-    let k = fmath::exp2(exposure);
-    table(|v| {
-        let y = (fmath::srgb_to_linear(v) * k + offset).max(0.0);
-        fmath::linear_to_srgb(fmath::pow(y, 1.0 / gamma).min(1.0))
-    })
-}
-
-/// Posterize to `levels` (clamped to 2..255) evenly spaced values.
-pub fn posterize_table(levels: u32) -> Table {
-    let n = levels.clamp(2, 255);
-    std::array::from_fn(|v| {
-        let k = (v as u32 * (n - 1) + 127) / 255;
-        ((k * 255 + (n - 1) / 2) / (n - 1)) as u8
     })
 }
 

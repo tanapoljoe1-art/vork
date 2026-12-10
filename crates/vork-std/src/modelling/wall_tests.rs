@@ -5,7 +5,7 @@ use std::f64::consts::FRAC_PI_6;
 
 /// A std shape as the host resolver hands it to geo: positions, normals and
 /// UVs per vertex, no source vertex identity.
-pub(super) fn shape(function: &str, options: Value) -> Mesh {
+pub(crate) fn shape(function: &str, options: Value) -> Mesh {
     let mut options = options;
     options["name"] = "s".into();
     let fragment: Value =

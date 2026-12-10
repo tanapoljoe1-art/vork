@@ -12,7 +12,7 @@ pub(super) fn program_text(source: &str, origin: &Path) -> String {
     let mut prelude = String::new();
     // A textual include shares the root's macro scope. Intrinsics used only
     // in a header need the same ordered math as intrinsics in the root.
-    let may_include = source.contains('#');
+    let may_include = strip_comments(source).is_none_or(|stripped| stripped.contains('#'));
     if may_include || source.contains("pow") {
         prelude.push_str(r#"
 float vork_medium_pow(float x, float y) {
@@ -53,25 +53,148 @@ float vork_medium_pow(float x, float y) {
     format!("{import}\n{prelude}{rest}")
 }
 
+/// Strip Slang `//` and `/* ... */` comments while preserving string, raw-string
+/// and character literals as well as line breaks. Returns `None` on unterminated
+/// block comments or literals so callers can treat malformed source conservatively.
+fn strip_comments(source: &str) -> Option<String> {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                out.push_str(&source[chunk_start..i]);
+                out.push(' ');
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+                chunk_start = i;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                out.push_str(&source[chunk_start..i]);
+                out.push(' ');
+                i += 2;
+                let mut closed = false;
+                while i + 1 < bytes.len() {
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        closed = true;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                chunk_start = i;
+            }
+            b'R' if bytes.get(i + 1) == Some(&b'"')
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+            {
+                let delim_start = i + 2;
+                let mut j = delim_start;
+                while j < bytes.len()
+                    && bytes[j] != b'('
+                    && !bytes[j].is_ascii_whitespace()
+                    && bytes[j] != b')'
+                    && bytes[j] != b'\\'
+                {
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'(') {
+                    return None;
+                }
+                let delim = &source[delim_start..j];
+                let terminator = format!("){delim}\"");
+                let body_start = j + 1;
+                let rel_end = source[body_start..].find(&terminator)?;
+                i = body_start + rel_end + terminator.len();
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            let escaped = source[i..].chars().next()?;
+                            if matches!(escaped, '\n' | '\r') {
+                                return None;
+                            }
+                            i += escaped.len_utf8();
+                        }
+                        c if c == quote => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b'\n' | b'\r' => return None,
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&source[chunk_start..]);
+    Some(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WorkSource {
+    pub stable: bool,
+    pub has_include: bool,
+}
+
 /// Literal includes let Slang resolve shared code without selecting a
 /// different callback body for each target. Keep rejecting macro expansion,
-/// conditional directives and alternate spellings of preprocessor tokens.
-pub(super) fn work_source_stable(source: &str) -> bool {
-    if ["%:", "??=", "__target_switch", "VORK_", "SLANG", "\\\n", "\\\r"]
-        .iter().any(|needle| source.contains(needle))
-    {
-        return false;
+/// conditional directives and alternate spellings of preprocessor tokens,
+/// while ignoring comments.
+pub(super) fn analyze_work_source(source: &str) -> WorkSource {
+    // Reject phase 1/2 line splicing and trigraphs before comment stripping,
+    // because they alter comment and token boundaries in the preprocessor.
+    if ["??=", "\\\n", "\\\r"].iter().any(|needle| source.contains(needle)) {
+        return WorkSource { stable: false, has_include: false };
     }
-    source.lines().filter(|line| line.contains('#')).all(|line| {
-        let Some(path) = line.trim_start().strip_prefix('#')
+    let Some(stripped) = strip_comments(source) else {
+        return WorkSource { stable: false, has_include: false };
+    };
+    if ["%:", "__target_switch", "VORK_", "SLANG"]
+        .iter().any(|needle| stripped.contains(needle))
+    {
+        return WorkSource { stable: false, has_include: false };
+    }
+    let mut has_include = false;
+    for line in stripped.lines() {
+        if !line.contains('#') {
+            continue;
+        }
+        let Some((name, tail)) = line.trim_start().strip_prefix('#')
             .and_then(|line| line.trim_start().strip_prefix("include"))
             .and_then(|line| line.trim_start().strip_prefix('"'))
             .and_then(|line| line.split_once('"'))
-        else { return false };
-        let (name, tail) = path;
-        !name.is_empty() && !name.contains(['#', '\\'])
-            && (tail.trim().is_empty() || tail.trim_start().starts_with("//") && !tail.contains('#'))
-    })
+        else {
+            return WorkSource { stable: false, has_include: false };
+        };
+        if name.is_empty() || name.contains(['#', '\\']) || !tail.trim().is_empty() {
+            return WorkSource { stable: false, has_include: false };
+        }
+        has_include = true;
+    }
+    WorkSource { stable: true, has_include }
+}
+
+pub(super) fn work_source_stable(source: &str) -> bool {
+    analyze_work_source(source).stable
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -346,7 +469,7 @@ impl MediumProgram {
         position: [[f32; 2]; 3], world: Option<[[f32; 2]; 3]>, times: [f32; 2],
     ) -> Result<f32> {
         let module = validated_module(&self.wgsl, abi)?;
-        effects::medium_majorant(&module, &self.coefficient_entry, words, ranges, position, world, times)
+        effects::carrier_majorant(&module, &self.coefficient_entry, words, ranges, position, world, times)
     }
 
     /// Extinction at fixed sample points of a
@@ -439,7 +562,7 @@ mod certificate_tests {
             program.bounded_work_for_inputs(&abi,&[]).with_context(|| format!("{name}: {}", program.wgsl))?;
             let bound = program.extinction_majorant(&abi,&[],[[-2.,2.];3],[0.,1.])
                 .with_context(|| format!("{name}: {}", program.wgsl))?;
-            assert!(bound >= 1. && bound < 3.01, "{name}: {bound}");
+            assert!(bound >= 1. && bound < 1.01, "{name}: {bound}");
         }
         Ok(())
     }
@@ -563,6 +686,28 @@ mod certificate_tests {
         assert!(mixed>=900.*0.92 && mixed<900.*0.92*1.0001,"{mixed}");
         Ok(())
     }
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn complementary_medium_coefficients_share_a_carrier_bound() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        for blend in ["a * (1.0 - t) + b * t", "lerp(a, b, t)"] {
+            let source = format!("import blender.volume;
+                struct Inputs {{}};
+                float3 blend(float3 a, float3 b, float t) {{ return {blend}; }}
+                MediumCoefficients medium(MediumContext c, Inputs i) {{
+                    MediumPoint p = {{}};
+                    p.density = saturate(c.position.y);
+                    p.color = blend(float3(.3,.7,1.), float3(2.,.9,.4), saturate(c.time));
+                    return principled_volume(p);
+                }}");
+            let program = Compiler::discover().compile_medium(&abi, &source, Path::new("blend.slang"), "blend")?;
+            let bound = program.extinction_majorant(&abi, &[], [[-1., 1.]; 3], [0., 1.])?;
+            // At y=t=1 the first channel scatters 2, even though density is only 1.
+            assert!((2.0..2.02).contains(&bound), "{blend}: {bound}");
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore="requires pinned Slang"]
     fn sampled_peak_measures_a_loose_proof()->Result<()> {
@@ -716,6 +861,105 @@ mod dense_certificate_tests {
 
     #[test]
     #[ignore="requires pinned Slang"]
+    fn stock_fire_medium_certifies_tight_extinction_and_planck_emission_bounds() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let source = include_str!("../../../libraries/sim/smoke/fire_medium.slang");
+        let program = Compiler::discover().compile_medium(&abi, source, Path::new("fire_medium.slang"), "stockfire")?;
+        let eval = program.bounds_evaluator(&abi)?;
+        let base = program.inputs.words;
+        let mut grid_slot = base;
+        let mut slots = BTreeMap::new();
+        let mut words = program.inputs.pack(
+            &BTreeMap::from([
+                ("density".into(), serde_json::json!({"grid": "d"})),
+                ("temperature".into(), serde_json::json!({"grid": "t"})),
+                ("flame".into(), serde_json::json!({"grid": "f"})),
+                ("extinction".into(), serde_json::json!(2.0)),
+                ("ambient".into(), serde_json::json!(293.15)),
+            ]),
+            |name, _| {
+                let s = grid_slot;
+                slots.insert(name.to_owned(), s);
+                grid_slot += 6;
+                Ok(s as u32)
+            },
+        )?;
+        // Global grid headers: [u32::MAX, 16, 16, 16, lo, hi]
+        for name in ["density", "temperature", "flame"] {
+            let s = slots[name];
+            if words.len() < s + 6 { words.resize(s + 6, 0); }
+            let (lo, hi) = match name {
+                "temperature" => (0f32, 2000f32),
+                _ => (0f32, 2.0f32),
+            };
+            words[s..s + 6].copy_from_slice(&[u32::MAX, 16, 16, 16, lo.to_bits(), hi.to_bits()]);
+        }
+        let words = words.into_iter().map(Some).collect::<Vec<_>>();
+        let tile = [[-1., 0.]; 3];
+        let tile_ranges = |d_hi: f32, t_hi: f32, f_hi: f32| BTreeMap::from([
+            (slots["density"], MediumInputRange::GridTile { position: tile, values: [0., d_hi] }),
+            (slots["temperature"], MediumInputRange::GridTile { position: tile, values: [0., t_hi] }),
+            (slots["flame"], MediumInputRange::GridTile { position: tile, values: [0., f_hi] }),
+        ]);
+        // Tight extinction majorant: exact extinction(2.0) * d_hi(1.5) = 3.0, and ~0 in empty tiles.
+        let ext = eval.extinction_bound(&words, &tile_ranges(1.5, 1400., 1.0), tile, None, [0., 0.])?;
+        assert!(ext >= 2.99 && ext <= 3.05, "expected tight extinction majorant in [2.99, 3.05], got {ext}");
+        let empty = eval.extinction_bound(&words, &tile_ranges(0.0, 0.0, 0.0), tile, None, [0., 0.])?;
+        assert!(empty <= 1e-30, "empty tile must certify near-zero extinction, got {empty}");
+        // Cool smoke tile (T <= 700 K) emits negligible light compared to blazing flame tile (T = 1600 K)
+        let cool = eval.emission_guide(&words, &tile_ranges(1.5, 400., 0.0), tile, None, [0., 0.])?;
+        let hot = eval.emission_guide(&words, &tile_ranges(1.5, 1300., 1.0), tile, None, [0., 0.])?;
+        assert!(hot > 20.0 && hot.is_finite(), "expected luminous hot flame guide, got {hot}");
+        assert!(cool < hot * 1e-4, "cool smoke should separate cleanly from flame: cool={cool} hot={hot}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn stock_smoke_medium_certifies_tight_extinction_bound_with_dual_rest_detail() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let source = include_str!("../../../libraries/sim/smoke/medium.slang");
+        let program = Compiler::discover().compile_medium(&abi, source, Path::new("medium.slang"), "stocksmoke")?;
+        let eval = program.bounds_evaluator(&abi)?;
+        let base = program.inputs.words;
+        let mut grid_slot = base;
+        let mut slots = BTreeMap::new();
+        let mut words = program.inputs.pack(
+            &BTreeMap::from([
+                ("density".into(), serde_json::json!({"grid": "d"})),
+                ("temperature".into(), serde_json::json!({"grid": "t"})),
+                ("extinction".into(), serde_json::json!(3.0)),
+                ("emission".into(), serde_json::json!([0.0, 0.0, 0.0])),
+            ]),
+            |name, _| {
+                let s = grid_slot;
+                slots.insert(name.to_owned(), s);
+                grid_slot += 6;
+                Ok(s as u32)
+            },
+        )?;
+        for name in ["density", "temperature"] {
+            let s = slots[name];
+            if words.len() < s + 6 { words.resize(s + 6, 0); }
+            let (lo, hi) = (0f32, 2.0f32);
+            words[s..s + 6].copy_from_slice(&[u32::MAX, 16, 16, 16, lo.to_bits(), hi.to_bits()]);
+        }
+        let words = words.into_iter().map(Some).collect::<Vec<_>>();
+        let tile = [[-1., 0.]; 3];
+        let tile_ranges = |d_hi: f32| BTreeMap::from([
+            (slots["density"], MediumInputRange::GridTile { position: tile, values: [0., d_hi] }),
+            (slots["temperature"], MediumInputRange::GridTile { position: tile, values: [0., 100.] }),
+        ]);
+        // Tight extinction majorant: exact extinction(3.0) * d_hi(1.0) = 3.0, and ~0 in empty tiles.
+        let ext = eval.extinction_bound(&words, &tile_ranges(1.0), tile, None, [0., 0.])?;
+        assert!(ext >= 2.99 && ext <= 3.05, "expected tight smoke extinction majorant in [2.99, 3.05], got {ext}");
+        let empty = eval.extinction_bound(&words, &tile_ranges(0.0), tile, None, [0., 0.])?;
+        assert!(empty <= 1e-30, "empty smoke tile must certify near-zero extinction, got {empty}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore="requires pinned Slang"]
     fn warped_grid_lookup_keeps_global_emission_support()->Result<()> {
         let abi=Abi {aov_count:0,context:Abi::spec_context(),closure:openpbr_fields()};
         let tile=[[-1.,-0.5];3];
@@ -747,6 +991,73 @@ mod dense_certificate_tests {
         // Replacing a grid by its maximum would incorrectly certify zero.
         let mut corrupt=proof;corrupt[p.inputs.words+5]=Some(f32::NAN.to_bits());
         assert!(p.extinction_majorant(&abi,&corrupt,[[-1.,1.];3],[0.,1.]).is_err());
+        Ok(())
+    }
+    #[test]
+    #[ignore="requires pinned Slang"]
+    fn smoothstep_pow_and_hash_noise_density_certify_tight_majorants() -> Result<()> {
+        // Issue #6322: Forge smoothstep / pow density shaping and Cabin 3D bit-hash noise.
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let certify_grid = |tag: &str, source: &str, d_hi: f32| -> Result<f32> {
+            let p = Compiler::discover().compile_medium(&abi, source, Path::new("issue6322.slang"), tag)?;
+            let slot = p.inputs.words;
+            let mut words = p.inputs.pack(
+                &BTreeMap::from([("density".into(), serde_json::json!({"grid": "d"}))]),
+                |_, _| Ok(slot as u32),
+            )?;
+            words.extend([u32::MAX, 4, 4, 4, 0f32.to_bits(), d_hi.to_bits()]);
+            let proof = words.into_iter().map(Some).collect::<Vec<_>>();
+            let tile = [[-1., 1.]; 3];
+            let ranges = BTreeMap::from([(slot, MediumInputRange::GridTile { position: tile, values: [0., d_hi] })]);
+            p.carrier_extinction_majorant_with_inputs(&abi, &proof, &ranges, tile, None, [0., 1.])
+                .with_context(|| format!("{tag}: {}", p.wgsl))
+        };
+        let forge_smoothstep = "import std.grid; struct Inputs { FloatGrid density; float extinction = 16.4; };
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                float d_raw = max(sample_grid(i.density, c.position), 0.0);
+                float d = d_raw * smoothstep(0.010, 0.12, d_raw);
+                MediumCoefficients m = {}; m.absorption = float3(i.extinction * d); return m;
+            }";
+        let bound = certify_grid("forgess", forge_smoothstep, 1.0)?;
+        assert!(bound >= 16.4 && bound < 16.41, "smoothstep inflated bound: {bound}");
+        assert_eq!(certify_grid("forgessempty", forge_smoothstep, 0.0)?, 0.);
+
+        let forge_pow = "import std.grid; struct Inputs { FloatGrid density; float extinction = 16.4; };
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                float d_raw = max(sample_grid(i.density, c.position), 0.0);
+                float d = pow(max(d_raw - 0.012, 0.0), 1.12);
+                MediumCoefficients m = {}; m.absorption = float3(i.extinction * d); return m;
+            }";
+        let bound = certify_grid("forgepow", forge_pow, 1.0)?;
+        let expected = 16.4f32 * (1.0f32 - 0.012).powf(1.12);
+        assert!(bound >= expected && bound < expected * 1.002, "pow bound: {bound} vs {expected}");
+        assert_eq!(certify_grid("forgepowempty", forge_pow, 0.0)?, 0.);
+
+        let cabin_hash = "import std.grid; struct Inputs { FloatGrid density; float extinction = 16.4; };
+            float hash3(int3 p) {
+                uint3 q = asuint(p) * uint3(1597334677u, 3812015801u, 2798796415u);
+                uint n = (q.x ^ q.y ^ q.z) * 2246822519u;
+                n ^= n >> 13u;
+                return float(n & 0x00ffffffu) / 16777215.0;
+            }
+            float vnoise(float3 x) {
+                float3 fl = floor(x);
+                int3 p = int3(fl);
+                float3 u = smoothstep(float3(0.0), float3(1.0), x - fl);
+                float c000 = hash3(p + int3(0,0,0)), c100 = hash3(p + int3(1,0,0));
+                float c010 = hash3(p + int3(0,1,0)), c110 = hash3(p + int3(1,1,0));
+                float c001 = hash3(p + int3(0,0,1)), c101 = hash3(p + int3(1,0,1));
+                float c011 = hash3(p + int3(0,1,1)), c111 = hash3(p + int3(1,1,1));
+                return lerp(lerp(lerp(c000, c100, u.x), lerp(c010, c110, u.x), u.y),
+                            lerp(lerp(c001, c101, u.x), lerp(c011, c111, u.x), u.y), u.z);
+            }
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                float d_raw = max(sample_grid(i.density, c.position), 0.0);
+                float flicker = 0.75 + 0.5 * vnoise(c.position * 4.0);
+                MediumCoefficients m = {}; m.absorption = float3(i.extinction * d_raw * flicker); return m;
+            }";
+        let bound = certify_grid("cabinhash", cabin_hash, 1.0)?;
+        assert!(bound >= 20.5 && bound < 20.55, "cabin hash noise inflated bound: {bound}");
         Ok(())
     }
 }
@@ -827,6 +1138,135 @@ mod include_tests {
         let program = compiler.compile_medium(&abi, source, &origin, "included")?;
         let error = program.bounded_work_for_inputs(&abi, &[]).unwrap_err();
         assert!(format!("{error:#}").contains("target-dependent preprocessing"), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn work_source_stability_ignores_comments_without_weakening_guards() {
+        // Comments with '#', preprocessor-looking text, or reserved target names
+        // are not directives and do not trigger include expansion.
+        let commented = r#"
+// Hearth coal fire medium (sim-look Rank #1):
+/// Doc comment #2 mentioning SLANG, VORK_NATIVE_MEDIUM, __target_switch, 50%:
+/* Block comment:
+   #define FAKE 1
+   #ifdef VORK_NATIVE_MEDIUM
+   SLANG_SPIRV, "unterminated quote, 'unterminated char, 50%:
+*/
+struct Inputs {};
+MediumCoefficients medium(MediumContext c, Inputs i) {
+    MediumCoefficients m = {};
+    // trailing comment with #3 and don't worry about quotes
+    m.scattering = float3(0.02); /* inline #4 */
+    return m;
+}
+"#;
+        assert_eq!(
+            analyze_work_source(commented),
+            WorkSource { stable: true, has_include: false }
+        );
+        // Comment-only '#' must not force the ordered-math macro prelude.
+        let text = program_text(commented, Path::new("hearth_fire_medium.slang"));
+        assert!(!text.contains("vork_medium_pow"), "{text}");
+
+        // Literal includes with surrounding/inline comments remain stable and request expansion.
+        for valid_include in [
+            "#include \"shared.slang\" // Rank #1\n",
+            "#include \"shared.slang\" /* Rank #1 */\n",
+            "/* header #1 */ #include /* local */ \"shared.slang\" /* SLANG */\n",
+            "/* multi-line\n   comment #1 */ #include \"shared.slang\"\n",
+            "#include \"sub//shared.slang\"\n",
+        ] {
+            assert_eq!(
+                analyze_work_source(valid_include),
+                WorkSource { stable: true, has_include: true },
+                "{valid_include:?}"
+            );
+        }
+
+        // String/char literals before comments still work normally.
+        assert_eq!(
+            analyze_work_source("static const string s = \"\\\\\"; /* #1 */\n"),
+            WorkSource { stable: true, has_include: false }
+        );
+        assert_eq!(
+            analyze_work_source("static const int c = '\"'; /* #1 */\n"),
+            WorkSource { stable: true, has_include: false }
+        );
+
+        // Actual directives, target switches, target macros, and comment-smuggling
+        // attempts remain rejected.
+        for rejected in [
+            "#define X 1\n",
+            "#ifdef VORK_NATIVE_MEDIUM\n#endif\n",
+            "#include <shared.slang>\n",
+            "#include \"shared.slang\" #define X 1\n",
+            "#include \"shared.slang\" extra\n",
+            "/* outer /* inner */ #define X 1\n// */\n",
+            "/* multi\nline */ #ifdef FOO\n#endif\n",
+            "float x = VORK_NATIVE_MEDIUM;\n",
+            "float x = SLANG_SPIRV;\n",
+            "void f() { __target_switch {} }\n",
+            "%:define X 1\n",
+            "??=define X 1\n",
+            "#def\\\nine X 1\n",
+            "// comment \\\n#define X 1\n",
+            "/\\\n/ comment\n",
+            "static const string s = \"/*\";\n#define X 1\n// */\n",
+            "static const string s = \"\\\"/*\";\n#define X 1\n// */\n",
+            "static const int c = '/*';\n#define X 1\n// */\n",
+            "static const string s = R\"(\"/*)\";\n#define X 1\n// */\n",
+            "static const string s = R\"tag(\"/*)tag\";\n#define X 1\n// */\n",
+            "/* unterminated block comment\n",
+            "static const string s = \"unterminated;\n",
+            "static const string s = R\"(unterminated;\n",
+        ] {
+            assert!(
+                !work_source_stable(rejected),
+                "expected rejection for: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang toolchain"]
+    fn medium_work_proof_accepts_hash_and_target_words_in_comments() -> Result<()> {
+        let root = Workspace::new()?;
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let compiler = Compiler::discover();
+
+        let standalone = r#"
+// Hearth coal fire medium (sim-look Rank #1):
+/* Notes mentioning SLANG, VORK_NATIVE_MEDIUM, __target_switch, and 50%: */
+struct Inputs {};
+MediumCoefficients medium(MediumContext c, Inputs i) {
+    MediumCoefficients m = {};
+    m.scattering = float3(0.02); // Channel #0..#2
+    return m;
+}
+"#;
+        let standalone_origin = root.0.join("hearth_fire_medium.slang");
+        let program = compiler.compile_medium(&abi, standalone, &standalone_origin, "hearthcomment")?;
+        assert!(program.bounded_work_for_inputs(&abi, &[])? > 0);
+        // Comment-only '#' must not trigger unnecessary -E native expansion.
+        assert!(program.native.contains("Rank #1"));
+
+        let header = root.0.join("shared_comment.slang");
+        fs::write(&header, "// Helper Rank #2 (SLANG / VORK_ comment)\nfloat density(float x) { return abs(sin(x)); }\n")?;
+        let with_include = r#"
+/* Hearth coal fire medium (Rank #1) */
+#include "shared_comment.slang" // Include #1
+struct Inputs {};
+MediumCoefficients medium(MediumContext c, Inputs i) {
+    MediumCoefficients m = {};
+    m.absorption = float3(density(c.position.x));
+    return m;
+}
+"#;
+        let include_origin = root.0.join("included_comment.slang");
+        let program = compiler.compile_medium(&abi, with_include, &include_origin, "includecomment")?;
+        assert!(program.bounded_work_for_inputs(&abi, &[])? > 0);
+        assert!(!program.native.contains("#include"));
         Ok(())
     }
 }

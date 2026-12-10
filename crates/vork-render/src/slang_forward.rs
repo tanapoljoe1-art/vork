@@ -1,4 +1,4 @@
-//! The Slang shader backend for built-in and programmed scenes (docs/design/shaders.md).
+//! The Slang shader backend for built-in and programmed scenes (docs/design/shader-rules.md).
 //! Geometry pipelines use the shader stages and specialization constants selected
 //! for their role. Slang stages generated at install retain their native code in
 //! the disk cache. Media link the same transport as resolve.
@@ -18,17 +18,24 @@ use std::{
 
 /// Compiler inputs that outlive the frame which requested an optional path stage.
 pub(crate) struct PathTarget {
-    pub(crate) split_medium_leg: bool,
     supports_builtin_compute: bool,
+    blackwell_vulkan: bool,
     metal: bool,
     group_row: u32,
     disk_cache: disk_cache::Store,
-    check_spirv_shape: bool,
+    pub(crate) check_spirv_shape: bool,
 }
 
 impl PathTarget {
     pub(crate) fn supports_builtin_compute(r: &crate::Renderer) -> bool {
         Self::compute_width(&r.device) >= crate::passes::path::BUILTIN_SURFACE_WIDTH
+    }
+
+    /// Whether first-hit denoising guides and camera outputs are written inline in
+    /// `SURFACE_STAGE` and `shade_opaque_endpoint` (stage 27) instead of falling
+    /// back to `CallShader` inside `FIRST_OUTPUTS_STAGE` (stage 30).
+    pub(crate) fn inline_first_guides(&self) -> bool {
+        self.metal || self.supports_builtin_compute
     }
 
     pub(crate) fn compute_width(device: &wgpu::Device) -> u32 {
@@ -37,10 +44,16 @@ impl PathTarget {
     }
 
     pub(crate) fn new(r: &crate::Renderer) -> Self {
-        Self { split_medium_leg: r.radv_aco_scratch_wrap, supports_builtin_compute: Self::supports_builtin_compute(r),
+        Self { supports_builtin_compute: Self::supports_builtin_compute(r),
+            blackwell_vulkan: nvidia_blackwell_vulkan(&r.adapter_info),
             metal: r.adapter_info.backend == wgpu::Backend::Metal,
             group_row: wgpu::Limits::default().max_compute_workgroups_per_dimension.min(r.device.limits().max_compute_workgroups_per_dimension),
             disk_cache: r.disk_cache.clone(), check_spirv_shape: r.noop() }
+    }
+
+    pub(crate) fn with_blackwell_vulkan(mut self, blackwell_vulkan: bool) -> Self {
+        self.blackwell_vulkan = blackwell_vulkan;
+        self
     }
 
     #[cfg(test)]
@@ -48,17 +61,36 @@ impl PathTarget {
         Self { check_spirv_shape: false, ..Self::new(r) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn metal_for_test(dir: &Path) -> Self {
+        Self {
+            supports_builtin_compute: false,
+            blackwell_vulkan: false,
+            metal: true,
+            group_row: 65535,
+            disk_cache: disk_cache::Store::for_test(dir.to_path_buf()),
+            check_spirv_shape: false,
+        }
+    }
+
     pub(crate) fn limit_group_row(&mut self, limit: u32) { self.group_row = self.group_row.min(limit); }
 
     /// A device-free target for comparing fixed engine keys.
     pub(crate) fn for_keys(metal: bool, supports_builtin_compute: bool, disk_cache: disk_cache::Store) -> Self {
-        Self { split_medium_leg: false, supports_builtin_compute, metal, group_row: wgpu::Limits::default().max_compute_workgroups_per_dimension,
+        Self { supports_builtin_compute, blackwell_vulkan: false, metal, group_row: wgpu::Limits::default().max_compute_workgroups_per_dimension,
             disk_cache, check_spirv_shape: false }
     }
 }
 
 /// The Surface stage shades each path's closest hit.
 pub(crate) const SURFACE_STAGE: u32 = 0;
+/// Thin authored-material callable caller executed before `SURFACE_STAGE`.
+pub(crate) const AUTHORED_SURFACE_STAGE: u32 = 58;
+/// Photon light-pass surface stage: deposits caustic photons and scatters dielectric photons.
+pub(crate) const PHOTON_SURFACE_STAGE: u32 = 60;
+/// Eye-pass caustic photon gather stage: gathers deposited photons before `SURFACE_STAGE`.
+pub(crate) const PHOTON_GATHER_STAGE: u32 = 20;
+pub(crate) const PATH_ENVIRONMENT_UNIT: &str = "path_environment_unit";
 /// The compile name of a stage's medium-leg callable (`PathStage::medium_leg_unit`).
 const MEDIUM_LEG_MAIN: &str = "path_medium_leg";
 /// Entries built from a path stage's raygen source and arguments.
@@ -67,7 +99,66 @@ fn path_stage_program(main: &str) -> bool {
 }
 /// The closest-hit stage traverses straight rays.
 pub(crate) const CLOSEST_STAGE: u32 = 2;
+/// The shadow trace stage tests connection visibility.
+pub(crate) const SHADOW_STAGE: u32 = 3;
 /// The shadow shading stage shades the blockers a shadow ray passes through.
+/// Whether a Vulkan path stage compiles and dispatches as a callable-free
+/// compute pipeline (`vkCmdDispatchIndirect`) instead of a ray-tracing
+/// pipeline. Every stage here has no callable bank and no `CallShader` sites
+/// for the given `flight` setting.
+/// Path stages that execute on the pre-built material bytecode VM (`material_vm.slang`)
+/// as callable-free 64-wide compute stages on Vulkan (and function-table-free on Metal).
+pub(crate) fn is_vm_surface_stage(mode: u32) -> bool {
+    matches!(
+        mode,
+        AUTHORED_SURFACE_STAGE
+            | SHADOW_SHADING_STAGE
+            | 13
+            | 14
+            | 22
+            | 27
+    )
+}
+
+pub(crate) const BOUNDARY_CONTACT_STAGE: u32 = 28;
+/// On NVIDIA Blackwell (`sm_120`, e.g. RTX 5090 / RTX PRO 6000 Blackwell,
+/// driver 595.112.07), the Vulkan compute compiler miscompiles mega-surface
+/// compute stages (`SURFACE_STAGE` / walk-exit alias `19`, and
+/// `PHOTON_GATHER_STAGE` / walk-exit alias `21`), causing deterministic
+/// `VK_ERROR_DEVICE_LOST` (`READ_INVALID` / `INSTRUCTION_POINTER_FAULT` or
+/// `INSTRUCTION_POINTER_UNKNOWN`) at runtime. Compiling and dispatching those
+/// stages as Vulkan ray-generation libraries avoids the compute backend fault
+/// while unaffected Vulkan adapters keep compute pipelines.
+pub(crate) fn vulkan_compute_stage(mode: u32, flight: bool, blackwell_vulkan: bool) -> bool {
+    if blackwell_vulkan && matches!(mode, SURFACE_STAGE | 19 | PHOTON_GATHER_STAGE | 21) {
+        return false;
+    }
+    matches!(
+        mode,
+        SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE | 5 | 9 | 10 | 11 | 15 | 16 | 19 | 21 | BOUNDARY_CONTACT_STAGE
+    ) || (mode == 4 && !flight)
+}
+
+/// Pipeline creation sub-labels for Vulkan path stages (`path_trace.rs`).
+pub(crate) const VULKAN_COMPUTE_STAGE_LABEL: &str = "built-in compute stage";
+pub(crate) const VULKAN_RAYGEN_LIBRARY_LABEL: &str = "path raygen library";
+
+pub(crate) fn vulkan_stage_pipeline_label(mode: u32, kind: &str) -> String {
+    format!("path stage {mode} {kind}")
+}
+
+/// The Vulkan pipeline label used for `SURFACE_STAGE` (`mode 0`) on adapters
+/// supporting built-in compute stages (Vulkan's minimum compute limits exceed
+/// `BUILTIN_SURFACE_WIDTH`).
+pub(crate) fn vulkan_surface_stage_pipeline_label() -> String {
+    let kind = if vulkan_compute_stage(SURFACE_STAGE, false, false) {
+        VULKAN_COMPUTE_STAGE_LABEL
+    } else {
+        VULKAN_RAYGEN_LIBRARY_LABEL
+    };
+    vulkan_stage_pipeline_label(SURFACE_STAGE, kind)
+}
+
 pub(crate) const SHADOW_SHADING_STAGE: u32 = 12;
 
 pub(crate) const MEDIUM_INTEGRATION_STAGE: u32 = 32;
@@ -96,19 +187,26 @@ pub(crate) struct StagePrune {
     pub(crate) keep: fn(&mut SlangScene),
 }
 
-pub(crate) const STAGE_PRUNES: [StagePrune; 5] = [
-    // Deferred spectral response: glass dispersion, curves, pane connections,
-    // photon caustics and propagated flight resolve wavelengths after shading.
+pub(crate) const STAGE_PRUNES: [StagePrune; 6] = [
+    // Deferred spectral response: glass dispersion, pane connections, and
+    // propagated flight resolve wavelengths after shading. Non-dispersive
+    // curves never activate deferred_spectrum() and drop the spectral BSDF.
     StagePrune { stage: SURFACE_STAGE, define: "-DVORK_NO_DEFERRED_SPECTRUM",
-        needs: |scene, flight| flight || scene.dispersion_only || scene.native_curves
-            || scene.pane_connection || scene.photon_bounds.is_some(),
+        needs: |scene, flight| flight || scene.dispersion_only
+            || scene.pane_connection,
         keep: |scene| scene.dispersion_only = true },
     // Stage 38 supplies every field and volume proposal consumed by Surface.
     StagePrune { stage: SURFACE_STAGE, define: NO_FIELD_SOURCE,
         needs: |scene, flight| flight || scene.dispersion_only || scene.pane_connection
-            || scene.photon_bounds.is_some() || scene.path_field_sources
-            || (!scene.native_curves && scene.surface_response == SurfaceResponse::Base),
+            || scene.path_field_sources
+            || scene.surface_response == SurfaceResponse::Base,
         keep: |scene| scene.path_field_sources = true },
+    // Lighting layers, extra denoising guides, and light groups only run when a
+    // view requests those EXR passes. Pruning them keeps SURFACE_STAGE lean on
+    // standard renders with zero extra plain-setup variants.
+    StagePrune { stage: SURFACE_STAGE, define: "-DVORK_NO_PATH_AOV_PASSES",
+        needs: |scene, flight| flight || scene.path_aov_passes,
+        keep: |scene| scene.path_aov_passes = true },
     // Implicit field hits.
     StagePrune { stage: SHADOW_SHADING_STAGE, define: "-DVORK_NO_IMPLICIT",
         needs: |scene, _| scene.path_fields, keep: |scene| scene.path_fields = true },
@@ -142,6 +240,10 @@ pub(crate) struct CameraConsumers {
     pub(crate) table: Option<Arc<programs::Native>>,
     pub(crate) primary: Option<Arc<programs::Native>>,
     pub(crate) casters: Option<Arc<programs::Native>>,
+    pub(crate) prepared_hybrid: bool,
+    pub(crate) prepared_lobes: bool,
+    pub(crate) prepared_hair: bool,
+    pub(crate) eval_uses_attributes: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -166,10 +268,6 @@ pub(crate) struct SlangScene {
     /// No lamp, emitting mesh or field reaches Surface: only the environment
     /// is sampled there. The lamp count otherwise is a runtime choice.
     pub(crate) no_local_surface_sources: bool,
-    /// The installed lamp plan fits the flat CDF. Only the scene's background
-    /// direct Surface reads it; setup recipes keep the runtime lamp class.
-    pub(crate) flat_surface_lamps: bool,
-    pub(crate) probe_table_attributes: bool,
     /// At least one drawn built-in surface reads a named material tap.
     pub(crate) camera_table_attributes: bool,
     pub(crate) object_grey: bool,
@@ -181,7 +279,6 @@ pub(crate) struct SlangScene {
     /// Whether the installed lights use narrow area emission. Shared raster
     /// registries carry no installed-light proof.
     pub(crate) area_spread: Option<bool>,
-    pub(crate) photon_bounds: Option<[f32;4]>,
     pub(crate) batch_shadow_domains:bool,
     pub(crate) revision_files: vork_slang::RevisionFiles,
     pub(crate) installed_inputs: Option<Arc<Mutex<vork_slang::InstalledInputs>>>,
@@ -190,6 +287,16 @@ pub(crate) struct SlangScene {
     pub(crate) camera: Option<Arc<crate::camera_program::Native>>,
     pub(crate) environment: Option<crate::environment_program::Primary>,
     pub(crate) programs: Option<Arc<programs::Native>>,
+    pub(crate) control_programs: std::collections::HashMap<u32, Arc<programs::Native>>,
+    /// Pre-prefixed shadow caster dispatcher (`ShadowPrograms`) for secondary ray
+    /// kernels (`gi_programs` / `reflections_programs`) when transmission casters
+    /// are a strict subset of installed programs; `Some(None)` means `NoPrograms`.
+    pub(crate) secondary_shadow_subset: Option<Option<Arc<programs::Native>>>,
+    /// Per-material secondary-hit evaluation units (`hit_program_eval_unit.slang`),
+    /// keyed by one-based material tag and shared by GI and reflections wavefronts.
+    pub(crate) hit_eval_units: std::collections::HashMap<u32, Arc<programs::Native>>,
+    pub(crate) hit_prepared_hair: bool,
+    pub(crate) hit_prepared_physical_hair: bool,
     pub(crate) camera_consumers: std::collections::HashMap<crate::pipelines::ShadeStage, CameraConsumers>,
     pub(crate) attributes: u32,
     pub(crate) hit_attribute_table: bool,
@@ -197,13 +304,18 @@ pub(crate) struct SlangScene {
     pub(crate) samplers: u32,
     pub(crate) aov_count: usize,
     pub(crate) ray_refraction: bool,
+    pub(crate) no_screen_refraction: bool,
+    pub(crate) no_solid_transmission_bounces: bool,
     pub(crate) connection_transmission: bool,
     pub(crate) pane_connection: bool,
+    pub(crate) thin_sheet_connection: bool,
     /// Installed coverage proof, shared by table, imported and program materials.
     pub(crate) surface_coverage: bool,
     pub(crate) ranked_coverage: bool,
     pub(crate) attribute_coverage: bool,
     pub(crate) evaluated_coverage: bool,
+    pub(crate) opacity_only: bool,
+    pub(crate) direct_emission_only: bool,
     pub(crate) shadow_capacity: u32,
     pub(crate) no_shadow_containment: bool,
     /// Installed geometry contains no point domains; omit compact hit decoding.
@@ -211,7 +323,12 @@ pub(crate) struct SlangScene {
     pub(crate) procedural_hits: bool,
     pub(crate) native_curves: bool,
     pub(crate) mesh_surface_calls: bool,
-    pub(crate) no_boundary_transactions: bool,
+    /// All solid boundary materials are callable-free (`prepare_boundary<NoPrograms>` on Vulkan compute and Metal).
+    pub(crate) boundary_compute: bool,
+    /// All solid boundary materials have proven constant optical words (no textures/closures in mode 14).
+    pub(crate) boundary_constant_only: bool,
+    /// At most one solid exists so boundary contact ray queries are unreachable in mode 14.
+    pub(crate) boundary_no_contacts: bool,
     /// All installed closures have specular_weight == 1, including program outputs.
     pub(crate) unit_ior: bool,
     /// All possible transmitting closures have unit weight; opaque weights do not occupy media.
@@ -223,6 +340,11 @@ pub(crate) struct SlangScene {
     pub(crate) surface_response: SurfaceResponse,
     /// One-based callable slots reached by ordinary, uncached material evaluation.
     pub(crate) direct_surface_slots: Vec<usize>,
+    /// One-based authored program IDs reachable by shadow blocker, solid boundary,
+    /// and opaque endpoint stages (for minimal per-stage callable linking).
+    pub(crate) shadow_surface_programs: Vec<u32>,
+    pub(crate) solid_surface_programs: Vec<u32>,
+    pub(crate) endpoint_surface_programs: Vec<u32>,
     pub(crate) setup_catalogue: bool,
     /// Whether a reachable material record can call an authored surface. Before records
     /// are available the compiler conservatively uses the supplied material bank.
@@ -239,16 +361,57 @@ pub(crate) struct SlangScene {
     pub(crate) field_controls: bool,
     pub(crate) path_fields: bool,
     pub(crate) path_field_sources: bool,
+    pub(crate) path_aov_passes: bool,
+    pub(crate) spectral: bool,
     pub(crate) dispersion_only: bool,
     pub(crate) triangle_flight: bool,
     pub(crate) native_triangle_closest: bool,
+    pub(crate) native_curve_closest: bool,
+    pub(crate) native_triangle_shadow: bool,
+    pub(crate) split_shadow: bool,
+    pub(crate) native_curve_shadow: bool,
+    pub(crate) opaque_procedural_closest: bool,
+    pub(crate) opaque_procedural_shadow: bool,
+    pub(crate) closest_active_slots: Option<std::collections::BTreeSet<u32>>,
+    pub(crate) shadow_active_slots: Option<std::collections::BTreeSet<u32>>,
+    pub(crate) shadow_shade_active_slots: Option<std::collections::BTreeSet<u32>>,
     pub(crate) opaque_transport_surfaces: bool,
     pub(crate) shared_lamp_hits: bool,
     pub(crate) closest_filter_programs: std::collections::BTreeSet<u32>,
+    pub(crate) shadow_filter_programs: std::collections::BTreeSet<u32>,
+    /// Evaluate authored surface programs on the pre-built bytecode VM (`material_vm.slang`).
+    pub(crate) vm_material_stage: bool,
+    /// Bitmask of auxiliary VM-eligible path stage modes (`12, 13, 14, 22, 27`)
+    /// that actually reach at least one authored callable in this scene. Stages
+    /// with zero active authored callables stay on the tiny 0-callable path.
+    pub(crate) vm_aux_stages: u64,
+    /// Temporary subset of callable slots still reached by auxiliary RT stages while
+    /// `AUTHORED_SURFACE_STAGE` executes on the VM (`None` = compile all slots).
+    pub(crate) vm_native_slots: Option<Vec<usize>>,
     /// Software raster interpolation must use the retained surface point before depth tests.
     pub(crate) software_raster: bool,
     pub(crate) approximate_field_boundaries: bool,
     pub(crate) medium: Option<Arc<crate::medium::Native>>,
+}
+
+impl SlangScene {
+    /// Whether `mode` executes on the pre-built material bytecode VM for this scene.
+    pub(crate) fn vm_uses_stage(&self, mode: u32) -> bool {
+        self.vm_material_stage
+            && is_vm_surface_stage(mode)
+            && (mode == AUTHORED_SURFACE_STAGE || (self.vm_aux_stages & (1u64 << mode)) != 0)
+    }
+
+    /// Callable slots (1-based indices into `code[1..]`) reachable from `mode`,
+    /// or `None` when the full scene callable bank must be linked.
+    pub(crate) fn stage_active_callables(&self, mode: u32) -> Option<&std::collections::BTreeSet<u32>> {
+        match mode {
+            CLOSEST_STAGE => self.closest_active_slots.as_ref(),
+            SHADOW_STAGE => self.shadow_active_slots.as_ref(),
+            SHADOW_SHADING_STAGE => self.shadow_shade_active_slots.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Input selection for shader compilation. Only the general compute kernels
@@ -257,6 +420,7 @@ pub(crate) struct SlangScene {
 enum ShaderInputs {
     General(Option<ProgramKernel>),
     StagedPath { medium_bounds: Option<u32> },
+    PathMaterialCallable,
     PathMediumCallable { motion_grids: bool, dense_grids_only: bool },
     PathEnvironment,
 }
@@ -277,7 +441,8 @@ impl<'a> EntryPrograms<'a> {
 fn screen_camera_evaluator(kernel: Option<crate::pipelines::ProgramKernel>) -> bool {
     use crate::pipelines::{ProgramKernel, ShadeStage};
     matches!(kernel, Some(ProgramKernel::Decoupled {
-        stage: ShadeStage::EvaluateProgram(_) | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque, ..
+        stage: ShadeStage::EvaluateProgram(_) | ShadeStage::Evaluate | ShadeStage::EvaluateOpaque
+            | ShadeStage::EvaluatePrepared | ShadeStage::EvaluatePreparedOpaque, ..
     }))
 }
 
@@ -312,7 +477,7 @@ fn path_stage_event(event: impl FnOnce() -> serde_json::Value) {
         match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(file) => Some((path, Mutex::new(Some(file)))),
             Err(error) => {
-                let _ = writeln!(std::io::stderr(), "warning: could not open path stage trace {}: {error}", path.display());
+                crate::warnings::scoped_diagnostic("stage_trace_io", serde_json::json!(path), format!("warning: could not open path stage trace {}: {error}", path.display()));
                 None
             }
         }
@@ -321,7 +486,7 @@ fn path_stage_event(event: impl FnOnce() -> serde_json::Value) {
     if let Some(stream) = file.as_mut() {
         let line = format!("{}\n", event());
         if let Err(error) = stream.write_all(line.as_bytes()) {
-            let _ = writeln!(std::io::stderr(), "warning: could not write path stage trace {}: {error}", path.display());
+            crate::warnings::scoped_diagnostic("stage_trace_io", serde_json::json!(path), format!("warning: could not write path stage trace {}: {error}", path.display()));
             *file = None;
         }
     }
@@ -376,7 +541,7 @@ impl SlangScene {
     /// Keep policy decisions here; pipeline identities must not reinterpret scene flags.
     #[allow(clippy::too_many_arguments)]
     fn with_entry_inputs<T>(
-        &self, metal:bool, ray_shadows:bool, msaa:bool,
+        &self, metal:bool, blackwell_screen_solid_o0:bool, ray_shadows:bool,
         main:&str, text:Option<&str>, entry:(&str,&str),
         inputs:ShaderInputs, program:Option<u32>,
         consume:impl FnOnce(&[(&str,&str)],&[&str],&std::collections::BTreeMap<String,Vec<u8>>,&[vork_slang::InputIdentity],EntryTransforms)->T,
@@ -390,21 +555,145 @@ impl SlangScene {
             SPIRV_TARGET
         };
         let kernel = match inputs { ShaderInputs::General(kernel) => kernel, _ => None };
+        if let Some(ProgramKernel::Decoupled { stage: stage @ ShadeStage::PrepareProgram(_), .. }) = kernel {
+            let consumer = self.camera_consumers.get(&stage).expect("prepared program consumer");
+            let unit = consumer.primary.as_deref().expect("prepared program unit");
+            let mut modules = native::SOURCES.to_vec();
+            for (name, source) in &unit.modules {
+                if let Some(module) = modules.iter_mut().find(|(n, _)| *n == name) {
+                    *module = (name, source);
+                } else {
+                    modules.push((name, source));
+                }
+            }
+            if let Some(text) = text {
+                modules.push((main, text));
+            }
+            let attributes = if consumer.eval_uses_attributes { self.attributes } else { 0 };
+            let mut defines = vec![
+                format!("-DVORK_AOV_COUNT={}", unit.aov_count),
+                "-DVORK_NO_IMPLICIT".to_owned(),
+                "-DVORK_NO_PROCEDURAL_HITS".to_owned(),
+                "-DVORK_CAMERA_SPLIT".to_owned(),
+            ];
+            if self.no_points {
+                defines.push("-DVORK_NO_POINTS".to_owned());
+            }
+            if self.native_curves {
+                defines.push("-DVORK_NATIVE_CURVES".to_owned());
+                if metal {
+                    defines.push("-DVORK_METAL_CURVES".to_owned());
+                }
+            } else {
+                defines.push("-DVORK_NO_CURVES".to_owned());
+            }
+            if metal {
+                defines.push(format!("-D{}", crate::camera_native::HIT_REGISTER_DEFINE));
+            } else {
+                defines.extend(crate::camera_native::COMPILER_FLAGS.iter().map(|flag| (*flag).to_owned()));
+            }
+            if attributes > 0 {
+                defines.push(format!("-DVORK_ATTRIBUTES={attributes}"));
+            }
+            let include: Vec<String> = unit.include.iter().map(|d| d.display().to_string()).collect();
+            let args: Vec<&str> = ["-target", target]
+                .into_iter()
+                .chain(SLANG_FLAGS.iter().copied())
+                .chain(flags.iter().copied())
+                .chain(defines.iter().map(String::as_str))
+                .chain(include.iter().flat_map(|d| ["-I", d.as_str()]))
+                .collect();
+            return consume(
+                &modules,
+                &args,
+                &unit.identities,
+                &unit.inputs,
+                EntryTransforms { localize_blends: false, driver_inline: false },
+            );
+        }
+        if let Some(ProgramKernel::HitProgramEval { tag }) = kernel {
+            let unit = self
+                .hit_eval_units
+                .get(&tag)
+                .expect("prepared secondary hit program unit");
+            let mut modules = native::SOURCES.to_vec();
+            for (name, source) in &unit.modules {
+                if let Some(module) = modules.iter_mut().find(|(n, _)| *n == name) {
+                    *module = (name, source);
+                } else {
+                    modules.push((name, source));
+                }
+            }
+            if let Some(text) = text {
+                modules.push((main, text));
+            }
+            let attributes = self.attributes;
+            let mut defines = vec![
+                "-DVORK_AOV_COUNT=0".to_owned(),
+                "-DVORK_NO_IMPLICIT".to_owned(),
+            ];
+            if self.native_curves {
+                defines.push("-DVORK_NATIVE_CURVES".to_owned());
+                if metal {
+                    defines.push("-DVORK_METAL_CURVES".to_owned());
+                }
+            } else {
+                defines.push("-DVORK_NO_CURVES".to_owned());
+            }
+            if !self.procedural_hits {
+                defines.push("-DVORK_NO_PROCEDURAL_HITS".to_owned());
+            }
+            if self.no_points {
+                defines.push("-DVORK_NO_POINTS".to_owned());
+            }
+            if self.unit_ior {
+                defines.push("-DVORK_UNIT_IOR".to_owned());
+            }
+            if self.no_gltf_tint {
+                defines.push("-DVORK_NO_GLTF_TINT".to_owned());
+            }
+            if self.hit_attribute_table {
+                defines.push("-DVORK_HIT_ATTRIBUTE_TABLE".to_owned());
+            }
+            if metal {
+                defines.extend(crate::forward_variant::hit_kernel_registers("hit_program_eval", false));
+            }
+            if attributes > 0 {
+                defines.push(format!("-DVORK_ATTRIBUTES={attributes}"));
+            }
+            let include: Vec<String> = unit.include.iter().map(|d| d.display().to_string()).collect();
+            let args: Vec<&str> = ["-target", target]
+                .into_iter()
+                .chain(SLANG_FLAGS.iter().copied())
+                .chain(flags.iter().copied())
+                .chain(defines.iter().map(String::as_str))
+                .chain(include.iter().flat_map(|d| ["-I", d.as_str()]))
+                .collect();
+            return consume(
+                &modules,
+                &args,
+                &unit.identities,
+                &unit.inputs,
+                EntryTransforms { localize_blends: false, driver_inline: false },
+            );
+        }
         let compose = matches!(kernel, Some(ProgramKernel::Decoupled { stage: ShadeStage::Compose, .. }));
         let staged_path = matches!(inputs, ShaderInputs::StagedPath { .. });
         let path_environment = matches!(inputs, ShaderInputs::PathEnvironment);
         let path_inputs = staged_path || path_environment;
+        let control_stage = matches!(entry.0, "controls_fs" | "transparent_controls_fs");
         let clay_geometry = self.object_grey && program.is_none()
             && matches!(main, "depth" | "decoupled_visibility" | "scene_controls");
         let selection = if path_environment || clay_geometry {
             EntryPrograms { table: None, primary: None, casters: None }
         } else {
-            self.entry_programs(kernel, program, ray_shadows)
+            self.entry_programs(kernel, program, control_stage, ray_shadows)
         };
         let EntryPrograms {table: all_programs, primary, casters} = selection;
         let programs = selection.camera();
         let medium_bounds = match inputs { ShaderInputs::StagedPath { medium_bounds } => medium_bounds, _ => None };
         let path_medium = medium_bounds.map(|_| self.medium.as_ref().expect("installed path medium"));
+        let material_callable = matches!(inputs, ShaderInputs::PathMaterialCallable);
         let medium_callable = matches!(inputs, ShaderInputs::PathMediumCallable { .. });
         let mut kernel_defines = vec![format!("-DVORK_AOV_COUNT={}", self.aov_count)];
         // Composition reads retained shading results. It does not trace
@@ -426,8 +715,12 @@ impl SlangScene {
         }
         if programs.is_some() {
             let outputs: &[&str] = match (main, entry.0) {
-                ("program_depth", "depth_fs" | "masked_fs") =>
+                ("program_depth", "depth_fs" | "masked_fs") | ("path_coverage", "path_coverage") =>
                     &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_geometry_opacity"],
+                ("path_material", "path_material") if self.opacity_only =>
+                    &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_geometry_opacity"],
+                ("path_material", "path_material") if self.direct_emission_only =>
+                    &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_base_color", "-DVORK_READ_emission_color", "-DVORK_READ_emission_luminance", "-DVORK_READ_geometry_opacity"],
                 _ if self.object_grey && !path_inputs =>
                     &["-DVORK_SELECT_OUTPUTS", "-DVORK_READ_geometry_opacity"],
                 _ if self.base_color_emission && !path_inputs =>
@@ -473,8 +766,22 @@ impl SlangScene {
             kernel_defines.push(format!("-D{}", crate::camera_native::HIT_REGISTER_DEFINE));
         }
         if self.mesh_surface_calls {kernel_defines.push("-DVORK_MESH_SURFACE_CALLS".into());}
-        if self.no_spatial_lighting && matches!(kernel,Some(ProgramKernel::Decoupled {..} | ProgramKernel::Reflections {..})) {
+        if self.no_spatial_lighting && matches!(kernel,Some(ProgramKernel::Decoupled {..} | ProgramKernel::Reflections {..} | ProgramKernel::ReflectionsWavefront {..})) {
             kernel_defines.push("-DVORK_NO_SPATIAL_LIGHTING".into());
+        }
+        let wavefront_secondary = matches!(kernel, Some(ProgramKernel::GiWavefront { .. } | ProgramKernel::ReflectionsWavefront { .. }));
+        let wavefront_shade = matches!(
+            kernel,
+            Some(
+                ProgramKernel::GiWavefront { stage: crate::pipelines::GiStage::Shade, .. }
+                    | ProgramKernel::ReflectionsWavefront { stage: crate::pipelines::ReflectionsStage::Shade, .. }
+            )
+        );
+        if wavefront_secondary {
+            kernel_defines.push("-DVORK_HIT_WAVEFRONT".into());
+        }
+        if wavefront_shade {
+            kernel_defines.push("-DVORK_HIT_PREPARED".into());
         }
         if self.software_raster {kernel_defines.push("-DVORK_SOFTWARE_RASTER".into());}
         if self.program_trace {kernel_defines.push("-DVORK_PROGRAM_TRACE".into());}
@@ -486,7 +793,7 @@ impl SlangScene {
                 kernel_defines.extend(["-DVORK_RAY_SCENE_REGISTER=t17","-DVORK_RAY_ALPHA_REGISTER=t18","-DVORK_RAY_HITS_REGISTER=b19"].map(str::to_owned));
             }
         }
-        if !self.field_controls && !staged_path {kernel_defines.push("-DVORK_NO_IMPLICIT".into());}
+        if !self.field_controls && !self.path_fields && !staged_path {kernel_defines.push("-DVORK_NO_IMPLICIT".into());}
         if self.queued {kernel_defines.push("-DVORK_FIELD_OUTLINE".into());}
         if self.unit_ior {kernel_defines.push("-DVORK_UNIT_IOR".into());}
         if self.unit_boundary_ior {kernel_defines.push("-DVORK_UNIT_BOUNDARY_IOR".into());}
@@ -501,7 +808,6 @@ impl SlangScene {
         }
         if !self.procedural_hits {kernel_defines.push("-DVORK_NO_PROCEDURAL_HITS".into());}
         if !compose && self.no_shadow_containment {kernel_defines.push("-DVORK_NO_SHADOW_CONTAINMENT".into());}
-        if self.no_boundary_transactions && staged_path {kernel_defines.push("-DVORK_NO_BOUNDARY_TRANSACTIONS".into());}
         if !compose && !self.connection_transmission {kernel_defines.push("-DVORK_NO_CONNECTION_TRANSMISSION".into());}
         // Medium kernels already have their own outlining policy. Combining it
         // with field outlining makes the NVIDIA driver expand nested closures.
@@ -537,15 +843,28 @@ impl SlangScene {
         // Secondary hits can reach every installed material. The same union
         // used by camera evaluators proves the shared film response absent.
         if self.surface_response.no_film()
-            && matches!(kernel, Some(ProgramKernel::Gi { .. } | ProgramKernel::Reflections { .. }))
+            && (matches!(kernel, Some(ProgramKernel::Gi { .. } | ProgramKernel::Reflections { .. }))
+                || wavefront_secondary
+                || (control_stage && program.is_some()))
         {
             kernel_defines.push("-DVORK_NO_FILM".into());
         }
         if let Some(ProgramKernel::Decoupled {stage,features,boundaries,..})=kernel {
-            if self.surface_response.no_film() && (stage.table() || matches!(stage,ShadeStage::EvaluateProgram(_))) {
+            if self.surface_response.no_film() && (stage.table() || stage.prepared() || matches!(stage,ShadeStage::EvaluateProgram(_))) {
                 kernel_defines.push("-DVORK_NO_FILM".into());
             }
-            kernel_defines.extend(crate::camera_native::COMPILER_FLAGS.iter().map(|flag|(*flag).to_owned()));
+            if stage.prepared() || self.camera_consumers.get(&stage).is_some_and(|c| c.prepared_hybrid) {
+                kernel_defines.push("-DVORK_CAMERA_PREPARED".into());
+                if self.camera_consumers.get(&stage).is_some_and(|c| c.prepared_lobes) {
+                    kernel_defines.push("-DVORK_CAMERA_PREPARED_LOBES".into());
+                }
+                if self.camera_consumers.get(&stage).is_some_and(|c| c.prepared_hair) {
+                    kernel_defines.push("-DVORK_CAMERA_PREPARED_HAIR".into());
+                }
+            }
+            if !metal {
+                kernel_defines.extend(crate::camera_native::COMPILER_FLAGS.iter().map(|flag|(*flag).to_owned()));
+            }
             kernel_defines.push(format!("-DVORK_REFRACTION_BOUNDARIES={boundaries}"));
             kernel_defines.push("-DVORK_CAMERA_SPLIT".into());
             if stage==ShadeStage::Compose {
@@ -563,42 +882,56 @@ impl SlangScene {
             if features & crate::forward_variant::FEATURE_RECEIVER_DIFFUSION!=0 {kernel_defines.push("-DVORK_RECEIVER_DIFFUSION".into());}
             if matches!(stage,ShadeStage::Index|ShadeStage::Classify|ShadeStage::Prefix|ShadeStage::Scatter) {kernel_defines.push("-DVORK_CAMERA_CLASSIFY".into());}
             if stage==ShadeStage::Compose {kernel_defines.push(NATIVE_OPTIMIZATION.to_owned());}
-            if stage==ShadeStage::Compose && msaa {kernel_defines.push("-DVORK_RASTER_MSAA".into());}
         }
 
         // Bound secondary material graphs at every quality. Keep O2 draft-only:
         // changing optimization changes final secondary sample results.
-        let secondary_kernel = matches!(kernel, Some(ProgramKernel::Gi {..} | ProgramKernel::Reflections {..}));
+        let secondary_kernel = matches!(kernel, Some(ProgramKernel::Gi {..} | ProgramKernel::Reflections {..}))
+            || wavefront_secondary;
+        let probe_kernel = matches!(kernel, Some(ProgramKernel::Probes {..}));
         // Authored Metal hit kernels already have scene-specific cache keys.
         // Apply installed scene facts without making a new fixed recipe.
-        let authored_metal_secondary = metal && secondary_kernel && programs.is_some();
-        let vulkan_lighting = !metal && (secondary_kernel || screen_camera_evaluator(kernel));
-        if (authored_metal_secondary || vulkan_lighting) && self.area_spread == Some(false) {
+        let authored_metal_secondary = metal && secondary_kernel && (programs.is_some() || wavefront_secondary);
+        let camera_evaluator = screen_camera_evaluator(kernel);
+        let vulkan_lighting = !metal && (secondary_kernel || camera_evaluator);
+        if (authored_metal_secondary || vulkan_lighting || (metal && camera_evaluator)) && self.area_spread == Some(false) {
             kernel_defines.push("-DVORK_NO_AREA_SPREAD".into());
         }
-        if secondary_kernel && (!metal || authored_metal_secondary) && !self.studio_lighting {
+        if ((secondary_kernel && (!metal || authored_metal_secondary)) || camera_evaluator || (control_stage && program.is_some())) && !self.studio_lighting {
             kernel_defines.push("-DVORK_NO_STUDIO_LIGHTING".into());
+        }
+        if camera_evaluator && self.no_screen_refraction {
+            kernel_defines.push("-DVORK_NO_SCREEN_REFRACTION".into());
+        }
+        if camera_evaluator && self.no_solid_transmission_bounces {
+            kernel_defines.push("-DVORK_NO_SOLID_TRANSMISSION_BOUNCES".into());
+        }
+        if self.screen_solid_evaluate_o0(metal, blackwell_screen_solid_o0, ray_shadows, kernel) {
+            kernel_defines.push("-O0".into());
         }
         let surface_outlining = !metal && !self.field_controls && self.medium.is_none() && secondary_kernel;
         // Camera kernels otherwise duplicate the implicit grid walk at every
         // classify/evaluate call site. Keep their existing Slang boundaries.
         let camera_outlining = !metal && matches!(kernel, Some(ProgramKernel::Decoupled {..}));
+        let camera_slang_outlining = camera_outlining && !self.field_controls;
+        if camera_slang_outlining { kernel_defines.push("-DVORK_CAMERA_SLANG_OUTLINE".into()); }
         let camera_dispatch_outlining = camera_outlining && self.medium.is_none()
             && self.ray_refraction && casters.is_none()
             && matches!(kernel,Some(ProgramKernel::Decoupled {
-                stage:ShadeStage::Evaluate | ShadeStage::EvaluateProgram(_), boundaries:1.., ..
+                stage:ShadeStage::Evaluate | ShadeStage::EvaluatePrepared | ShadeStage::EvaluateProgram(_), boundaries:1.., ..
             }));
         // Retain one surface-lighting body through Slang for camera receivers
         // too. For implicit refraction, keep that boundary through native
         // compilation like the field walk and material dispatch.
         let camera_surface_outlining = camera_outlining && self.medium.is_none()
             && (!self.field_controls || camera_dispatch_outlining)
-            && matches!(kernel, Some(ProgramKernel::Decoupled {stage,..}) if stage.table() || matches!(stage,ShadeStage::EvaluateProgram(_)));
-        if surface_outlining || camera_surface_outlining {kernel_defines.push("-DVORK_SURFACE_SLANG_OUTLINE".into());}
+            && matches!(kernel, Some(ProgramKernel::Decoupled {stage,..}) if stage.table() || stage.prepared() || matches!(stage,ShadeStage::EvaluateProgram(_)));
+        let controls_outlining = !self.field_controls && self.medium.is_none() && control_stage && program.is_some();
+        if surface_outlining || camera_surface_outlining || controls_outlining {kernel_defines.push("-DVORK_SURFACE_SLANG_OUTLINE".into());}
         let transport_outlining = path_inputs
             || surface_outlining;
-        if transport_outlining || medium_callable {
-            if !metal && (staged_path || medium_callable) {
+        if transport_outlining || material_callable || medium_callable {
+            if !metal && (staged_path || material_callable || medium_callable) {
                 // Slang 2026.21 only appends -Xspirv-opt flags to its preset.
                 // Select the empty preset to omit O2's early local promotion
                 // and keep its later ssa-rewrite. SPIRV-Tools has no such preset.
@@ -617,7 +950,11 @@ impl SlangScene {
         if path_medium.is_some() || medium_callable {
             kernel_defines.extend(vork_slang::MEDIUM_FP_FLAGS.map(str::to_owned));
         }
-        let mut program_modules = programs.map_or_else(Vec::new, |p| p.modules.clone());
+        let mut program_modules = if wavefront_secondary {
+            Vec::new()
+        } else {
+            programs.map_or_else(Vec::new, |p| p.modules.clone())
+        };
         if staged_path {
             if let Some(p)=&self.propagation {
                 kernel_defines.push("-DVORK_PROPAGATION".into());
@@ -684,6 +1021,35 @@ impl SlangScene {
                 if let Some(existing)=program_modules.iter_mut().find(|(name,_)|name==&module.0) {*existing=module.clone();} else {program_modules.push(module.clone());}
             }
         }
+        let mut wavefront_extra_identities = std::collections::BTreeMap::new();
+        let mut wavefront_extra_inputs = Vec::new();
+        let mut wavefront_extra_includes: Vec<String> = Vec::new();
+        if secondary_kernel && let Some(p) = programs {
+            let (cov_type, cov, shadow_type, shadow) = self.secondary_hit_roles(p);
+            let use_shadow = !wavefront_secondary || wavefront_shade;
+            if wavefront_secondary && (cov_type == "Programs" || (use_shadow && shadow_type == "Programs")) {
+                for module in &p.modules {
+                    if !program_modules.iter().any(|(name, _)| name == &module.0) {
+                        program_modules.push(module.clone());
+                    }
+                }
+                wavefront_extra_identities.extend(p.identities.clone());
+                wavefront_extra_inputs.extend(p.inputs.iter().cloned());
+                wavefront_extra_includes.extend(p.include.iter().map(|d| d.display().to_string()));
+            }
+            for extra in cov.iter().chain(shadow.iter().filter(|_| use_shadow).map(Arc::as_ref)) {
+                for module in &extra.modules {
+                    if !program_modules.iter().any(|(name, _)| name == &module.0) {
+                        program_modules.push(module.clone());
+                    }
+                }
+                if wavefront_secondary {
+                    wavefront_extra_identities.extend(extra.identities.clone());
+                    wavefront_extra_inputs.extend(extra.inputs.iter().cloned());
+                    wavefront_extra_includes.extend(extra.include.iter().map(|d| d.display().to_string()));
+                }
+            }
+        }
         if camera_dispatch_outlining {
             // Lighting and the dielectric walk call the same tag switches.
             // Use their existing value ABI to keep one copy through Slang.
@@ -705,7 +1071,9 @@ impl SlangScene {
         // authored casters keep their table records.
         let screen_candidates=entry.1=="compute" && !self.ray_refraction && screen_camera_evaluator(kernel)
             && ray_shadows && self.full_candidate_inputs(false);
-        let program_coverage=screen_candidates || secondary && ray_shadows && (medium_sources || full_candidates);
+        let program_coverage = main != "path_coverage"
+            && !wavefront_secondary
+            && (screen_candidates || secondary && ray_shadows && (medium_sources || full_candidates));
         if let Some(p)=all_programs.filter(|_|program_coverage) {
             let p=casters.unwrap_or_else(|| if !self.connection_transmission && !medium_sources {p.for_coverage()} else {p});
             program_modules.push(("scene_programs".into(),p.code.replace("struct Programs :","struct ScenePrograms :")));
@@ -746,12 +1114,25 @@ impl SlangScene {
         if let Some(text) = text {
             modules.push((main, text));
         }
-        let dependencies = if casters.is_some() {primary} else if secondary {all_programs} else {programs};
+        let dependencies = if wavefront_secondary {
+            None
+        } else if casters.is_some() {
+            primary
+        } else if secondary {
+            all_programs
+        } else {
+            programs
+        };
         let mut include: Vec<String> = dependencies
             .map_or(&[][..], |p| &p.include[..])
             .iter()
             .map(|d| d.display().to_string())
             .collect();
+        if !wavefront_extra_includes.is_empty() {
+            include.extend(wavefront_extra_includes);
+            include.sort();
+            include.dedup();
+        }
         if let Some(casters) = casters {
             include.extend(casters.include.iter().map(|p|p.display().to_string()));
             include.sort();
@@ -765,13 +1146,17 @@ impl SlangScene {
             vec!["-DVORK_MATERIAL_WORDS_REGISTER=t3","-DVORK_FRAME_LIGHTS_REGISTER=t30","-DVORK_FRAME_CLUSTERS_REGISTER=b29","-DVORK_POINT_WORDS_REGISTER=t2"]
         }else{Vec::new()};
         let kernel_module = match main {
-            "gi_programs" => "gi_ray",
-            "reflections_programs" => "reflections_hits", "probe_programs" => "probe_update",
+            "gi_programs" | "gi_wavefront_trace" | "gi_wavefront_shade" => "gi_ray",
+            "reflections_programs" | "reflections_wavefront_trace" | "reflections_wavefront_shade" | "reflections_wavefront_continue" => "reflections_hits",
+            "probe_programs" => "probe_update",
             _ => "",
         };
         let mut native_registers = if metal {
             crate::forward_variant::hit_kernel_registers(kernel_module,
-                main == "probe_programs" || (self.probes && matches!(main,"gi_programs"|"reflections_programs")))
+                main == "probe_programs" || (self.probes && matches!(main,
+                    "gi_programs" | "gi_wavefront_trace" | "gi_wavefront_shade"
+                    | "reflections_programs" | "reflections_wavefront_trace" | "reflections_wavefront_shade"
+                    | "reflections_wavefront_continue")))
         } else {Vec::new()};
         if metal && matches!(main, "path_raygen"|"path_coverage"|"path_material"|"path_camera_unit"|"path_environment_unit"|"path_propagation_unit") {
             native_registers=crate::forward_variant::hit_kernel_registers("path",false);
@@ -798,13 +1183,21 @@ impl SlangScene {
             .chain(fibre.then_some(fibre_binding))
             .chain(probes.then_some(probe_binding.as_str()))
             .chain((self.attributes > 0 && !camera_without_attributes).then_some(define.as_str()))
-            // Metal takes no array as a stage input: stream.slang then declares
-            // the attributes after the eighth as separate members.
-            .chain((metal && attributes > 8).then_some("-DVORK_STAGE_SCALARS"))
+            // Metal takes no array as a raster stage input (vertex attribute or
+            // fragment varying): stream.slang then declares the attributes after
+            // the eighth as separate members. Compute stages use Varying only in
+            // thread-local storage, where Metal accepts arrays of any length.
+            .chain((metal && entry.1 != "compute" && attributes > 8).then_some("-DVORK_STAGE_SCALARS"))
             .chain(include.iter().flat_map(|d| ["-I", d.as_str()]))
             .collect();
         let mut identities=dependencies.map(|p|p.identities.clone()).unwrap_or_default();
+        identities.extend(wavefront_extra_identities);
         let inputs=dependencies.map(|p|p.inputs.as_slice()).unwrap_or(&[]);
+        let wf_inputs;
+        let inputs = if !wavefront_extra_inputs.is_empty() {
+            wf_inputs = [inputs, wavefront_extra_inputs.as_slice()].concat();
+            wf_inputs.as_slice()
+        } else { inputs };
         let selected_inputs;
         let inputs = if let Some(casters) = casters {
             identities.extend(casters.identities.clone());
@@ -817,15 +1210,58 @@ impl SlangScene {
             combined.as_slice()
         } else { inputs };
         consume(&modules,&args,&identities,inputs,EntryTransforms {
-            localize_blends:transport_outlining && !metal,
+            localize_blends:(transport_outlining || material_callable) && !metal,
             // Callable material helpers can otherwise retain a driver call that faults
-            // on the first dense-grid lookup (the water table on an L4).
-            driver_inline:(secondary_kernel || entry.1=="callable" || self.field_controls || transport_outlining || camera_surface_outlining)
-                && !metal && (!camera_outlining || camera_surface_outlining && !self.field_controls),
+            // on the first dense-grid lookup (the water table on an L4), and retained
+            // OpFunction DontInline in probe trace compute shaders causes device loss
+            // on NVIDIA Blackwell (issue #5865).
+            driver_inline:(secondary_kernel || probe_kernel || entry.1=="callable" || self.field_controls || transport_outlining || camera_slang_outlining || controls_outlining)
+                && !metal && !(camera_outlining && self.field_controls),
         })
     }
 
-    fn entry_programs(&self, kernel: Option<crate::pipelines::ProgramKernel>, program: Option<u32>, ray_shadows: bool) -> EntryPrograms<'_> {
+    pub(crate) fn secondary_hit_roles(
+        &self,
+        programs: &programs::Native,
+    ) -> (&'static str, Option<programs::Native>, &'static str, Option<Arc<programs::Native>>) {
+        let medium_sources = self.medium.as_ref().is_some_and(|m| m.mesh_sources);
+        let (cov_type, cov_native) = if crate::proofs::Group::Coverage.disabled() {
+            ("Programs", None)
+        } else {
+            let cov = programs.for_coverage();
+            let retained = cov.retained_program_count();
+            if retained == 0 {
+                ("NoPrograms", None)
+            } else if retained < programs.camera.len() {
+                let mut prefixed = cov.clone();
+                prefixed.prefix_modules("coverage_", Some("CoveragePrograms"));
+                ("CoveragePrograms", Some(prefixed))
+            } else {
+                ("Programs", None)
+            }
+        };
+        let (shadow_type, shadow_native) = if crate::proofs::Group::Coverage.disabled() || medium_sources {
+            ("Programs", None)
+        } else if !self.connection_transmission {
+            (cov_type, None)
+        } else {
+            match &self.secondary_shadow_subset {
+                Some(None) => ("NoPrograms", None),
+                Some(Some(shadow)) => ("ShadowPrograms", Some(shadow.clone())),
+                None => ("Programs", None),
+            }
+        };
+        (cov_type, cov_native, shadow_type, shadow_native)
+    }
+
+    pub(crate) fn control_program(&self, id: u32) -> Option<&programs::Native> {
+        self.control_programs
+            .get(&id)
+            .map(Arc::as_ref)
+            .or_else(|| self.programs.as_deref().map(|p| &p.camera[id as usize - 1]))
+    }
+
+    fn entry_programs(&self, kernel: Option<crate::pipelines::ProgramKernel>, program: Option<u32>, control_stage: bool, ray_shadows: bool) -> EntryPrograms<'_> {
         use crate::pipelines::{ProgramKernel, ShadeStage};
         let table = self.table_programs(kernel,ray_shadows);
         let consumers = match kernel {
@@ -837,6 +1273,7 @@ impl SlangScene {
             _ => None,
         });
         let primary = consumers.and_then(|c| c.primary.as_deref())
+            .or_else(|| program.filter(|_| control_stage).and_then(|id| self.control_programs.get(&id).map(Arc::as_ref)))
             .or_else(|| tag.and_then(|id| table.map(|p| &p.camera[id as usize - 1])));
         let casters = consumers.and_then(|c| c.casters.as_deref());
         // The primary bin still supports its material. Screen transport and shadow
@@ -852,7 +1289,7 @@ impl SlangScene {
         EntryPrograms {table, primary, casters}
     }
 
-    fn needs_surface_program(&self, source: &programs::Native) -> bool {
+    pub(crate) fn needs_surface_program(&self, source: &programs::Native) -> bool {
         // Displacement retains the material tag and input words. Clay's
         // camera and guide shaders only need the surface for coverage, or
         // for a retained fibre or material AOV consumer.
@@ -867,7 +1304,7 @@ impl SlangScene {
         if let Some(crate::pipelines::ProgramKernel::Decoupled {stage, ..}) = kernel {
             if let Some(table) = self.camera_consumers.get(&stage).and_then(|c| c.table.as_deref()) { return Some(table); }
         }
-        let table=matches!(kernel,Some(crate::pipelines::ProgramKernel::Decoupled {stage,..}) if stage.table());
+        let table=matches!(kernel,Some(crate::pipelines::ProgramKernel::Decoupled {stage,..}) if stage.table() || stage.prepared());
         self.programs.as_deref().filter(|_|!table || self.transport_programs(ray_shadows))
     }
     fn transport_programs(&self,ray_shadows:bool)->bool {
@@ -875,9 +1312,16 @@ impl SlangScene {
     }
 
 
+    fn slang_stage_for(&self, request: &Entry, ray_shadows: bool) -> vork_slang::compile_memory::SlangStage {
+        let refractive = self.ray_refraction
+            && self.entry_programs(request.kernel, request.program, false, ray_shadows).casters.is_none();
+        request.slang_stage(refractive)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn entry_key(&self,metal:bool,ray_shadows:bool,msaa:bool,request:&Entry,lookup_only:bool,cache:&dyn Fn(blake3::Hash)->PathBuf,prepared:&PreparedEntries)->anyhow::Result<blake3::Hash> {
-        self.with_entry_inputs(metal,ray_shadows,msaa,&request.main,request.text.as_deref(),request.entry,ShaderInputs::General(request.kernel),request.program,|modules,args,identities,inputs,transforms| {
+    fn entry_key(&self,metal:bool,blackwell_screen_solid_o0:bool,ray_shadows:bool,request:&Entry,lookup_only:bool,cache:&dyn Fn(blake3::Hash)->PathBuf,prepared:&PreparedEntries)->anyhow::Result<blake3::Hash> {
+        let slang_stage = self.slang_stage_for(request, ray_shadows);
+        self.with_entry_inputs(metal,blackwell_screen_solid_o0,ray_shadows,&request.main,request.text.as_deref(),request.entry,ShaderInputs::General(request.kernel),request.program,|modules,args,identities,inputs,transforms| {
             let compiler=vork_slang::Compiler::discover();
             let identity=if lookup_only {
                 // A scheduling lookup never compiles or prepares inputs; it admits the compiler,
@@ -889,7 +1333,7 @@ impl SlangScene {
                 // Registry lookup must validate external imports, too. Reuse the
                 // existing resolver receipt; on a cold request capture inputs
                 // without generating code or publishing a remembered pipeline.
-                let (identity, snapshot)=programs::native_input_identity(cache,&compiler,modules,&request.main,&[request.entry],args,identities,inputs)?;
+                let (identity, snapshot)=programs::native_input_identity_with_work(cache,&compiler,modules,&request.main,&[request.entry],args,identities,inputs,slang_stage)?;
                 let artifact = request.artifact_key(metal, transforms, &identity.identity);
                 if let Some(snapshot)=snapshot.filter(|_|disk_cache::read(&cache(artifact)).is_none()) {
                     let path=programs::native_input_receipt_path(cache,&compiler,modules,&request.main,&[request.entry],args,identities,inputs)?;
@@ -904,6 +1348,21 @@ impl SlangScene {
         })
     }
 
+    /// Content-addressed key for a cold generated kernel without running `slangc`.
+    /// Hashes the receipt path (compiler version, module names/sources, args,
+    /// identities, inputs) plus target transforms so distinct scenes never collide.
+    #[allow(clippy::too_many_arguments)]
+    fn entry_provisional_key(&self, metal: bool, blackwell_screen_solid_o0: bool, ray_shadows: bool, request: &Entry, cache: &dyn Fn(blake3::Hash) -> PathBuf) -> anyhow::Result<blake3::Hash> {
+        self.with_entry_inputs(metal, blackwell_screen_solid_o0, ray_shadows, &request.main, request.text.as_deref(), request.entry, ShaderInputs::General(request.kernel), request.program, |modules, args, identities, inputs, transforms| {
+            let compiler = vork_slang::Compiler::discover();
+            let receipt_path = programs::native_input_receipt_path(cache, &compiler, modules, &request.main, &[request.entry], args, identities, inputs)?;
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"provisional-cold-v1");
+            hash.update(receipt_path.to_string_lossy().as_bytes());
+            Ok(request.artifact_key(metal, transforms, hash.finalize().as_bytes()))
+        })
+    }
+
 
 }
 
@@ -915,9 +1374,22 @@ struct Entry {
     threads:(u32,u32,u32),
     kernel:Option<crate::pipelines::ProgramKernel>,
     program:Option<u32>,
+    driver_stage:vork_slang::compile_memory::DriverStage,
 }
 
 impl Entry {
+    fn driver_stage(&self) -> vork_slang::compile_memory::DriverStage {
+        self.kernel
+            .map(crate::pipelines::ProgramKernel::driver_stage)
+            .unwrap_or(self.driver_stage)
+    }
+
+    fn slang_stage(&self, refractive: bool) -> vork_slang::compile_memory::SlangStage {
+        self.kernel
+            .map(|kernel| kernel.slang_stage(refractive))
+            .unwrap_or(vork_slang::compile_memory::SlangStage::Default)
+    }
+
     fn artifact_key(&self, metal: bool, transforms: EntryTransforms, inputs: &[u8]) -> blake3::Hash {
         let threads = if metal { self.threads } else { (0, 0, 0) };
         let mut hash = transforms.prefix(threads);
@@ -970,7 +1442,81 @@ fn take_prepared(
     })
 }
 
+/// NVIDIA Blackwell (`sm_120`, e.g. RTX 5090 / RTX PRO Blackwell) faults with
+/// `VK_ERROR_DEVICE_LOST` (`INSTRUCTION_POINTER_UNKNOWN`) inside Vulkan
+/// shadowless screen-refraction camera evaluation when solid transmission is
+/// compiled under Slang `-O1`/`-O2`. Unaffected Vulkan adapters (L4, L40S,
+/// RTX 4090 on the same 595.112.07 driver, AMD, Intel) and Metal keep shipped
+/// `-O2` shaders and provisional fallbacks.
+pub(crate) fn nvidia_blackwell_vulkan(info: &wgpu::AdapterInfo) -> bool {
+    if info.backend != wgpu::Backend::Vulkan || info.vendor != crate::constants::NVIDIA_VENDOR_ID {
+        return false;
+    }
+    // NVIDIA PCI device IDs: Ada Lovelace (AD102-AD107) ends at 0x28ff;
+    // Blackwell (GB100/GB102/GB202/GB203/GB205/GB206/GB207/GB10) occupies
+    // 0x2900..=0x2fff (e.g. RTX 5090 = 0x2b85, RTX PRO 6000 = 0x2bb5,
+    // RTX 5080 = 0x2c02, RTX 5060 Ti = 0x2d04, RTX 5070 = 0x2f04).
+    if info.device != 0 {
+        if (0x2900..=0x2fff).contains(&info.device) {
+            return true;
+        }
+        if info.device < 0x2900 {
+            return false;
+        }
+    }
+    is_blackwell_adapter_name(&info.name)
+}
+
+fn is_blackwell_adapter_name(name: &str) -> bool {
+    if name.contains("Blackwell") {
+        return true;
+    }
+    // Match GeForce RTX 5050..5090 without matching Ada workstation models
+    // such as "RTX 5000 Ada Generation" or "RTX 500 Ada".
+    let bytes = name.as_bytes();
+    for (i, _) in name.match_indices("RTX 50") {
+        let rest = &bytes[i + "RTX 50".len()..];
+        if let [b'5'..=b'9', b'0', next @ ..] = rest
+            && next.first().is_none_or(|b| !b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl SlangScene {
+    /// NVIDIA Blackwell (sm_120, driver 595.112.07) faults with VK_ERROR_DEVICE_LOST
+    /// (instruction fault, zero memory addresses) inside decoupled camera evaluation
+    /// when screen refraction and solid transmission are compiled without ray shadow
+    /// bindings under Slang -O1/-O2 SPIR-V optimization. Compiling that evaluation
+    /// kernel at -O0 on affected Blackwell Vulkan adapters lets the driver backend
+    /// optimize the clean SPIR-V directly without faulting, while unaffected Vulkan
+    /// adapters keep shipped -O2 shaders and provisional fallbacks.
+    pub(crate) fn screen_solid_evaluate_o0(
+        &self,
+        metal: bool,
+        blackwell_screen_solid_o0: bool,
+        ray_shadows: bool,
+        kernel: Option<crate::pipelines::ProgramKernel>,
+    ) -> bool {
+        use crate::forward_variant::{FEATURE_SOLID_TRANSMISSION, FEATURE_SPECIALIZED};
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        !metal
+            && blackwell_screen_solid_o0
+            && !ray_shadows
+            && !self.ray_refraction
+            && !self.no_screen_refraction
+            && matches!(
+                kernel,
+                Some(ProgramKernel::Decoupled {
+                    stage: ShadeStage::Evaluate | ShadeStage::EvaluatePrepared | ShadeStage::EvaluateProgram(_),
+                    features,
+                    ..
+                }) if features & FEATURE_SPECIALIZED == 0 || features & FEATURE_SOLID_TRANSMISSION != 0
+            )
+    }
+
     /// Scalar table candidates use the compact UV/alpha record. These inputs
     /// need the full hit resources, including an authored caster off camera.
     pub(crate) fn full_candidate_inputs(&self, program_coverage: bool) -> bool {
@@ -979,11 +1525,43 @@ impl SlangScene {
 
     /// Match the installed hit and camera payloads to the resource interface of
     /// a shipped surface. Feature specialization happens after this succeeds.
-    fn shipped_surface_interface(&self, kernel: crate::pipelines::ProgramKernel, metal: bool, ray_shadows: bool) -> Option<(u32, bool)> {
+    fn shipped_surface_interface(
+        &self,
+        kernel: crate::pipelines::ProgramKernel,
+        metal: bool,
+        blackwell_screen_solid_o0: bool,
+        ray_shadows: bool,
+    ) -> Option<(u32, bool)> {
         use crate::pipelines::ProgramKernel;
-        // Shipped reflections contain only triangle traversal. Curve intersections
-        // require the scene entry compiled with VORK_NATIVE_CURVES.
-        if self.native_curves && matches!(kernel, ProgramKernel::Reflections { .. }) {return None;}
+        if self.screen_solid_evaluate_o0(metal, blackwell_screen_solid_o0, ray_shadows, Some(kernel)) { return None; }
+        // Shipped surface modules compile with -DVORK_NO_PROCEDURAL_HITS and
+        // without -DVORK_NATIVE_CURVES, so any kernel that traces scene rays
+        // when curves or procedural points are present must compile its scene
+        // entry instead.
+        if (self.procedural_hits || self.native_curves)
+            && (ray_shadows
+                || self.probes
+                || !matches!(
+                    kernel,
+                    ProgramKernel::Decoupled {
+                        stage: crate::pipelines::ShadeStage::Evaluate
+                            | crate::pipelines::ShadeStage::EvaluateOpaque,
+                        ..
+                    }
+                ))
+        {
+            return None;
+        }
+        // Shipped probe modules require VORK_PROBES and omit program ray traces,
+        // attribute coverage, and clay overrides.
+        if matches!(kernel, ProgramKernel::Probes { .. })
+            && (!self.probes
+                || self.program_trace
+                || self.attribute_coverage
+                || self.object_grey)
+        {
+            return None;
+        }
         // The shipped secondary modules omit the studio rig.
         if self.studio_lighting && matches!(kernel, ProgramKernel::Gi { .. } | ProgramKernel::Reflections { .. }) {
             return None;
@@ -1015,10 +1593,13 @@ impl SlangScene {
     // The camera bins for table materials never read authored surface inputs.
     // Keep the full varying ABI when rays can call authored transport.
     fn camera_without_attributes(&self, kernel: crate::pipelines::ProgramKernel, ray_shadows: bool) -> bool {
-        use crate::pipelines::{ProgramKernel, ShadeStage};
+        use crate::pipelines::ProgramKernel;
         match kernel {
             ProgramKernel::Decoupled { stage, .. } if stage.table() =>
                 !self.camera_table_attributes && self.table_programs(Some(kernel), ray_shadows).is_none(),
+            ProgramKernel::Decoupled { stage, .. } if stage.prepared() =>
+                !self.attribute_coverage && self.camera_consumers.get(&stage).is_none_or(|c| c.casters.is_none())
+                    && self.table_programs(Some(kernel), ray_shadows).is_none(),
             _ => false,
         }
     }
@@ -1046,10 +1627,10 @@ pub(crate) struct SlangForward {
     prepared: PreparedEntries,
     device: wgpu::Device,
     metal: bool,
+    blackwell_screen_solid_o0: bool,
     check_only: bool,
     recipe_capture: Option<Arc<disk_cache::setup_recipes::Recorder>>,
     ray_shadows: bool,
-    msaa: bool,
     /// The camera vertex stage, shared by depth and forward (bit-identical depth).
     camera: wgpu::ShaderModule,
     single_depth: [wgpu::ShaderModule; 2],
@@ -1137,19 +1718,19 @@ impl SlangForward {
     pub(crate) fn new(
         r: &crate::Renderer,
         ray_shadows: bool,
-        msaa: bool,
         scene: SlangScene,
     ) -> Self {
         let store = r.disk_cache.clone();
         let metal = r.adapter_info.backend == wgpu::Backend::Metal;
+        let blackwell_screen_solid_o0 = nvidia_blackwell_vulkan(&r.adapter_info);
         let mut this = Self {
             prepared: Default::default(),
             device: r.device.clone(),
             check_only: r.check_only(),
             recipe_capture: r.recipe_capture.clone(),
             metal,
+            blackwell_screen_solid_o0,
             ray_shadows,
-            msaa,
             camera: native::shader_module(&r.device, &native::DEPTH_MAIN_VS),
             single_depth: [
                 native::shader_module(&r.device, &native::DEPTH_OPAQUE_SINGLE_DEPTH_VS),
@@ -1211,7 +1792,11 @@ impl SlangForward {
         let slot = self.generic.lock().unwrap().entry((key.stage, attributes)).or_default().clone();
         slot.get_or_init(|| {
             if let Some(shader)=shipped {
-                native::shader_module(&self.device,shader)
+                native::shader_module_for_stage(
+                    &self.device,
+                    shader,
+                    vork_slang::compile_memory::DriverStage::Control,
+                )
             } else {
                 let request=self.control_entry(key,None);
                 self.build_entry(&request).expect("compile scene attribute controls")
@@ -1234,7 +1819,15 @@ impl SlangForward {
         let target=if software_depth {" : SV_Depth"} else if matches!(ret,"void"|"VisibilityOutput") {""} else {" : SV_Target0"};
         let text=format!("import vork_constants;import frame;import stream;import material;import surface;import variant;import vork_shadow_coverage;{visibility}\n{}\n[shader(\"fragment\")] {ret} {entry}(Varying v,bool front:SV_IsFrontFace,uint primitive:SV_PrimitiveID{sample}){target} {{{body}}}",programs.code);
         let text=if self.scene.program_trace {format!("import vork_rays;\n{text}")} else {text};
-        Entry {main:"program_depth".into(),text:Some(text),entry:(entry,"fragment"),threads:(0,0,0),kernel:None,program:Some(program)}
+        Entry {
+            main:"program_depth".into(),
+            text:Some(text),
+            entry:(entry,"fragment"),
+            threads:(0,0,0),
+            kernel:None,
+            program:Some(program),
+            driver_stage:vork_slang::compile_memory::DriverStage::Standard,
+        }
     }
 
     fn build_entry(&self, request: &Entry) -> anyhow::Result<wgpu::ShaderModule> {
@@ -1244,15 +1837,18 @@ impl SlangForward {
     fn entry_module(&self, request: &Entry) -> anyhow::Result<(wgpu::ShaderModule, Option<blake3::Hash>)> {
         let (main,text,entry,threads,kernel,program)=(&*request.main,request.text.as_deref(),request.entry,request.threads,request.kernel,request.program);
         let label=entry.0;
+        let driver_stage = request.driver_stage();
+        let slang_stage = self.scene.slang_stage_for(request, self.ray_shadows);
         // Authored stages and their effect proofs were validated before this
         // backend link. The check-only renderer cannot execute this module and
         // never writes a native artifact or marks a cache entry as compiled.
         if self.check_only && self.recipe_capture.is_none() {
-            return Ok((native::module(&self.device, label, None, Some(""), threads), None));
+            return Ok((native::module_with_stage(&self.device, label, None, Some(""), threads, driver_stage, wgpu::ShaderMathMode::Fast), None));
         }
         let diagnostic=kernel.and_then(crate::pipelines::ProgramKernel::camera_label);
         let label=diagnostic.as_deref().unwrap_or(label);
-        self.scene.with_entry_inputs(self.metal,self.ray_shadows,self.msaa,main,text,entry,ShaderInputs::General(kernel),program,|modules,args,identities,inputs,transforms| {
+        self.scene.with_entry_inputs(self.metal,self.blackwell_screen_solid_o0,self.ray_shadows,main,text,entry,ShaderInputs::General(kernel),program,|modules,args,identities,inputs,transforms| {
+        let math_mode = wgpu::ShaderMathMode::from_safe(vork_slang::metal_source::requests_safe_math(args));
         let compiler=vork_slang::Compiler::discover();
         // Embedded renderer modules and compiler inputs have a shader-only
         // content identity in the store, independent of host builds/devices.
@@ -1262,9 +1858,9 @@ impl SlangForward {
                 main, &[entry], &args, &identities, inputs)?.with_context(|| format!("missing prepared inputs for {label}"))?;
             let code = disk_cache::read(&artifact(&identity.identity)).with_context(|| format!("missing prepared raster module {label}"))?;
             let module = if self.metal {
-                native::module(&self.device, label, None, Some(std::str::from_utf8(&code)?), threads)
+                native::module_with_stage(&self.device, label, None, Some(std::str::from_utf8(&code)?), threads, driver_stage, math_mode)
             } else {
-                native::module(&self.device, label, Some(&code), None, (0, 0, 0))
+                native::module_with_stage(&self.device, label, Some(&code), None, (0, 0, 0), driver_stage, wgpu::ShaderMathMode::Fast)
             };
             let key = request.artifact_key(self.metal, transforms, &identity.identity);
             return Ok((module, Some(key)));
@@ -1273,10 +1869,10 @@ impl SlangForward {
         let (identity,prepared)=if let Some(snapshot)=take_prepared(&self.prepared,&receipt_path,inputs) {
             (snapshot.receipt(),Some(snapshot))
         } else {
-            programs::native_input_identity(self.cache.as_ref(),&compiler,&modules,main,&[entry],&args,&identities,inputs)?
+            programs::native_input_identity_with_work(self.cache.as_ref(),&compiler,&modules,main,&[entry],&args,&identities,inputs,slang_stage)?
         };
         let expected = self.scene.installed_inputs.as_ref().map(|_| identity.identity.clone());
-        let (code, installed_identity) = programs::native_code(identity, prepared, inputs, &receipt_path, artifact, || compiler.prepare_identified_modules(&modules, main, &[entry], &args, &identities), |prepared| {
+        let (code, installed_identity) = programs::native_code(identity, prepared, inputs, &receipt_path, artifact, || compiler.prepare_identified_modules_with_work(&modules, main, &[entry], &args, &identities, slang_stage), |prepared| {
             let start = std::time::Instant::now();
             if crate::setup_audit::enabled() && inputs.is_empty() && !args.contains(&"-I") {
                 anyhow::bail!("fixed raster stage {label} requires Slang compilation");
@@ -1302,9 +1898,9 @@ impl SlangForward {
         let module = if self.metal {
             let source=String::from_utf8(code)?;
             vork_slang::metal_source::validate(&source)?;
-            native::module(&self.device, label, None, Some(&source), threads)
+            native::module_with_stage(&self.device, label, None, Some(&source), threads, driver_stage, math_mode)
         } else {
-            native::module(&self.device, label, Some(&code), None, (0, 0, 0))
+            native::module_with_stage(&self.device, label, Some(&code), None, (0, 0, 0), driver_stage, wgpu::ShaderMathMode::Fast)
         };
         if !inputs.is_empty() || args.contains(&"-I") {
             crate::setup_audit::scene_dependent(&self.device, &module);
@@ -1316,26 +1912,45 @@ impl SlangForward {
 
     fn camera_scalar_opaque(&self, kernel: ProgramKernel) -> bool {
         use crate::pipelines::ShadeStage;
-        matches!(kernel, ProgramKernel::Decoupled { stage: ShadeStage::EvaluateOpaque, boundaries: 0, .. })
+        let hybrid = matches!(kernel, ProgramKernel::Decoupled { stage, .. }
+            if self.scene.camera_consumers.get(&stage).is_some_and(|c| c.prepared_hybrid));
+        !hybrid
+            && matches!(kernel, ProgramKernel::Decoupled { stage: ShadeStage::EvaluateOpaque | ShadeStage::EvaluatePreparedOpaque, boundaries: 0, .. })
             && self.ray_shadows && self.scene.surface_coverage
             && !self.scene.connection_transmission && !self.scene.ray_refraction
             && !self.scene.attribute_coverage && !self.scene.evaluated_coverage
             && !self.scene.procedural_hits && !self.scene.native_curves
             && !self.scene.fibre && !self.scene.program_trace
             && self.scene.medium.is_none()
-            && self.scene.entry_programs(Some(kernel), None, self.ray_shadows).casters.is_none()
+            && self.scene.entry_programs(Some(kernel), None, false, self.ray_shadows).casters.is_none()
     }
 
     fn camera_shipped(&self,kernel:crate::pipelines::ProgramKernel,allow_generic_table:bool)->Option<&'static native::Compiled> {
         use crate::pipelines::{ProgramKernel,ShadeStage};
+        if self.scene.screen_solid_evaluate_o0(self.metal, self.blackwell_screen_solid_o0, self.ray_shadows, Some(kernel)) {
+            return None;
+        }
         let ProgramKernel::Decoupled {stage,features,boundaries,..}=kernel else {return None;};
+        if self.scene.camera_consumers.get(&stage).is_some_and(|c| c.prepared_hybrid) {
+            return None;
+        }
+        let table_or_prepared = stage.table() || stage.prepared();
         let scalar_screen_shadows = self.camera_scalar_opaque(kernel);
-        if stage.table() && !scalar_screen_shadows
+        if table_or_prepared && !scalar_screen_shadows
             && (!allow_generic_table || self.scene.transport_programs(self.ray_shadows)
                 || self.scene.connection_transmission || boundaries > 0) {
             return None;
         }
-        if !stage.table() && allow_generic_table { return None; }
+        // Shipped camera evaluators compile with -DVORK_NO_PROCEDURAL_HITS and
+        // without -DVORK_NATIVE_CURVES, so ray-tracing camera stages on scenes
+        // with curves or procedural points must compile the scene entry instead.
+        if table_or_prepared
+            && (self.scene.procedural_hits || self.scene.native_curves)
+            && (self.ray_shadows || self.scene.probes)
+        {
+            return None;
+        }
+        if !table_or_prepared && allow_generic_table { return None; }
         // Shipped camera kernels specialize for triangle-only scenes.
         // Prefix scans material counts and writes indirect dispatch arguments. Its inputs
         // are identical for field, software and triangle visibility producers.
@@ -1347,12 +1962,12 @@ impl SlangForward {
                 && !self.scene.procedural_hits && !self.scene.native_curves
                 && features & crate::forward_variant::FEATURE_RECEIVER_DIFFUSION == 0
         );
-        // Shipped records carry no AOVs. The image compositor reads retained
-        // opacity, and the screen evaluator reads scalar candidate coverage
-        // from built-in material records, including texture and vertex alpha.
-        if matches!(stage, ShadeStage::EvaluateOpaque | ShadeStage::Evaluate | ShadeStage::Compose)
+        // Shipped records carry no AOVs. Composition reads retained opacity,
+        // and the screen evaluator reads scalar candidate coverage from
+        // built-in material records, including texture and vertex alpha.
+        if matches!(stage, ShadeStage::EvaluateOpaque | ShadeStage::Evaluate | ShadeStage::EvaluatePreparedOpaque | ShadeStage::EvaluatePrepared | ShadeStage::Compose)
             && (self.scene.aov_count != 0
-                || self.scene.surface_coverage && !(image_composition || scalar_screen_shadows)) {
+                || self.scene.surface_coverage && !(stage == ShadeStage::Compose || scalar_screen_shadows)) {
             return None;
         }
         let name=match stage {
@@ -1360,10 +1975,17 @@ impl SlangForward {
             ShadeStage::Classify if self.scene.opaque_camera_slots => "classify_opaque",
             ShadeStage::Scatter if self.scene.opaque_camera_slots => "scatter_opaque",
             ShadeStage::Classify=>"classify",ShadeStage::Prefix=>"prefix",ShadeStage::Scatter=>"scatter",
-            ShadeStage::EvaluateOpaque if self.scene.packed_camera_attributes(kernel) => "evaluate_opaque_attributes",
+            ShadeStage::EvaluateOpaque if self.scene.packed_camera_attributes(kernel) => crate::camera_native::OPAQUE_ATTRIBUTES_ENTRY,
             ShadeStage::EvaluateOpaque | ShadeStage::Evaluate if self.scene.camera_table_attributes => return None,
             ShadeStage::EvaluateOpaque if scalar_screen_shadows => crate::camera_native::SCALAR_COVERAGE_ENTRY,
-            ShadeStage::EvaluateOpaque=>"evaluate_opaque",ShadeStage::Evaluate=>"evaluate",ShadeStage::EvaluateProgram(_)|ShadeStage::Occupancy|ShadeStage::Indirect=>return None,
+            ShadeStage::EvaluateOpaque=>"evaluate_opaque",ShadeStage::Evaluate=>"evaluate",
+            ShadeStage::EvaluatePreparedOpaque
+                if scalar_screen_shadows
+                    && !self.scene.camera_consumers.get(&stage).is_some_and(|c| c.prepared_hair) =>
+                crate::camera_native::PREPARED_OPAQUE_SCALAR_COVERAGE_ENTRY,
+            ShadeStage::EvaluatePreparedOpaque => crate::camera_native::PREPARED_OPAQUE_ENTRY,
+            ShadeStage::EvaluatePrepared => crate::camera_native::PREPARED_ENTRY,
+            ShadeStage::PrepareProgram(_)|ShadeStage::EvaluateProgram(_)|ShadeStage::Occupancy|ShadeStage::Indirect=>return None,
             // The bundled image program and its decoder ship with the same
             // composition ABI. Image handles and camera transforms are frame data.
             ShadeStage::Compose if image_composition && self.scene.no_spatial_lighting => "combine_environment_unfiltered",
@@ -1378,7 +2000,7 @@ impl SlangForward {
             ShadeStage::Compose if self.scene.no_spatial_lighting=>"combine_unfiltered",
             ShadeStage::Compose=>"combine",
         };
-        Some(native::CAMERAS.iter().find(|(m,r,n,_)|*m==u8::from(self.msaa && stage==ShadeStage::Compose) && *r==u8::from(self.ray_shadows) && *n==name).unwrap().3)
+        Some(native::CAMERAS.iter().find(|(r,n,_)|*r==u8::from(self.ray_shadows) && *n==name).unwrap().2)
     }
     /// Fixed classification, composition and table evaluation without authored shadow casters.
     fn camera_fixed(&self,kernel:crate::pipelines::ProgramKernel)->Option<&'static native::Compiled> {
@@ -1388,7 +2010,12 @@ impl SlangForward {
     fn surface_fixed(&self,kernel:crate::pipelines::ProgramKernel)->Option<(&'static native::Compiled,Vec<(&'static str,crate::forward_variant::Capability)>)> {
         use crate::pipelines::{ProgramKernel,ShadeStage};
         use crate::surface_native::{SurfaceInterface, SurfaceKernel};
-        let (boundaries, coverage) = self.scene.shipped_surface_interface(kernel, self.metal, self.ray_shadows)?;
+        if let ProgramKernel::Decoupled { stage, .. } = kernel
+            && self.scene.camera_consumers.get(&stage).is_some_and(|c| c.prepared_hybrid)
+        {
+            return None;
+        }
+        let (boundaries, coverage) = self.scene.shipped_surface_interface(kernel, self.metal, self.blackwell_screen_solid_o0, self.ray_shadows)?;
         let (family,features,ray_shadows,subsurface,emitter_profiles)=match kernel {
             // The existing fixed probe entry owns the unspecialized zero key.
             ProgramKernel::Probes {features:0,..}=>return None,
@@ -1427,6 +2054,20 @@ impl SlangForward {
     fn camera_entry(&self,kernel:crate::pipelines::ProgramKernel)->Entry {
         use crate::pipelines::{ProgramKernel,ShadeStage};
         if let ProgramKernel::Decoupled {stage,..}=kernel {
+            if matches!(stage, ShadeStage::PrepareProgram(_)) {
+                let unit = self.scene.camera_consumers.get(&stage)
+                    .and_then(|c| c.primary.as_deref())
+                    .expect("prepared camera program unit");
+                return Entry {
+                    main: "camera_program_eval_unit".into(),
+                    text: Some(unit.code.clone()),
+                    entry: ("camera_program_eval", "compute"),
+                    threads: (vork_slang::registry::CAMERA_BIN_GROUP_WIDTH, 1, 1),
+                    kernel: Some(kernel),
+                    program: None,
+                    driver_stage: kernel.driver_stage(),
+                };
+            }
             let fixed=match stage {
                 ShadeStage::Index=>Some(("index","camera_index")),
                 ShadeStage::Classify=>Some(("classify","camera_classify")),
@@ -1436,17 +2077,24 @@ impl SlangForward {
             };
             if let Some((stage,entry))=fixed {
                 let source=crate::camera_native::entry_source(stage);
-                return Entry {main:"camera_field_classification".into(),text:Some(source),entry:(entry,"compute"),threads:(8,8,1),kernel:Some(kernel),program:None};
+                return Entry {main:"camera_field_classification".into(),text:Some(source),entry:(entry,"compute"),threads:(8,8,1),kernel:Some(kernel),program:None,driver_stage:kernel.driver_stage()};
             }
         }
-        let selection = self.scene.entry_programs(Some(kernel), None, self.ray_shadows);
+        let selection = self.scene.entry_programs(Some(kernel), None, false, self.ray_shadows);
         let narrow = selection.casters.is_some();
-        let camera = selection.camera();
+        let stage_kind = match kernel { ProgramKernel::Decoupled { stage, .. } => stage, _ => unreachable!() };
+        let prepared_hybrid = self.scene.camera_consumers.get(&stage_kind).is_some_and(|c| c.prepared_hybrid);
+        let uses_prepared = stage_kind.prepared() || prepared_hybrid;
+        let camera = if uses_prepared { None } else { selection.camera() };
         let code=camera.map_or_else(String::new,|source|source.code.replace("struct Programs :","struct CameraPrograms :"));
-        let secondary=selection.table.filter(|_|selection.primary.is_some() && self.scene.ray_refraction && !narrow).map_or_else(String::new,|source|source.code.clone());
-        let program=if camera.is_some() {"CameraPrograms"} else {"NoPrograms"};
-        let transport=if narrow {"NoPrograms"} else if secondary.is_empty() {program} else {"Programs"};
-        let decode_table=!matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::EvaluateProgram(_),..});
+        let secondary=selection.table.filter(|_|(selection.primary.is_some() || uses_prepared) && self.scene.ray_refraction && !narrow).map_or_else(String::new,|source|source.code.clone());
+        let program=if uses_prepared {"PreparedCameraPrograms"} else if camera.is_some() {"CameraPrograms"} else {"NoPrograms"};
+        let transport=if narrow {"NoPrograms"} else if secondary.is_empty() { if uses_prepared {"NoPrograms"} else {program} } else {"Programs"};
+        let decode_table = if stage_kind.prepared() {
+            false
+        } else {
+            !matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::EvaluateProgram(_),..})
+        };
         let compose=matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::Compose,..});
         let occupancy=matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::Occupancy,..});
         let indirect=matches!(kernel,crate::pipelines::ProgramKernel::Decoupled {stage:crate::pipelines::ShadeStage::Indirect,..});
@@ -1462,11 +2110,11 @@ impl SlangForward {
             let stage=match kernel {ProgramKernel::Decoupled {stage,..}=>stage,_=>unreachable!()};
             let kind=match stage {
                 ShadeStage::Evaluate=>Some(true),
-                ShadeStage::EvaluateOpaque=>Some(false),
+                ShadeStage::EvaluateOpaque|ShadeStage::EvaluatePreparedOpaque=>Some(false),
                 _=>self.scene.camera_consumers.get(&stage).and_then(|c|c.primary_transparent),
             };
             let kind=kind.map_or(-1,i32::from);
-            let primary=if decode_table {"NoPrograms"} else {program};
+            let primary=if uses_prepared { "PreparedCameraPrograms" } else if decode_table {"NoPrograms"} else {program};
             ((vork_slang::registry::CAMERA_BIN_GROUP_WIDTH,1,1),format!("evaluate_material<Key,{primary},{decode_table},{transport},{kind}>(gid);"))
         };
         let text=format!("import camera_config;import decoupled;import surface;import frame;\n{secondary}\n{code}\n[shader(\"compute\")][numthreads({},{},{})] void decoupled_programs(uint3 gid:SV_DispatchThreadID) {{{call}}}",threads.0,threads.1,threads.2);
@@ -1474,7 +2122,7 @@ impl SlangForward {
             let crate::pipelines::ProgramKernel::Decoupled {features,subsurface,emitter_profiles,..}=kernel else {unreachable!("camera program key")};
             crate::forward_variant::variant_module(features,self.ray_shadows,subsurface,emitter_profiles,None,&text)
         };
-        Entry {main:"decoupled_programs".into(),text:Some(text),entry:("decoupled_programs","compute"),threads,kernel:Some(kernel),program:None}
+        Entry {main:"decoupled_programs".into(),text:Some(text),entry:("decoupled_programs","compute"),threads,kernel:Some(kernel),program:None,driver_stage:kernel.driver_stage()}
     }
 
     fn fibre_entry(&self,stage:crate::fibre_transport::Stage)->Entry {
@@ -1490,12 +2138,12 @@ impl SlangForward {
             crate::fibre_transport::Stage::Near=>"uint2", _=>"void"};
         let semantic=if result!="void" {":SV_Target0"} else {""};
         let text=format!("import fibre_capture;\n{}\n[shader(\"fragment\")] {result} {entry}(Varying v,bool front:SV_IsFrontFace,uint primitive:SV_PrimitiveID,out float depth:SV_Depth) {semantic} {{v.primitive=primitive;depth=fibre_capture_depth(v);{body}}}",programs.code);
-        Entry {main:"fibre_programs".into(),text:Some(text),entry:(entry,"fragment"),threads:(0,0,0),kernel:None,program:None}
+        Entry {main:"fibre_programs".into(),text:Some(text),entry:(entry,"fragment"),threads:(0,0,0),kernel:None,program:None,driver_stage:vork_slang::compile_memory::DriverStage::Standard}
     }
 
     fn control_entry(&self,key:ForwardKey,program:Option<u32>)->Entry {
-        let source=program.map(|program|&self.scene.programs.as_ref().unwrap().camera[program as usize-1]);
-        Entry {main:if program.is_some() {key.name()} else {"scene_controls".into()},text:Some(key.module_with(source.map(|p|p.code.as_str()))),entry:key.entry(),threads:(0,0,0),kernel:None,program}
+        let source=program.and_then(|program|self.scene.control_program(program));
+        Entry {main:if program.is_some() {key.name()} else {"scene_controls".into()},text:Some(key.module_with(source.map(|p|p.code.as_str()))),entry:key.entry(),threads:(0,0,0),kernel:None,program,driver_stage:vork_slang::compile_memory::DriverStage::Control}
     }
 
     fn generic_shader(&self,stage:Stage,attributes:u32)->Option<&'static native::Compiled> {
@@ -1537,7 +2185,7 @@ impl SlangForward {
     }
 
     fn stream_entry(&self,main:&str,entry:&'static str)->Entry {
-        Entry {main:main.into(),text:None,entry:(entry,if entry.ends_with("vs") {"vertex"} else {"fragment"}),threads:(0,0,0),kernel:None,program:None}
+        Entry {main:main.into(),text:None,entry:(entry,if entry.ends_with("vs") {"vertex"} else {"fragment"}),threads:(0,0,0),kernel:None,program:None,driver_stage:vork_slang::compile_memory::DriverStage::Standard}
     }
 
     fn control_stages(&self,role:Role,attributes:u32)->(GeometryStage<'_>,ControlFragment) {
@@ -1550,8 +2198,7 @@ impl SlangForward {
         };
         let key=ForwardKey::new(stage,features);
         let program = program.filter(|&id| {
-            let source = &self.scene.programs.as_ref().unwrap().camera[id as usize - 1];
-            self.scene.needs_surface_program(source)
+            self.scene.control_program(id).is_some_and(|source| self.scene.needs_surface_program(source))
         });
         let fragment=match program {
             Some(program)=>ControlFragment::Program(key,program),
@@ -1660,6 +2307,36 @@ impl SlangForward {
 }
 
 impl SlangForward {
+    pub(crate) fn has_shipped_controls(&self, transparent: bool, attributes: u32) -> bool {
+        let stage = if transparent { Stage::Controls } else { Stage::OpaqueControls };
+        self.generic_shader(stage, attributes).is_some()
+    }
+
+    fn geometry_stage_provisional_key(&self, stage: GeometryStage<'_>) -> anyhow::Result<blake3::Hash> {
+        use GeometryStage::*;
+        match stage {
+            Coverage { program, entry, .. } => self.entry_provisional_key(&self.coverage_entry(entry, program)),
+            Control(ControlFragment::Program(key, program)) => self.entry_provisional_key(&self.control_entry(key, Some(program))),
+            Control(ControlFragment::Generic(key, _, None)) => self.entry_provisional_key(&self.control_entry(key, None)),
+            other => self.geometry_stage_key(other, true).or_else(|_| match other {
+                Generated(main, entry, _) | Software(main, entry, _) => self.entry_provisional_key(&self.stream_entry(main, entry)),
+                Stream(s) => self.entry_provisional_key(&self.stream_entry(s.main, s.entry)),
+                Fibre(stage) => self.entry_provisional_key(&self.fibre_entry(stage)),
+                _ => self.geometry_stage_key(other, false),
+            }),
+        }
+    }
+
+    pub(crate) fn geometry_provisional_input_key(&self, stages: GeometryStages<'_>) -> anyhow::Result<blake3::Hash> {
+        let GeometryStages { vertex, fragment } = stages;
+        let mut hash = blake3::Hasher::new();
+        hash.update(self.geometry_stage_provisional_key(vertex)?.as_bytes());
+        if let Some(fragment) = fragment {
+            hash.update(self.geometry_stage_provisional_key(fragment)?.as_bytes());
+        }
+        Ok(hash.finalize())
+    }
+
     pub(crate) fn geometry_input_key(&self, stages: GeometryStages<'_>, lookup_only: bool) -> anyhow::Result<blake3::Hash> {
         let GeometryStages { vertex, fragment } = stages;
         let mut hash=blake3::Hasher::new();
@@ -1681,6 +2358,72 @@ impl SlangForward {
     pub(crate) fn camera_generic(&self, kernel: crate::pipelines::ProgramKernel) -> Option<&'static native::Compiled> {
         self.camera_shipped(kernel,true)
     }
+    /// Shipped table evaluator or composition kernel that can stand in for a
+    /// cold camera stage while the real authored or specialized kernel compiles
+    /// in the background. Authored materials carry OpenPBR defaults in
+    /// `MaterialRecord`, so `NoPrograms` renders them cleanly as a clay
+    /// fallback until the real shader swaps in.
+    pub(crate) fn camera_provisional_fallback(&self, kernel: crate::pipelines::ProgramKernel) -> Option<&'static native::Compiled> {
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        let ProgramKernel::Decoupled { stage, features, .. } = kernel else { return None; };
+        if self.scene.software_raster || self.scene.field_controls || self.scene.program_trace
+            || self.scene.aov_count != 0 || self.scene.native_curves
+        {
+            return None;
+        }
+        if stage == ShadeStage::Compose {
+            if self.scene.ranked_coverage {
+                return None;
+            }
+            let image_composition = self.scene.environment.as_ref().is_some_and(|environment| {
+                environment.builtin_image
+                    && !self.scene.procedural_hits
+                    && features & crate::forward_variant::FEATURE_RECEIVER_DIFFUSION == 0
+            });
+            let name = if image_composition {
+                "combine_environment_unfiltered"
+            } else if self.scene.opaque_camera_composition {
+                "combine_opaque_unfiltered"
+            } else {
+                "combine_unfiltered"
+            };
+            return native::CAMERAS.iter()
+                .find(|(r, n, _)| *r == u8::from(self.ray_shadows) && *n == name)
+                .map(|(_, _, shader)| *shader);
+        }
+        if self.scene.screen_solid_evaluate_o0(self.metal, self.blackwell_screen_solid_o0, self.ray_shadows, Some(kernel)) {
+            return None;
+        }
+        let opaque_bin = match stage {
+            ShadeStage::EvaluateOpaque | ShadeStage::EvaluatePreparedOpaque => true,
+            ShadeStage::Evaluate | ShadeStage::EvaluatePrepared => false,
+            ShadeStage::EvaluateProgram(_) => {
+                self.scene.camera_consumers.get(&stage).and_then(|c| c.primary_transparent) == Some(false)
+            }
+            _ => return None,
+        };
+        let name = if self.ray_shadows {
+            if self.scene.connection_transmission {
+                // Every shipped evaluate* kernel defines VORK_NO_CONNECTION_TRANSMISSION
+                // so plain `vork setup` stays free of the slow transmissive ray-shadow
+                // mega-shader. Scenes with transmissive shadow blockers compile their
+                // exact evaluator directly (while PrepareProgram still defers to clay
+                // defaults via zeroed camera_surface_transfer).
+                return None;
+            }
+            // SetupTier::Common warms the unified scalar-coverage evaluator
+            // (`primary_transparent = -1`), which serves both opaque and
+            // transparent/mixed provisional bins without duplicating a ~100s shader.
+            crate::camera_native::SCALAR_COVERAGE_ENTRY
+        } else if opaque_bin {
+            "evaluate_opaque"
+        } else {
+            "evaluate"
+        };
+        native::CAMERAS.iter()
+            .find(|(r, n, _)| *r == u8::from(self.ray_shadows) && *n == name)
+            .map(|(_, _, shader)| *shader)
+    }
     pub(crate) fn constants(&self, key: GeometryKey) -> Vec<(&'static str, f64)> {
         match key.1 {
             Role::Fibre(_) | Role::ProgramCoverage {..} => Vec::new(),
@@ -1700,39 +2443,190 @@ impl SlangForward {
 }
 
 impl SlangForward {
-    fn probe_fixed(&self,kernel:crate::pipelines::ProgramKernel)->Option<&'static native::Compiled> {
-        if let crate::pipelines::ProgramKernel::Probes {features,directional}=kernel
+    fn probe_fixed(&self, kernel: crate::pipelines::ProgramKernel) -> Option<&'static native::Compiled> {
+        if let crate::pipelines::ProgramKernel::Probes { features: 0, directional } = kernel
             && self.scene.medium.is_none()
-            && ((features==0 && self.scene.programs.is_none() && self.scene.attributes==0)
-                || (!self.metal && !self.scene.probe_table_attributes)) {
-            // Built-ins retain their full table closure. Authored materials contribute
-            // their table defaults. Named inputs used only by authored programs never
-            // reach this evaluator; hit records carry the actual vertex strides.
-            Some(if directional {&native::PROBE_UPDATE_DIRECTIONAL_TRACE} else {&native::PROBE_UPDATE_TRACE})
-        } else {None}
+            && self.scene.programs.is_none()
+            && self.scene.attributes == 0
+            && !self.scene.native_curves
+            && !self.scene.procedural_hits
+            && !self.scene.program_trace
+            && !self.scene.attribute_coverage
+            && !self.scene.evaluated_coverage
+            && !self.scene.object_grey
+            && !self.scene.approximate_field_admission()
+            && self.scene.shadow_capacity <= 1
+        {
+            Some(if directional { &native::PROBE_UPDATE_DIRECTIONAL_TRACE } else { &native::PROBE_UPDATE_TRACE })
+        } else {
+            None
+        }
     }
 
     fn hit_entry(&self,kernel:crate::pipelines::ProgramKernel)->Entry {
-        use crate::pipelines::ProgramKernel;
+        use crate::pipelines::{GiStage, ProgramKernel, ReflectionsStage};
+        if let ProgramKernel::HitProgramEval { tag } = kernel {
+            let unit = self
+                .scene
+                .hit_eval_units
+                .get(&tag)
+                .expect("prepared secondary hit program unit");
+            return Entry {
+                main: "hit_program_eval_unit".into(),
+                text: Some(unit.code.clone()),
+                entry: ("hit_program_eval", "compute"),
+                threads: (64, 1, 1),
+                kernel: Some(kernel),
+                program: None,
+                driver_stage: kernel.driver_stage(),
+            };
+        }
+        if let ProgramKernel::GiWavefront { stage, features, emitter_profiles } = kernel {
+            let (entry_name, threads, call, needs_prepared, needs_shadow) = match stage {
+                GiStage::Trace => ("gi_wavefront_trace", native::GI_RAY_COMPUTE.threads, "gi_trace<Key,", false, false),
+                GiStage::Shade => ("gi_wavefront_shade", (64, 1, 1), "gi_shade<Key,PreparedHitPrograms,", true, true),
+            };
+            let mut code = String::new();
+            if needs_prepared {
+                code.push_str(&crate::programs::hit_prepared_programs_source(
+                    self.scene.hit_prepared_hair,
+                    self.scene.hit_prepared_physical_hair,
+                ));
+            }
+            let type_args = if let Some(p) = self.scene.programs.as_deref() {
+                let (cov_type, cov_native, shadow_type, shadow_native) = self.scene.secondary_hit_roles(p);
+                if cov_type == "Programs" || (needs_shadow && shadow_type == "Programs") {
+                    code.push('\n');
+                    code.push_str(&p.code);
+                }
+                if let Some(cov) = &cov_native {
+                    code.push('\n');
+                    code.push_str(&cov.code);
+                }
+                if needs_shadow {
+                    if let Some(shadow) = &shadow_native {
+                        code.push('\n');
+                        code.push_str(&shadow.code);
+                    }
+                    format!("{cov_type},{shadow_type}>")
+                } else {
+                    format!("{cov_type}>")
+                }
+            } else if needs_shadow {
+                "NoPrograms,NoPrograms>".to_owned()
+            } else {
+                "NoPrograms>".to_owned()
+            };
+            let text = format!(
+                "// Generated by slang_forward.rs: wavefront GI stage {entry_name}.\n\
+                 import vork_constants;\nimport gi_ray;\nimport hit_eval_wavefront;\nimport stream;\nimport material_bindings;\nimport material;\nimport closure;\nimport surface;\nimport frame;\n{code}\
+                 [shader(\"compute\")]\n[numthreads({},{},{})]\n\
+                 void {entry_name}(uint3 gid:SV_DispatchThreadID) {{{call}{type_args}(gid);}}\n",
+                threads.0, threads.1, threads.2
+            );
+            let text = crate::forward_variant::variant_module(features, false, false, emitter_profiles, None, &text);
+            return Entry {
+                main: entry_name.into(),
+                text: Some(text),
+                entry: (entry_name, "compute"),
+                threads,
+                kernel: Some(kernel),
+                program: None,
+                driver_stage: kernel.driver_stage(),
+            };
+        }
+        if let ProgramKernel::ReflectionsWavefront { stage, features, emitter_profiles } = kernel {
+            let threads = native::REFLECTIONS_HITS_COMPUTE.threads;
+            let (entry_name, call, needs_prepared, needs_shadow) = match stage {
+                ReflectionsStage::Trace => ("reflections_wavefront_trace", "reflections_trace<Key,", false, false),
+                ReflectionsStage::Shade => ("reflections_wavefront_shade", "reflections_shade<Key,PreparedHitPrograms,", true, true),
+                ReflectionsStage::Continue => ("reflections_wavefront_continue", "reflections_continue<Key,", false, false),
+            };
+            let mut code = String::new();
+            if needs_prepared {
+                code.push_str(&crate::programs::hit_prepared_programs_source(
+                    self.scene.hit_prepared_hair,
+                    self.scene.hit_prepared_physical_hair,
+                ));
+            }
+            let type_args = if let Some(p) = self.scene.programs.as_deref() {
+                let (cov_type, cov_native, shadow_type, shadow_native) = self.scene.secondary_hit_roles(p);
+                if cov_type == "Programs" || (needs_shadow && shadow_type == "Programs") {
+                    code.push('\n');
+                    code.push_str(&p.code);
+                }
+                if let Some(cov) = &cov_native {
+                    code.push('\n');
+                    code.push_str(&cov.code);
+                }
+                if needs_shadow {
+                    if let Some(shadow) = &shadow_native {
+                        code.push('\n');
+                        code.push_str(&shadow.code);
+                    }
+                    format!("{cov_type},{shadow_type}>")
+                } else {
+                    format!("{cov_type}>")
+                }
+            } else if needs_shadow {
+                "NoPrograms,NoPrograms>".to_owned()
+            } else {
+                "NoPrograms>".to_owned()
+            };
+            let text = format!(
+                "// Generated by slang_forward.rs: wavefront reflections stage {entry_name}.\n\
+                 import vork_constants;\nimport reflections_hits;\nimport hit_eval_wavefront;\nimport stream;\nimport material_bindings;\nimport material;\nimport closure;\nimport surface;\nimport frame;\n{code}\
+                 [shader(\"compute\")]\n[numthreads({},{},{})]\n\
+                 void {entry_name}(uint3 gid:SV_DispatchThreadID) {{{call}{type_args}(gid);}}\n",
+                threads.0, threads.1, threads.2
+            );
+            let text = crate::forward_variant::variant_module(features, false, false, emitter_profiles, None, &text);
+            return Entry {
+                main: entry_name.into(),
+                text: Some(text),
+                entry: (entry_name, "compute"),
+                threads,
+                kernel: Some(kernel),
+                program: None,
+                driver_stage: kernel.driver_stage(),
+            };
+        }
         let (native, module, entry, kernel_call) = match kernel {
             ProgramKernel::Gi { .. } => (&native::GI_RAY_COMPUTE, "gi_ray", "gi_programs", "gi_pixel<Key,"),
             ProgramKernel::Reflections { .. } => (&native::REFLECTIONS_HITS_COMPUTE, "reflections_hits", "reflections_programs", "reflections_pixel<Key,"),
             ProgramKernel::Probes {directional,..} => if directional {
                 (&native::PROBE_UPDATE_DIRECTIONAL_TRACE,"probe_update","probe_programs","probe_directional_trace<Key,")
             } else {(&native::PROBE_UPDATE_TRACE,"probe_update","probe_programs","probe_trace<Key,")},
-            ProgramKernel::Decoupled {..} => unreachable!("camera kernel handled above"),
+            ProgramKernel::Decoupled {..} | ProgramKernel::HitProgramEval {..} | ProgramKernel::GiWavefront {..} | ProgramKernel::ReflectionsWavefront {..} => unreachable!("handled above"),
         };
         // Programs or named attributes (VORK_ATTRIBUTES) need a per-scene compile;
         // every other kernel but the probe update (precompiled with VORK_PROBES)
         // is specialized to the scene's features.
-        let (program, code) = self.scene.programs.as_deref().map_or(("NoPrograms", ""), |p| ("Programs", p.code.as_str()));
+        let (type_arguments, code) = if let Some(p) = self.scene.programs.as_deref() {
+            if matches!(kernel, ProgramKernel::Gi { .. } | ProgramKernel::Reflections { .. }) {
+                let (cov_type, cov_native, shadow_type, shadow_native) = self.scene.secondary_hit_roles(p);
+                let mut combined = p.code.clone();
+                if let Some(cov) = &cov_native {
+                    combined.push('\n');
+                    combined.push_str(&cov.code);
+                }
+                if let Some(shadow) = &shadow_native {
+                    combined.push('\n');
+                    combined.push_str(&shadow.code);
+                }
+                (format!("Programs,{cov_type},{shadow_type}"), combined)
+            } else {
+                ("Programs".to_owned(), p.code.clone())
+            }
+        } else {
+            ("NoPrograms".to_owned(), String::new())
+        };
         // The registered kernel's threadgroup, on both native targets.
         let threads = native.threads;
         let (parameters, arguments) = match kernel {
             ProgramKernel::Probes { .. } => ("uint3 group:SV_GroupID,uint thread:SV_GroupIndex", "group,thread"),
             _ => ("uint3 gid:SV_DispatchThreadID", "gid"),
         };
-        let type_arguments = program;
         let text = format!(
             "// Generated by slang_forward.rs: {module} with the scene's programs and attributes at ray hits.\n\
              import vork_constants;\nimport {module};\nimport surface;\nimport frame;\n{code}\
@@ -1749,11 +2643,15 @@ impl SlangForward {
         let text = if let Some((features, emitter_profiles, ray_shadows)) = specialization {
             crate::forward_variant::variant_module(features, ray_shadows, false, emitter_profiles, None, &text)
         } else { text };
-        Entry {main:entry.into(),text:Some(text),entry:(entry,"compute"),threads,kernel:Some(kernel),program:None}
+        Entry {main:entry.into(),text:Some(text),entry:(entry,"compute"),threads,kernel:Some(kernel),program:None,driver_stage:kernel.driver_stage()}
     }
 
     fn entry_key(&self,request:&Entry,lookup_only:bool)->anyhow::Result<blake3::Hash> {
-        self.scene.entry_key(self.metal,self.ray_shadows,self.msaa,request,lookup_only,self.cache.as_ref(),&self.prepared)
+        self.scene.entry_key(self.metal,self.blackwell_screen_solid_o0,self.ray_shadows,request,lookup_only,self.cache.as_ref(),&self.prepared)
+    }
+
+    fn entry_provisional_key(&self, request: &Entry) -> anyhow::Result<blake3::Hash> {
+        self.scene.entry_provisional_key(self.metal, self.blackwell_screen_solid_o0, self.ray_shadows, request, self.cache.as_ref())
     }
 
     pub(crate) fn compute_program(&self, kernel: crate::pipelines::ProgramKernel) -> ComputeProgram<'_> {
@@ -1770,20 +2668,36 @@ impl SlangForward {
                 _ => self.hit_entry(kernel),
             })
         };
-        ComputeProgram { metal: self.metal, device: &self.device, module }
+        ComputeProgram { metal: self.metal, device: &self.device, stage: kernel.driver_stage(), module }
     }
 }
 
 pub(crate) struct ComputeProgram<'a> {
     metal: bool,
     device: &'a wgpu::Device,
+    stage: vork_slang::compile_memory::DriverStage,
     module: ComputeModule<'a>,
 }
 
 impl<'a> ComputeProgram<'a> {
-    pub(crate) fn shipped(r: &'a crate::Renderer, shader: &'static native::Compiled) -> Self {
+    pub(crate) fn driver_target(&self) -> vork_slang::compile_memory::DriverTarget {
+        vork_slang::compile_memory::DriverTarget::from_metal(self.metal)
+    }
+
+    pub(crate) fn driver_stage(&self) -> vork_slang::compile_memory::DriverStage {
+        match &self.module {
+            ComputeModule::Generated(_, request) => request.driver_stage(),
+            ComputeModule::Shipped(_) | ComputeModule::Surface(_, _) => self.stage,
+        }
+    }
+
+    pub(crate) fn shipped_for_stage(
+        r: &'a crate::Renderer,
+        shader: &'static native::Compiled,
+        stage: vork_slang::compile_memory::DriverStage,
+    ) -> Self {
         Self { metal: r.adapter_info.backend == wgpu::Backend::Metal, device: &r.device,
-            module: ComputeModule::Shipped(shader) }
+            stage, module: ComputeModule::Shipped(shader) }
     }
     pub(crate) fn input_key(&self, lookup_only: bool) -> anyhow::Result<blake3::Hash> {
         match &self.module {
@@ -1791,11 +2705,31 @@ impl<'a> ComputeProgram<'a> {
             ComputeModule::Surface(shader, capabilities) => {
                 let mut hash = blake3::Hasher::new();
                 hash.update(shader.input_key(self.metal).as_bytes());
-                hash.update(format!("{capabilities:?}").as_bytes());
-                hash.update(b"surface-specialization-driver-inline-v1");
+                hash.update(b"surface-specialization-driver-inline-v2\0");
+                hash.update(&(capabilities.len() as u64).to_le_bytes());
+                for (name, capability) in capabilities {
+                    hash.update(&(name.len() as u64).to_le_bytes());
+                    hash.update(name.as_bytes());
+                    match *capability {
+                        crate::forward_variant::Capability::Bool(value) => {
+                            hash.update(&[0, u8::from(value)]);
+                        }
+                        crate::forward_variant::Capability::Uint(value) => {
+                            hash.update(&[1]);
+                            hash.update(&value.to_le_bytes());
+                        }
+                    }
+                }
                 Ok(hash.finalize())
             }
             ComputeModule::Generated(shader, request) => shader.entry_key(request, lookup_only),
+        }
+    }
+
+    pub(crate) fn provisional_key(&self) -> anyhow::Result<blake3::Hash> {
+        match &self.module {
+            ComputeModule::Generated(shader, request) => shader.entry_provisional_key(request),
+            _ => self.input_key(true),
         }
     }
 
@@ -1806,10 +2740,10 @@ impl<'a> ComputeProgram<'a> {
                 (module, request.entry.0, input)
             }
             ComputeModule::Shipped(shader) => {
-                (native::shader_module(self.device, shader), shader.entry, Some(self.input_key(true)?))
+                (native::shader_module_for_stage(self.device, shader, self.stage), shader.entry, Some(self.input_key(true)?))
             }
             ComputeModule::Surface(shader, capabilities) => {
-                (native::surface_module(self.device, shader, capabilities)?, shader.entry, Some(self.input_key(true)?))
+                (native::surface_module_for_stage(self.device, shader, capabilities, self.stage)?, shader.entry, Some(self.input_key(true)?))
             }
         })
     }
@@ -1830,12 +2764,288 @@ pub(crate) use vork_slang::spirv::allow_driver_inlining;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn typed_compile_work_follows_stage_declarations_across_entry_renames() {
+        use super::Entry;
+        use crate::pipelines::{CoverageStage, GiStage, ProgramKernel, ReflectionsStage, Role, ShadeStage};
+        use vork_slang::compile_memory::{
+            DriverStage, DriverTarget, DriverWork, SlangStage, SlangWork, driver_working_set,
+            slang_working_set,
+        };
+
+        let renamed = |kernel: Option<ProgramKernel>, driver_stage: DriverStage| Entry {
+            main: "renamed_module".into(),
+            text: None,
+            entry: ("renamed_entry", "compute"),
+            threads: (8, 8, 1),
+            kernel,
+            program: None,
+            driver_stage,
+        };
+
+        for kernel in [
+            ProgramKernel::Gi { features: 0, emitter_profiles: false },
+            ProgramKernel::Reflections { features: 0, emitter_profiles: false },
+            ProgramKernel::GiWavefront { stage: GiStage::Trace, features: 0, emitter_profiles: false },
+            ProgramKernel::GiWavefront { stage: GiStage::Shade, features: 0, emitter_profiles: false },
+            ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Trace, features: 0, emitter_profiles: false },
+            ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Shade, features: 0, emitter_profiles: false },
+            ProgramKernel::ReflectionsWavefront { stage: ReflectionsStage::Continue, features: 0, emitter_profiles: false },
+        ] {
+            let request = renamed(Some(kernel), DriverStage::Standard);
+            assert_eq!(request.driver_stage(), DriverStage::SecondaryHit);
+            assert_eq!(request.slang_stage(false), SlangStage::SecondaryHit);
+            assert_eq!(
+                slang_working_set(SlangWork::Codegen(request.slang_stage(false))),
+                vork_limits::compiler::SLANG_SECONDARY_WORKING_SET
+            );
+            let metal = DriverWork::new(DriverTarget::from_metal(true), request.driver_stage(), 587_059);
+            let spirv = DriverWork::new(DriverTarget::from_metal(false), request.driver_stage(), 587_059);
+            assert!(driver_working_set(metal) < vork_limits::compiler::DRIVER_SECONDARY_WORKING_SET);
+            assert_eq!(driver_working_set(spirv), vork_limits::compiler::DRIVER_SECONDARY_WORKING_SET);
+        }
+
+        let probes = renamed(Some(ProgramKernel::Probes { features: 0, directional: false }), DriverStage::Standard);
+        assert_eq!(probes.driver_stage(), DriverStage::SecondaryHit);
+        assert_eq!(probes.slang_stage(false), SlangStage::Default);
+
+        let eval = renamed(
+            Some(ProgramKernel::Decoupled {
+                stage: ShadeStage::Evaluate,
+                features: 0,
+                subsurface: false,
+                emitter_profiles: false,
+                boundaries: 1,
+            }),
+            DriverStage::Standard,
+        );
+        assert_eq!(eval.driver_stage(), DriverStage::Camera);
+        assert_eq!(eval.slang_stage(true), SlangStage::Camera { refractive: true });
+        assert_eq!(
+            slang_working_set(SlangWork::Codegen(eval.slang_stage(true))),
+            vork_limits::compiler::SLANG_REFRACTIVE_WORKING_SET
+        );
+        assert_eq!(
+            slang_working_set(SlangWork::Codegen(eval.slang_stage(false))),
+            vork_limits::compiler::SLANG_DEFAULT_WORKING_SET
+        );
+
+        let classify = renamed(
+            Some(ProgramKernel::Decoupled {
+                stage: ShadeStage::Classify,
+                features: 0,
+                subsurface: false,
+                emitter_profiles: false,
+                boundaries: 0,
+            }),
+            DriverStage::Standard,
+        );
+        assert_eq!(classify.driver_stage(), DriverStage::Camera);
+        assert_eq!(classify.slang_stage(true), SlangStage::Camera { refractive: false });
+
+        let hit_eval = renamed(Some(ProgramKernel::HitProgramEval { tag: 1 }), DriverStage::Standard);
+        assert_eq!(hit_eval.driver_stage(), DriverStage::Camera);
+        assert_eq!(hit_eval.slang_stage(true), SlangStage::Default);
+
+        let control = renamed(None, DriverStage::Control);
+        assert_eq!(control.driver_stage(), DriverStage::Control);
+        assert_eq!(
+            driver_working_set(DriverWork::new(DriverTarget::Spirv, control.driver_stage(), 256 * 1024)),
+            vork_limits::compiler::DRIVER_CONTROL_WORKING_SET
+        );
+
+        for role in [
+            Role::Controls(0),
+            Role::TransparentControls(0),
+            Role::ProgramControls { program: 1, features: 0, transparent: false },
+            Role::ProgramControls { program: 1, features: 0, transparent: true },
+        ] {
+            assert_eq!(role.driver_stage(), DriverStage::Control);
+        }
+        for role in [
+            Role::OpaqueDepth,
+            Role::OpaqueSingleDepth,
+            Role::MaskedDepth { hashed: false },
+            Role::Visibility,
+            Role::VisibilitySingle,
+            Role::VisibilityMasked,
+            Role::TransparentFragments,
+            Role::ProgramCoverage { program: 1, stage: CoverageStage::Depth },
+            Role::Fibre(crate::fibre_transport::Stage::Accumulate),
+        ] {
+            assert_eq!(role.driver_stage(), DriverStage::Standard);
+        }
+    }
+
+    #[test]
+    fn compute_program_preserves_stage_and_target_across_shipped_surface_and_generated_modules() -> anyhow::Result<()> {
+        use super::{ComputeModule, SlangForward, SlangScene};
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        use vork_slang::compile_memory::{DriverStage, DriverTarget};
+
+        let renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let mut forward = SlangForward::new(
+            &renderer,
+            true,
+            SlangScene {
+                no_shadow_containment: true,
+                ..Default::default()
+            },
+        );
+        for metal in [false, true] {
+            forward.metal = metal;
+            let expected_target = DriverTarget::from_metal(metal);
+
+            // Shipped camera composition (`combine`) keeps Camera stage.
+            let compose = forward.compute_program(ProgramKernel::Decoupled {
+                stage: ShadeStage::Compose,
+                features: 0,
+                subsurface: false,
+                emitter_profiles: false,
+                boundaries: 0,
+            });
+            assert!(matches!(compose.module, ComputeModule::Shipped(_)));
+            assert_eq!(compose.driver_target(), expected_target);
+            assert_eq!(compose.driver_stage(), DriverStage::Camera);
+
+            // Surface-specialized (Vulkan `surface_main`) or generated (Metal)
+            // camera evaluation keeps Camera stage.
+            let evaluate = forward.compute_program(ProgramKernel::Decoupled {
+                stage: ShadeStage::EvaluateOpaque,
+                features: 0,
+                subsurface: false,
+                emitter_profiles: false,
+                boundaries: 0,
+            });
+            if metal {
+                assert!(matches!(evaluate.module, ComputeModule::Generated(_, _)));
+            } else {
+                assert!(matches!(evaluate.module, ComputeModule::Surface(_, _)));
+            }
+            assert_eq!(evaluate.driver_target(), expected_target);
+            assert_eq!(evaluate.driver_stage(), DriverStage::Camera);
+
+            // Surface-specialized (Vulkan) or generated (Metal) GI & Reflections
+            // keep SecondaryHit regardless of entry spelling (`surface_main` vs `gi_programs`).
+            for kernel in [
+                ProgramKernel::Gi { features: 0, emitter_profiles: false },
+                ProgramKernel::Reflections { features: 0, emitter_profiles: false },
+            ] {
+                let program = forward.compute_program(kernel);
+                if metal {
+                    assert!(matches!(program.module, ComputeModule::Generated(_, _)));
+                } else {
+                    assert!(matches!(program.module, ComputeModule::Surface(_, _)));
+                }
+                assert_eq!(program.driver_target(), expected_target);
+                assert_eq!(program.driver_stage(), DriverStage::SecondaryHit);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_runtime_kernels_allow_driver_inlining_on_vulkan() {
+        use crate::pipelines::ProgramKernel;
+        let scene = SlangScene::default();
+        for directional in [false, true] {
+            let kernel = ProgramKernel::Probes { features: 0, directional };
+            let entry = if directional { ("directional_trace", "compute") } else { ("trace", "compute") };
+            let driver_inline = scene.with_entry_inputs(
+                false, false, true, "probe_programs", None, entry,
+                ShaderInputs::General(Some(kernel)), None,
+                |_, _, _, _, transforms| transforms.driver_inline,
+            );
+            assert!(driver_inline, "Vulkan probe kernel (directional={directional}) must clear OpFunction DontInline");
+        }
+    }
+
+    #[test]
+    fn probe_compute_program_respects_authored_programs_and_specialization() -> anyhow::Result<()> {
+        use crate::forward_variant::FEATURE_SPECIALIZED;
+        use crate::pipelines::ProgramKernel;
+
+        let renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let base_scene = || SlangScene {
+            probes: true,
+            no_shadow_containment: true,
+            ..Default::default()
+        };
+        let make = |metal: bool, scene: SlangScene| {
+            let mut forward = SlangForward::new(&renderer, true, scene);
+            forward.metal = metal;
+            forward
+        };
+
+        for metal in [false, true] {
+            // Unspecialized built-in scenes use the shipped probe trace entry.
+            let plain = make(metal, base_scene());
+            for directional in [false, true] {
+                let unspec = plain.compute_program(ProgramKernel::Probes { features: 0, directional });
+                assert!(matches!(unspec.module, ComputeModule::Shipped(_)),
+                    "metal={metal} directional={directional} unspecialized built-in should use Shipped");
+
+                // Specialized built-in scenes route through Surface on Vulkan and Generated on Metal.
+                let spec = plain.compute_program(ProgramKernel::Probes { features: FEATURE_SPECIALIZED, directional });
+                if metal {
+                    assert!(matches!(spec.module, ComputeModule::Generated(_, _)),
+                        "Metal specialized probe should use Generated");
+                } else {
+                    assert!(matches!(spec.module, ComputeModule::Surface(_, _)),
+                        "Vulkan specialized built-in probe (directional={directional}) should use Surface");
+                }
+            }
+
+            // Authored Slang programs must never be bypassed by probe_fixed or surface_fixed.
+            let authored = make(metal, SlangScene {
+                programs: Some(Arc::new(programs::Native::default())),
+                ..base_scene()
+            });
+            for features in [0, FEATURE_SPECIALIZED] {
+                for directional in [false, true] {
+                    let program = authored.compute_program(ProgramKernel::Probes { features, directional });
+                    assert!(matches!(program.module, ComputeModule::Generated(_, _)),
+                        "metal={metal} features={features} directional={directional} authored probe must use Generated");
+                }
+            }
+        }
+
+        // Scene capabilities omitted from shipped probe modules must force Generated on Vulkan.
+        let non_shipped_cases = [
+            ("attributes", SlangScene { attributes: 1, ..base_scene() }),
+            ("native_curves", SlangScene { native_curves: true, ..base_scene() }),
+            ("procedural_hits", SlangScene { procedural_hits: true, ..base_scene() }),
+            ("program_trace", SlangScene { program_trace: true, ..base_scene() }),
+            ("attribute_coverage", SlangScene { attribute_coverage: true, ..base_scene() }),
+            ("evaluated_coverage", SlangScene { evaluated_coverage: true, ..base_scene() }),
+            ("object_grey", SlangScene { object_grey: true, ..base_scene() }),
+            ("shadow_capacity_gt_1", SlangScene { no_shadow_containment: false, shadow_capacity: 2, ..base_scene() }),
+        ];
+        for (label, scene) in non_shipped_cases {
+            let forward = make(false, scene);
+            for features in [0, FEATURE_SPECIALIZED] {
+                for directional in [false, true] {
+                    let program = forward.compute_program(ProgramKernel::Probes { features, directional });
+                    assert!(matches!(program.module, ComputeModule::Generated(_, _)),
+                        "Vulkan probe with {label} (features={features}, directional={directional}) must use Generated");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn hit_entries_use_registered_threadgroups() -> anyhow::Result<()> {
         use crate::pipelines::ProgramKernel;
         let renderer = pollster::block_on(crate::Renderer::create(
             crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile),
         ))?;
-        let forward = SlangForward::new(&renderer, false, false, SlangScene::default());
+        let forward = SlangForward::new(&renderer, false, SlangScene::default());
         for (kernel, shader) in [
             (ProgramKernel::Gi { features: 0, emitter_profiles: false }, &native::GI_RAY_COMPUTE),
             (ProgramKernel::Reflections { features: 0, emitter_profiles: false }, &native::REFLECTIONS_HITS_COMPUTE),
@@ -1852,16 +3062,14 @@ mod tests {
     }
 
     #[test]
-    fn surface_lamp_class_specializes_only_environment_recipes_and_direct_surfaces() {
+    fn surface_lamp_class_specializes_only_environment_recipes() {
         use super::{SlangScene, SURFACE_STAGE, CLOSEST_STAGE};
-        let lit = SlangScene { flat_surface_lamps: true, ..Default::default() };
+        let lit = SlangScene::default();
         // Setup-warmed recipes share one runtime flat/tree choice.
         assert_eq!(lit.surface_lamp_class(SURFACE_STAGE, false, false), None);
         assert_eq!(lit.surface_lamp_class(CLOSEST_STAGE, false, true), None);
-        assert_eq!(lit.surface_lamp_class(SURFACE_STAGE, false, true), Some("-DVORK_FLAT_SURFACE_LAMPS"));
-        let many = SlangScene::default();
-        assert_eq!(many.surface_lamp_class(SURFACE_STAGE, false, true), None);
-        let environment = SlangScene { no_local_surface_sources: true, flat_surface_lamps: true, ..Default::default() };
+        assert_eq!(lit.surface_lamp_class(SURFACE_STAGE, false, true), None);
+        let environment = SlangScene { no_local_surface_sources: true, ..Default::default() };
         for direct in [false, true] {
             assert_eq!(environment.surface_lamp_class(SURFACE_STAGE, false, direct), Some("-DVORK_NO_LOCAL_SURFACE_SOURCES"));
         }
@@ -1889,7 +3097,7 @@ mod tests {
         let callable = SlangScene::default();
         for metal in [false, true] {
             let flags = |scene: &SlangScene, main, entry, inputs| {
-                scene.with_entry_inputs(metal, true, false, main, None, entry, inputs, None,
+                scene.with_entry_inputs(metal, false, true, main, None, entry, inputs, None,
                     |_, args, _, _, _| {
                         args.iter().enumerate().filter(|&(index, arg)| {
                             arg.starts_with("-O")
@@ -1907,36 +3115,56 @@ mod tests {
         }
     }
 
-    /// Install-only measurement on wgpu's no-op backend: no GPU or frame work.
     #[test]
-    #[ignore = "CPU shader install benchmark; set VORK_INSTALL_SCENES to a JSON array of scene paths"]
-    fn cpu_shader_install_measurement() -> anyhow::Result<()> {
-        let paths:Vec<PathBuf>=serde_json::from_str(&std::env::var("VORK_INSTALL_SCENES")?)?;
-        let profile=std::env::var("VORK_INSTALL_PROFILE").unwrap_or_else(|_|"std/draft".into());
-        let settings=vork_scene::Profile::load(&profile)?.resolve(&Default::default())?;
-        let kind=std::env::var("VORK_INSTALL_KIND").unwrap_or_else(|_|"still".into());
-        let renderer=pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Compile)))?;
-        for path in paths {
-            let mut scene=crate::load_with_settings(&path,settings.clone(),None)?;
-            // Measure the profile's own install, not the no-op device's denoiser fallback.
-            scene.render.settings.fallback=None;
-            let options=match kind.as_str() {
-                "still"=>crate::shot::install_plan(&renderer,&mut scene,
-                    crate::ReadbackOutputs {color:true,..Default::default()},1,false,vork_time::Request::Numeric(2.5),Default::default(),None,&Default::default(),false)?.options,
-                "check"=>crate::InstallOptions {variants:crate::pipelines::VariantCompile::Setup,..Default::default()},
-                _=>anyhow::bail!("VORK_INSTALL_KIND must be still or check"),
-            };
-            let creations=crate::timing::creations(&renderer.device).len();
-            let start=std::time::Instant::now();
-            let installed=renderer.install_with_options(scene,path.parent().unwrap_or(std::path::Path::new(".")),
-                options)?;
-            let (passes,truncated)=vork_slang::progress::passes(start,std::time::Instant::now());
-            anyhow::ensure!(!truncated,"install compiler timeline truncated");
-            let frontend=passes.iter().filter(|(kind,_,_)|*kind==vork_slang::progress::Pass::FrontEnd).count();
-            let codegen=passes.len()-frontend;
-            let busy=|pass|passes.iter().filter(|(kind,_,_)|*kind==pass).map(|(_,start,end)|(*end-*start).as_secs_f64()*1000.).sum::<f64>();
-            println!("CPU_INSTALL {}",serde_json::json!({"scene":path,"kind":kind,"install_ms":installed.install_time.as_secs_f64()*1000.,"pipeline_ms":installed.pipeline_ms,"frontend_passes":frontend,"codegen_passes":codegen,"frontend_busy_ms":busy(vork_slang::progress::Pass::FrontEnd),"codegen_busy_ms":busy(vork_slang::progress::Pass::CodeGeneration),"shader_creation":crate::timing::creations(&renderer.device).into_iter().skip(creations).collect::<Vec<_>>()}));
-        }
+    fn metal_path_material_omits_o2_and_environment_unit_drops_staged_transport() -> anyhow::Result<()> {
+        let callable = SlangScene::default();
+        let metal_opt = |main, entry, inputs| {
+            callable.with_entry_inputs(true, false, true, main, None, entry, inputs, None, |_, args, _, _, _| {
+                args.iter().filter(|arg| arg.starts_with("-O")).map(|arg| (*arg).to_owned()).collect::<Vec<_>>()
+            })
+        };
+        assert!(metal_opt("path_material", ("path_material", "compute"), ShaderInputs::PathMaterialCallable).is_empty());
+        assert_eq!(metal_opt("path_raygen", ("path_raygen", "compute"), ShaderInputs::StagedPath { medium_bounds: None }), vec!["-O2"]);
+
+        let mut env_scene = SlangScene::queued_mesh();
+        env_scene.environment = Some(crate::environment_program::Primary {
+            spatial: false,
+            uses_time: false,
+            builtin_image: false,
+            modules: vec![("camera_environment".into(),
+                "import vork;\npublic float3 primary_environment(float kind, float3 origin, float3 direction, float time) { EnvironmentContext ctx = {}; return sample(vork_image(0x80000000u), direction.xy, ctx).rgb; }".into())],
+            include: Vec::new(),
+            words: Vec::new(),
+            layout: vork_slang::InputLayout { fields: Vec::new(), words: 0 },
+            material: "world".into(),
+            image_data: None,
+            constant_camera: None,
+        });
+        let dir = tempfile::tempdir()?;
+        let metal = PathTarget::metal_for_test(dir.path());
+        let metal_units = env_scene.path_stage_units(
+            &metal,
+            &crate::programs::Programs::default(),
+            1,
+            false,
+            None,
+            false,
+        )?;
+        assert_eq!(metal_units.len(), 2);
+        let msl = std::str::from_utf8(&metal_units[1].bytes)?;
+        assert!(msl.contains("path_material"), "Metal path_environment_unit must emit path_material");
+        assert!(!msl.contains("shade_opaque"), "Metal path_environment_unit must not pull staged_transport");
+        let vulkan = PathTarget::for_keys(false, true, disk_cache::Store::for_test(dir.path().to_path_buf()));
+        let vulkan_units = env_scene.path_stage_units(
+            &vulkan,
+            &crate::programs::Programs::default(),
+            1,
+            false,
+            None,
+            false,
+        )?;
+        assert_eq!(vulkan_units.len(), 2);
+        assert!(!vulkan_units[1].bytes.is_empty(), "Vulkan path_environment_unit must emit SPIR-V");
         Ok(())
     }
 
@@ -1983,13 +3211,35 @@ mod tests {
     }
 
     #[test]
+    fn path_stages_share_fixed_keys_regardless_of_area_spread() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("vork-area-spread-keys-{}", std::process::id()));
+        let store = disk_cache::Store::for_test(dir);
+        let programs = crate::programs::Programs::default();
+        for metal in [false, true] {
+            let target = PathTarget::for_keys(metal, !metal, store.clone());
+            for stage in crate::passes::path::stages::PathStage::engines() {
+                for &flight in stage.flight.implementations() {
+                    let base = SlangScene::queued_mesh();
+                    let expected = base.path_stage_engine_key(&target, &programs, stage.mode, flight)?;
+                    for area_spread in [Some(false), Some(true)] {
+                        let scene = SlangScene { area_spread, ..base.clone() };
+                        let actual = scene.path_stage_engine_key(&target, &programs, stage.mode, flight)?;
+                        assert_eq!(actual, expected, "stage {} flight={flight} metal={metal} area_spread={area_spread:?}", stage.mode);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn retained_camera_composition_ignores_shadow_candidates() {
         let request = |scene: SlangScene, stage| {
             let kernel = ProgramKernel::Decoupled {
                 stage, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0,
             };
             scene.with_entry_inputs(
-                false, true, false, "decoupled_programs", None, ("decoupled_programs", "compute"),
+                false, false, true, "decoupled_programs", None, ("decoupled_programs", "compute"),
                 ShaderInputs::General(Some(kernel)), None,
                 |modules, args, _, _, _| {
                     let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
@@ -2012,14 +3262,132 @@ mod tests {
 
     #[test]
     fn camera_recipe_defines_opaque_for_both_opaque_evaluators() {
-        use crate::camera_native::{SCALAR_COVERAGE_ENTRY, defines};
+        use crate::camera_native::{
+            OPAQUE_ATTRIBUTES_ENTRY, PREPARED_ENTRY, PREPARED_OPAQUE_ENTRY,
+            PREPARED_OPAQUE_SCALAR_COVERAGE_ENTRY, RECIPES, SCALAR_COVERAGE_ENTRY, defines,
+            entry_source,
+        };
 
         let opaque = "VORK_CAMERA_OPAQUE";
+        let no_tx = "VORK_NO_CONNECTION_TRANSMISSION";
+        let no_containment = "VORK_NO_SHADOW_CONTAINMENT";
         for rays in [false, true] {
             assert!(!defines(rays, "evaluate").iter().any(|define| define == opaque));
-            assert!(defines(rays, "evaluate_opaque").iter().any(|define| define == opaque));
+            assert!(!defines(rays, PREPARED_ENTRY).iter().any(|define| define == opaque));
+            for stage in ["evaluate_opaque", OPAQUE_ATTRIBUTES_ENTRY, PREPARED_OPAQUE_ENTRY] {
+                assert!(defines(rays, stage).iter().any(|define| define == opaque), "{stage}");
+            }
+            for stage in ["evaluate", "evaluate_opaque", OPAQUE_ATTRIBUTES_ENTRY] {
+                assert!(defines(rays, stage).iter().any(|define| define == no_tx));
+                assert!(defines(rays, stage).iter().any(|define| define == no_containment));
+            }
+            let packed = defines(rays, OPAQUE_ATTRIBUTES_ENTRY);
+            assert!(packed.iter().any(|d| d == "VORK_CAMERA_ATTRIBUTE_TABLE"));
+            assert!(packed.iter().any(|d| d == "VORK_HIT_ATTRIBUTE_TABLE"));
+            assert!(!packed.iter().any(|d| d == "VORK_ATTRIBUTES=8"));
+            assert!(!packed.iter().any(|d| d == "VORK_RAY_REFRACTION"));
         }
         assert!(defines(true, SCALAR_COVERAGE_ENTRY).iter().any(|define| define == opaque));
+        assert!(defines(true, SCALAR_COVERAGE_ENTRY).iter().any(|define| define == no_tx));
+        assert!(defines(true, SCALAR_COVERAGE_ENTRY).iter().any(|define| define == no_containment));
+        assert!(!entry_source(SCALAR_COVERAGE_ENTRY).contains(",0>("));
+
+        assert!(defines(true, PREPARED_OPAQUE_SCALAR_COVERAGE_ENTRY).iter().any(|define| define == opaque));
+        assert!(!defines(true, PREPARED_OPAQUE_SCALAR_COVERAGE_ENTRY).iter().any(|d| d == "VORK_CAMERA_PREPARED_HAIR"));
+
+        // Verify typed descriptors cover environment, opaque-slot, threadgroup,
+        // and entry metadata consistently with generated entry sources.
+        let mut names = std::collections::HashSet::new();
+        for recipe in RECIPES {
+            assert!(names.insert(recipe.stage), "duplicate camera recipe {}", recipe.stage);
+            let source = recipe.entry_source();
+            assert!(source.contains(&format!("void {}(", recipe.entry)), "{}", recipe.stage);
+            assert!(source.contains(&format!("[numthreads({})]", recipe.threads.slang())), "{}", recipe.stage);
+            let defs = recipe.defines(true);
+            assert_eq!(defs.iter().any(|d| d == "VORK_CAMERA_ENVIRONMENT"), recipe.environment);
+            assert_eq!(defs.iter().any(|d| d == "VORK_CAMERA_OPAQUE_SLOTS"), recipe.opaque_slots);
+            assert!(!defs.iter().any(|d| d == "VORK_RASTER_MSAA"), "{}", recipe.stage);
+        }
+    }
+
+    #[test]
+    fn camera_provisional_fallback_respects_opacity_and_shadow_transmission() -> anyhow::Result<()> {
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        let renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Recipes),
+        ))?;
+        let kernel = |stage| ProgramKernel::Decoupled {
+            stage, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0,
+        };
+        let with_program_kind = |mut scene: SlangScene, kind: Option<bool>| {
+            scene.camera_consumers.insert(
+                ShadeStage::EvaluateProgram(1),
+                CameraConsumers { primary_transparent: kind, ..Default::default() },
+            );
+            scene
+        };
+
+        // Ray shadows without connection_transmission: one unified scalar-coverage
+        // fallback (`primary_transparent = -1`) covers opaque, transparent, and mixed bins.
+        let scalar = SlangForward::new(&renderer, true, SlangScene {
+            surface_coverage: true, no_shadow_containment: true, ..Default::default()
+        });
+        for stage in [
+            ShadeStage::EvaluateOpaque, ShadeStage::EvaluatePreparedOpaque,
+            ShadeStage::Evaluate, ShadeStage::EvaluatePrepared,
+        ] {
+            assert_eq!(scalar.camera_provisional_fallback(kernel(stage)).unwrap().name,
+                "camera_1_evaluate_opaque_scalar_coverage");
+        }
+        assert_eq!(scalar.camera_provisional_fallback(kernel(ShadeStage::Compose)).unwrap().name,
+            "camera_1_combine_unfiltered");
+        let opaque_comp = SlangForward::new(&renderer, true, SlangScene {
+            opaque_camera_composition: true, ..Default::default()
+        });
+        assert_eq!(opaque_comp.camera_provisional_fallback(kernel(ShadeStage::Compose)).unwrap().name,
+            "camera_1_combine_opaque_unfiltered");
+        assert!(scalar.camera_provisional_fallback(kernel(ShadeStage::Occupancy)).is_none());
+        assert!(scalar.camera_provisional_fallback(kernel(ShadeStage::PrepareProgram(1))).is_none());
+
+        for kind in [Some(false), Some(true), None] {
+            let f = SlangForward::new(&renderer, true, with_program_kind(SlangScene::default(), kind));
+            assert_eq!(f.camera_provisional_fallback(kernel(ShadeStage::EvaluateProgram(1))).unwrap().name,
+                "camera_1_evaluate_opaque_scalar_coverage");
+        }
+
+        // Ray shadows with connection_transmission never fall back to a
+        // VORK_NO_CONNECTION_TRANSMISSION shipped shader (regardless of shadow containment).
+        for no_shadow_containment in [true, false] {
+            let tx = SlangForward::new(&renderer, true, with_program_kind(SlangScene {
+                connection_transmission: true, no_shadow_containment, ..Default::default()
+            }, Some(false)));
+            for stage in [
+                ShadeStage::EvaluateOpaque, ShadeStage::Evaluate,
+                ShadeStage::EvaluatePreparedOpaque, ShadeStage::EvaluatePrepared,
+                ShadeStage::EvaluateProgram(1),
+            ] {
+                assert!(tx.camera_provisional_fallback(kernel(stage)).is_none());
+            }
+        }
+
+        // Without ray shadows on an unaffected adapter: opaque bins use evaluate_opaque,
+        // and transparent/mixed bins (both specialized and unspecialized) use evaluate.
+        let specialized = |stage| ProgramKernel::Decoupled {
+            stage, features: crate::forward_variant::FEATURE_SPECIALIZED,
+            subsurface: false, emitter_profiles: false, boundaries: 0,
+        };
+        let no_rays = SlangForward::new(&renderer, false, with_program_kind(SlangScene::default(), None));
+        assert_eq!(no_rays.camera_provisional_fallback(specialized(ShadeStage::EvaluateOpaque)).unwrap().name,
+            "camera_0_evaluate_opaque");
+        assert_eq!(no_rays.camera_provisional_fallback(specialized(ShadeStage::Evaluate)).unwrap().name,
+            "camera_0_evaluate");
+        assert_eq!(no_rays.camera_provisional_fallback(specialized(ShadeStage::EvaluateProgram(1))).unwrap().name,
+            "camera_0_evaluate");
+        assert_eq!(no_rays.camera_provisional_fallback(kernel(ShadeStage::Evaluate)).unwrap().name,
+            "camera_0_evaluate");
+        assert_eq!(no_rays.camera_provisional_fallback(kernel(ShadeStage::EvaluateProgram(1))).unwrap().name,
+            "camera_0_evaluate");
+        Ok(())
     }
 
     #[test]
@@ -2036,9 +3404,9 @@ mod tests {
             surface_coverage: true,
             ..Default::default()
         };
-        let selected = SlangForward::new(&renderer, true, false, scene.clone());
+        let selected = SlangForward::new(&renderer, true, scene.clone());
         let fixed = selected.camera_fixed(kernel).unwrap();
-        assert_eq!(fixed.name, "camera_0_1_evaluate_opaque_scalar_coverage");
+        assert_eq!(fixed.name, "camera_1_evaluate_opaque_scalar_coverage");
         assert_eq!(selected.camera_generic(kernel).unwrap().name, fixed.name);
         for excluded in [
             SlangScene { connection_transmission: true, ..scene.clone() },
@@ -2046,13 +3414,47 @@ mod tests {
             SlangScene { evaluated_coverage: true, ..scene.clone() },
             SlangScene { aov_count: 1, ..scene.clone() },
         ] {
-            let generated = SlangForward::new(&renderer, true, false, excluded);
+            let generated = SlangForward::new(&renderer, true, excluded);
             assert!(generated.camera_fixed(kernel).is_none());
             assert!(generated.camera_generic(kernel).is_none());
         }
-        let opaque = SlangForward::new(&renderer, true, false, SlangScene::default());
+        let opaque = SlangForward::new(&renderer, true, SlangScene::default());
         assert!(opaque.camera_fixed(kernel).is_none());
-        assert_eq!(opaque.camera_generic(kernel).unwrap().name, "camera_0_1_evaluate_opaque");
+        assert_eq!(opaque.camera_generic(kernel).unwrap().name, "camera_1_evaluate_opaque");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_compositor_accepts_surface_coverage() -> anyhow::Result<()> {
+        use crate::pipelines::{ProgramKernel, ShadeStage};
+        let renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Recipes),
+        ))?;
+        let kernel = ProgramKernel::Decoupled {
+            stage: ShadeStage::Compose, features: 0, subsurface: false,
+            emitter_profiles: false, boundaries: 0,
+        };
+        let scene = SlangScene {
+            surface_coverage: true,
+            ..Default::default()
+        };
+        let selected = SlangForward::new(&renderer, true, scene.clone());
+        assert_eq!(selected.camera_fixed(kernel).unwrap().name, "camera_1_combine");
+        let unfiltered = SlangForward::new(&renderer, true, SlangScene {
+            no_spatial_lighting: true, ..scene.clone()
+        });
+        assert_eq!(unfiltered.camera_fixed(kernel).unwrap().name, "camera_1_combine_unfiltered");
+        let opaque = SlangForward::new(&renderer, true, SlangScene {
+            opaque_camera_composition: true, ..scene.clone()
+        });
+        assert_eq!(opaque.camera_fixed(kernel).unwrap().name, "camera_1_combine_opaque");
+        for excluded in [
+            SlangScene { aov_count: 1, ..scene.clone() },
+            SlangScene { ranked_coverage: true, ..scene.clone() },
+        ] {
+            let generated = SlangForward::new(&renderer, true, excluded);
+            assert!(generated.camera_fixed(kernel).is_none());
+        }
         Ok(())
     }
 
@@ -2079,12 +3481,12 @@ mod tests {
                 .context("programs")?.native.context("native programs")
         };
         let kernel = ProgramKernel::Decoupled {stage: ShadeStage::EvaluateOpaque, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0};
-        let forward = |programs: &Arc<programs::Native>, transmission: bool, rays: bool| SlangForward::new(&renderer, rays, false,
+        let forward = |programs: &Arc<programs::Native>, transmission: bool, rays: bool| SlangForward::new(&renderer, rays,
             SlangScene {programs: Some(programs.clone()), connection_transmission: transmission, ..Default::default()});
         // Whether the candidates take the full route, and with which programs.
         let route = |forward: &SlangForward| {
             let entry = forward.camera_entry(kernel);
-            forward.scene.with_entry_inputs(false, forward.ray_shadows, false, &entry.main, entry.text.as_deref(), entry.entry,
+            forward.scene.with_entry_inputs(false, false, forward.ray_shadows, &entry.main, entry.text.as_deref(), entry.entry,
                 ShaderInputs::General(entry.kernel), entry.program, |_, args, _, _, _| {
                     args.contains(&"-DVORK_PROGRAM_COVERAGE")
                 })
@@ -2132,6 +3534,29 @@ mod tests {
         }
         let (eight,_)=SlangScene {attributes:8,..Default::default()}.test_entry_inputs("depth",("main_vs","vertex"),None);
         assert!(!eight.iter().any(|arg|arg=="-DVORK_STAGE_SCALARS"));
+        // Compute path stages read attributes from storage buffers into local
+        // structs, where Metal accepts arrays of any length (so >19 named
+        // attributes work on Metal std/path, matching Vulkan).
+        let scene24 = SlangScene { attributes: 24, ..Default::default() };
+        let compute_entry = ("attr24_cs", "compute");
+        let compute_src = "\
+import stream;\n\
+import material;\n\
+RWStructuredBuffer<float4> out_attr;\n\
+[shader(\"compute\")][numthreads(1,1,1)]\n\
+void attr24_cs(uint3 id : SV_DispatchThreadID) {\n\
+    Varying v = {};\n\
+    v.attr_extra[15] = float4(1.0, 2.0, 3.0, 4.0);\n\
+    let _uv = material_uv(v, float2(0.0), float2(0.0), float2(0.0), float2(0.0));\n\
+    out_attr[id.x] = material_attributes[23];\n\
+}\n";
+        let code = scene24.with_entry_inputs(true, false, false, "attr24_test", Some(compute_src), compute_entry, ShaderInputs::General(None), None, |modules, args, _, _, _| {
+            assert!(!args.contains(&"-DVORK_STAGE_SCALARS"), "{args:?}");
+            assert!(args.contains(&"-DVORK_ATTRIBUTES=24"), "{args:?}");
+            vork_slang::Compiler::discover().compile_modules(modules, "attr24_test", &[compute_entry], args)
+        })?;
+        let source = String::from_utf8(code)?;
+        vork_slang::metal_source::validate(&source)?;
         Ok(())
     }
 
@@ -2146,7 +3571,7 @@ mod tests {
         let veil = |opacity: f32| serde_json::json!({
             "source": format!("import vork; struct Inputs {{}}; Closure surface(ShadingContext ctx, Inputs i) {{Closure c = {{}}; c.geometry_opacity = ctx.POSITION.x > 0. ? {opacity} : 0.; return c;}}"),
         });
-        let install = |opacity: f32| -> anyhow::Result<programs::Programs> {
+        let install = |opacity: f32| -> anyhow::Result<_> {
             let scene = crate::test_scene(serde_json::json!({
                 "version": 2,
                 "materials": {"bin": {"program": "bin"}, "veil": {"program": "veil", "opacity": "transmittance"}},
@@ -2158,19 +3583,23 @@ mod tests {
             }), &base)?;
             let instances = ["bin", "veil"].map(|name| programs::instance(&scene, name).map(|i| (name, i.expect("program material"))));
             let instances = instances.into_iter().collect::<anyhow::Result<Vec<_>>>()?;
-            programs::install(&renderer, &scene, instances.iter().map(|(name, i)| (*name, i)), &base, false)?.context("programs")
+            let installed = programs::install(&renderer, &scene, instances.iter().map(|(name, i)| (*name, i)), &base, false)?.context("programs")?;
+            let tag = |index: usize| installed.pack(&instances[index].1, &Default::default(), &scene, &base).map(|p| p.0);
+            let tags = (tag(0)?, tag(1)?);
+            Ok((installed, tags))
         };
-        let kernel = ProgramKernel::Decoupled {stage: ShadeStage::EvaluateProgram(1), features: 0, subsurface: false, emitter_profiles: false, boundaries: 0};
-        let key = |programs: &programs::Programs, casters: bool, rays: bool| -> anyhow::Result<blake3::Hash> {
+        let key = |(programs, (bin, veil)): &(programs::Programs, (u32, u32)), casters: bool, rays: bool| -> anyhow::Result<blake3::Hash> {
+            let stage = ShadeStage::EvaluateProgram(*bin);
+            let kernel = ProgramKernel::Decoupled {stage, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0};
             let native = programs.native.clone().context("native programs")?;
             assert!(native.capabilities.coverage, "the veil's opacity varies");
-            let casters = casters.then(|| programs.camera_subset(&[2].into(), 0)).transpose()?.map(Arc::new);
+            let casters = casters.then(|| programs.camera_subset(&[*veil].into(), 0)).transpose()?.map(Arc::new);
             let scene = SlangScene {
                 programs: Some(native),
-                camera_consumers: [(ShadeStage::EvaluateProgram(1), CameraConsumers {primary_transparent: Some(false), casters, ..Default::default()})].into(),
+                camera_consumers: [(stage, CameraConsumers {primary_transparent: Some(false), casters, ..Default::default()})].into(),
                 ..Default::default()
             };
-            SlangForward::new(&renderer, rays, false, scene).kernel_input_key(kernel, false)
+            SlangForward::new(&renderer, rays, scene).kernel_input_key(kernel, false)
         };
         let (light, dark) = (install(0.35)?, install(0.6)?);
         let table_free = key(&light, false, false)?;
@@ -2263,7 +3692,7 @@ mod tests {
                 ..Default::default()
             };
             let entry = ("path_material", "callable");
-            let bytes = material.with_entry_inputs(false, true, false, "path_material",
+            let bytes = material.with_entry_inputs(false, false, true, "path_material",
                 Some(&source), entry, ShaderInputs::General(None), None, |modules, args, _, _, _| {
                     let mut args = args.to_vec();
                     args.extend(["-profile", "spirv_1_5"]);
@@ -2350,6 +3779,12 @@ mod tests {
         assert_eq!(check(&scene, 0)?, 0);
         let pane_checked = check(&scene, 9)?;
         assert!(pane_checked > 0, "pane fixture did not instantiate a candidate loop");
+        scene.pane_connection = false;
+        scene.thin_sheet_connection = true;
+        assert_eq!(check(&scene, 0)?, 0);
+        assert_eq!(check(&scene, 4)?, 0);
+        let thin_checked = check(&scene, 9)?;
+        assert!(thin_checked > 0, "thin-sheet resolve fixture did not instantiate a candidate loop");
         Ok(())
     }
 
@@ -2396,9 +3831,9 @@ mod tests {
             subsurface:false, emitter_profiles:false, boundaries:0,
         };
         for rays in [false,true] {
-            let shader=SlangForward::new(&r,rays,false,SlangScene::default());
+            let shader=SlangForward::new(&r,rays,SlangScene::default());
             assert_eq!(shader.camera_fixed(kernel).unwrap().name,
-                "camera_0_0_classify");
+                "camera_0_classify");
         }
         Ok(())
     }
@@ -2409,13 +3844,11 @@ mod tests {
 impl SlangScene {
     /// Compile-time lamp class of a Surface build. Setup recipes choose flat
     /// or tree at run time; only an environment-only scene drops the local
-    /// proposals. A scene's background direct Surface also fixes a flat plan.
-    fn surface_lamp_class(&self, mode: u32, flight: bool, direct: bool) -> Option<&'static str> {
+    /// proposals.
+    fn surface_lamp_class(&self, mode: u32, flight: bool, _direct: bool) -> Option<&'static str> {
         if mode != SURFACE_STAGE { return None; }
         if self.no_local_surface_sources && !self.path_field_sources && !flight && self.propagation.is_none() {
             Some("-DVORK_NO_LOCAL_SURFACE_SOURCES")
-        } else if direct && self.flat_surface_lamps {
-            Some("-DVORK_FLAT_SURFACE_LAMPS")
         } else {
             None
         }
@@ -2458,15 +3891,57 @@ impl SlangScene {
         self.path_stage_units(&PathTarget::new(r), programs, mode, flight, retained, false)
     }
 
+    /// Build the path stages and invoke `on_callable` on the worker thread as soon
+    /// as each callable unit's SPIR-V is ready so driver library compiles overlap
+    /// with remaining Slang compiles.
+    pub(crate) fn path_stage_code_pipelined(
+        &self,
+        r: &crate::Renderer,
+        programs: &programs::Programs,
+        mode: u32,
+        flight: bool,
+        on_callable: &(dyn Fn(usize, &crate::passes::path::StageCode) -> anyhow::Result<()> + Sync),
+    ) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
+        self.build_path_stage_units(
+            &PathTarget::new(r),
+            programs,
+            mode,
+            flight,
+            None,
+            false,
+            StageBuild::Code,
+            Some(on_callable),
+            None,
+        )
+        .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
+    }
+
     pub(crate) fn path_stage_units(&self, target: &PathTarget, programs: &programs::Programs, mode: u32, flight: bool,
         retained: Option<(&[crate::passes::path::StageCode], &[usize])>, direct: bool) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
-        self.build_path_stage_units(target, programs, mode, flight, retained, direct, StageBuild::Code)
+        self.build_path_stage_units(target, programs, mode, flight, retained, direct, StageBuild::Code, None, None)
+            .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
+    }
+
+    /// Build path stage units for a background specialization worker, stopping
+    /// before unstarted Slang compiles once `cancel` trips.
+    pub(crate) fn path_stage_units_cancellable(
+        &self,
+        target: &PathTarget,
+        programs: &programs::Programs,
+        mode: u32,
+        flight: bool,
+        retained: Option<(&[crate::passes::path::StageCode], &[usize])>,
+        direct: bool,
+        on_callable: Option<&(dyn Fn(usize, &crate::passes::path::StageCode) -> anyhow::Result<()> + Sync)>,
+        cancel: &crate::pipelines::VariantCancel,
+    ) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
+        self.build_path_stage_units(target, programs, mode, flight, retained, direct, StageBuild::Code, on_callable, Some(cancel))
             .map(|units| units.into_iter().map(|unit| unit.expect("render path stage")).collect())
     }
 
     pub(crate) fn check_path_stage(&self, target: &PathTarget, programs: &programs::Programs,
         mode: u32, flight: bool) -> anyhow::Result<()> {
-        self.build_path_stage_units(target, programs, mode, flight, None, false, StageBuild::Check)?;
+        self.build_path_stage_units(target, programs, mode, flight, None, false, StageBuild::Check, None, None)?;
         Ok(())
     }
 
@@ -2474,7 +3949,7 @@ impl SlangScene {
     /// Missing prepared inputs defer admission to the worker without invoking Slang.
     pub(crate) fn installed_stage_units(&self, target: &PathTarget, programs: &programs::Programs,
         mode: u32, flight: bool) -> anyhow::Result<Vec<crate::passes::path::StageCode>> {
-        self.build_path_stage_units(target, programs, mode, flight, None, false, StageBuild::Installed)?
+        self.build_path_stage_units(target, programs, mode, flight, None, false, StageBuild::Installed, None, None)?
             .into_iter().map(|unit| unit.context("missing prepared stage")).collect()
     }
 
@@ -2483,7 +3958,7 @@ impl SlangScene {
     #[cfg(test)]
     pub(crate) fn path_stage_key_units(&self, target: &PathTarget, programs: &programs::Programs,
         mode: u32, flight: bool) -> anyhow::Result<Vec<Option<crate::passes::path::StageCode>>> {
-        self.build_path_stage_units(target, programs, mode, flight, None, false, StageBuild::Key)
+        self.build_path_stage_units(target, programs, mode, flight, None, false, StageBuild::Key, None, None)
     }
 
     /// The cache file and compiler arguments of the shippable fixed engine this
@@ -2506,7 +3981,10 @@ impl SlangScene {
 
     fn build_path_stage_units(&self, target: &PathTarget, programs: &programs::Programs, mode: u32, flight: bool,
         retained: Option<(&[crate::passes::path::StageCode], &[usize])>, direct: bool,
-        build: StageBuild) -> anyhow::Result<Vec<Option<crate::passes::path::StageCode>>> {
+        build: StageBuild,
+        on_callable: Option<&(dyn Fn(usize, &crate::passes::path::StageCode) -> anyhow::Result<()> + Sync)>,
+        cancel: Option<&crate::pipelines::VariantCancel>) -> anyhow::Result<Vec<Option<crate::passes::path::StageCode>>> {
+        if let Some(cancel) = cancel { cancel.check()?; }
         let check = build == StageBuild::Check;
         #[cfg(test)]
         let key_only = build == StageBuild::Key;
@@ -2532,23 +4010,83 @@ impl SlangScene {
         let mode = requested.installs_for();
         let row = PathStage::of(mode);
         let lit_direction = row.lit_direction && (self.setup_lit_direction || programs.has_lit_direction());
-        let material_stage = requested.material_table;
+        let boundary_no_programs = mode == BOUNDARY_CONTACT_STAGE || (mode == 14 && self.boundary_compute);
+        let boundary_compute = boundary_no_programs && !target.metal && target.supports_builtin_compute;
+        let material_stage = requested.material_table && !boundary_no_programs;
         let mut scene=Self::queued_mesh();
+        if boundary_no_programs { scene.native_curves = false; }
         if variant == Some(MediumFirstOutputs::TriangleGuides) { scene.native_curves = false; }
-        if mode == 0 { scene.native_curves = self.native_curves; }
         // Fixed traversal engines decode the candidate geometry type at traversal.
         // Setup and scene installs must share these engines across geometry mixes.
         let mut medium_bounds = None;
-        let (units, first_medium_unit) = {
+        // On Vulkan, keep one fixed compute SURFACE_STAGE (PreparedPrograms) so
+        // `vork setup` stays inside its 300s budget without compiling duplicate
+        // Surface pipelines. On Metal, setup is ~97s and splitting NoPrograms
+        // saves ~4% on pure built-in scenes (starter) while keeping zero
+        // function tables on SURFACE_STAGE.
+        let prepared_surface = matches!(mode, SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE)
+            && (!target.metal || flight || self.surface_calls.unwrap_or_else(|| programs.has_surface_programs()));
+        let native_closest = mode == CLOSEST_STAGE && self.native_triangle_closest
+            && (target.metal || self.closest_filter_programs.is_empty());
+        let native_shadow = mode == SHADOW_STAGE && self.native_triangle_shadow;
+        let split_shadow = self.split_shadow && matches!(mode, SHADOW_STAGE | SHADOW_SHADING_STAGE);
+        let split_shadow_trace = mode == SHADOW_STAGE && self.split_shadow;
+        let direct_coverage = direct && !target.metal
+            && matches!(mode, CLOSEST_STAGE | SHADOW_STAGE | SHADOW_SHADING_STAGE);
+        let empty_traversal = !direct_coverage && matches!(mode, CLOSEST_STAGE | SHADOW_STAGE)
+            && (native_shadow || split_shadow_trace || native_closest
+                || self.stage_active_callables(mode).is_some_and(|s| s.is_empty()));
+        let vm_stage = self.vm_uses_stage(mode)
+            && !direct
+            && !direct_coverage
+            && !boundary_no_programs
+            && variant.is_none();
+        let (units, first_medium_unit) = if matches!(mode, SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE) {
+            scene.mesh_surface_calls = true;
+            let shell = if prepared_surface {
+                programs::callable::prepared_surface_shell()?
+            } else {
+                programs::callable::empty_surface_shell()?
+            };
+            scene.programs = Some(Arc::new(shell));
+            (Vec::new(), 0)
+        } else if boundary_no_programs {
+            scene.mesh_surface_calls = true;
+            let shell = programs::callable::empty_surface_shell()?;
+            scene.programs = Some(Arc::new(shell));
+            (Vec::new(), 0)
+        } else if vm_stage {
+            scene.mesh_surface_calls = false;
+            let mut shell = programs::callable::vm_surface_shell()?;
+            if row.hair {
+                shell.modules.push(("hair_lighting".into(), include_str!("../shaders/programs/hair_lighting.slang").into()));
+            }
+            scene.programs = Some(Arc::new(shell));
+            (Vec::new(), 0)
+        } else if direct_coverage {
+            let filter_programs = if mode == CLOSEST_STAGE { &self.closest_filter_programs } else { &self.shadow_filter_programs };
+            let mut shell = programs.camera_subset(filter_programs, 0)?;
+            shell.modules.push(("surface_transfer".into(), programs::callable::surface_transfer_module()));
+            scene.revision_files = self.revision_files.clone();
+            scene.installed_inputs = self.installed_inputs.clone();
+            scene.programs = Some(Arc::new(shell));
+            (Vec::new(), 0)
+        } else if empty_traversal {
+            let shell = programs::callable::empty_surface_shell()?;
+            scene.programs = Some(Arc::new(shell));
+            (Vec::new(), 0)
+        } else {
             scene.mesh_surface_calls = true;
             // Every material-table stage uses the same surface callable bank.
-            // The check builds that bank with mode 0, which is always reachable.
-            let requested = if direct && mode == 0 && !self.direct_surface_slots.is_empty() {
+            // The check builds that bank with AUTHORED_SURFACE_STAGE (or mode 2 if absent).
+            let requested = if direct && mode == AUTHORED_SURFACE_STAGE && !self.direct_surface_slots.is_empty() {
                 Some(self.direct_surface_slots.as_slice())
-            } else if direct { None } else if material_stage && (!check || mode == 0) {
+            } else if direct { None } else if !direct && self.vm_native_slots.is_some() && material_stage {
+                self.vm_native_slots.as_deref()
+            } else if material_stage && (!check || mode == AUTHORED_SURFACE_STAGE) {
                 retained.map(|(_, slots)| slots)
             } else { Some(&[][..]) };
-            let (mut shell,mut units)=programs.path_stages(requested, direct && mode == 0, lit_direction)?;
+            let (mut shell,mut units)=programs.path_stages(requested, direct && mode == AUTHORED_SURFACE_STAGE, lit_direction)?;
             let first_medium_unit = units.len();
             if row.hair {
                 shell.modules.push(("hair_lighting".into(), include_str!("../shaders/programs/hair_lighting.slang").into()));
@@ -2590,7 +4128,7 @@ impl SlangScene {
             if direct {
                 scene.revision_files = self.revision_files.clone();
                 scene.installed_inputs = self.installed_inputs.clone();
-                if mode == 0 {
+                if mode == AUTHORED_SURFACE_STAGE {
                     shell.code = format!("import direct_dispatch;\n#define VORK_DIRECT_SURFACE 1\n{}", shell.code);
                 } else {
                     let medium = Arc::make_mut(scene.medium.as_mut().context("direct medium stage without a medium")?);
@@ -2604,6 +4142,7 @@ impl SlangScene {
                     medium.point = format!("import {module};\n#define VORK_DIRECT_MEDIUM(slot,payload) {call}\n{}", medium.point);
                 }
             }
+            shell.modules.push(("surface_transfer".into(), programs::callable::surface_transfer_module()));
             scene.programs=Some(Arc::new(shell));
             (units, first_medium_unit)
         };
@@ -2616,30 +4155,54 @@ impl SlangScene {
         }
         scene.queued=true;
         anyhow::ensure!(!requested.entry.is_empty(), "path stage {stage} has no program of its own");
-        let entry = requested.entry.to_string();
+        let entry = if (matches!(mode, SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE) && !prepared_surface) || boundary_no_programs {
+            requested.entry.replace("<Programs>", "<NoPrograms>")
+        } else {
+            requested.entry.to_string()
+        };
         let stage_source = include_str!("passes/path_stages.slang");
         let lit_receiver_layout = crate::passes::path::LitReceiver::shader_layout(
             lit_direction,
         );
-        let photon_source=if self.photon_bounds.is_some() && row.photon {include_str!("passes/path_photons.slang")} else {""};
-        let pane_source;
-        let pane_connection = matches!(mode, 0 | 9) && self.pane_connection;
-        let stage_source = if pane_connection {
-            pane_source = format!("#define VORK_PANE_CONNECTION 1\n#define VORK_PANE_SCALAR_MISMATCH(c) {}\n{stage_source}\n{}",
-                crate::materials::PANE_SCALAR_MISMATCH, include_str!("passes/pane_connection.slang"));
-            &pane_source
+        let photon_source = if row.photon { include_str!("passes/path_photons.slang") } else { "" };
+        let stage_source_owned;
+        let pane_connection = matches!(mode, SURFACE_STAGE | 9 | PHOTON_SURFACE_STAGE) && self.pane_connection;
+        let thin_sheet_connection = matches!(mode, SURFACE_STAGE | 9) && self.thin_sheet_connection;
+        let stage_source = if pane_connection || thin_sheet_connection {
+            let mut prefix = String::new();
+            let mut suffix = String::new();
+            if pane_connection {
+                prefix.push_str(&format!("#define VORK_PANE_CONNECTION 1\n#define VORK_PANE_SCALAR_MISMATCH(c) {}\n",
+                    crate::materials::PANE_SCALAR_MISMATCH));
+                suffix.push('\n');
+                suffix.push_str(include_str!("passes/pane_connection.slang"));
+            }
+            if thin_sheet_connection {
+                prefix.push_str("#define VORK_THIN_ROUGH_CONNECTION 1\n");
+                if mode == SURFACE_STAGE {
+                    prefix.push_str("#define VORK_THIN_ROUGH_SURFACE 1\n");
+                } else if mode == 9 {
+                    prefix.push_str("#define VORK_THIN_ROUGH_RESOLVE 1\n");
+                }
+                suffix.push('\n');
+                suffix.push_str(include_str!("passes/thin_sheet_connection.slang"));
+            }
+            stage_source_owned = format!("{prefix}{stage_source}{suffix}");
+            &stage_source_owned
         } else { stage_source };
         let medium_sensor = stage_variant.medium_sensor;
         let flight_sensor = stage_variant.flight_sensor;
         let mut invocation="catcher_without_cg=catcher_pass(); catcher_enabled=has_catcher_film();".to_owned();
+        if vm_stage {
+            invocation.push_str("path_vm_table_base=path_settings.vm_materials.x;");
+        }
         if flight_sensor {
             invocation.push_str("path_camera_callable_base=path_settings.authored_flight.y+1u;");
         } else if medium_sensor {
             invocation.push_str("path_camera_callable_base=material_words[frame.medium.x+17u];");
         }
         let metal = target.metal;
-        let builtin_compute = target.supports_builtin_compute && !metal && mode == SURFACE_STAGE && !flight
-            && !self.surface_calls.unwrap_or_else(|| programs.has_surface_programs());
+        let builtin_compute = target.supports_builtin_compute && !metal && (vulkan_compute_stage(mode, flight, target.blackwell_vulkan) || boundary_compute || vm_stage);
         let group_width = if builtin_compute { crate::passes::path::BUILTIN_SURFACE_WIDTH } else { crate::passes::path::GROUP_WIDTH };
         // The indirect dimension kernel and stage entry use the same grid. Keep the source
         // portable between release preparation and real Metal devices.
@@ -2647,11 +4210,29 @@ impl SlangScene {
             target.group_row
         } else { 1 };
         let wrapper=if builtin_compute {
-            format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ uint word=path_settings.propagation.z==PATH_MARKER_WALK_EXIT ? PATH_QUEUE_WALK_EXIT : PATH_QUEUE_SURFACE; if(id.x < path_pixels[header(word)]) {{ {invocation} shade_opaque<NoPrograms>(id); }} }}")
+            let surface_program = if prepared_surface { "Programs" } else { "NoPrograms" };
+            if mode == AUTHORED_SURFACE_STAGE {
+                format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ uint word=path_settings.propagation.z==PATH_MARKER_WALK_EXIT_AUTHORED ? PATH_QUEUE_WALK_EXIT_AUTHORED : PATH_QUEUE_AUTHORED_SURFACE; if(id.x < path_pixels[header(word)]) {{ {invocation} prepare_authored_surface<Programs>(id); }} }}")
+            } else if mode == PHOTON_SURFACE_STAGE {
+                format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ if(id.x < path_pixels[header(PATH_QUEUE_SURFACE)]) {{ {invocation} shade_photon_surface<{surface_program}>(id); }} }}")
+            } else if mode == PHOTON_GATHER_STAGE {
+                format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ uint word=path_settings.propagation.z==PATH_MARKER_WALK_EXIT_PHOTON_GATHER ? PATH_QUEUE_WALK_EXIT : PATH_QUEUE_SURFACE; if(id.x < path_pixels[header(word)]) {{ {invocation} shade_photon_gather<{surface_program}>(id); }} }}")
+            } else if mode == SURFACE_STAGE {
+                format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ uint word=path_settings.propagation.z==PATH_MARKER_WALK_EXIT ? PATH_QUEUE_WALK_EXIT : PATH_QUEUE_SURFACE; if(id.x < path_pixels[header(word)]) {{ {invocation} shade_opaque<{surface_program}>(id); }} }}")
+            } else if mode == 10 {
+                format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 gid:SV_GroupID, uint3 lid:SV_GroupThreadID) {{ {invocation} uint count=path_pixels[header(PATH_QUEUE_REGION_PREFIX)]; uint steps=gid.x<count ? (count-1u-gid.x)/65535u+1u : 0u; for(uint step=0u; step<steps; ++step) {{ prefix_regions_group(gid.x+step*65535u, lid.x); }} }}")
+            } else {
+                let entry = entry.replace("DispatchRaysIndex()", "id");
+                let Launch::Queue(word) = row.launch else {
+                    unreachable!("Vulkan compute path stage {mode} must use a queue launch");
+                };
+                format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ if(id.x < path_pixels[header({word}u)]) {{ {invocation} {entry}; }} }}")
+            }
         } else if metal {
             let entry=entry.replace("DispatchRaysIndex()", "id").replace("DispatchRaysDimensions().x", "path_settings.metal_dispatch.y");
             let bound=match row.launch {
-                Launch::Camera=>"((asuint(path_settings.adaptive.w)&PATH_ADAPTIVE)!=0u && path_settings.pool.y==1u ? path_pixels[header(path_settings.pool.w*round_words+PATH_QUEUE_SURFACE)] : path_settings.metal_dispatch.z)".to_owned(),Launch::Image=>"path_image_size().x".to_owned(),Launch::Admission=>"path_settings.metal_dispatch.z".to_owned(),Launch::CatcherCamera=>"path_pixels[PATH_CATCHER_DISPATCH]".to_owned(),Launch::Reset=>"path_settings.metal_dispatch.y".to_owned(),
+                Launch::Camera=>"(path_settings.propagation.z==PATH_MARKER_REFILL_CAMERA ? path_pixels[PATH_STREAM_REFILL_DISPATCH] : path_settings.metal_dispatch.z)".to_owned(),Launch::Image=>"path_image_size().x".to_owned(),Launch::CatcherCamera=>"path_pixels[PATH_CATCHER_DISPATCH]".to_owned(),Launch::Reset=>"path_settings.metal_dispatch.y".to_owned(),
+                Launch::StreamRefill=>"path_pixels[PATH_STREAM_REFILL_DISPATCH]".to_owned(),
                 Launch::Queue(word)=>{
                     let word=row.alias().and_then(|alias| Some((alias.marker, alias.queue_word()?))).map_or_else(||word.to_string(),
                         |(marker,alternate)|format!("(path_settings.propagation.z=={marker}u ? {alternate}u : {word}u)"));
@@ -2659,17 +4240,23 @@ impl SlangScene {
                 }
             };
             let flatten = match row.launch {
-                Launch::Camera | Launch::CatcherCamera => "if(id.x>=path_settings.metal_dispatch.z) return; if(path_settings.propagation.z==PATH_MARKER_ADMIT_CATCHER || ((asuint(path_settings.adaptive.w)&PATH_ADAPTIVE)!=0u && path_settings.pool.y==1u)) id.x+=id.y*path_settings.metal_dispatch.z;",
-                Launch::Reset | Launch::Image | Launch::Admission => "",
-                Launch::Queue(_) => "id.x += id.y * group_row * group_width;",
+                Launch::Camera => "if(path_settings.propagation.z==PATH_MARKER_REFILL_CAMERA) { id.x+=id.y*group_row*group_width; } else { if(id.x>=path_settings.metal_dispatch.z) return; }",
+                Launch::CatcherCamera => "if(id.x>=path_settings.metal_dispatch.z) return; id.x+=id.y*path_settings.metal_dispatch.z;",
+                Launch::Reset | Launch::Image => "",
+                Launch::Queue(_) | Launch::StreamRefill => "id.x += id.y * group_row * group_width;",
             };
             format!("[shader(\"compute\")][numthreads({group_width},1,1)] void path_raygen(uint3 id:SV_DispatchThreadID) {{ {flatten} if(id.x < {bound}) {{ {invocation} {entry}; }} }}")
         } else { format!("[shader(\"raygeneration\")] void path_raygen() {{ {invocation} {entry}; }}") };
-        let body=format!("import vork_constants; import staged_transport; import frame; import variant;\n{}\nstatic const uint group_width = {group_width}u, group_row = {group_row}u;\n{lit_receiver_layout}{stage_source}\n{photon_source}\n",scene.programs.as_ref().context("missing surface programs")?.code);
+        let transfer_helpers = programs::callable::closure_transfer_helpers();
+        let dispatch = scene.programs.as_ref().map_or("typedef NoPrograms Programs;", |p| p.code.as_str());
+        let body=format!("import vork_constants; import staged_transport; import frame; import variant; import closure; import surface_transfer;\n{dispatch}\nstatic const uint group_width = {group_width}u, group_row = {group_row}u;\n{transfer_helpers}{lit_receiver_layout}{stage_source}\n{photon_source}\n");
         let raygen=format!("{body}{wrapper}");
         // The medium leg's callable is compiled from the raygen's own source and
         // arguments, so the leg runs the same code on either side of the call.
-        let medium_leg_unit = row.medium_leg_unit && target.split_medium_leg;
+        // Vulkan ray-tracing pipelines always split this leg out of the chord
+        // loop so drivers do not duplicate or corrupt continuation state across
+        // nested loop CallShader sites (RADV ACO < 25.3.4, NVIDIA 595.91.07).
+        let medium_leg_unit = row.medium_leg_unit && !metal;
         let medium_leg_source = medium_leg_unit.then(|| format!(
             "{body}{}(inout MediumLegCall call) {{ medium_leg_unit<Programs>(call); }}", programs::callable::CALLABLE_ENTRY));
         let trace_libraries = std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some();
@@ -2683,20 +4270,58 @@ impl SlangScene {
                 "event": "path_stage_compile", "entry": main, "mode": mode, "seconds": seconds,
             }));
         };
-        let compile=|scene:&Self, inputs, main:&str, entry, source:&str| {
+        let metal_callable_table = target.metal
+            && !empty_traversal
+            && !boundary_no_programs
+            && !direct_coverage
+            && !direct
+            && !vm_stage
+            && requested.metal_callables.active(flight);
+        let compile=|scene:&Self, inputs, main:&'static str, entry, source:&str| {
+            if let Some(cancel) = cancel { cancel.check()?; }
             let stage_program = path_stage_program(main);
-            let code = scene.with_entry_inputs(metal, true,false,main,Some(source),entry,inputs,None,|modules,args,ids,inputs,mut transforms| {
+            let callable_table = metal_callable_table && main == "path_raygen";
+            let code = scene.with_entry_inputs(metal, false, true,main,Some(source),entry,inputs,None,|modules,args,ids,inputs,mut transforms| {
                 // Keep the general shadow blocker's hit and optical routines out of
-                // line. Surface shading samples the dielectric in its albedo integral,
-                // where a native call per quadrature point slows warm frames.
-                if stage_program && mode==SHADOW_SHADING_STAGE && !no_film {
+                // line on RT pipelines. Surface shading samples the dielectric in
+                // its albedo integral, where a native call per quadrature point
+                // slows warm frames. VM compute stages must clear OpFunction
+                // DontInline: retaining nested DontInline on vm_tex_* helpers
+                // inside the VM loop causes libnvidia-gpucomp to blow up past
+                // 38 GiB / >450 s on Blackwell (issue #6466) and violates the
+                // Blackwell compute DontInline rule (issue #5865).
+                if stage_program && mode == SHADOW_SHADING_STAGE && !no_film && !vm_stage {
                     transforms.driver_inline=false;
                 }
                 let compiler=vork_slang::Compiler::discover();
                 let cache=|hash|target.disk_cache.path("path-stage",if main=="path_material" {2} else {1},hash);
                 let mut args=args.to_vec();
-                if stage_program && self.area_spread != Some(true) {
-                    args.push("-DVORK_NO_AREA_SPREAD");
+                if stage_program && mode == AUTHORED_SURFACE_STAGE {
+                    args.push("-DVORK_AUTHORED_SURFACE_STAGE");
+                }
+                if stage_program && vm_stage {
+                    if mode == AUTHORED_SURFACE_STAGE {
+                        args.push("-DVORK_AUTHORED_SURFACE_VM");
+                    }
+                    args.push("-DVORK_VM_MATERIALS");
+                }
+                if stage_program && boundary_no_programs {
+                    args.push("-DVORK_NO_IMPLICIT");
+                    if self.boundary_constant_only {
+                        args.push("-DVORK_CONSTANT_BOUNDARY_ONLY");
+                    }
+                    if mode == 14 {
+                        args.push("-DVORK_NO_BOUNDARY_CONTACTS");
+                        if !self.boundary_no_contacts {
+                            args.push("-DVORK_BOUNDARY_DEFER_CONTACTS");
+                        }
+                    }
+                }
+                if stage_program && builtin_compute && mode == 10 {
+                    args.push("-DVORK_REGION_PREFIX_GROUP");
+                }
+                if stage_program && row.photon {
+                    args.push("-DVORK_PHOTON_STAGE");
                 }
                 if stage_program && mode == 32 && single_density
                     && self.medium.as_ref().is_some_and(|medium| !medium.local_lights) {
@@ -2705,14 +4330,24 @@ impl SlangScene {
                 if stage_program {
                     args.extend(STAGE_PRUNES.iter().filter(|prune| prune.applies(self, mode, flight)).map(|prune| prune.define));
                 }
-                if !metal && main == "path_raygen" && mode == SURFACE_STAGE && !self.gltf_dielectric_specular {
+                if !metal && main == "path_raygen" && matches!(mode, SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE) && !self.gltf_dielectric_specular {
                     args.push("-DVORK_OPENPBR_SPECULAR");
                 }
-                if main == "path_raygen" {
-                    args.extend(self.surface_lamp_class(mode, flight, direct));
+                if !metal && stage_program && matches!(mode, SURFACE_STAGE | PHOTON_SURFACE_STAGE | PHOTON_GATHER_STAGE) {
+                    args.push("-DVORK_PATH_SURFACE_SLANG_OUTLINE");
                 }
-                if stage_program && variant.is_some() && requested.material_table {
-                    args.push("-DVORK_MEDIUM_CAMERA_COVERAGE");
+                if stage_program && target.inline_first_guides()
+                    && matches!(mode, SURFACE_STAGE | 27 | crate::passes::path::stages::FIRST_OUTPUTS_STAGE)
+                {
+                    args.push("-DVORK_INLINE_FIRST_GUIDES");
+                }
+                if main == "path_raygen" {
+                    if let Some(class) = self.surface_lamp_class(mode, flight, direct) {
+                        args.push(class);
+                        if class == "-DVORK_NO_LOCAL_SURFACE_SOURCES" {
+                            args.push("-DVORK_NO_AREA_SPREAD");
+                        }
+                    }
                 }
                 if stage_program && variant == Some(MediumFirstOutputs::TriangleGuides) {
                     args.push("-DVORK_TRIANGLE_GUIDES");
@@ -2727,18 +4362,31 @@ impl SlangScene {
                 if stage_program && !flight && row.lamp_hits && self.shared_lamp_hits {
                     args.push("-DVORK_SHARED_LAMP_HITS");
                 }
-                if metal && stage_program && mode==CLOSEST_STAGE && self.native_triangle_closest {
+                if stage_program && native_closest {
                     args.push("-DVORK_NATIVE_TRIANGLE_CLOSEST");
-                    if !self.closest_filter_programs.is_empty() { args.push("-DVORK_FILTERED_TRIANGLE_CLOSEST"); }
+                    if metal && self.native_curve_closest { args.push("-DVORK_NATIVE_CURVE_CLOSEST"); }
+                    if metal && !self.closest_filter_programs.is_empty() { args.push("-DVORK_FILTERED_TRIANGLE_CLOSEST"); }
                 }
-                if stage_program && self.photon_bounds.is_some() && row.photon {
-                    args.push("-DVORK_PHOTON_CAUSTICS");
+                if stage_program && native_shadow {
+                    args.push("-DVORK_NATIVE_TRIANGLE_SHADOW");
+                    if metal && self.native_curve_shadow { args.push("-DVORK_NATIVE_CURVE_SHADOW"); }
+                }
+                if stage_program && split_shadow {
+                    args.push("-DVORK_SPLIT_SHADOW");
+                }
+                if stage_program && direct_coverage {
+                    args.push("-DVORK_DIRECT_COVERAGE");
+                }
+                if stage_program && ((mode == CLOSEST_STAGE && self.opaque_procedural_closest)
+                    || (mode == SHADOW_STAGE && self.opaque_procedural_shadow))
+                {
+                    args.push("-DVORK_OPAQUE_PROCEDURAL");
                 }
                 let fixed_engine = stage_program && !args.contains(&"-I") && inputs.is_empty();
                 if stage_program && no_film {
                     args.push("-DVORK_NO_FILM");
                     if mode == SURFACE_STAGE && self.surface_response == SurfaceResponse::Base && !flight
-                        && !self.native_curves && !pane_connection && self.photon_bounds.is_none() {
+                        && !pane_connection && !thin_sheet_connection {
                         args.push(BASE_SURFACE);
                     }
                 }
@@ -2782,14 +4430,19 @@ impl SlangScene {
                     staged_modules.as_slice()
                 } else { modules };
                 let entries=[entry];
+                let math_mode = wgpu::ShaderMathMode::from_safe(
+                    metal && vork_slang::metal_source::requests_safe_math(&args),
+                );
                 // Fixed stages with exclusively embedded imports can ship in the
                 // release bundle. The target flags and full module graph are the key.
                 if fixed_engine {
                     let fixed = !direct && !inline_flight;
                     let sensor_stage_53 = mode == 53 && self.camera.as_ref().is_some_and(|camera| camera.sensor);
                     let code = |bytes| {
-                        let mut code = crate::passes::path::StageCode::new(bytes, fixed);
+                        let mut code = crate::passes::path::StageCode::new_with_math_mode(bytes, fixed, math_mode);
+                        code.unit = main;
                         code.sensor_stage_53 = sensor_stage_53;
+                        code.callable_table = callable_table;
                         code
                     };
                     let engine_inputs = |args: &[&str]| {
@@ -2816,6 +4469,7 @@ impl SlangScene {
                     // check only compiles a caller if the scene changes its shader code.
                     if check && !inline_flight && !medium_sensor && !flight_sensor
                         && !(metal && mode == CLOSEST_STAGE && self.native_triangle_closest)
+                        && !(mode == SHADOW_STAGE && (self.native_triangle_shadow || self.split_shadow))
                     {
                         return Ok(None);
                     }
@@ -2824,12 +4478,19 @@ impl SlangScene {
                     }
                     let flight = path_compile_lock(&path);
                     let _flight = flight.lock().unwrap();
+                    if let Some(cancel) = cancel { cancel.check()?; }
                     if let Some(bytes) = read_engine(&path) { return Ok(Some(code(bytes))); }
                     let start = std::time::Instant::now();
                     if fixed && medium_first_outputs && !self.setup_catalogue {
                         vork_slang::progress::line("Render: compiling the medium first-output pipeline for first use".into());
                     }
-                    let mut bytes = compiler.compile_modules(modules, main, &entries, &args)?;
+                    let mut bytes = compiler.compile_modules_with_work(
+                        modules,
+                        main,
+                        &entries,
+                        &args,
+                        vork_slang::compile_memory::SlangStage::Path,
+                    )?;
                     if transforms.localize_blends { bytes = compiler.localize_native_blends(&bytes)?; }
                     if transforms.driver_inline {
                         vork_slang::spirv::allow_driver_inlining(&mut bytes)?;
@@ -2845,16 +4506,20 @@ impl SlangScene {
                     let mut hash = transforms.prefix((0, 0, 0));
                     hash.update(&identity.identity);
                     let bytes = crate::disk_cache::read(&cache(hash.finalize())).context("missing prepared path module")?;
-                    return Ok(Some(crate::passes::path::StageCode::from(bytes)));
+                    let mut code = crate::passes::path::StageCode::new_with_math_mode(bytes, false, math_mode);
+                    code.unit = main;
+                    code.callable_table = callable_table;
+                    return Ok(Some(code));
                 }
                 let receipt=programs::native_input_receipt_path(&cache,&compiler,modules,main,&entries,&args,ids,inputs)?;
                 let flight = path_compile_lock(&receipt);
                 let _flight=flight.lock().unwrap();
+                if let Some(cancel) = cancel { cancel.check()?; }
                 let started=std::time::Instant::now();
-                let (identity,prepared)=programs::native_input_identity(&cache,&compiler,modules,main,&entries,&args,ids,inputs)?;
+                let (identity,prepared)=programs::native_input_identity_with_work(&cache,&compiler,modules,main,&entries,&args,ids,inputs,vork_slang::compile_memory::SlangStage::Path)?;
                 let (bytes,input)=programs::native_code(identity,prepared,inputs,&receipt,|identity| {
                     let mut hash=transforms.prefix((0,0,0)); hash.update(identity); cache(hash.finalize())
-                },||compiler.prepare_identified_modules(modules,main,&entries,&args,ids),|p|{
+                },||compiler.prepare_identified_modules_with_work(modules,main,&entries,&args,ids,vork_slang::compile_memory::SlangStage::Path),|p|{
                     let mut bytes=p.compile()?;
                     trace_compile(main, started);
                     if transforms.localize_blends {bytes=compiler.localize_native_blends(&bytes)?;}
@@ -2862,11 +4527,26 @@ impl SlangScene {
                     finish_path_unit(&compiler, metal, main, bytes)
                 })?;
                 if let Some(installed)=&scene.installed_inputs {installed.lock().unwrap().record(&input)?;}
-                anyhow::Ok(Some(crate::passes::path::StageCode::from(bytes)))
+                let mut code = crate::passes::path::StageCode::new_with_math_mode(bytes, false, math_mode);
+                code.unit = main;
+                code.callable_table = callable_table;
+                anyhow::Ok(Some(code))
             })?;
             if target.check_spirv_shape && !metal && let Some(code) = &code {
-                if builtin_compute && main == "path_raygen" {
-                    vork_slang::spirv::check_compute_surface(&code.bytes)?;
+                // Mode 28 (prepare_boundary_contact), mode 16 (attenuate_connection, for
+                // shadow_skip_ior_scale), mode 9 (resolve_vertex with pane or thin-sheet
+                // connections), and VM compute stages 12/13/14 (shade_shadow,
+                // camera_boundary, prepare_boundary with contacts) intentionally run inline
+                // ray queries on Vulkan compute. Surface/photon/authored-surface/upkeep
+                // stages and callable-free mode 14 (which defers contacts to mode 28) stay
+                // ray-query-free.
+                let ray_query_compute = mode == BOUNDARY_CONTACT_STAGE
+                    || mode == 16
+                    || (mode == 9 && (pane_connection || thin_sheet_connection))
+                    || (vm_stage && matches!(mode, SHADOW_SHADING_STAGE | 13 | 14));
+                if builtin_compute && main == "path_raygen" && !ray_query_compute {
+                    vork_slang::spirv::check_compute_surface(&code.bytes)
+                        .with_context(|| format!("stage {mode} {main} {}", code.digest))?;
                 }
                 let program = self.preparation_program.as_deref().unwrap_or(main);
                 let kind = if entry.1 == "raygeneration" { "raygen" } else { entry.1 };
@@ -2876,6 +4556,11 @@ impl SlangScene {
             }
             anyhow::Ok(code)
         };
+        if native_shadow || split_shadow_trace || (native_closest && !metal) {
+            let inputs = ShaderInputs::StagedPath { medium_bounds: None };
+            let caller = compile(&scene, inputs, "path_raygen", ("path_raygen", if metal { "compute" } else { "raygeneration" }), &raygen)?;
+            return Ok(vec![caller]);
+        }
         if metal && mode == CLOSEST_STAGE && self.native_triangle_closest {
             let inputs = ShaderInputs::StagedPath { medium_bounds: None };
             let caller = compile(&scene,inputs,"path_raygen",("path_raygen","compute"),&raygen)?;
@@ -2885,10 +4570,14 @@ impl SlangScene {
             coverage.hit_attribute_table = true;
             coverage.evaluated_coverage = true;
             coverage.programs = if self.closest_filter_programs.iter().any(|&id| id != 0) {
-                Some(Arc::new(programs.camera_subset(&self.closest_filter_programs, self.aov_count)?))
+                Some(Arc::new(programs.coverage_subset(&self.closest_filter_programs, self.aov_count)?))
             } else { None };
-            let dispatch = coverage.programs.as_ref().map_or("typedef NoPrograms Programs;", |p| p.code.as_str());
-            let source = format!("import surface; import staged_transport; import ray_coverage;\n{dispatch}\n{}", include_str!("passes/closest_coverage.slang"));
+            coverage.program_trace = coverage.programs.as_ref().is_some_and(|p| p.requires_trace);
+            let dispatch = coverage.programs.as_ref().map_or(
+                "import stream; import material; struct ClosestCoverage { static const bool coverage = false; static bool gradient_material(uint object) { return false; } static float coverage_opacity(Varying v, bool entering, Coordinates k) { return authored_base_opacity(material_record(v.object), v.COLOR_0.a); } };",
+                |p| p.code.as_str(),
+            );
+            let source = format!("import surface;\n{dispatch}\n{}", include_str!("passes/closest_coverage.slang"));
             let mut filter = compile(&coverage,inputs,"path_coverage",("path_coverage","compute"),&source)?;
             if let Some(filter) = &mut filter { filter.fixed = coverage.programs.is_none(); }
             return Ok(vec![caller,filter]);
@@ -2898,7 +4587,7 @@ impl SlangScene {
             slots.extend(units.iter().enumerate().filter_map(|(i, unit)|
                 (!check || unit.is_some()).then_some(i + 1)));
         }
-        let compile_unit = |material:&Self,inputs,main:&str,source:&str| {
+        let compile_unit = |material:&Self,inputs,main:&'static str,source:&str| {
             if metal {
                 let begin=source.find("[shader(\"callable\")] void path_material(inout ").context("missing material entry")?;
                 let signature=&source[begin..];
@@ -2908,7 +4597,7 @@ impl SlangScene {
                 let evaluator=signature.replacen("[shader(\"callable\")] void path_material", "void evaluate_unit",1);
                 let source=format!(r#"{prefix}{evaluator}
 struct VorkPayloadRef {{ uint unused; }};
-RWStructuredBuffer<VorkPayloadRef> vork_payload : register(u29);
+[[vk::binding(29,0)]] RWStructuredBuffer<VorkPayloadRef> vork_payload : register(u29);
 T load_payload<T>(T witness,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrinsic_asm "vork_load_payload($0,$1)"; }}
 void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrinsic_asm "vork_store_payload($0,$1)"; }}
 [shader("compute")][numthreads(1,1,1)] void path_material() {{
@@ -2921,13 +4610,21 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
             compile(material,inputs,main,("path_material","callable"),source)
         };
         let build_slot = |&slot: &usize| {
+            if let Some(cancel) = cancel { cancel.check()?; }
             if let Some((code, changed)) = retained && !changed.contains(&slot) { return Ok(Some(code[slot].clone())); }
             if slot==0 {return compile(&scene,ShaderInputs::StagedPath { medium_bounds },"path_raygen",("path_raygen",if metal || builtin_compute {"compute"} else {"raygeneration"}),&raygen).map(|unit| unit.map(|mut code| {code.builtin_compute=builtin_compute; code}));}
-            let unit=units[slot-1].as_ref().expect("requested callable stage");
+            let Some(unit) = units[slot - 1].as_ref() else {
+                return Ok((!key_only && !check).then(crate::passes::path::StageCode::unused));
+            };
+            let opacity_only = unit.code.contains("inout MeshCoverageCall ");
+            let direct_emission_only = unit.code.contains("inout MeshEmissionCall ") && !unit.code.contains("surface_at<");
             let material=Self { revision_files:self.revision_files.clone(),installed_inputs:self.installed_inputs.clone(),
                 programs:Some(Arc::new(unit.clone())),aov_count:unit.aov_count,attributes:0,hit_attribute_table:true,
                 program_trace:unit.requires_trace,
-                procedural_hits:true,native_curves:self.native_curves,mesh_surface_calls:scene.mesh_surface_calls,..Default::default() };
+                opacity_only, direct_emission_only,
+                procedural_hits:self.procedural_hits,path_fields:self.path_fields,
+                no_points:self.no_points,no_gltf_tint:self.no_gltf_tint,
+                native_curves:self.native_curves,mesh_surface_calls:scene.mesh_surface_calls,..Default::default() };
             let source=crate::forward_variant::variant_module(0,false,false,true,None,&unit.code);
             let started = std::time::Instant::now();
             // These evaluators can also be linked directly into the medium
@@ -2938,24 +4635,55 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
                     dense_grids_only: self.medium.as_ref().is_some_and(|native| native.dense_grids_only),
                 }
             } else {
-                ShaderInputs::General(None)
+                ShaderInputs::PathMaterialCallable
             };
             let code = compile_unit(&material, inputs, "path_material", &source)?;
             if trace_libraries && let Some(code) = &code {
                 vork_slang::progress::line(format!("path material input {slot} {} {:.6}s", code.digest, started.elapsed().as_secs_f64()));
             }
+            if let (Some(hook), Some(code)) = (on_callable, &code) {
+                hook(slot, code)?;
+            }
             Ok(code)
+        };
+        // Schedule largest authored material units first (longest-processing-time
+        // order) while preserving original slot indices in the output vector so
+        // heavy Blend/procedural shaders never become late parallel tail stragglers.
+        let build_slots_parallel = |limit: usize| -> anyhow::Result<Vec<Option<crate::passes::path::StageCode>>> {
+            let mut order: Vec<(usize, usize)> = slots.iter().copied().enumerate().collect();
+            order.sort_by(|&(ai, a), &(bi, b)| {
+                let weight = |slot: usize| -> usize {
+                    if slot == 0 {
+                        usize::MAX
+                    } else {
+                        units.get(slot - 1)
+                            .and_then(|u| u.as_ref())
+                            .map_or(0, |u| u.code.len() + u.modules.iter().map(|(_, s)| s.len()).sum::<usize>())
+                    }
+                };
+                weight(b).cmp(&weight(a)).then_with(|| ai.cmp(&bi))
+            });
+            let built = programs::parallel_map_with_limit(&order, limit, |&(_, slot)| build_slot(&slot))?;
+            let mut out = vec![None; slots.len()];
+            for ((idx, _), code) in order.into_iter().zip(built) {
+                out[idx] = code;
+            }
+            Ok(out)
         };
         let compile_environment=|| {
             let env_scene=Self {camera:scene.camera.clone(), environment:self.environment.clone(),
                 revision_files:self.revision_files.clone(),installed_inputs:self.installed_inputs.clone(),..Default::default()};
-            let source=r#"import staged_transport; import frame; import camera_dispatch; import camera_environment;
+            let source=r#"import frame; import vork_prelude; import vork_material_table; import camera_dispatch; import camera_environment;
+                [[vk::binding(27,0)]] StructuredBuffer<uint> path_environment_images : register(t17);
+                export float4 camera_environment_image(uint address,float2 uv) {
+                    return environment_image_at(path_environment_images,material_words,address,uv);
+                }
                 [shader("callable")] void path_material(inout PathCameraRay ray) {
                     ray.weight=primary_environment(frame.medium.z,mul(float4(ray.origin,0.),frame.environment_rotation).xyz,
                         normalize(mul(float4(ray.direction,0.),frame.environment_rotation).xyz),frame.scene.x);
                 }"#;
             compile_unit(&env_scene,ShaderInputs::PathEnvironment,
-                "path_environment_unit",source)
+                PATH_ENVIRONMENT_UNIT,source)
         };
         // The leg follows the propagation and camera units in the callable table.
         let append_medium_leg = |mut code: Vec<Option<crate::passes::path::StageCode>>| -> anyhow::Result<_> {
@@ -2968,7 +4696,7 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
             return Ok(vec![build_slot(&0)?,compile_environment()?]);
         }
         if row.flight == crate::passes::path::stages::Flight::Only && let Some(propagation)=&self.propagation {
-            let mut code=programs::parallel_map_with_limit(&slots,4,build_slot)?;
+            let mut code=build_slots_parallel(4)?;
             // Sensor tables use the slot immediately after the propagation unit.
             if !inline_flight || (mode == 52 && self.camera.as_ref().is_some_and(|c| c.sensor)) {
                 let propagation_scene=Self { propagation:Some(propagation.clone()),revision_files:self.revision_files.clone(),
@@ -2993,7 +4721,7 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
         }
         if let Some(camera) = &self.camera && !camera.units.is_empty()
             && (matches!(row.launch, Launch::Camera | Launch::CatcherCamera) || camera.sensor && row.sensor.appends_camera_units()) {
-            let mut code = programs::parallel_map(&slots, build_slot)?;
+            let mut code = build_slots_parallel(usize::MAX)?;
             if let Some((previous,_)) = retained {
                 code.extend(previous[slots.len()..].iter().cloned().map(Some));
                 return Ok(code);
@@ -3009,10 +4737,223 @@ void store_payload<T>(T value,RWStructuredBuffer<VorkPayloadRef> p) {{ __intrins
             }
             return Ok(code);
         }
-        if slots.len() == 1 {
+        if slots.len() == 1 || retained.is_some_and(|(_, changed)| changed.len() <= 1) {
             // Release preparation keeps each worker's checked imports for the next stage.
-            return append_medium_leg(vec![build_slot(&0)?]);
+            let mut out = Vec::with_capacity(slots.len());
+            for slot in &slots {
+                out.push(build_slot(slot)?);
+            }
+            return append_medium_leg(out);
         }
-        append_medium_leg(programs::parallel_map(&slots, build_slot)?)
+        append_medium_leg(build_slots_parallel(usize::MAX)?)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn secondary_hit_roles_separate_coverage_and_shadow_subsets() {
+    let mut empty_cov = programs::Native::default();
+    empty_cov.code = "import program_dispatch;\nstruct Programs : IProgram {}".into();
+    let mut partial_cov = programs::Native::default();
+    partial_cov.code = "import program_dispatch;\nstruct Programs : IProgram {}".into();
+    partial_cov.modules.push(("program_a".into(), String::new()));
+    partial_cov.modules.push(("program_dispatch".into(), "program_dispatch".into()));
+    let mut all = programs::Native {
+        camera: vec![programs::Native::default(), programs::Native::default()],
+        receivers: Some(Box::new(empty_cov)),
+        ..Default::default()
+    };
+    let mut scene = SlangScene::default();
+    let (cov_ty, cov, sh_ty, sh) = scene.secondary_hit_roles(&all);
+    assert_eq!((cov_ty, cov.is_none(), sh_ty, sh.is_none()), ("NoPrograms", true, "NoPrograms", true));
+
+    all.receivers = Some(Box::new(partial_cov.clone()));
+    let (cov_ty, cov, sh_ty, sh) = scene.secondary_hit_roles(&all);
+    assert_eq!(cov_ty, "CoveragePrograms");
+    assert_eq!(sh_ty, "CoveragePrograms");
+    assert!(sh.is_none());
+    let cov = cov.expect("prefixed coverage dispatcher");
+    assert!(cov.code.contains("struct CoveragePrograms :"));
+    assert!(cov.modules.iter().any(|(name, _)| name == "coverage_program_dispatch"));
+
+    scene.connection_transmission = true;
+    let mut shadow_native = partial_cov;
+    shadow_native.prefix_modules("shadow_", Some("ShadowPrograms"));
+    scene.secondary_shadow_subset = Some(Some(Arc::new(shadow_native)));
+    let (cov_ty, _, sh_ty, sh) = scene.secondary_hit_roles(&all);
+    assert_eq!((cov_ty, sh_ty, sh.is_some()), ("CoveragePrograms", "ShadowPrograms", true));
+
+    scene.secondary_shadow_subset = Some(None);
+    let (_, _, sh_ty, sh) = scene.secondary_hit_roles(&all);
+    assert_eq!((sh_ty, sh.is_none()), ("NoPrograms", true));
+}
+
+#[cfg(test)]
+#[test]
+fn screen_solid_evaluate_o0_scopes_to_blackwell_vulkan_shadowless_screen_refraction() -> anyhow::Result<()> {
+    use crate::forward_variant::{FEATURE_SOLID_TRANSMISSION, FEATURE_SPECIALIZED, FEATURE_TRANSMISSION};
+    use crate::pipelines::{ProgramKernel, ShadeStage};
+
+    let adapter = |name: &str, vendor: u32, device: u32, driver_info: &str, backend: wgpu::Backend| wgpu::AdapterInfo {
+        name: name.into(),
+        vendor,
+        device,
+        device_type: wgpu::DeviceType::DiscreteGpu,
+        device_pci_bus_id: String::new(),
+        driver: if vendor == crate::constants::NVIDIA_VENDOR_ID { "NVIDIA".into() } else { String::new() },
+        driver_info: driver_info.into(),
+        backend,
+        subgroup_min_size: 32,
+        subgroup_max_size: 32,
+        transient_saves_memory: false,
+    };
+
+    // Affected NVIDIA Blackwell Vulkan adapters (PCI IDs 0x2900..=0x2fff and synthetic names).
+    let rtx_5090 = adapter("NVIDIA GeForce RTX 5090", crate::constants::NVIDIA_VENDOR_ID, 0x2b85, "595.112.07", wgpu::Backend::Vulkan);
+    let rtx_pro_6000 = adapter("NVIDIA RTX PRO 6000 Blackwell Server Edition", crate::constants::NVIDIA_VENDOR_ID, 0x2bb5, "620.70.06", wgpu::Backend::Vulkan);
+    let rtx_5080 = adapter("NVIDIA GeForce RTX 5080", crate::constants::NVIDIA_VENDOR_ID, 0x2c02, "595.112.07", wgpu::Backend::Vulkan);
+    let rtx_5070 = adapter("NVIDIA GeForce RTX 5070", crate::constants::NVIDIA_VENDOR_ID, 0x2f04, "595.112.07", wgpu::Backend::Vulkan);
+    let rtx_5060_laptop = adapter("NVIDIA GeForce RTX 5060 Laptop GPU", crate::constants::NVIDIA_VENDOR_ID, 0x2d19, "591.44", wgpu::Backend::Vulkan);
+    let rtx_5090_synthetic = adapter("NVIDIA GeForce RTX 5090", crate::constants::NVIDIA_VENDOR_ID, 0, "595.112.07", wgpu::Backend::Vulkan);
+    for info in [&rtx_5090, &rtx_pro_6000, &rtx_5080, &rtx_5070, &rtx_5060_laptop, &rtx_5090_synthetic] {
+        assert!(nvidia_blackwell_vulkan(info), "expected Blackwell Vulkan match for {info:?}");
+    }
+
+    // Unaffected adapters: same-driver RTX 4090, L4, L40S, RTX 5000/500 Ada, AMD, Metal, DX12.
+    let rtx_4090 = adapter("NVIDIA GeForce RTX 4090", crate::constants::NVIDIA_VENDOR_ID, 0x2684, "595.112.07", wgpu::Backend::Vulkan);
+    let l4 = adapter("NVIDIA L4", crate::constants::NVIDIA_VENDOR_ID, 0x27b8, "595.91.07", wgpu::Backend::Vulkan);
+    let l40s = adapter("NVIDIA L40S", crate::constants::NVIDIA_VENDOR_ID, 0x26b9, "620.70.06", wgpu::Backend::Vulkan);
+    let rtx_5000_ada = adapter("NVIDIA RTX 5000 Ada Generation", crate::constants::NVIDIA_VENDOR_ID, 0x26b2, "595.112.07", wgpu::Backend::Vulkan);
+    let rtx_5000_ada_synthetic = adapter("NVIDIA RTX 5000 Ada Generation", crate::constants::NVIDIA_VENDOR_ID, 0, "595.112.07", wgpu::Backend::Vulkan);
+    let rtx_500_ada_synthetic = adapter("NVIDIA RTX 500 Ada Generation Laptop GPU", crate::constants::NVIDIA_VENDOR_ID, 0, "595.112.07", wgpu::Backend::Vulkan);
+    let amd = adapter("AMD Radeon RX 7900 XTX", 0x1002, 0x744c, "25.3.4", wgpu::Backend::Vulkan);
+    let metal_m4 = adapter("Apple M4", 0, 0, "", wgpu::Backend::Metal);
+    let dx12_5090 = adapter("NVIDIA GeForce RTX 5090", crate::constants::NVIDIA_VENDOR_ID, 0x2b85, "595.112.07", wgpu::Backend::Dx12);
+    for info in [&rtx_4090, &l4, &l40s, &rtx_5000_ada, &rtx_5000_ada_synthetic, &rtx_500_ada_synthetic, &amd, &metal_m4, &dx12_5090] {
+        assert!(!nvidia_blackwell_vulkan(info), "unexpected Blackwell Vulkan match for {info:?}");
+    }
+
+    let scene = SlangScene { no_shadow_containment: true, ..Default::default() };
+    let solid = FEATURE_SPECIALIZED | FEATURE_TRANSMISSION | FEATURE_SOLID_TRANSMISSION;
+    let thin = FEATURE_SPECIALIZED | FEATURE_TRANSMISSION;
+    let eval_table = ProgramKernel::Decoupled {
+        stage: ShadeStage::Evaluate, features: solid, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let eval_prog = ProgramKernel::Decoupled {
+        stage: ShadeStage::EvaluateProgram(1), features: solid, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let eval_prepared = ProgramKernel::Decoupled {
+        stage: ShadeStage::EvaluatePrepared, features: solid, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let eval_unspecialized = ProgramKernel::Decoupled {
+        stage: ShadeStage::Evaluate, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let eval_thin = ProgramKernel::Decoupled {
+        stage: ShadeStage::Evaluate, features: thin, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let eval_opaque = ProgramKernel::Decoupled {
+        stage: ShadeStage::EvaluateOpaque, features: solid, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+
+    // Blackwell Vulkan + shadowless + screen refraction + solid transmission uses -O0 and bypasses shipped -O2 shaders.
+    assert!(scene.screen_solid_evaluate_o0(false, true, false, Some(eval_table)));
+    assert!(scene.screen_solid_evaluate_o0(false, true, false, Some(eval_prepared)));
+    assert!(scene.screen_solid_evaluate_o0(false, true, false, Some(eval_prog)));
+    assert!(scene.screen_solid_evaluate_o0(false, true, false, Some(eval_unspecialized)));
+    assert!(scene.shipped_surface_interface(eval_table, false, true, false).is_none());
+
+    // Unaffected Vulkan adapters keep shipped shaders and provisional fallbacks.
+    assert!(!scene.screen_solid_evaluate_o0(false, false, false, Some(eval_table)));
+    assert!(!scene.screen_solid_evaluate_o0(false, false, false, Some(eval_prepared)));
+    assert!(!scene.screen_solid_evaluate_o0(false, false, false, Some(eval_prog)));
+    assert!(!scene.screen_solid_evaluate_o0(false, false, false, Some(eval_unspecialized)));
+    assert_eq!(scene.shipped_surface_interface(eval_table, false, false, false), Some((0, false)));
+
+    // Metal, ray shadows, ray refraction, environment refraction, thin-only, and opaque stay unchanged even on Blackwell.
+    assert!(!scene.screen_solid_evaluate_o0(true, true, false, Some(eval_table)));
+    assert!(!scene.screen_solid_evaluate_o0(false, true, true, Some(eval_table)));
+    assert!(!scene.screen_solid_evaluate_o0(false, true, false, Some(eval_thin)));
+    assert!(!scene.screen_solid_evaluate_o0(false, true, false, Some(eval_opaque)));
+    let env_only = SlangScene { no_screen_refraction: true, ..scene.clone() };
+    assert!(!env_only.screen_solid_evaluate_o0(false, true, false, Some(eval_table)));
+    let ray_refract = SlangScene { ray_refraction: true, ..scene.clone() };
+    assert!(!ray_refract.screen_solid_evaluate_o0(false, true, false, Some(eval_table)));
+
+    // End-to-end SlangForward selection on affected (RTX 5090 / RTX PRO 6000) vs unaffected (RTX 4090 / L4 / AMD) adapters.
+    let mut renderer = pollster::block_on(crate::Renderer::create(
+        crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Recipes),
+    ))?;
+    for unaffected in [&rtx_4090, &l4, &l40s, &amd] {
+        renderer.adapter_info = unaffected.clone();
+        let forward = SlangForward::new(&renderer, false, scene.clone());
+        assert_eq!(forward.camera_generic(eval_unspecialized).unwrap().name, "camera_0_evaluate");
+        assert_eq!(forward.surface_fixed(eval_table).unwrap().0.name, "surface_evaluate_0_0_0_0");
+        assert_eq!(forward.camera_provisional_fallback(eval_unspecialized).unwrap().name, "camera_0_evaluate");
+        assert_eq!(forward.camera_provisional_fallback(eval_table).unwrap().name, "camera_0_evaluate");
+        assert_eq!(forward.camera_provisional_fallback(eval_prepared).unwrap().name, "camera_0_evaluate");
+        assert_eq!(forward.camera_provisional_fallback(eval_prog).unwrap().name, "camera_0_evaluate");
+    }
+    for affected in [&rtx_5090, &rtx_pro_6000] {
+        renderer.adapter_info = affected.clone();
+        let forward = SlangForward::new(&renderer, false, scene.clone());
+        assert!(forward.camera_generic(eval_unspecialized).is_none());
+        assert!(forward.surface_fixed(eval_table).is_none());
+        assert!(forward.camera_provisional_fallback(eval_unspecialized).is_none());
+        assert!(forward.camera_provisional_fallback(eval_table).is_none());
+        assert!(forward.camera_provisional_fallback(eval_prepared).is_none());
+        assert!(forward.camera_provisional_fallback(eval_prog).is_none());
+        assert_eq!(forward.camera_provisional_fallback(eval_thin).unwrap().name, "camera_0_evaluate");
+        assert_eq!(forward.camera_provisional_fallback(eval_opaque).unwrap().name, "camera_0_evaluate_opaque");
+    }
+
+    // Verify with_entry_inputs appends -O0 only for affected Blackwell Vulkan shadowless evaluation kernels.
+    let collect_args = |blackwell, ray_shadows| {
+        let mut collected = Vec::new();
+        scene.with_entry_inputs(false, blackwell, ray_shadows, "decoupled_programs", Some(""), ("decoupled_programs", "compute"),
+            ShaderInputs::General(Some(eval_table)), None, |_, args, _, _, _| {
+                collected = args.iter().map(|s| (*s).to_owned()).collect();
+            });
+        collected
+    };
+    assert!(collect_args(true, false).iter().any(|a| a == "-O0"));
+    assert!(!collect_args(false, false).iter().any(|a| a == "-O0"));
+    assert!(!collect_args(true, true).iter().any(|a| a == "-O0"));
+    Ok(())
+}
+
+#[test]
+fn shipped_ray_tracing_evaluators_exclude_procedural_hits_and_curves() -> anyhow::Result<()> {
+    use crate::pipelines::{ProgramKernel, ShadeStage};
+    let renderer = pollster::block_on(crate::Renderer::create(
+        crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Recipes),
+    ))?;
+    let eval_opaque = ProgramKernel::Decoupled {
+        stage: ShadeStage::EvaluateOpaque, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let eval_prepared = ProgramKernel::Decoupled {
+        stage: ShadeStage::EvaluatePreparedOpaque, features: 0, subsurface: false, emitter_profiles: false, boundaries: 0,
+    };
+    let gi = ProgramKernel::Gi { features: 0, emitter_profiles: false };
+    let probes = ProgramKernel::Probes { features: 0, directional: false };
+    for scene in [
+        SlangScene { native_curves: true, procedural_hits: true, no_shadow_containment: true, ..Default::default() },
+        SlangScene { native_curves: false, procedural_hits: true, no_shadow_containment: true, ..Default::default() },
+    ] {
+        // Ray-shadowed camera evaluators and secondary ray kernels must not pick shipped triangle-only modules.
+        let with_rays = SlangForward::new(&renderer, true, scene.clone());
+        assert!(with_rays.surface_fixed(eval_opaque).is_none());
+        assert!(with_rays.camera_generic(eval_opaque).is_none());
+        assert!(with_rays.camera_generic(eval_prepared).is_none());
+        assert!(with_rays.surface_fixed(gi).is_none());
+        assert!(with_rays.surface_fixed(probes).is_none());
+        // Shadowless, probe-free camera evaluation traces no rays and can still reuse shipped table evaluators.
+        let no_rays = SlangForward::new(&renderer, false, scene.clone());
+        assert!(no_rays.surface_fixed(eval_opaque).is_some());
+        assert!(no_rays.camera_generic(eval_opaque).is_some());
+        // Probe-enabled camera evaluation traces probe rays and must also bypass shipped modules.
+        let with_probes = SlangForward::new(&renderer, false, SlangScene { probes: true, ..scene });
+        assert!(with_probes.surface_fixed(eval_opaque).is_none());
+        assert!(with_probes.camera_generic(eval_opaque).is_none());
+    }
+    Ok(())
 }

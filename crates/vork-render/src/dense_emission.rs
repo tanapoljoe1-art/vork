@@ -281,17 +281,19 @@ fn dense_emission(
     let mut certified_ranges = emitter.ranges.clone();
     // The lower snapshot guides advected fields. A uniform component keeps
     // support for light newly visible at the other shutter endpoint.
-    let mut weights = Vec::new();
+    let specs = crate::volume_emission::dense_tile_specs(dims, width)?;
+    let mut tiles = Vec::with_capacity(specs.len());
     let mut approximate = sparse_guide;
-    crate::volume_emission::dense_tile_distribution(dims, width, |key, origin, end| {
+    let mut peak = 0.0f32;
+    for tile in specs {
         let pos = std::array::from_fn(|i| {
             [
-                2. * origin[i] as f32 / dims[i] as f32 - 1.,
-                2. * end[i] as f32 / dims[i] as f32 - 1.,
+                2. * tile.origin[i] as f32 / dims[i] as f32 - 1.,
+                2. * tile.end[i] as f32 / dims[i] as f32 - 1.,
             ]
         });
         for &(slot, tile_ranges) in local {
-            let offset = key as usize * 2;
+            let offset = tile.address as usize * 2;
             let (lo, hi) = crate::medium::sparse_sample_range(
                 f32::from_bits(tile_ranges[offset]),
                 f32::from_bits(tile_ranges[offset + 1]),
@@ -307,20 +309,24 @@ fn dense_emission(
         let certified = (!sparse_guide).then(|| emitter.evaluator.emission_bound(
             words, &certified_ranges, pos, world, emitter.times,
         )).and_then(Result::ok);
-        let weight = certified.unwrap_or_else(|| {
+        let bound = certified.unwrap_or_else(|| {
             approximate = true;
             emitter.evaluator.emission_guide(words, &certified_ranges, pos, world, emitter.times)
                 .unwrap_or(1.)
         });
-        weights.push(weight);
-        Ok(weight)
-    }).and_then(|proposal| {
-        if !approximate { return Ok(proposal); }
-        let peak = weights.iter().copied().fold(0.0f32, f32::max);
-        crate::volume_emission::dense_tile_distribution(dims, width, |key, _, _| {
-            Ok(if peak == 0. { 1. } else { weights[key as usize] / peak + 0.001 })
-        })
-    })
+        peak = peak.max(bound);
+        tiles.push(crate::volume_emission::EmissionTile {
+            address: tile.address,
+            cells: tile.cells,
+            bound,
+        });
+    }
+    if approximate {
+        for tile in &mut tiles {
+            tile.bound = if peak == 0. { 1. } else { tile.bound / peak + 0.001 };
+        }
+    }
+    crate::volume_emission::tile_distribution(tiles)
 }
 
 /// Reduction tiles intersecting a closed interval of sample coordinates. On
@@ -425,6 +431,142 @@ mod tests {
         emitter.dims = [1; 3];
         assert_eq!(dense_emission(&emitter, &[], &[], None, false)?, [[0, 1f32.to_bits()]]);
         assert_eq!(dense_emission(&emitter, &[], &[], None, true)?, [[0, 1f32.to_bits()]]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires pinned Slang"]
+    fn certified_and_approximate_proposals_match_single_pass_weights() -> Result<()> {
+        let abi = crate::programs::abi();
+        // Part 1: certified vs sparse-guide on a partial-edge 1D grid (dims=[9,1,1], width=2 ->
+        // 5 tiles of sizes 2,2,2,2,1). Emission is 4 for x > 0 and 0 for x <= 0.
+        let step_source = r#"
+            struct Inputs {};
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                MediumCoefficients m;
+                m.emission = float3(c.position.x > 0. ? 4. : 0.);
+                return m;
+            }
+        "#;
+        let program = vork_slang::Compiler::discover().compile_medium(
+            &abi, step_source, std::path::Path::new("step-emission.slang"), "stepemission",
+        )?;
+        let emitter = TileCertificate {
+            extinction: false,
+            material: "step-emission".into(),
+            evaluator: program.bounds_evaluator(&abi)?.into(),
+            dims: [9, 1, 1],
+            times: [0., 0.],
+            destination: 0,
+            world: None,
+            words: Vec::new(),
+            ranges: Default::default(),
+            grids: Vec::new(),
+            temporal_slots: Default::default(),
+            report_failure: std::sync::Once::new(),
+            cache: Default::default(),
+        };
+        let certified = dense_emission(&emitter, &[], &[], None, false)?;
+        // Tiles 0 ([-1,-5/9]) and 1 ([-5/9,-1/9]) certify to 0 and are omitted.
+        // Tiles 2 ([-1/9,3/9], 2 cells), 3 ([3/9,7/9], 2 cells), 4 ([7/9,1], 1 cell) certify to 4.
+        let expected_certified = crate::volume_emission::tile_distribution([
+            crate::volume_emission::EmissionTile { address: 2, cells: 2, bound: 4. },
+            crate::volume_emission::EmissionTile { address: 3, cells: 2, bound: 4. },
+            crate::volume_emission::EmissionTile { address: 4, cells: 1, bound: 4. },
+        ])?;
+        assert_eq!(certified, expected_certified);
+
+        let sparse = dense_emission(&emitter, &[], &[], None, true)?;
+        let expected_sparse = crate::volume_emission::tile_distribution([
+            crate::volume_emission::EmissionTile { address: 0, cells: 2, bound: 0.001 },
+            crate::volume_emission::EmissionTile { address: 1, cells: 2, bound: 0.001 },
+            crate::volume_emission::EmissionTile { address: 2, cells: 2, bound: 1.001 },
+            crate::volume_emission::EmissionTile { address: 3, cells: 2, bound: 1.001 },
+            crate::volume_emission::EmissionTile { address: 4, cells: 1, bound: 1.001 },
+        ])?;
+        assert_eq!(sparse, expected_sparse);
+
+        // Part 2: partial certification fallback (tile 0 certifies to 0, tile 2 fails
+        // emission_bound across a zero-crossing denominator and switches the whole grid
+        // to approximate mode, applying the guide floor to earlier certified tiles too).
+        let mixed_source = r#"
+            struct Inputs {};
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                MediumCoefficients m;
+                float x = c.position.x;
+                m.emission = float3(x < -0.5 ? 0. : 1. / (0.01 + x * (x + 0.5)));
+                return m;
+            }
+        "#;
+        let mixed_program = vork_slang::Compiler::discover().compile_medium(
+            &abi, mixed_source, std::path::Path::new("mixed-emission.slang"), "mixedemission",
+        )?;
+        let mixed = TileCertificate {
+            extinction: false,
+            material: "mixed-emission".into(),
+            evaluator: mixed_program.bounds_evaluator(&abi)?.into(),
+            dims: [9, 1, 1],
+            times: [0., 0.],
+            destination: 0,
+            world: None,
+            words: Vec::new(),
+            ranges: Default::default(),
+            grids: Vec::new(),
+            temporal_slots: Default::default(),
+            report_failure: std::sync::Once::new(),
+            cache: Default::default(),
+        };
+        let fallback = dense_emission(&mixed, &[], &[], None, false)?;
+        // Tile 0 certified 0, but later tiles fail certification so tile 0 must still
+        // receive positive floor support in the single packed approximate CDF.
+        assert_eq!(fallback.len(), 5);
+        assert_eq!(fallback.iter().map(|r| r[0]).collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
+        assert!(f32::from_bits(fallback[0][1]) > 0.);
+        assert_eq!(f32::from_bits(fallback[4][1]), 1.);
+
+        // Part 3: all-zero sparse guide (peak == 0) produces uniform cell-weighted support
+        // when the carrier-wide range is non-zero (e.g. lower snapshot dark, upper snapshot lit).
+        let grid_source = r#"
+            import std.grid;
+            struct Inputs { FloatGrid flame; };
+            MediumCoefficients medium(MediumContext c, Inputs i) {
+                MediumCoefficients m;
+                m.emission = float3(max(0., sample_grid(i.flame, c.position)));
+                return m;
+            }
+        "#;
+        let grid_program = vork_slang::Compiler::discover().compile_medium(
+            &abi, grid_source, std::path::Path::new("grid-emission.slang"), "gridemission",
+        )?;
+        let slot = grid_program.inputs.fields[0].offset as usize;
+        let mut words = vec![None; slot + 6];
+        words[slot + 4] = Some(0f32.to_bits());
+        words[slot + 5] = Some(2f32.to_bits());
+        let grid_emitter = TileCertificate {
+            extinction: false,
+            material: "grid-emission".into(),
+            evaluator: grid_program.bounds_evaluator(&abi)?.into(),
+            dims: [9, 1, 1],
+            times: [0., 0.],
+            destination: 0,
+            world: None,
+            words: words.clone(),
+            ranges: Default::default(),
+            grids: vec![("flame".into(), slot)],
+            temporal_slots: Default::default(),
+            report_failure: std::sync::Once::new(),
+            cache: Default::default(),
+        };
+        let zero_ranges = vec![0f32.to_bits(); 10];
+        let uniform = dense_emission(&grid_emitter, &words, &[(slot, &zero_ranges)], None, true)?;
+        let expected_uniform = crate::volume_emission::tile_distribution([
+            crate::volume_emission::EmissionTile { address: 0, cells: 2, bound: 1. },
+            crate::volume_emission::EmissionTile { address: 1, cells: 2, bound: 1. },
+            crate::volume_emission::EmissionTile { address: 2, cells: 2, bound: 1. },
+            crate::volume_emission::EmissionTile { address: 3, cells: 2, bound: 1. },
+            crate::volume_emission::EmissionTile { address: 4, cells: 1, bound: 1. },
+        ])?;
+        assert_eq!(uniform, expected_uniform);
         Ok(())
     }
 

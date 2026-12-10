@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 pub(super) fn binary() -> std::ffi::OsString {
     let binary = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
     let path = std::path::Path::new(&binary);
@@ -53,4 +54,22 @@ pub(super) fn installed_binary(
         }
         command
     }
+}
+
+#[path = "../../../test_scene_fixtures.rs"]
+mod test_scene_fixtures;
+
+#[allow(dead_code)]
+pub(super) fn with_test_settings(scene: &str, settings: &str) -> serde_json::Result<serde_json::Value> {
+    test_scene_fixtures::with_test_settings(scene, settings)
+}
+
+#[allow(dead_code)]
+pub(super) fn write_authored(path: &std::path::Path, scene: &serde_json::Value) -> anyhow::Result<Option<vork_scene::Profile>> {
+    test_scene_fixtures::write_authored_with(path, scene, vork_scene::Profile::parse)
+}
+
+#[allow(dead_code)]
+pub(super) fn replace_integrator(scene: &mut serde_json::Value, integrator: serde_json::Value) {
+    test_scene_fixtures::replace_integrator(scene, integrator);
 }

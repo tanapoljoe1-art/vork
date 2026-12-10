@@ -61,12 +61,18 @@
     #[test]
     fn channel_grammar_is_namespaced_and_builtin_defaults_are_stable() {
         // Unimplemented selections are unknown channels, not reserved promises.
-        for token in ["aov:", "aov:a:b", "aov:a.b", "aov:../file", "unknown:x", "cryptomatte_object"] {
+        for token in ["aov:", "aov:a:b", "aov:a.b", "aov:../file", "unknown:x", "cryptomatte_object", "lightgroup:", "lightgroup:1bad", "lightgroup:a-b"] {
             assert!(token.parse::<Output>().is_err(), "{token}");
         }
-        for token in ["cryptomatte:object", "cryptomatte:material", "cryptomatte:asset", "lightgroup:key"] {
+        for token in ["cryptomatte:object", "cryptomatte:material", "cryptomatte:asset"] {
             assert!(token.parse::<Output>().unwrap_err().starts_with("unknown output channel"), "{token}");
         }
+        assert_eq!("lightgroup:key".parse::<Output>(), Ok(Output::LightGroup("key".into())));
+        assert_eq!("lightgroup:ungrouped".parse::<Output>(), Ok(Output::LightGroup("ungrouped".into())));
+        assert_eq!("noisy_image".parse::<Output>(), Ok(Output::NoisyImage));
+        assert_eq!("crypto_object".parse::<Output>(), Ok(Output::CryptoObject));
+        assert_eq!("crypto_material".parse::<Output>(), Ok(Output::CryptoMaterial));
+        assert_eq!("crypto_asset".parse::<Output>(), Ok(Output::CryptoAsset));
         let defaults: Vec<Output> = Output::builtins().collect();
         assert_eq!(defaults, vec![Output::Color, Output::Depth, Output::ObjectIndex, Output::ViewNormal, Output::Motion, Output::Camera, Output::Aov("shadow_catcher".into())]);
     }
@@ -78,9 +84,25 @@
                 kind: vork_scene::v2::AovType::Value,
                 pixels: vec![[0.25, 0., 0., 0.], [0.75, 0., 0., 0.]],
             })].into(),
+            light_groups: Default::default(),
+            cryptomatte: Default::default(),
+            crypto_stats: None,
+            lighting_layers: None,
+            variance: None,
+            denoising_albedo: None,
+            denoising_normal: None,
+            roughness: None,
+            specular_hit_distance: None,
+            bounce_albedo: None,
+            bounce_normal: None,
+            bounce_count: None,
+            mask_caustic: None,
+            mask_volume: None,
+            mask_hair: None,
             rgba: vec![128, 128, 255, 128, 0, 0, 0, 0],
             rgba16: vec![[0x0102, 0x8000, 0xffff, 0x7fff], [0, 0, 0, 0]],
             linear_rgba: Some(vec![[0.09, 0.2158605 * 0.5, 2., 0.5], [0., 0., 0., 0.]]),
+            noisy_rgba: None,
             depth_f32: Some(vec![1.2345679, 1e10]),
             normals_f32: Some(vec![[0.1234567, 0.2345678, 0.964], [0., 0., 0.]]),
             motion_f32: Some(vec![[0., 0.], [0., 0.]]),
@@ -139,7 +161,7 @@
                 let color = crate::output_device::RawColor::of(&world, &destination);
                 let storage = storage.unwrap_or(S::LinearRec709);
                 assert_eq!(color.storage, storage);
-                let encoded = encode_exr_clock(1, 2, &raw, &outputs, crate::ExrCodec::default(), Some((24, 1)), color, 1)?;
+                let encoded = encode_exr_clock(1, 2, &raw, &outputs, crate::ExrCodec::default(), Some((24, 1)), color, 1, &[])?;
                 let decoded = read().no_deep_data().largest_resolution_level().all_channels().all_layers().all_attributes()
                     .from_buffered(std::io::Cursor::new(&encoded[0].1))?;
                 let layer = &decoded.layer_data[0];
@@ -425,7 +447,7 @@
             let channels = names.iter().enumerate().map(|(i, &name)| {
                 AnyChannel::new(name, FlatSamples::F32(samples(i)))
             }).collect();
-            write_exr(width, height, AnyChannels::sort(channels), crate::ExrCodec::Zip, Some((24, 1)), Default::default(), batch)
+            write_exr(width, height, AnyChannels::sort(channels), crate::ExrCodec::Zip, Some((24, 1)), Default::default(), batch, &[])
         };
 
         let serial = encode(1)?;
@@ -454,6 +476,515 @@
                 panic!("{name} must remain float32");
             };
             assert!(decoded.iter().map(|v| v.to_bits()).eq(samples(i).into_iter().map(f32::to_bits)), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lightgroup_and_noisy_image_exr_layers_round_trip_and_refuse_png() -> Result<()> {
+        use exr::prelude::*;
+        let pixels = FrameOutput {
+            aovs: Default::default(),
+            light_groups: [
+                ("key".into(), vec![[1.5, 0.5, 0.25], [0.2, 0.4, 0.6]]),
+                ("ungrouped".into(), vec![[0.5, 0.25, 0.75], [0.1, 0.2, 0.3]]),
+            ].into(),
+            cryptomatte: Default::default(),
+            crypto_stats: None,
+            lighting_layers: None,
+            variance: None,
+            denoising_albedo: None,
+            denoising_normal: None,
+            roughness: None,
+            specular_hit_distance: None,
+            bounce_albedo: None,
+            bounce_normal: None,
+            bounce_count: None,
+            mask_caustic: None,
+            mask_volume: None,
+            mask_hair: None,
+            rgba: vec![0; 8],
+            rgba16: Vec::new(),
+            linear_rgba: Some(vec![[2.0, 0.75, 1.0, 1.0], [0.3, 0.6, 0.9, 0.5]]),
+            noisy_rgba: Some(vec![[2.0, 0.75, 1.0, 1.0], [0.3, 0.6, 0.9, 0.5]]),
+            depth_f32: None,
+            normals_f32: None,
+            motion_f32: None,
+            depth_u16: Vec::new(),
+            ids: Vec::new(),
+            normals: Vec::new(),
+            motion: Vec::new(),
+            camera: serde_json::json!({}),
+            exposure: None,
+            timing: crate::FrameTiming {
+                cpu_prepare_ms: 0., cpu_submit_ms: 0., cpu_finish_ms: 0.,
+                denoise_wait_ms: 0., denoise_pack_ms: 0., denoise_filter_ms: 0., denoise_upload_ms: 0.,
+                gpu_ms: 0., nonfinite: None, dropped_light_samples: 0, dropped_path_samples: 0,
+                invalid_pixels: Default::default(), terminated_medium_paths: 0, capped_subsurface_walks: 0,
+                subsurface_walks: 0, discarded_medium_radiance: 0., gpu_elapsed_ms: 0.,
+                timing_source: "unmeasured", gpu_spans_ms: vec![], sample_count: 1,
+                variants_pending: false, path_kernel: None,
+            },
+        };
+        let outs = Outputs::new(vec![
+            Output::Color,
+            Output::NoisyImage,
+            Output::LightGroup("key".into()),
+            Output::LightGroup("ungrouped".into()),
+        ]);
+        // PNG refuses light groups and noisy_image.
+        let err = encode(2, 1, &pixels, &outs, PngDepth::Eight, Default::default()).unwrap_err().to_string();
+        assert!(err.contains("requires EXR"), "{err}");
+
+        // EXR writes R/G/B/A, noisy_image.R/G/B/A, lightgroup_key.R/G/B, lightgroup_ungrouped.R/G/B as F32.
+        let exr = encode_exr(2, 1, &pixels, &outs, crate::ExrCodec::Zip)?;
+        let decoded = read().no_deep_data().largest_resolution_level().all_channels()
+            .all_layers().all_attributes().from_buffered(std::io::Cursor::new(&exr[0].1))?;
+        let layer = &decoded.layer_data[0];
+        let chan = |name: &str| -> Vec<f32> {
+            let c = layer.channel_data.list.iter().find(|c| c.name.to_string() == name)
+                .unwrap_or_else(|| panic!("missing EXR channel {name}"));
+            let FlatSamples::F32(v) = &c.sample_data else { panic!("{name} must be F32"); };
+            v.clone()
+        };
+        for (i, c) in ["R", "G", "B"].into_iter().enumerate() {
+            let noisy = chan(&format!("noisy_image.{c}"));
+            let key = chan(&format!("lightgroup_key.{c}"));
+            let ungrouped = chan(&format!("lightgroup_ungrouped.{c}"));
+            for p in 0..2 {
+                assert!((key[p] + ungrouped[p] - noisy[p]).abs() < 1e-6, "pixel {p} channel {c}: {} + {} != {}", key[p], ungrouped[p], noisy[p]);
+            }
+            let _ = i;
+        }
+        assert_eq!(chan("noisy_image.A"), vec![1.0, 0.5]);
+        assert!(crate::ExrCodec::Zip.is_lossless() && crate::ExrCodec::Piz.is_lossless() && !crate::ExrCodec::Pxr24.is_lossless() && !crate::ExrCodec::Dwaa.is_lossless());
+        Ok(())
+    }
+
+    #[test]
+    fn cryptomatte_exr_layers_and_manifest_round_trip_and_refuse_png() -> Result<()> {
+        use exr::prelude::*;
+        let sphere_bits = crate::cryptomatte::id_float_bits("/hero/sphere");
+        let unicode_bits = crate::cryptomatte::id_float_bits("/日本語/café~0/mesh");
+        let sphere_id = f32::from_bits(sphere_bits);
+        let unicode_id = f32::from_bits(unicode_bits);
+        let mat_bits = crate::cryptomatte::id_float_bits("glass_body");
+        let mat_id = f32::from_bits(mat_bits);
+
+        let pixels = FrameOutput {
+            aovs: Default::default(),
+            light_groups: Default::default(),
+            cryptomatte: [
+                (crate::CryptoType::Object, vec![
+                    vec![[sphere_id, 0.75, unicode_id, 0.25], [unicode_id, 1.0, 0.0, 0.0]],
+                    vec![[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+                    vec![[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+                ]),
+                (crate::CryptoType::Material, vec![
+                    vec![[mat_id, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+                    vec![[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+                    vec![[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+                ]),
+            ].into(),
+            crypto_stats: Some(crate::CryptoFrameStats {
+                allocated_nodes: 4,
+                pool_capacity: 128,
+                pool_exhausted: false,
+                truncated_pixels: 0,
+                max_discarded_coverage: 0.0,
+            }),
+            lighting_layers: None,
+            variance: None,
+            denoising_albedo: None,
+            denoising_normal: None,
+            roughness: None,
+            specular_hit_distance: None,
+            bounce_albedo: None,
+            bounce_normal: None,
+            bounce_count: None,
+            mask_caustic: None,
+            mask_volume: None,
+            mask_hair: None,
+            rgba: vec![0; 8],
+            rgba16: Vec::new(),
+            linear_rgba: Some(vec![[0.5, 0.25, 0.125, 1.0], [0.1, 0.2, 0.3, 1.0]]),
+            noisy_rgba: None,
+            depth_f32: None,
+            normals_f32: None,
+            motion_f32: None,
+            depth_u16: Vec::new(),
+            ids: Vec::new(),
+            normals: Vec::new(),
+            motion: Vec::new(),
+            camera: serde_json::json!({}),
+            exposure: None,
+            timing: crate::FrameTiming {
+                cpu_prepare_ms: 0., cpu_submit_ms: 0., cpu_finish_ms: 0.,
+                denoise_wait_ms: 0., denoise_pack_ms: 0., denoise_filter_ms: 0., denoise_upload_ms: 0.,
+                gpu_ms: 0., nonfinite: None, dropped_light_samples: 0, dropped_path_samples: 0,
+                invalid_pixels: Default::default(), terminated_medium_paths: 0, capped_subsurface_walks: 0,
+                subsurface_walks: 0, discarded_medium_radiance: 0., gpu_elapsed_ms: 0.,
+                timing_source: "unmeasured", gpu_spans_ms: vec![], sample_count: 1,
+                variants_pending: false, path_kernel: None,
+            },
+        };
+        let outs = Outputs::new(vec![Output::Color, Output::CryptoObject, Output::CryptoMaterial]);
+        // PNG refuses Cryptomatte.
+        let err = encode(2, 1, &pixels, &outs, PngDepth::Eight, Default::default()).unwrap_err().to_string();
+        assert!(err.contains("requires EXR"), "{err}");
+
+        // Build a >255 byte UTF-8 manifest to prove EXR attributes handle both long manifests and UTF-8.
+        let mut long_manifest = std::collections::BTreeMap::new();
+        long_manifest.insert("/hero/sphere".to_owned(), crate::cryptomatte::manifest_hex(sphere_bits));
+        long_manifest.insert("/日本語/café~0/mesh".to_owned(), crate::cryptomatte::manifest_hex(unicode_bits));
+        for i in 0..16 {
+            let name = format!("/extra/object_number_{i:02}_padding_name");
+            long_manifest.insert(name.clone(), crate::cryptomatte::manifest_hex(crate::cryptomatte::id_float_bits(&name)));
+        }
+        let manifest_json = serde_json::to_string(&long_manifest)?;
+        assert!(manifest_json.len() > 300);
+        let obj_key = crate::CryptoType::Object.metadata_key();
+        let mat_key = crate::CryptoType::Material.metadata_key();
+        let attrs = vec![
+            (format!("cryptomatte/{obj_key}/name"), "CryptoObject".to_owned()),
+            (format!("cryptomatte/{obj_key}/hash"), "MurmurHash3_32".to_owned()),
+            (format!("cryptomatte/{obj_key}/conversion"), "uint32_to_float32".to_owned()),
+            (format!("cryptomatte/{obj_key}/manifest"), manifest_json.clone()),
+            (format!("cryptomatte/{mat_key}/name"), "CryptoMaterial".to_owned()),
+            (format!("cryptomatte/{mat_key}/hash"), "MurmurHash3_32".to_owned()),
+            (format!("cryptomatte/{mat_key}/conversion"), "uint32_to_float32".to_owned()),
+            (format!("cryptomatte/{mat_key}/manifest"), serde_json::json!({"glass_body": crate::cryptomatte::manifest_hex(mat_bits)}).to_string()),
+        ];
+        // Even when storage space is ACEScg, Cryptomatte IDs keep exact bit patterns!
+        let world: vork_scene::v2::Scene = serde_json::from_value(serde_json::json!({"version":2,"nodes":[{"type":"camera"}]}))?;
+        let dest = vork_scene::v2::OutputDestination { color_space: Some(vork_scene::v2::WorkingColorSpace::ACEScg), .."c.%06d.exr".into() };
+        let raw_color = crate::output_device::RawColor::of(&world, &dest);
+        let exr = encode_exr_clock(2, 1, &pixels, &outs, crate::ExrCodec::Zip, Some((24, 1)), raw_color, 1, &attrs)?;
+        let decoded = read().no_deep_data().largest_resolution_level().all_channels()
+            .all_layers().all_attributes().from_buffered(std::io::Cursor::new(&exr[0].1))?;
+        let layer = &decoded.layer_data[0];
+        let chan = |name: &str| -> Vec<f32> {
+            let c = layer.channel_data.list.iter().find(|c| c.name.to_string() == name)
+                .unwrap_or_else(|| panic!("missing EXR channel {name}"));
+            let FlatSamples::F32(v) = &c.sample_data else { panic!("{name} must be F32"); };
+            v.clone()
+        };
+        assert_eq!(chan("CryptoObject00.R")[0].to_bits(), sphere_bits);
+        assert_eq!(chan("CryptoObject00.G")[0], 0.75);
+        assert_eq!(chan("CryptoObject00.B")[0].to_bits(), unicode_bits);
+        assert_eq!(chan("CryptoObject00.A")[0], 0.25);
+        assert_eq!(chan("CryptoObject00.R")[1].to_bits(), unicode_bits);
+        assert_eq!(chan("CryptoObject00.G")[1], 1.0);
+        assert_eq!(chan("CryptoMaterial00.R")[0].to_bits(), mat_bits);
+        assert_eq!(chan("CryptoMaterial00.G")[0], 1.0);
+        assert_eq!(chan("CryptoObject02.A"), vec![0.0, 0.0]);
+        let got_manifest = layer.attributes.other[&Text::from_slice_unchecked(format!("cryptomatte/{obj_key}/manifest").as_bytes())].to_text()?;
+        assert_eq!(std::str::from_utf8(got_manifest.as_slice())?, manifest_json);
+        Ok(())
+    }
+
+    #[test]
+    fn path_passes_parse_and_roundtrip_exr() -> Result<()> {
+        use exr::prelude::*;
+        for &tok in vork_scene::v2::PATH_PASS_CHANNELS {
+            let parsed: Output = tok.parse().map_err(|e| anyhow!("{tok}: {e}"))?;
+            assert_eq!(parsed.token(), tok);
+            assert!(parsed.is_path_pass());
+            assert!(parsed.requires_exr());
+            assert!(parsed.png_suffix().is_none());
+        }
+        let pixels = FrameOutput {
+            aovs: Default::default(),
+            light_groups: Default::default(),
+            cryptomatte: Default::default(),
+            crypto_stats: None,
+            lighting_layers: Some(crate::LightingLayers {
+                diffuse_direct: vec![[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+                diffuse_indirect: vec![[0.01, 0.02, 0.03], [0.04, 0.05, 0.06]],
+                glossy_direct: vec![[0.2, 0.1, 0.0], [0.0, 0.1, 0.2]],
+                glossy_indirect: vec![[0.02, 0.01, 0.0], [0.0, 0.01, 0.02]],
+                transmission_direct: vec![[0.3, 0.0, 0.1], [0.1, 0.0, 0.3]],
+                transmission_indirect: vec![[0.03, 0.0, 0.01], [0.01, 0.0, 0.03]],
+                volume_direct: vec![[0.05, 0.06, 0.07], [0.07, 0.06, 0.05]],
+                volume_indirect: vec![[0.005, 0.006, 0.007], [0.007, 0.006, 0.005]],
+                emission: vec![[1.0, 0.5, 0.25], [0.0, 0.0, 0.0]],
+                environment: vec![[0.0, 0.0, 0.0], [0.2, 0.3, 0.4]],
+            }),
+            variance: Some(vec![[0.01, 0.02, 0.03], [0.0, 0.0, 0.0]]),
+            denoising_albedo: Some(vec![[0.8, 0.2, 0.1], [0.0, 0.0, 0.0]]),
+            denoising_normal: Some(vec![[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]),
+            roughness: Some(vec![0.35, 1.0]),
+            specular_hit_distance: Some(vec![2.5, 0.0]),
+            bounce_albedo: Some(vec![[0.7, 0.3, 0.2], [0.0, 0.0, 0.0]]),
+            bounce_normal: Some(vec![[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+            bounce_count: Some(vec![2.25, 0.0]),
+            mask_caustic: Some(vec![0.5, 0.0]),
+            mask_volume: Some(vec![0.25, 1.0]),
+            mask_hair: Some(vec![0.0, 0.75]),
+            rgba: Vec::new(),
+            rgba16: Vec::new(),
+            linear_rgba: Some(vec![[1., 1., 1., 1.]; 2]),
+            noisy_rgba: Some(vec![[1., 1., 1., 1.]; 2]),
+            depth_f32: None,
+            normals_f32: None,
+            motion_f32: None,
+            depth_u16: Vec::new(),
+            ids: Vec::new(),
+            normals: Vec::new(),
+            motion: Vec::new(),
+            camera: serde_json::json!({}),
+            exposure: None,
+            timing: crate::FrameTiming {
+                cpu_prepare_ms: 0., cpu_submit_ms: 0., cpu_finish_ms: 0.,
+                denoise_wait_ms: 0., denoise_pack_ms: 0., denoise_filter_ms: 0., denoise_upload_ms: 0.,
+                gpu_ms: 0., nonfinite: None, dropped_light_samples: 0, dropped_path_samples: 0,
+                invalid_pixels: Default::default(), terminated_medium_paths: 0, capped_subsurface_walks: 0,
+                subsurface_walks: 0, discarded_medium_radiance: 0., gpu_elapsed_ms: 0.,
+                timing_source: "unmeasured", gpu_spans_ms: vec![], sample_count: 1,
+                variants_pending: false, path_kernel: None,
+            },
+        };
+        let outs = Outputs::new(
+            vork_scene::v2::PATH_PASS_CHANNELS
+                .iter()
+                .map(|s| s.parse::<Output>().unwrap())
+                .collect(),
+        );
+        let exr = encode_exr_clock(2, 1, &pixels, &outs, crate::ExrCodec::Zip, Some((24, 1)), Default::default(), 1, &[])?;
+        let decoded = read().no_deep_data().largest_resolution_level().all_channels()
+            .all_layers().all_attributes().from_buffered(std::io::Cursor::new(&exr[0].1))?;
+        let layer = &decoded.layer_data[0];
+        let chan = |name: &str| -> Vec<f32> {
+            let c = layer.channel_data.list.iter().find(|c| c.name.to_string() == name)
+                .unwrap_or_else(|| panic!("missing EXR channel {name}"));
+            let FlatSamples::F32(v) = &c.sample_data else { panic!("{name} must be F32"); };
+            v.clone()
+        };
+        assert!((chan("diffuse.R")[0] - 0.11).abs() < 1e-6);
+        assert!((chan("glossy.B")[1] - 0.22).abs() < 1e-6);
+        assert!((chan("transmission.R")[0] - 0.33).abs() < 1e-6);
+        assert!((chan("volume.G")[0] - 0.066).abs() < 1e-6);
+        assert_eq!(chan("emission.R")[0], 1.0);
+        assert_eq!(chan("environment.B")[1], 0.4);
+        assert_eq!(chan("variance.G")[0], 0.02);
+        assert_eq!(chan("denoising_albedo.R")[0], 0.8);
+        assert_eq!(chan("denoising_normal.Z")[0], 1.0);
+        assert_eq!(chan("roughness.X")[0], 0.35);
+        assert_eq!(chan("specular_hit_distance.X")[0], 2.5);
+        assert_eq!(chan("bounce_albedo.R")[0], 0.7);
+        assert_eq!(chan("bounce_normal.Y")[0], 1.0);
+        assert_eq!(chan("bounce_count.X")[0], 2.25);
+        assert_eq!(chan("mask_caustic.X")[0], 0.5);
+        assert_eq!(chan("mask_volume.X")[1], 1.0);
+        assert_eq!(chan("mask_hair.X")[1], 0.75);
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_beauty_exr_matches_interleaved_beauty_for_identity_and_converted_spaces() -> Result<()> {
+        use exr::prelude::*;
+        let (width, height) = (191u32, 33u32);
+        let count = (width * height) as usize;
+        let mut state = 0x1357_9bdfu32;
+        let pixels: Vec<[f32; 4]> = (0..count).map(|i| {
+            if i % 5 == 0 {
+                [0.25, 0.5, 0.75, 1.0]
+            } else {
+                std::array::from_fn(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    // Finite non-subnormal values for conversion checks, plus special bits in identity.
+                    f32::from_bits(0x3f00_0000 | (state & 0x007f_ffff))
+                })
+            }
+        }).collect();
+        let plane_base = crate::constants::FLOAT_COLOR_PLANE;
+        let mut mapped = vec![0u8; (plane_base + 4) * count * 4];
+        for c in 0..4 {
+            let start = (plane_base + c) * count * 4;
+            for (i, pixel) in pixels.iter().enumerate() {
+                mapped[start + i * 4..start + (i + 1) * 4].copy_from_slice(&pixel[c].to_le_bytes());
+            }
+        }
+        let world: vork_scene::v2::Scene = serde_json::from_value(serde_json::json!({
+            "version": 2, "nodes": [{"type": "camera"}], "composition": {"space": "3d"}
+        }))?;
+        for space in [None, Some(vork_scene::v2::WorkingColorSpace::ACEScg), Some(vork_scene::v2::WorkingColorSpace::LinearRec2020)] {
+            let dest = vork_scene::v2::OutputDestination {
+                color_space: space,
+                ..PathBuf::from("frame.exr").into()
+            };
+            let color = crate::output_device::RawColor::of(&world, &dest);
+            let from_aos = encode_exr_beauty(width, height, &pixels, crate::ExrCodec::Zip, Some((24, 1)), color, 4)?;
+            let from_mapped = write_exr(
+                width,
+                height,
+                ExrMappedBeauty { mapped: &mapped, count, color },
+                crate::ExrCodec::Zip,
+                Some((24, 1)),
+                color,
+                4,
+                &[],
+            )?;
+            let decode = |bytes: &[u8]| -> Result<Vec<(String, Vec<u32>)>> {
+                let image = read().no_deep_data().largest_resolution_level().all_channels()
+                    .all_layers().all_attributes().from_buffered(std::io::Cursor::new(bytes))?;
+                Ok(image.layer_data[0].channel_data.list.iter().map(|c| {
+                    let FlatSamples::F32(v) = &c.sample_data else { panic!("expected F32") };
+                    (c.name.to_string(), v.iter().map(|f| f.to_bits()).collect())
+                }).collect())
+            };
+            assert_eq!(decode(&from_aos[0].1)?, decode(&from_mapped[0].1)?, "space={space:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exr_block_batch_parallelizes_1080p_and_bounds_large_frames() {
+        assert_eq!(exr_block_batch(1920, 1080, true, crate::ExrCodec::Zip, 4), 68);
+        assert_eq!(exr_block_batch(1920, 1080, true, crate::ExrCodec::Zip, 8), 68);
+        assert_eq!(exr_block_batch(1920, 1080, true, crate::ExrCodec::Zip, 16), 68);
+        let batch_4k = exr_block_batch(3840, 2160, true, crate::ExrCodec::Zip, 8);
+        assert!(batch_4k >= 16 && batch_4k < 135, "expected bounded parallel batch for 4K, got {batch_4k}");
+        assert_eq!(exr_block_batch(1920, 1080, true, crate::ExrCodec::Zip, 1), 1);
+        assert_eq!(exr_block_batch(1920, 1080, false, crate::ExrCodec::Zip, 8), 1);
+        assert_eq!(exr_block_batch(256, 256, true, crate::ExrCodec::Zip, 8), 1);
+    }
+
+    #[test]
+    fn concurrent_direct_exr_and_png_writers_sharing_readback_do_not_deadlock() -> Result<()> {
+        use exr::prelude::*;
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let (width, height) = (512u32, 256u32);
+        let count = (width * height) as usize;
+        assert!(exr_block_batch(width, height, true, crate::ExrCodec::Zip, 2) > 1);
+        let plane_bytes = count * size_of::<f32>();
+        let buffer_bytes = ((crate::constants::FLOAT_COLOR_PLANE + 4) * plane_bytes) as u64;
+        let outputs = Outputs::new(vec![Output::Color]);
+        let readback_outputs = ReadbackOutputs {
+            color: true,
+            float: crate::FloatOutputs { color: true, ..crate::FloatOutputs::NONE },
+            ..Default::default()
+        };
+        let frames = 24usize;
+        let ring_entries = 9usize;
+        let root = tempfile::tempdir()?;
+        let exr_path = root.path().join("frame-%06d.exr");
+        let png_dir = root.path().join("png/");
+        std::fs::create_dir_all(&png_dir)?;
+        let destinations = vec![exr_path.clone(), png_dir.clone()];
+        let run = crate::output_run::OutputRun::begin(
+            &destinations,
+            &outputs.0,
+            0..=(frames as u32 - 1),
+            crate::output_run::Selection::Clip,
+            &Default::default(),
+        )?;
+        let exr_writer = FrameOutputWriter::new(
+            exr_path.clone(),
+            run.sink(&exr_path),
+            width,
+            height,
+            outputs.clone(),
+            true,
+            crate::ExrCodec::Zip,
+            PngDepth::Eight,
+            ring_entries,
+            0,
+            (24, 1),
+            vork_scene::v2::OutputDisplay::Srgb,
+            Default::default(),
+            Vec::new(),
+        );
+        let png_writer = FrameOutputWriter::new(
+            png_dir.clone(),
+            run.sink(&png_dir),
+            width,
+            height,
+            outputs.clone(),
+            false,
+            crate::ExrCodec::Zip,
+            PngDepth::Eight,
+            ring_entries,
+            0,
+            (1, 1),
+            vork_scene::v2::OutputDisplay::Srgb,
+            Default::default(),
+            Vec::new(),
+        );
+        let credits: Vec<Arc<crate::ring::Credit>> = (0..ring_entries).map(|_| Arc::default()).collect();
+        for frame in 0..frames {
+            let credit = &credits[frame % ring_entries];
+            credit.wait();
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("test mapped readback"),
+                size: buffer_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut data = vec![0u8; buffer_bytes as usize];
+            let tag = (frame as u8).wrapping_mul(9).wrapping_add(17);
+            for px in data[..count * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&[tag, tag.wrapping_add(1), tag.wrapping_add(2), 255]);
+            }
+            let red = (frame as f32 + 1.0) * 0.0625;
+            let green = 0.25f32;
+            let blue = 0.5f32;
+            let alpha = 1.0f32;
+            for (plane, value) in [red, green, blue, alpha].into_iter().enumerate() {
+                let start = (crate::constants::FLOAT_COLOR_PLANE + plane) * plane_bytes;
+                let bytes = value.to_le_bytes();
+                for dst in data[start..start + plane_bytes].chunks_exact_mut(4) {
+                    dst.copy_from_slice(&bytes);
+                }
+            }
+            queue.write_buffer(&buffer, 0, &data);
+            queue.submit([]);
+            let (tx, rx) = mpsc::channel();
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let lease = Arc::new(credit.acquire());
+            let readback = FrameReadback::test_mapped_color_readback(
+                buffer,
+                count,
+                readback_outputs,
+                Some(lease),
+            );
+            exr_writer.push(frame, readback.clone())?;
+            png_writer.push(frame, readback)?;
+        }
+        exr_writer.finish()?;
+        png_writer.finish()?;
+        run.complete(&[])?;
+
+        for frame in [0usize, frames - 1] {
+            let png_file = crate::output_run::png_frame_path(&png_dir, frame, ".png");
+            let exr_file = crate::output_run::exr_frame_path(&exr_path, frame);
+            let mut png_reader = png::Decoder::new(std::io::Cursor::new(std::fs::read(&png_file)?)).read_info()?;
+            let mut png_pixels = vec![0u8; png_reader.output_buffer_size().unwrap()];
+            png_reader.next_frame(&mut png_pixels)?;
+            let tag = (frame as u8).wrapping_mul(9).wrapping_add(17);
+            assert_eq!(&png_pixels[..4], &[tag, tag.wrapping_add(1), tag.wrapping_add(2), 255]);
+
+            let decoded = exr::prelude::read()
+                .no_deep_data()
+                .largest_resolution_level()
+                .all_channels()
+                .all_layers()
+                .all_attributes()
+                .from_buffered(std::io::Cursor::new(std::fs::read(&exr_file)?))?;
+            let r = decoded.layer_data[0]
+                .channel_data
+                .list
+                .iter()
+                .find(|c| c.name.to_string() == "R")
+                .unwrap();
+            let exr::prelude::FlatSamples::F32(vals) = &r.sample_data else { panic!("expected F32"); };
+            assert_eq!(vals[0], (frame as f32 + 1.0) * 0.0625);
         }
         Ok(())
     }

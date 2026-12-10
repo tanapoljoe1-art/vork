@@ -13,8 +13,7 @@ pub(crate) struct Compiled {
     pub entry: &'static str,
     spirv: &'static [u8],
     msl: &'static str,
-    #[cfg(any(target_os = "macos", test))]
-    metal_needs_array_sizes: bool,
+    metal_math_mode: wgpu::ShaderMathMode,
     /// Exact shipped-entry identities, computed with the immutable code at build time.
     input_keys: [[u8; 32]; 2],
     /// Compute threadgroup size (Metal reads it from the module descriptor); zero otherwise.
@@ -35,70 +34,54 @@ impl Compiled {
 
 /// The shader module for `shader` on this device's backend.
 pub(crate) fn shader_module(device: &wgpu::Device, shader: &Compiled) -> wgpu::ShaderModule {
-    #[cfg(target_os = "macos")]
-    if let Some(directory) = crate::metal_libraries::source_dir()
-        && !shader.msl.is_empty()
-        && !shader.metal_needs_array_sizes
-    {
-        crate::metal_libraries::capture(&directory, &invariant_vertex_positions(shader.msl))
-            .expect("stage fixed Metal source for package preparation");
-    }
+    shader_module_for_stage(device, shader, vork_slang::compile_memory::DriverStage::Standard)
+}
+
+pub(crate) fn shader_module_for_stage(
+    device: &wgpu::Device,
+    shader: &Compiled,
+    stage: vork_slang::compile_memory::DriverStage,
+) -> wgpu::ShaderModule {
     // An Apple build embeds no SPIR-V; hand wgpu only code that exists. Metal
     // source is always passed: its capture refuses an empty module by name.
-    module(device, shader.name, Some(shader.spirv).filter(|code| !code.is_empty()), Some(shader.msl), shader.threads)
+    module_with_stage(
+        device,
+        shader.name,
+        Some(shader.spirv).filter(|code| !code.is_empty()),
+        Some(shader.msl),
+        shader.threads,
+        stage,
+        shader.metal_math_mode,
+    )
 }
 
 /// Built-in surface capabilities are late constants, independent of the
 /// module's resource interface. Change their defaults before driver compilation;
 /// dependent OpSpecConstantOp expressions remain for the driver to fold.
-pub(crate) fn surface_module(device: &wgpu::Device, shader: &Compiled, capabilities: &[(&str, crate::forward_variant::Capability)]) -> anyhow::Result<wgpu::ShaderModule> {
+pub(crate) fn surface_module_for_stage(
+    device: &wgpu::Device,
+    shader: &Compiled,
+    capabilities: &[(&str, crate::forward_variant::Capability)],
+    stage: vork_slang::compile_memory::DriverStage,
+) -> anyhow::Result<wgpu::ShaderModule> {
     let mut code=shader.spirv.to_vec();
     specialize_surface(&mut code,capabilities)?;
-    Ok(module(device,shader.name,Some(&code),None,shader.threads))
+    Ok(module_with_stage(device,shader.name,Some(&code),None,shader.threads,stage,wgpu::ShaderMathMode::Fast))
 }
 
 fn specialize_surface(code: &mut [u8], capabilities: &[(&str, crate::forward_variant::Capability)]) -> anyhow::Result<()> {
     use crate::forward_variant::Capability;
-    // This also validates the complete instruction stream. Keep Slang's shared
-    // functions without constraining the device compiler's register allocation.
+    use vork_slang::spirv::SpecConstant;
+    // Keep Slang's shared functions without constraining the device compiler's register allocation.
     crate::slang_forward::allow_driver_inlining(code)?;
-    let mut words:Vec<u32>=code.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect();
-    let mut constants=std::collections::HashMap::new();
-    let mut at=5;
-    while at<words.len() {
-        let count=(words[at]>>16) as usize;
-        if words[at]&0xffff==71 && count>=3 && words[at+2]==1 { // OpDecorate SpecId
-            anyhow::ensure!(count==4,"malformed surface specialization decoration");
-            let id=words[at+3] as usize;
-            anyhow::ensure!(id<capabilities.len(),"unknown surface capability SpecId {id}");
-            constants.insert(words[at+1],capabilities[id].1);
-        }
-        at+=count;
-    }
-    at=5;
-    while at<words.len() {
-        let count=(words[at]>>16) as usize;
-        let op=words[at]&0xffff;
-        if matches!(op,48..=50) { // OpSpecConstantTrue, False, scalar
-            anyhow::ensure!(count>=3,"malformed surface specialization constant");
-            if let Some(value)=constants.get(&words[at+2]) {
-                match (op,value) {
-                    (48|49,Capability::Bool(value))=> {
-                        anyhow::ensure!(count==3,"malformed boolean surface capability");
-                        words[at]=(3<<16)|if *value {48} else {49};
-                    }
-                    (50,Capability::Uint(value))=> {
-                        anyhow::ensure!(count==4,"surface capability must be a 32-bit scalar");
-                        words[at+3]=*value;
-                    }
-                    _=>anyhow::bail!("surface capability type differs from its shipped declaration"),
-                }
-            }
-        }
-        at+=count;
-    }
-    for (out,word) in code.chunks_exact_mut(4).zip(words) {out.copy_from_slice(&word.to_le_bytes());}
-    Ok(())
+    let values: Vec<SpecConstant> = capabilities
+        .iter()
+        .map(|(_, value)| match *value {
+            Capability::Bool(v) => SpecConstant::Bool(v),
+            Capability::Uint(v) => SpecConstant::Uint(v),
+        })
+        .collect();
+    vork_slang::spirv::specialize_constants(code, &values)
 }
 
 /// A native shader module. wgpu selects the code for this device's backend.
@@ -108,13 +91,36 @@ pub(crate) fn module(
     spirv: Option<&[u8]>,
     msl: Option<&str>,
     threads: (u32, u32, u32),
+    math_mode: wgpu::ShaderMathMode,
+) -> wgpu::ShaderModule {
+    module_with_stage(
+        device,
+        label,
+        spirv,
+        msl,
+        threads,
+        vork_slang::compile_memory::DriverStage::Standard,
+        math_mode,
+    )
+}
+
+pub(crate) fn module_with_stage(
+    device: &wgpu::Device,
+    label: &str,
+    spirv: Option<&[u8]>,
+    msl: Option<&str>,
+    threads: (u32, u32, u32),
+    _stage: vork_slang::compile_memory::DriverStage,
+    math_mode: wgpu::ShaderMathMode,
 ) -> wgpu::ShaderModule {
     #[cfg(test)]
     if let (Some(directory), Some(source)) = (std::env::var_os("VORK_INSTALLED_METAL_DIR"), msl) {
         assert!(!source.trim().is_empty(), "empty installed MSL module: {label}");
         let name = blake3::hash(source.as_bytes()).to_hex();
-        std::fs::write(std::path::PathBuf::from(directory).join(format!("{name}.metal")), source)
-            .expect("capture installed MSL");
+        crate::output_run::write_atomic_once(
+            &std::path::PathBuf::from(directory).join(format!("{name}.metal")),
+            source.as_bytes(),
+        ).expect("capture installed MSL");
     }
     // MacCI supplies only MSL to the no-op device, which otherwise picks SPIR-V.
     #[cfg(all(test, feature = "macci-capture"))]
@@ -133,7 +139,13 @@ pub(crate) fn module(
 
     // Metal also compiles on library creation, before a pipeline descriptor exists.
     #[cfg(target_vendor = "apple")]
-    let _permit = vork_slang::compile_memory::driver(msl.as_ref().map_or(0, |source| source.len()), Some(label));
+    let _permit = vork_slang::compile_memory::driver(
+        vork_slang::compile_memory::DriverWork::new(
+            vork_slang::compile_memory::DriverTarget::Metal,
+            _stage,
+            msl.as_ref().map_or(0, |source| source.len()),
+        ),
+    );
 
     // SAFETY: callers supply code emitted by the pinned shader compilers for
     // this entry point and its pipeline layout.
@@ -145,6 +157,7 @@ pub(crate) fn module(
             spirv: spirv.map(wgpu::util::make_spirv_raw),
             msl: msl.map(Into::into),
             num_workgroups: threads,
+            math_mode,
             ..Default::default()
         })
     };
@@ -169,6 +182,20 @@ pub(crate) mod tests {
     use wgpu::{BindGroupLayoutEntry, BindingType, ShaderStages};
 
     #[test]
+    fn shipped_spirv_allows_driver_inlining() {
+        for shader in ALL {
+            if shader.spirv.is_empty() { continue; }
+            let mut normalized = shader.spirv.to_vec();
+            vork_slang::spirv::allow_driver_inlining(&mut normalized).unwrap();
+            assert_eq!(
+                shader.spirv, normalized,
+                "shipped SPIR-V shader {} must not retain OpFunction DontInline",
+                shader.name
+            );
+        }
+    }
+
+    #[test]
     fn shipped_reflections_retain_compiler_boundaries_with_driver_inlining() {
         let code = REFLECTIONS_HITS_COMPUTE.spirv;
         let mut normalized = code.to_vec();
@@ -190,8 +217,11 @@ pub(crate) mod tests {
         for shader in ALL {
             for metal in [false, true] {
                 let mut hash = blake3::Hasher::new();
-                hash.update(b"shipped-entry-v1");
+                hash.update(b"shipped-entry-v2");
                 hash.update(&[u8::from(metal)]);
+                if metal {
+                    hash.update(&[u8::from(shader.metal_math_mode.is_safe())]);
+                }
                 let code = if metal { shader.msl.as_bytes() } else { shader.spirv };
                 for part in [code, shader.entry.as_bytes()] {
                     hash.update(&(part.len() as u64).to_le_bytes());
@@ -203,6 +233,26 @@ pub(crate) mod tests {
                 }
                 assert_eq!(shader.input_key(metal), hash.finalize(), "{}, metal={metal}", shader.name);
             }
+        }
+    }
+
+    #[test]
+    fn shipped_metal_math_mode_matches_precise_modules() {
+        if !slang_shaders_metal::EMBEDDED_METAL {
+            return;
+        }
+        assert!(!ENVIRONMENT_FILTER_MAIN.msl.is_empty());
+        assert_eq!(ENVIRONMENT_FILTER_MAIN.metal_math_mode, wgpu::ShaderMathMode::Safe);
+        assert_eq!(DENOISE_PACK.metal_math_mode, wgpu::ShaderMathMode::Safe);
+        assert_eq!(DECOUPLED_VISIBILITY_FS.metal_math_mode, wgpu::ShaderMathMode::Fast);
+        for shader in ALL.iter().filter(|shader| !shader.msl.is_empty()) {
+            let has_pragma = shader.msl.contains("#pragma METAL fp math_mode(safe)");
+            assert_eq!(
+                shader.metal_math_mode.is_safe(),
+                has_pragma,
+                "shipped shader {} math_mode metadata drifted from its compiler flags",
+                shader.name,
+            );
         }
     }
 
@@ -285,13 +335,17 @@ import bsdf;
     }
 
     #[test]
-    fn metal_capture_requires_sizes_for_live_runtime_arrays() {
-        if OPAQUE_CONTROLS_GENERIC_A8_D1.msl.is_empty() {
-            return;
-        }
-        assert!(OPAQUE_CONTROLS_GENERIC_A8_D1.metal_needs_array_sizes);
-        assert!(!DECOUPLED_VISIBILITY_FS.metal_needs_array_sizes);
-        assert!(!RESOLVE_RESOLVE_FUSED.metal_needs_array_sizes);
+    fn embedded_metal_flag_matches_shipped_msl() {
+        assert_eq!(
+            ALL.iter().any(|shader| !shader.msl.is_empty()),
+            slang_shaders_metal::EMBEDDED_METAL,
+            "EMBEDDED_METAL must match whether shipped MSL was compiled",
+        );
+        assert_eq!(
+            ALL.iter().any(|shader| !shader.msl_reflection.is_empty()),
+            slang_shaders_metal::EMBEDDED_METAL,
+            "EMBEDDED_METAL must match whether shipped Metal reflection was compiled",
+        );
     }
 
     #[test]
@@ -301,7 +355,8 @@ import bsdf;
             let (device, _) = wgpu::Device::noop(&Default::default());
             let shader = Compiled {
                 name: "empty implicit witness", entry: "main", spirv: &[], msl: "",
-                input_keys: [[0; 32]; 2], metal_needs_array_sizes: false,
+                metal_math_mode: wgpu::ShaderMathMode::Fast,
+                input_keys: [[0; 32]; 2],
                 threads: (1, 1, 1), stage: "compute",
                 spirv_reflection: "", msl_reflection: "",
             };
@@ -339,7 +394,7 @@ import bsdf;
                 SurfaceKernel::Reflections=>REFLECTIONS_HITS_COMPUTE.threads,
                 SurfaceKernel::Probes=>PROBE_UPDATE_TRACE.threads,
                 SurfaceKernel::Directional=>PROBE_UPDATE_DIRECTIONAL_TRACE.threads,
-                SurfaceKernel::Evaluate=>CAMERAS.iter().find(|(_,_,stage,_)|*stage=="evaluate").unwrap().3.threads,
+                SurfaceKernel::Evaluate=>CAMERAS.iter().find(|(_,stage,_)|*stage=="evaluate").unwrap().2.threads,
                 SurfaceKernel::Indirect=>(vork_slang::registry::CAMERA_INDIRECT_GROUP,1,1),
                 SurfaceKernel::Occupancy=>(8,8,1),
             };
@@ -395,6 +450,64 @@ import bsdf;
         }
         assert_eq!(interfaces, expected);
         Ok(())
+    }
+
+    #[test]
+    fn shipped_cameras_match_typed_recipes() {
+        use std::collections::HashSet;
+        use crate::camera_native::{CameraRays, CameraThreads, RECIPES, recipe};
+        let mut seen = HashSet::new();
+        for &(ray, stage, shader) in CAMERAS {
+            assert!(seen.insert((ray, stage)), "duplicate shipped camera ({ray}, {stage})");
+            let spec = recipe(stage);
+            let expected_threads = match spec.threads {
+                CameraThreads::BinWidth => (vork_slang::registry::CAMERA_BIN_GROUP_WIDTH, 1, 1),
+                CameraThreads::Tile8x8 => (8, 8, 1),
+            };
+            assert_eq!(shader.entry, spec.entry, "{stage}");
+            assert_eq!(shader.threads, expected_threads, "{stage}");
+        }
+        let expected: HashSet<_> = RECIPES.iter().flat_map(|spec| {
+            let rays: &[u8] = match spec.rays {
+                CameraRays::Both | CameraRays::SharedNoRays => &[0, 1],
+                CameraRays::RaysOnly => &[1],
+            };
+            rays.iter().map(move |&ray| (ray, spec.stage))
+        }).collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn runtime_sources_contain_registered_generated_modules_without_build_wrappers() {
+        use std::collections::{HashMap, HashSet};
+        let mut by_name = HashMap::new();
+        for &(name, source) in SOURCES {
+            assert!(by_name.insert(name, source).is_none(), "duplicate runtime module {name}");
+        }
+        let generated: HashSet<&str> = GENERATED_RUNTIME_MODULES.iter().copied().collect();
+        assert_eq!(generated.len(), GENERATED_RUNTIME_MODULES.len());
+        for &name in GENERATED_RUNTIME_MODULES {
+            assert!(by_name.contains_key(name), "missing generated runtime module {name}");
+        }
+        let decoupled = by_name["decoupled"];
+        assert!(decoupled.contains("evaluation_load"), "runtime decoupled must be the generated module");
+        assert!(!decoupled.contains("// EVALUATION_STORAGE"), "runtime decoupled kept raw placeholder");
+        for forbidden in ["camera_environment", "camera_dispatch"] {
+            assert!(!by_name.contains_key(forbidden), "build-only module leaked into SOURCES: {forbidden}");
+        }
+        let build_wrappers = CAMERAS
+            .iter()
+            .map(|(_, _, shader)| shader.name)
+            .chain(SURFACES.iter().map(|(_, shader)| shader.name))
+            .chain(STREAMS.iter().map(|(_, _, _, shader)| shader.name))
+            .chain(CONTROL_GENERICS.iter().map(|(_, _, _, shader)| shader.name))
+            .chain(ALL.iter().map(|shader| shader.name).filter(|name| name.starts_with("resolve_")));
+        for wrapper in build_wrappers {
+            assert!(
+                !by_name.contains_key(wrapper),
+                "build-only wrapper leaked into SOURCES: {wrapper}",
+            );
+        }
     }
 
     #[test]
@@ -474,6 +587,9 @@ import bsdf;
         assert_eq!(CONTROL_GENERICS.iter().map(|p| p.0 as usize).max(), Some(crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS));
         assert_eq!(STREAMS.iter().map(|s|s.0 as usize).max(), Some(crate::constants::PRECOMPILED_ATTRIBUTE_SLOTS));
         for &(count,_,_,vertex) in STREAMS.iter().filter(|s|s.3.stage=="vertex") {
+            if slang_shaders_metal::EMBEDDED_METAL {
+                assert!(!vertex.msl_reflection.is_empty(), "{}: missing Metal reflection", vertex.name);
+            }
             for reflection in [vertex.spirv_reflection,vertex.msl_reflection].into_iter().filter(|r|!r.is_empty()) {
                 assert_eq!(attributes(reflection,"varyingOutput").len(),count as usize,"{}",vertex.name);
             }
@@ -482,6 +598,10 @@ import bsdf;
             let vertex = if count==0 {&DEPTH_MAIN_VS} else {
                 STREAMS.iter().find(|&&(a,m,e,_)|a==count && m=="depth" && e=="main_vs").unwrap().3
             };
+            if slang_shaders_metal::EMBEDDED_METAL {
+                assert!(!vertex.msl_reflection.is_empty(), "{}: missing Metal reflection", vertex.name);
+                assert!(!fragment.msl_reflection.is_empty(), "{}: missing Metal reflection", fragment.name);
+            }
             for (v,f) in [(vertex.spirv_reflection,fragment.spirv_reflection),(vertex.msl_reflection,fragment.msl_reflection)].into_iter().filter(|(v,f)|!v.is_empty() && !f.is_empty()) {
                 assert_eq!(attributes(v,"varyingOutput"),attributes(f,"varyingInput"),
                     "{} -> {}",vertex.name,fragment.name);
@@ -492,12 +612,21 @@ import bsdf;
     #[test]
     fn metal_invariance_only_changes_vertex_position_outputs() {
         let destination = std::env::var_os("VORK_CHECK_METAL_DIR").map(std::path::PathBuf::from);
+        if !slang_shaders_metal::EMBEDDED_METAL {
+            assert!(
+                destination.is_none(),
+                "VORK_CHECK_METAL_DIR requires embedded Metal shaders (include metal in VORK_SHADER_TARGETS)",
+            );
+            return;
+        }
+        let mut vertex_shaders = 0;
         for shader in ALL.iter().filter(|shader| !shader.msl.is_empty()) {
             let invariant = invariant_vertex_positions(shader.msl);
             if let Some(destination) = &destination {
                 std::fs::write(destination.join(format!("{}.metal", shader.name)), invariant.as_bytes()).unwrap();
             }
             if shader.stage == "vertex" {
+                vertex_shaders += 1;
                 assert!(shader.msl.contains("[[position]];"), "{}", shader.name);
                 assert!(!invariant.contains("[[position]];"), "{}", shader.name);
                 assert!(invariant.contains("[[position, invariant]];"), "{}", shader.name);
@@ -510,11 +639,15 @@ import bsdf;
                 assert_eq!(invariant, shader.msl, "{}: fragment/compute unchanged", shader.name);
             }
         }
+        assert!(vertex_shaders > 0, "no vertex shader emitted MSL; invariance check is vacuous");
     }
 
     /// Every fragment SV_Depth must reach MSL as a depth attribute.
     #[test]
     fn metal_fragment_depth_outputs_write_depth() {
+        if !slang_shaders_metal::EMBEDDED_METAL {
+            return;
+        }
         let mut depth_writers = 0;
         for shader in ALL.iter().filter(|shader| shader.stage == "fragment" && !shader.msl.is_empty()) {
             if shader.msl_reflection.contains("\"SV_DEPTH\"") {
@@ -707,6 +840,48 @@ import bsdf;
             let light=slots.iter().find(|s|s.0==3 && s.1==3).unwrap().3;
             assert!(registers.contains(&format!("-DVORK_GI_LIGHT_REGISTER=t{light}")));
         }
+    }
+
+    #[test]
+    fn secondary_wavefront_registers_match_metal_layout() {
+        let materials = crate::pipelines::material_entries(true);
+        let wf = crate::rt::hit_eval_wavefront_entries();
+        let check_wf = |slots: &[(u32, u32, &'static str, u32)], registers: &[String]| {
+            for (binding, kind, name) in [
+                (0, "b", "VORK_WF_CONFIG_REGISTER"),
+                (1, "u", "VORK_WF_REQUESTS_REGISTER"),
+                (2, "u", "VORK_WF_BINS_REGISTER"),
+                (3, "u", "VORK_WF_TRANSFER_REGISTER"),
+                (4, "u", "VORK_WF_PENDING_REGISTER"),
+            ] {
+                let slot = slots.iter().find(|s| s.0 == 4 && s.1 == binding).unwrap().3;
+                assert!(
+                    registers.contains(&format!("-D{name}={kind}{slot}")),
+                    "missing -D{name}={kind}{slot} in {registers:?}"
+                );
+            }
+        };
+        let gi = crate::rt::gi_entries();
+        let gi_hits = crate::rt::gi_read_entries();
+        for probes in [false, true] {
+            let read = if probes { crate::probes::read_entries(0, ShaderStages::COMPUTE).to_vec() } else { vec![] };
+            let slots = metal_slots(&[&gi, &materials, &read, &gi_hits, &wf], ShaderStages::COMPUTE);
+            check_wf(&slots, &crate::forward_variant::hit_kernel_registers("gi_ray", probes));
+        }
+        let refl = crate::rt::reflections_hits_entries();
+        let refl_hits = crate::rt::reflection_read_entries();
+        for probes in [false, true] {
+            let read = if probes { crate::probes::read_entries(0, ShaderStages::COMPUTE).to_vec() } else { vec![] };
+            let slots = metal_slots(&[&refl, &materials, &read, &refl_hits, &wf], ShaderStages::COMPUTE);
+            check_wf(&slots, &crate::forward_variant::hit_kernel_registers("reflections_hits", probes));
+        }
+        let eval_globals = crate::rt::hit_eval_global_entries();
+        let hits = [crate::rt::hit_buffers_entry(0, ShaderStages::COMPUTE)];
+        let slots = metal_slots(&[&eval_globals, &materials, &[], &hits, &wf], ShaderStages::COMPUTE);
+        let registers = crate::forward_variant::hit_kernel_registers("hit_program_eval", false);
+        let hit_slot = slots.iter().find(|s| s.0 == 3 && s.1 == 0).unwrap().3;
+        assert!(registers.contains(&format!("-DVORK_HIT_REGISTER=b{hit_slot}")));
+        check_wf(&slots, &registers);
     }
 
     #[test]
@@ -927,7 +1102,8 @@ import bsdf;
             }
             let msl = std::str::from_utf8(&outputs[1].0)?;
             let declarations: Value = serde_json::from_str(&outputs[0].1)?;
-            let slots = metal_slots(groups, ShaderStages::FRAGMENT);
+            let visibility = if entry.1 == "compute" { ShaderStages::COMPUTE } else { ShaderStages::FRAGMENT };
+            let slots = metal_slots(groups, visibility);
             let mut checked = Vec::new();
             for kind in ["buffer", "texture", "sampler"] {
                 let marker = format!("[[{kind}(");
@@ -988,6 +1164,168 @@ import bsdf;
             }
         "#, ("accumulate_fs", "fragment"), &["-DVORK_NO_IMPLICIT"], &[&global, &material, &fibre],
             &["fibre_first", "fibre_last"])?;
+        let camera_shadow = crate::pipelines::camera_shadow_entries(true);
+        let camera_geom = crate::passes::decoupled::camera_geometry_entries();
+        let camera_eval = crate::passes::decoupled::camera_entries(false);
+        let camera_prepare_groups = [&global[..], &material[..], &camera_shadow[..], &camera_geom[..], &camera_eval[..]];
+        let hit_reg = format!("-D{}", crate::camera_native::HIT_REGISTER_DEFINE);
+        for curves in [false, true] {
+            let mut defines = vec!["-DVORK_AOV_COUNT=0", "-DVORK_NO_IMPLICIT", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_CAMERA_SPLIT", hit_reg.as_str()];
+            if curves {
+                defines.push("-DVORK_NATIVE_CURVES");
+            } else {
+                defines.push("-DVORK_NO_CURVES");
+            }
+            check(
+                if curves { "runtime_camera_program_eval_curves" } else { "runtime_camera_program_eval" },
+                r#"
+                    import vork_constants;
+                    import camera_config;
+                    import camera_program_eval;
+                    [shader("compute")]
+                    [numthreads(REG_CAMERA_BIN_GROUP_WIDTH, 1, 1)]
+                    void camera_program_eval(uint3 gid : SV_DispatchThreadID) {
+                        PreparedEvalSite site;
+                        if (!camera_eval_prepare(gid, site)) { return; }
+                        camera_transfer_store(0u, site.local_eval, float4(1., 1., 0., 1.));
+                    }
+                "#,
+                ("camera_program_eval", "compute"),
+                &defines,
+                &camera_prepare_groups,
+                &["visibility_keys", "camera_samples", "camera_config", "camera_write_vectors", "camera_hit_buffers", "camera_read_words", "camera_write_words"],
+            )?;
+        }
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    /// Compile all secondary-hit wavefront compute shaders (`gi_trace/shade/resolve`,
+    /// `reflections_trace/shade/continue/resolve`, and `hit_program_eval`) for both
+    /// SPIR-V and Metal, verifying clean compilation, SPIR-V loop bounds, and Metal
+    /// buffer slot agreement with the pipeline layouts.
+    #[test]
+    fn secondary_wavefront_compiles_spirv_and_metal() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use crate::forward_variant::{METAL_TARGET, NATIVE_OPTIMIZATION, SLANG_FLAGS, SPIRV_TARGET};
+        let compiler = vork_slang::Compiler::discover();
+        let directory = std::env::temp_dir().join(format!("vork-wf-layout-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let reflection_path = directory.join("reflection.json");
+        let material = crate::pipelines::material_entries(true);
+        let wf = crate::rt::hit_eval_wavefront_entries();
+        let gi = crate::rt::gi_entries();
+        let gi_hits = crate::rt::gi_read_entries();
+        let refl = crate::rt::reflections_hits_entries();
+        let refl_hits = crate::rt::reflection_read_entries();
+        let eval_globals = crate::rt::hit_eval_global_entries();
+        let hits = [crate::rt::hit_buffers_entry(0, ShaderStages::COMPUTE)];
+        let prepared = crate::programs::hit_prepared_programs_source(true, true);
+
+        let check_compute = |name: &str, source: &str, entry: &str, module_for_regs: &str,
+                             extra_defines: &[&str], groups: &[&[BindGroupLayoutEntry]]| -> anyhow::Result<()> {
+            let mut modules = SOURCES.to_vec();
+            modules.push((name, source));
+            let metal_regs = crate::forward_variant::hit_kernel_registers(module_for_regs, false);
+            let mut outputs = Vec::new();
+            for (is_metal, (_, target, flags)) in [(false, SPIRV_TARGET), (true, METAL_TARGET)] {
+                let mut args: Vec<&str> = vec!["-target", target, NATIVE_OPTIMIZATION];
+                args.extend_from_slice(SLANG_FLAGS);
+                args.extend_from_slice(flags);
+                args.extend(["-reflection-json", reflection_path.to_str().unwrap()]);
+                args.extend_from_slice(extra_defines);
+                if is_metal {
+                    args.extend(metal_regs.iter().map(String::as_str));
+                } else if matches!(module_for_regs, "gi_ray" | "reflections_hits") {
+                    args.push("-DVORK_SURFACE_SLANG_OUTLINE");
+                }
+                let code = compiler.compile_modules(&modules, name, &[(entry, "compute")], &args)?;
+                if !is_metal {
+                    vork_slang::spirv::check_engine_loop_bounds(&code)
+                        .with_context(|| format!("{name}: check_engine_loop_bounds"))?;
+                    vork_slang::spirv::check_query_loop_bounds(&code)
+                        .with_context(|| format!("{name}: check_query_loop_bounds"))?;
+                }
+                outputs.push((code, std::fs::read_to_string(&reflection_path)?));
+            }
+            let msl = std::str::from_utf8(&outputs[1].0)?;
+            let declarations: Value = serde_json::from_str(&outputs[0].1)?;
+            let slots = metal_slots(groups, ShaderStages::COMPUTE);
+            for kind in ["buffer", "texture", "sampler"] {
+                let marker = format!("[[{kind}(");
+                for (prefix, _) in msl.match_indices(&marker) {
+                    let parameter = msl[..prefix].split_whitespace().next_back().unwrap()
+                        .trim_start_matches(['&', '*']);
+                    let index: u32 = msl[prefix + marker.len()..].split(')').next().unwrap().parse()?;
+                    let declaration = declarations["parameters"].as_array().unwrap().iter()
+                        .find(|p| {
+                            let pname = p["name"].as_str().unwrap();
+                            parameter == pname || parameter.strip_prefix(pname)
+                                .and_then(|suffix| suffix.strip_prefix('_'))
+                                .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+                        }).unwrap_or_else(|| panic!("{name}: emitted {kind} parameter {parameter} has no descriptor declaration"));
+                    let binding = &declaration["binding"];
+                    let group = binding["space"].as_u64().unwrap_or(0) as u32;
+                    let binding = binding["index"].as_u64().unwrap() as u32;
+                    let expected = slots.iter().find(|s| (s.0, s.1) == (group, binding))
+                        .unwrap_or_else(|| panic!("{name}: {parameter} ({group},{binding}) absent from pipeline layout"));
+                    assert_eq!((kind, index), (expected.2, expected.3),
+                        "{name}: {parameter} ({group},{binding}) emitted {kind}({index}), layout puts it at {}({})",
+                        expected.2, expected.3);
+                }
+            }
+            Ok(())
+        };
+
+        let base_defines = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_HIT_WAVEFRONT", "-DVORK_RASTER_FILM"];
+        let shade_defines = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_HIT_WAVEFRONT", "-DVORK_HIT_PREPARED", "-DVORK_RASTER_FILM"];
+        let gi_groups: &[&[BindGroupLayoutEntry]] = &[&gi, &material, &[], &gi_hits, &wf];
+        let refl_groups: &[&[BindGroupLayoutEntry]] = &[&refl, &material, &[], &refl_hits, &wf];
+        let eval_groups: &[&[BindGroupLayoutEntry]] = &[&eval_globals, &material, &[], &hits, &wf];
+
+        check_compute("gi_wf_trace_test", r#"
+            import vork_constants; import variant; import gi_ray; import hit_eval_wavefront; import surface; import frame;
+            [shader("compute")][numthreads(8,8,1)]
+            void gi_wf_trace_test(uint3 gid : SV_DispatchThreadID) { gi_trace<Unspecialized, NoPrograms>(gid); }
+        "#, "gi_wf_trace_test", "gi_ray", &base_defines, gi_groups)?;
+        let gi_shade_src = format!(r#"
+            import vork_constants; import variant; import gi_ray; import hit_eval_wavefront; import stream; import material_bindings; import material; import closure; import surface; import frame;
+            {prepared}
+            [shader("compute")][numthreads(64,1,1)]
+            void gi_wf_shade_test(uint3 gid : SV_DispatchThreadID) {{ gi_shade<Unspecialized, PreparedHitPrograms, NoPrograms, NoPrograms>(gid); }}
+        "#);
+        check_compute("gi_wf_shade_test", &gi_shade_src, "gi_wf_shade_test", "gi_ray", &shade_defines, gi_groups)?;
+
+        let refl_base = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_HIT_WAVEFRONT", "-DVORK_NO_SPATIAL_LIGHTING", "-DVORK_RASTER_FILM"];
+        let refl_shade_defs = ["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS", "-DVORK_NO_PROCEDURAL_HITS", "-DVORK_HIT_WAVEFRONT", "-DVORK_HIT_PREPARED", "-DVORK_NO_SPATIAL_LIGHTING", "-DVORK_RASTER_FILM"];
+        check_compute("refl_wf_trace_test", r#"
+            import vork_constants; import variant; import reflections_hits; import hit_eval_wavefront; import surface; import frame;
+            [shader("compute")][numthreads(64,1,1)]
+            void refl_wf_trace_test(uint3 gid : SV_DispatchThreadID) { reflections_trace<Unspecialized, NoPrograms>(gid); }
+        "#, "refl_wf_trace_test", "reflections_hits", &refl_base, refl_groups)?;
+        let refl_shade_src = format!(r#"
+            import vork_constants; import variant; import reflections_hits; import hit_eval_wavefront; import stream; import material_bindings; import material; import closure; import surface; import frame;
+            {prepared}
+            [shader("compute")][numthreads(64,1,1)]
+            void refl_wf_shade_test(uint3 gid : SV_DispatchThreadID) {{ reflections_shade<Unspecialized, PreparedHitPrograms, NoPrograms, NoPrograms>(gid); }}
+        "#);
+        check_compute("refl_wf_shade_test", &refl_shade_src, "refl_wf_shade_test", "reflections_hits", &refl_shade_defs, refl_groups)?;
+        check_compute("refl_wf_continue_test", r#"
+            import vork_constants; import variant; import reflections_hits; import hit_eval_wavefront; import surface; import frame;
+            [shader("compute")][numthreads(64,1,1)]
+            void refl_wf_continue_test(uint3 gid : SV_DispatchThreadID) { reflections_continue<Unspecialized, NoPrograms>(gid); }
+        "#, "refl_wf_continue_test", "reflections_hits", &refl_base, refl_groups)?;
+        check_compute("hit_program_eval_test", r#"
+            import vork_constants; import frame; import stream; import material; import closure; import surface;
+            import hit_eval_wavefront; import hit_program_eval;
+            [shader("compute")][numthreads(64,1,1)]
+            void hit_program_eval_test(uint3 gid : SV_DispatchThreadID) {
+                PreparedHitEvalSite site;
+                if (!hit_eval_prepare(gid, site)) { return; }
+                hit_transfer_store(0u, site.pos, asfloat(uint4(0u, 0u, asuint(1.), 0u)));
+            }
+        "#, "hit_program_eval_test", "hit_program_eval", &["-DVORK_NO_IMPLICIT", "-DVORK_NO_CURVES", "-DVORK_NO_POINTS"], eval_groups)?;
+
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }
@@ -1005,14 +1343,14 @@ import bsdf;
         let frame = fields!(crate::Uniform: vp, light_vp, eye, background, radiance, params, flags,
             previous_vp, next_vp, inverse_vp, view, ao, projection, lens, aperture, temporal, environment,
             environment_rotation, environment_color, environment_mean, scene, shadow_links,
-            integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry, clay_key, clay_fill, clay_surface);
+            integrator, sampling, environment_links, medium, display, post, composite_projection, composite_optics, composite_sensor, composite_shutter, composite_step, camera_sample, camera_program, field_geometry, clay_key, clay_fill, clay_surface, photon_aperture);
         let object = fields!(crate::GpuObject: model, previous_model, next_model, opacity, material_index, reserved, metadata, padding);
         let light = fields!(crate::lights::Light: shadow_offsets, position,
             direction, radiance, params, emitter_u, emitter_v, emission, projection);
         let reflection: Value = serde_json::from_str(GI_RAY_COMPUTE.spirv_reflection).unwrap();
         macro_rules! camera_fields {($($field:ident:$rust:ty=>$slang:ident),*) => {fields!(crate::passes::decoupled::CameraConfig: $($field),*)};}
         let camera=crate::camera_native::camera_config_fields!(camera_fields);
-        let camera_reflection:Value=serde_json::from_str(CAMERAS[0].3.spirv_reflection).unwrap();
+        let camera_reflection:Value=serde_json::from_str(CAMERAS[0].2.spirv_reflection).unwrap();
         for (param, (size, rust), reflection) in [("frame", frame, &reflection), ("objects", object, &reflection), ("lights", light, &reflection), ("camera_config", camera, &camera_reflection)] {
             let p = reflection["parameters"]
                 .as_array()
@@ -1068,8 +1406,9 @@ import bsdf;
         let groups: &[&[BindGroupLayoutEntry]] = &[&globals, &materials, &[], &hits];
 
         let moments_binding = 28;
+        let motion_binding = 32;
         renderer.adapter_info.backend = wgpu::Backend::Vulkan;
-        for (mode, required) in [(0, (1, 0)), (2, (3, 0)), (24, (0, moments_binding))] {
+        for (mode, required) in [(0, (1, 0)), (0, (0, motion_binding)), (2, (3, 0)), (5, (0, moments_binding))] {
             let units = scene.path_stage_code(&renderer, &programs, mode, false, None)?;
             let descriptors = spirv_descriptor_slots(&units[0].bytes);
             assert!(descriptors.contains(&required), "path stage {mode} must use {required:?}");
@@ -1092,7 +1431,7 @@ import bsdf;
         let hits = [crate::rt::hit_buffers_entry(0, ShaderStages::COMPUTE)];
         let slots = metal_slots(&[&globals, &materials, &[], &hits], ShaderStages::COMPUTE);
         let &(_, _, kind, slot) = slots.iter().find(|s| (s.0, s.1) == (0, moments_binding)).unwrap();
-        let units = scene.path_stage_code(&renderer, &programs, 24, false, None)?;
+        let units = scene.path_stage_code(&renderer, &programs, 5, false, None)?;
         let msl = std::str::from_utf8(&units[0].bytes)?;
         let (_, signature) = msl.split_once("[[kernel]] void path_raygen(").unwrap();
         let (signature, _) = signature.split_once(")\n{").unwrap();
@@ -1140,6 +1479,10 @@ import bsdf;
         let aov = crate::aov::layout_entries();
         let aov_groups: &[&[BindGroupLayoutEntry]] = &[&aov];
         checked.push((&AOV_RESOLVE_AOV_ACCUMULATE, aov_groups));
+        let crypto = crate::cryptomatte::layout_entries();
+        let crypto_groups: &[&[BindGroupLayoutEntry]] = &[&crypto];
+        checked.push((&CRYPTOMATTE_CRYPTO_ACCUMULATE, crypto_groups));
+        checked.push((&CRYPTOMATTE_CRYPTO_RESOLVE, crypto_groups));
         let variance = crate::passes::path::variance_entries();
         let variance_groups: &[&[BindGroupLayoutEntry]] = &[&variance];
         checked.push((&PATH_VARIANCE_REDUCE, variance_groups));
@@ -1196,6 +1539,22 @@ import bsdf;
         let demand = crate::passes::ao::demand_entries();
         let demand_groups: &[&[BindGroupLayoutEntry]] = &[&demand];
         checked.push((&GI_DEMAND_BUILD, demand_groups));
+        let hit_prefix = crate::rt::hit_eval_prefix_entries();
+        let hit_prefix_groups: &[&[BindGroupLayoutEntry]] = &[&hit_prefix];
+        checked.extend([
+            (&HIT_EVAL_PREFIX_RESET, hit_prefix_groups),
+            (&HIT_EVAL_PREFIX_PREFIX, hit_prefix_groups),
+            (&HIT_EVAL_PREFIX_PREPARE_CONTINUE, hit_prefix_groups),
+        ]);
+        let hit_wf = crate::rt::hit_eval_wavefront_entries();
+        let hit_wf_groups: &[&[BindGroupLayoutEntry]] = &[&hit_wf];
+        checked.push((&HIT_EVAL_SCATTER_SCATTER, hit_wf_groups));
+        let hit_gi_resolve = crate::rt::hit_eval_gi_resolve_entries();
+        let hit_gi_resolve_groups: &[&[BindGroupLayoutEntry]] = &[&hit_gi_resolve];
+        checked.push((&HIT_EVAL_GI_RESOLVE_GI_RESOLVE, hit_gi_resolve_groups));
+        let hit_refl_resolve = crate::rt::hit_eval_refl_resolve_entries();
+        let hit_refl_resolve_groups: &[&[BindGroupLayoutEntry]] = &[&hit_refl_resolve];
+        checked.push((&HIT_EVAL_REFL_RESOLVE_REFLECTIONS_RESOLVE, hit_refl_resolve_groups));
         let blur = crate::passes::ao::slang_entries();
         let blur_groups: &[&[BindGroupLayoutEntry]] = &[&blur];
         checked.extend([
@@ -1234,15 +1593,15 @@ import bsdf;
             (&SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_VS, &composite_groups[..]),
             (&SUBSURFACE_COMPOSITE_SINGLE_SUBSURFACE_COMPOSE, &composite_groups[..]),
         ]);
-        let camera_layouts:Vec<_>=CAMERAS.iter().map(|(msaa,ray,stage,_)| {
+        let camera_layouts:Vec<_>=CAMERAS.iter().map(|(ray,stage,_)| {
             let shadow=crate::pipelines::camera_shadow_entries(*ray!=0);
-            vec![global.clone(),crate::pipelines::material_entries(*ray!=0),shadow,crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(crate::camera_native::composition_entry(stage).then_some(if *msaa!=0 {crate::constants::RASTER_MSAA_SAMPLES} else {1}))]
+            vec![global.clone(),crate::pipelines::material_entries(*ray!=0),shadow,crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(crate::camera_native::composition_entry(stage))]
         }).collect();
         let camera_groups:Vec<Vec<&[BindGroupLayoutEntry]>>=camera_layouts.iter().map(|groups|groups.iter().map(Vec::as_slice).collect()).collect();
-        for ((_,_,_,shader),groups) in CAMERAS.iter().zip(&camera_groups) {checked.push((*shader,&groups[..]));}
+        for ((_,_,shader),groups) in CAMERAS.iter().zip(&camera_groups) {checked.push((*shader,&groups[..]));}
         let surface_layouts:Vec<Vec<Vec<BindGroupLayoutEntry>>>=SURFACES.iter().map(|&(SurfaceInterface { family, rays, probes, .. }, _)| {
             if family.camera() {
-                vec![global.clone(),ray_material.clone(),crate::pipelines::camera_shadow_entries(rays),crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(None)]
+                vec![global.clone(),ray_material.clone(),crate::pipelines::camera_shadow_entries(rays),crate::passes::decoupled::camera_geometry_entries(),crate::passes::decoupled::camera_entries(false)]
             } else {
                 let entries=match family {
                     SurfaceKernel::Gi=>gi.clone(),
@@ -1283,6 +1642,12 @@ import bsdf;
                     || [1, crate::constants::RASTER_MSAA_SAMPLES].into_iter().any(|samples| [false, true].into_iter().any(|denoise| crate::pipelines::control_resolve_shader(samples, denoise).name == shader.name)),
                 "{} has no layout check",
                 shader.name
+            );
+        }
+        if slang_shaders_metal::EMBEDDED_METAL {
+            assert!(
+                checked.iter().any(|(shader, _)| !shader.msl_reflection.is_empty()),
+                "no shipped shader emitted Metal reflection; Metal layout check is vacuous",
             );
         }
     }

@@ -51,6 +51,13 @@ fn consume<T>(items: impl IntoIterator<Item=T>) {
 /// glTF document compatibility, buffers and embedded images as installation reads
 /// them (`materials::load_cached`); external URIs are refused rather than read.
 pub fn gltf(path: &Path) -> Result<()> {
+    let base = path.parent().unwrap_or(Path::new("."));
+    let _ = crate::import::validate_file(
+        crate::import::ImageUse::Render,
+        path,
+        base,
+        |p| std::fs::File::open(p),
+    );
     let gltf::Gltf { document, blob } = crate::import::open(path)?;
     let buffers = crate::import::buffers(&document, None, blob)?;
     let images = crate::import::ImageIndices::for_document(&document, crate::import::ImageUse::Render);
@@ -157,4 +164,79 @@ pub fn output(directory: &Path, kind: u8) -> Result<()> {
     }
     let meta = sidecar(&destination, "meta.json", frames.as_ref().filter(|_| chunk));
     run.complete(&[(meta, br#"{"version":1}"#.to_vec())])
+}
+
+/// USD/USDA/USDC/USDZ dependency discovery, stage lowering (meshes, gprims,
+/// subdivision, shading, UsdSkel, motion, scatter, visibility) and physics intent.
+pub fn usd(path: &Path, bytes: &[u8]) -> Result<()> {
+    let refuse = |_: &Path| anyhow::bail!("external USD layer refused in fuzzing");
+    let _ = crate::import::usd::dependencies(path, bytes, refuse);
+    let _ = crate::import::usd::open(path, bytes, None, true, None);
+    if let Ok(scene) = vork_usd::Scene::read(path, bytes, refuse) {
+        let _ = scene.physics(|_, _, _| {});
+    }
+    Ok(())
+}
+
+/// FBX dependency discovery and lowering via ufbx (meshes, deformers, shading, animations).
+pub fn fbx(bytes: &[u8]) -> Result<()> {
+    let path = Path::new("asset.fbx");
+    let _ = crate::import::fbx::dependencies(bytes, path, Path::new("."));
+    let _ = crate::import::fbx::open(bytes, path);
+    Ok(())
+}
+
+/// Full image decoding pipelines for textures, environments, materials, canvas
+/// paints and USD auto-sRGB metadata inspection.
+pub fn image_color(
+    path: &Path,
+    bytes: &[u8],
+    explicit: Option<vork_scene::v2::ColorSpace>,
+    destination: vork_scene::v2::WorkingColorSpace,
+) -> Result<()> {
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        let _ = crate::texture_source::header(format, bytes, MAX_SIDE);
+        let _ = crate::texture_source::usd_auto_srgb(format, bytes);
+    }
+    let _ = crate::texture_source::decode_color(path, bytes, MAX_SIDE, explicit, destination);
+    let _ = crate::texture_source::decode_light(path, bytes, MAX_SIDE, explicit, destination);
+    let _ = crate::texture_source::decode_material(path, bytes, MAX_SIDE, explicit, destination);
+    let _ = crate::texture_source::decode_png16_bytes(bytes, MAX_SIDE);
+    let _ = crate::texture_source::decode_canvas_paint(path, bytes, MAX_SIDE, explicit);
+    let _ = crate::texture_source::decode_canvas_graph(path, bytes, MAX_SIDE, explicit, destination);
+    Ok(())
+}
+
+/// Raw NanoVDB grid parsing and voxel range validation (in-process Rust path).
+pub fn vdb_raw(bytes: &[u8], width: u32) -> Result<()> {
+    let name = bytes.get(40..296).unwrap_or_default();
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf8_lossy(&name[..end]);
+    crate::vdb::Grid::raw(bytes, &name, width).map(drop)
+}
+
+/// `VORKVDB1` converter wire-protocol decoding and voxel range validation.
+pub fn vdb_protocol(bytes: &[u8], width: u32) -> Result<()> {
+    crate::vdb::Grid::decode(bytes, width).map(drop)
+}
+
+/// OpenVDB / NanoVDB loading through the external `vork-vdb` helper when `VORK_VDB` is set.
+pub fn vdb_openvdb(path: &Path, grid: &str, vec3: bool) -> Result<()> {
+    if std::env::var_os("VORK_VDB").is_none() {
+        return Ok(());
+    }
+    let buffer = vork_scene::v2::Buffer {
+        element_type: if vec3 {
+            vork_scene::v2::BufferType::Vec3
+        } else {
+            vork_scene::v2::BufferType::F32
+        },
+        data: None,
+        file: Some(path.file_name().context("grid filename")?.to_string_lossy().into_owned()),
+        grid: Some(grid.to_owned()),
+        dims: None,
+        offset: 0,
+        count: None,
+    };
+    crate::vdb::Grid::load(&buffer, path.parent().unwrap_or(Path::new("."))).map(drop)
 }

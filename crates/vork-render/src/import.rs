@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use std::path::Path;
 
-pub(crate) type SoftVisuals = std::collections::BTreeMap<String, vork_std::sim::SoftVisual>;
+pub(crate) type SimulatedVisuals = std::collections::BTreeMap<String, vork_std::sim::SimulatedVisual>;
 
 /// Imported glTF positions are already right-handed, Y-up and in meters.
 pub(crate) fn transform(parent: glam::Mat4, local: glam::Mat4) -> glam::Mat4 {
@@ -36,19 +36,19 @@ pub(crate) fn open_published(path: &Path, files: Option<&crate::asset_revision::
 }
 
 pub(crate) fn open_for_install(path: &Path, files: Option<&crate::asset_revision::SourceFiles>, animation: bool) -> Result<gltf::Gltf> {
-    open_with_soft_visuals(path, files, animation, None)
+    open_with_simulated_visuals(path, files, animation, None)
 }
 
-pub(crate) fn open_with_soft_visuals(
+pub(crate) fn open_with_simulated_visuals(
     path: &Path,
     files: Option<&crate::asset_revision::SourceFiles>,
     animation: bool,
-    soft_visuals: Option<&SoftVisuals>,
+    simulated_visuals: Option<&SimulatedVisuals>,
 ) -> Result<gltf::Gltf> {
     if usd::is_file(path) {
         let name = files.map_or_else(||path.to_owned(), |files|files.authored_name(path));
         let bytes = if let Some(files)=files {files.source(&name).read()?}else{vork_inputs::bytes(&name)?.to_vec()};
-        return usd::open(&name, &bytes, files, animation, soft_visuals);
+        return usd::open(&name, &bytes, files, animation, simulated_visuals);
     }
     if let Some(files) = files && files.export.is_some() {
         let source = files.source(path);
@@ -904,7 +904,7 @@ impl SelectedNodes {
 
 pub(crate) struct GeometryUpload<'a> {
     pub(crate) node_name: &'a str,
-    pub(crate) soft_visuals: Option<&'a SoftVisuals>,
+    pub(crate) simulated_visuals: Option<&'a SimulatedVisuals>,
     pub(crate) attribute_names: &'a [String],
     pub(crate) evaluated_layout: bool,
     pub(crate) stream_layout: bool,
@@ -1190,8 +1190,22 @@ impl GeometryUpload<'_> {
         }
 
         let point_count = if geometry.shared_point_shape { geometry.point_centers.len() } else { 1 };
-        let virtual_vertices = u32::try_from(vertices.len().checked_mul(point_count).context("point vertex count overflow")?)?;
-        let virtual_indices = u32::try_from(indices.len().checked_mul(point_count).context("point index count overflow")?)?;
+        let (virtual_vertices, virtual_indices) = if geometry.adaptive_point_lod {
+            let template = crate::points::adaptive_template();
+            (
+                u32::try_from(template.rt_vtx_count.checked_mul(point_count).context("point vertex count overflow")?)
+                    .with_context(|| format!("node {:?}: adaptive point geometry ({point_count} points) exceeds u32 vertex count; reduce point count", self.node_name))?,
+                u32::try_from(template.rt_idx_count.checked_mul(point_count).context("point index count overflow")?)
+                    .with_context(|| format!("node {:?}: adaptive point geometry ({point_count} points) exceeds u32 index count; reduce point count", self.node_name))?,
+            )
+        } else {
+            (
+                u32::try_from(vertices.len().checked_mul(point_count).context("point vertex count overflow")?)
+                    .with_context(|| format!("node {:?}: expanded point geometry ({point_count} points, {} vertices per point) exceeds u32 vertex count; reduce geometry density or point count", self.node_name, vertices.len()))?,
+                u32::try_from(indices.len().checked_mul(point_count).context("point index count overflow")?)
+                    .with_context(|| format!("node {:?}: expanded point geometry ({point_count} points, {} indices per point) exceeds u32 index count; reduce geometry density or point count", self.node_name, indices.len()))?,
+            )
+        };
         let streams = layout.stream_bytes(vertices.len(), indices.len())?;
         let binding_limit = admit_geometry_streams(&self.r.device.limits(), self.node_name, streams)?;
         let shape_attributes = Default::default();
@@ -1254,6 +1268,7 @@ impl GeometryUpload<'_> {
             curve_attribute_stride: 0,
             procedural_points: None,
             pulled_points: geometry.shared_point_shape,
+            adaptive_point_lod: geometry.adaptive_point_lod,
             point_placement: None,
             implicit: None,
             sort_order: 0,
@@ -1345,8 +1360,8 @@ impl GeometryUpload<'_> {
                 } else {
                     (mesh.index(), prim.index(), uv_sources)
                 };
-                let soft_visual = self.soft_visuals.and_then(|paths| paths.get(node.name().unwrap_or("")));
-                let reusable = shared && soft_visual.is_none();
+                let simulated_visual = self.simulated_visuals.and_then(|paths| paths.get(node.name().unwrap_or("")));
+                let reusable = shared && simulated_visual.is_none();
                 if reusable && let Some(&index) = self.rigid_primitives.get(&key) {
                     let mut draw = self.draws[index].clone();
                     draw.material = material;
@@ -1515,7 +1530,7 @@ impl GeometryUpload<'_> {
                 let vertex_transform = if shared { Mat4::IDENTITY } else { transform };
                 let normal = crate::inverse_or_identity(vertex_transform).transpose();
                 let mut bounds = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-                let vertex_ids = if soft_visual.is_some() {
+                let vertex_ids = if simulated_visual.is_some() {
                     let extra=prim.extras().as_ref().context("missing USD source-point identities")?;
                     #[derive(serde::Deserialize)]
                     struct SourcePoints { source_points:Vec<u32> }
@@ -1541,6 +1556,7 @@ impl GeometryUpload<'_> {
                     point_widths: Vec::new(),
                     point_normals: Vec::new(),
                     shared_point_shape: false,
+                    adaptive_point_lod: false,
                     primitive_ids: (0..(indices.len()/3) as u32).collect(),
                     vertices,
                     vertex_ids,
@@ -1549,13 +1565,13 @@ impl GeometryUpload<'_> {
                     uv_sets,
                     attributes: bound_attributes,
                 };
-                if let Some(visual) = soft_visual {
+                if let Some(visual) = simulated_visual {
                     // Skin and morph buffers share the original vertex numbering.
                     // Otherwise the point ID and corner attributes suffice to weld.
                     if deform.is_none() && let Some(indexed) = geometry.indexed() {
                         geometry = indexed;
                     }
-                    geometry.refine_soft_visual(&visual.edges)?;
+                    geometry.refine_simulated_visual(&visual.edges)?;
                 }
                 let index = self.draws.len();
                 self.upload(

@@ -120,6 +120,7 @@ pub(crate) fn resources(s: &InstalledScene, r: &Renderer, inputs: &[Option<Evalu
     use crate::graph::Pass;
     let needs_history = !s.image_order.is_empty() || s.compute.is_some()
         || s.displacement.is_some() || s.pipelines.software_raster
+        || s.graph.uses("resolved motion")
         || [Pass::Depth, Pass::Visibility, Pass::Forward, Pass::TransparentControls, Pass::Fibre]
             .into_iter().any(|pass| s.graph.runs(pass));
     // The shader layout still declares a storage binding for historical writes.

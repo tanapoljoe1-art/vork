@@ -1,7 +1,7 @@
 //! Standalone compute entries use the same compiler, depfile and WGSL validation.
 use super::*;
 use vork_scene::v2::BufferType;
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ComputeProgram {
     pub wgsl: String,
     pub slang: String,
@@ -11,6 +11,8 @@ pub struct ComputeProgram {
     pub previous_columns: BTreeSet<u32>,
     pub queries: Vec<QueryFilter>,
     pub reads_rest_positions: bool,
+    #[serde(default)]
+    pub reads_surface_area: bool,
 }
 // The diagnostic module name is stable. Relative includes still resolve
 // against the authored origin passed to the compiler, including on a cache miss.
@@ -52,7 +54,7 @@ impl ComputeBinding {
             ComputeAccess::Writable => return Ok(()),
             ComputeAccess::CallbackInput => "callback control inputs can only be read. Update the buffer in its producing pass.",
             ComputeAccess::Previous => "previous values are snapshots. Write through a writable current binding.",
-            ComputeAccess::ReadOnly => "a pass outside a recorded solver only reads its buffers, and a frame pass only reads simulation state. Write a buffer of your own; a solver changes through its callbacks or by re-running its builder.",
+            ComputeAccess::ReadOnly => "non-state simulation inputs, passes outside a recorded solver, and frame reads of simulation state are read-only. Declare mutable simulation buffers in simulation.state; a solver changes through its callbacks or by re-running its builder.",
         };
         let alias = &self.alias;
         let operations: &[&str] = match self.kind {
@@ -256,16 +258,17 @@ impl Compiler {
             self.run(&work, &source, &includes, false).map_err(diagnostic)?
         };
         let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
-        output.wgsl.push_str("\nfn vork_decode_rest_position(words:vec3<u32>)->vec3<f32>{return bitcast<vec3<f32>>(words);}\n");
+        output.wgsl.push_str("\nfn vork_decode_rest_position(words:vec3<u32>)->vec3<f32>{return bitcast<vec3<f32>>(words);}\nfn vork_decode_surface_area(word:u32)->f32{return bitcast<f32>(word);}\n");
         let module = validated_module(&output.wgsl, &abi)?;
-        let [traces, reads_rest_positions] = effects::calls_intrinsics(&output.wgsl, "vork_entry", &abi,
-            ["vork_trace_field", "vork_decode_rest_position"])?;
+        let [traces, reads_rest_positions, reads_surface_area] = effects::calls_intrinsics(&output.wgsl, "vork_entry", &abi,
+            ["vork_trace_field", "vork_decode_rest_position", "vork_decode_surface_area"])?;
         let queries = if traces { effects::compute_query_filters(&output.wgsl, &abi)? } else { Vec::new() };
         output.dependencies.retain(|p| !p.starts_with(&work.0));
         Ok(ComputeProgram {
             previous_columns: effects::previous_columns(&module)?,
             queries,
             reads_rest_positions,
+            reads_surface_area,
             slang: source,
             wgsl: output.wgsl,
             inputs,
@@ -398,10 +401,12 @@ mod tests {
         let header="struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick;struct Offset {uint4 value;};[[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;[[vk::binding(2,0)]] RWStructuredBuffer<Atomic<uint>> result;void result_store(uint i,float v){result[i].store(asuint(v));}uint result_min(uint i,uint v){return result[i].min(v);}";
         for (index,body,expected) in [
             (0,"result_store(ctx.id.x,1.);",vec![]),
-            (1,"result_store(ctx.id.x,probe(ctx.id,2u,1u));",vec![QueryFilter {mask:2,object:Some(1)}]),
-            (2,"result_store(ctx.id.x,probe(ctx.id,255u,inputs.target));",vec![QueryFilter {mask:255,object:None}]),
-            (3,"for(uint k=0u;k<3u;k++) {result_store(ctx.id.x+k,probe(ctx.id,2u,k+1u));}",vec![QueryFilter {mask:2,object:Some(1)},QueryFilter {mask:2,object:Some(2)},QueryFilter {mask:2,object:Some(3)}]),
-            (4,"result_min(ctx.id.x,4u);result_store(ctx.id.x,probe(ctx.id,2u,1u));",vec![QueryFilter {mask:2,object:Some(1)}]),
+            (1,"result_store(ctx.id.x,probe(ctx.id,2u,1u));",vec![QueryFilter {mask:2,object:Some(1),include_hidden:false}]),
+            (2,"result_store(ctx.id.x,probe(ctx.id,255u,inputs.target));",vec![QueryFilter {mask:255,object:None,include_hidden:false}]),
+            (3,"for(uint k=0u;k<3u;k++) {result_store(ctx.id.x+k,probe(ctx.id,2u,k+1u));}",vec![QueryFilter {mask:2,object:Some(1),include_hidden:false},QueryFilter {mask:2,object:Some(2),include_hidden:false},QueryFilter {mask:2,object:Some(3),include_hidden:false}]),
+            (4,"result_min(ctx.id.x,4u);result_store(ctx.id.x,probe(ctx.id,2u,1u));",vec![QueryFilter {mask:2,object:Some(1),include_hidden:false}]),
+            (5,"result_store(ctx.id.x,probe(ctx.id,0x1ffu,1u));",vec![QueryFilter {mask:255,object:Some(1),include_hidden:false}]),
+            (6,"result_store(ctx.id.x,_vork_trace_collider(float3(ctx.id),float3(0.,-1.,0.),0.,10.,10u).distance);",vec![QueryFilter {mask:255,object:Some(10),include_hidden:true}]),
         ] {
             let source=format!("struct Inputs {{uint target=1u;}};float probe(uint3 id,uint mask,uint object) {{return trace(float3(id),float3(0.,-1.,0.),0.,10.,mask,object).distance;}}void compute(ComputeContext ctx,Inputs inputs) {{{body}}}");
             let program=compiler.compile_compute(&source,Path::new(&format!("compute-query-{index}.slang")),header,64)?;
@@ -431,7 +436,7 @@ mod tests {
     #[ignore = "requires pinned Slang; compile in code-only phase"]
     fn compute_imports_bundled_library_modules() -> Result<()> {
         // Simulation templates require caller-owned buffers/configuration; covered below.
-        for module in library_modules().filter(|module| !module.material && !module.name.starts_with("fluid/") && !module.name.starts_with("cloth/") && !module.name.starts_with("sim/smoke/")) {
+        for module in library_modules().filter(|module| !module.material && !module.name.starts_with("fluid/") && !module.name.starts_with("sim/soft/") && !module.name.starts_with("sim/smoke/")) {
             let source = format!(
                 "import {}; {} void compute(ComputeContext ctx, Inputs inputs) {{ uint3 id=ctx.id; uint frame=ctx.frame; float time=ctx.time; float dt=ctx.dt; }}",
                 module.name.replace('/', "."),
@@ -468,7 +473,7 @@ mod tests {
             ("d", "float"), ("t", "float"), ("fuel", "float"),
             ("d1", "float"), ("t1", "float"), ("fuel1", "float"),
             ("v", "float3"), ("v1", "float3"), ("v2", "float3"),
-            ("rhs", "float"), ("pressure", "float"),
+            ("rhs", "float"), ("pressure", "float"), ("spheres", "float3"),
         ].into_iter().enumerate() {
             bindings += &format!(
                 "[[vk::binding({},0)]] RWStructuredBuffer<{ty}> {name}_buffer;
@@ -477,28 +482,37 @@ mod tests {
                 slot + 2);
         }
         for module in library_modules().filter(|module| module.name.starts_with("sim/smoke/")) {
-            let entry = match module.name {
-                "sim/smoke/grid" => "d_store(ctx.id.x, smoke_position(float3(smoke_cell(ctx.id.x))).x);",
-                "sim/smoke/velocity" => "v1_store(ctx.id.x, smoke_velocity(float3(smoke_cell(ctx.id.x))));",
-                "sim/smoke/advect" => "smoke_advect(ctx);",
-                "sim/smoke/sources" => "smoke_sources(ctx, inputs);",
-                "sim/smoke/forces" => "smoke_forces(ctx, inputs);",
-                "sim/smoke/divergence" => "smoke_divergence(ctx);",
-                "sim/smoke/pressure" => "smoke_pressure(ctx, inputs.colour, 1.5);",
-                "sim/smoke/project" => "smoke_project(ctx);",
+            let (preamble, entry) = match module.name {
+                "sim/smoke/grid" => ("", "d_store(ctx.id.x, smoke_position(float3(smoke_cell(ctx.id.x))).x);"),
+                "sim/smoke/noise" => ("", "v1_store(ctx.id.x, smoke_curl_noise3(float3(float(ctx.id.x), inputs.strength, 0.)));"),
+                "sim/smoke/velocity" => ("", "v1_store(ctx.id.x, smoke_velocity(float3(smoke_cell(ctx.id.x))));"),
+                "sim/smoke/advect" => ("", "smoke_advect(ctx);"),
+                "sim/smoke/sources" => ("", "smoke_sources(ctx, inputs);"),
+                "sim/smoke/sphere" => (
+                    "#define SMOKE_SURFACE_REGION 1\n",
+                    "d_store(ctx.id.x, sphere_value(d_load(ctx.id.x), float3(0.), 0u, 0u, ctx.dt, inputs.sphere_count, inputs.cell.x));",
+                ),
+                "sim/smoke/surface_inflow" => (
+                    "#include \"sim/smoke/grid.slang\"\n",
+                    "v2_store(ctx.id.x, float3(smoke_inlet_velocity(v1_load(ctx.id.x).x, 0, smoke_cell(ctx.id.x), smoke_position(float3(smoke_cell(ctx.id.x))), ctx.dt, inputs), 0., 0.));",
+                ),
+                "sim/smoke/forces" => ("", "smoke_forces(ctx, inputs);"),
+                "sim/smoke/divergence" => ("", "smoke_divergence(ctx);"),
+                "sim/smoke/pressure" => ("", "smoke_pressure(ctx, inputs.colour, 1.5);"),
+                "sim/smoke/project" => ("", "smoke_project(ctx);"),
                 other => panic!("add a configured smoke entry for {other}"),
             };
             let source = format!(r#"
                 static const int3 SMOKE_DIMS=int3(8,10,12);
                 static const float3 SMOKE_CELL=float3(.15,.2,.25), SMOKE_ORIGIN=float3(-1.,2.,-3.);
-                struct Inputs {{int colour=0; float strength=1.;}};
+                struct Inputs {{float3 cell=float3(.15,.2,.25); uint sphere_count=1u; int colour=0; float strength=1.;}};
                 float3 smoke_source(float3 p,float time,float dt,float3 value,Inputs inputs) {{
                     return value + dt * inputs.strength * float3(p.x,time,0.);
                 }}
                 float3 smoke_force(float3 p,float time,float3 value,Inputs inputs) {{
                     return float3(0.,value.y * inputs.strength,0.);
                 }}
-                #include "{}.slang"
+                {preamble}#include "{}.slang"
                 void compute(ComputeContext ctx,Inputs inputs) {{{entry}}}
             "#, module.name);
             let program = Compiler::discover().compile_compute(
@@ -506,68 +520,151 @@ mod tests {
                 .with_context(|| format!("include {}", module.name))?;
             ensure!(program.dependencies.is_empty(),
                 "bundled smoke includes must not depend on checkout paths");
-            assert_eq!(program.inputs.fields.len(), 2);
+            assert_eq!(program.inputs.fields.len(), 4);
             assert!(program.wgsl.contains("storage"), "the entry must retain real buffer work");
         }
         Ok(())
     }
     #[test]
-    #[ignore = "requires pinned Slang and Python SDK"]
-    fn compute_includes_cloth_templates() -> Result<()> {
-        check_cloth_templates(None)
+    #[ignore = "requires pinned Slang"]
+    fn compute_compiles_soft_self_contact_programs() -> Result<()> {
+        let mut bindings = String::from("struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;");
+        bindings += "
+            float3 geometry_POSITION_load(Geometry g,uint i){return float3(0);}
+            float3 geometry_relative_translation(Geometry g,float3 origin,float3 residual){return float3(0);}
+            float3 geometry_direction_to_world(Geometry g,float3 direction){return direction;}
+        ";
+        for (alias, ty) in [
+            ("p", "float3"), ("old", "float3"), ("snapshot", "float3"), ("rest_position", "float3"),
+            ("self_lo", "float3"), ("self_hi", "float3"), ("self_cone", "float4"), ("self_bounds", "float4"),
+            ("self_rest_lo", "float3"), ("self_rest_hi", "float3"), ("self_rest_detour", "float"),
+            ("self_feature_mask", "uint"), ("self_vertex_lca", "uint"), ("mass", "float"),
+            ("triangles", "uint"), ("incident_offsets", "uint"), ("incidents", "uint"),
+            ("neighbour_offsets", "uint"), ("neighbours", "uint"), ("self_order", "uint"),
+            ("collider_triangles", "uint4"), ("collider_current", "float3"), ("collider_previous", "float3"),
+            ("body_a", "float3"), ("body_b", "float3"), ("body_c", "float3"),
+            ("body_old_a", "float3"), ("body_old_b", "float3"), ("body_old_c", "float3"),
+            ("body_lo", "float3"), ("body_hi", "float3"),
+            ("contact_count", "uint"), ("contact_coupled", "uint"), ("contact_start", "uint"), ("contact_kind", "uint"),
+            ("contact_key", "uint4"), ("contact_ids", "uint4"),
+            ("contact_weights", "float4"), ("contact_plane", "float4"),
+            ("contact_lambda", "float"), ("contact_tangent_lambda", "float3"), ("contact_motion", "float3"),
+            ("velocity", "float3"), ("split_shift", "float3"), ("uv", "float2"),
+            ("visual_position", "float3"), ("visual_normal", "float3"), ("visual_tangent", "float4"),
+            ("step_fraction", "float"), ("iteration", "uint"),
+            ("hinges", "uint"), ("bend_rest", "float"), ("bend_compliance", "float"),
+            ("bend_lambda", "float"), ("bend_order", "uint"),
+        ] {
+            bindings += &format!("property uint {alias}_count {{get {{return 16u;}}}} {ty} {alias}_load(uint i){{return {ty}(0);}} void {alias}_store(uint i,{ty} value){{}}");
+        }
+        for name in [
+            "sim/soft_predict", "sim/soft_predict_pinned", "sim/soft_publish_surface", "sim/soft_bend",
+            "sim/soft_self_refit", "sim/soft_self_count", "sim/soft_self_generate", "sim/soft_self_solve",
+            "sim/soft_body_refit", "sim/soft_body_count", "sim/soft_body_generate",
+            "sim/soft_surface_count", "sim/soft_surface_generate", "sim/soft_surface_solve", "sim/soft_apply_contacts",
+        ] {
+            let source = vork_scene::libraries::compute_program(name)
+                .with_context(|| format!("resolve {name}"))?;
+            let result = Compiler::discover()
+                .compile_compute(source, Path::new("soft-self.slang"), &bindings, 64)
+                .with_context(|| format!("compile {name}"))?;
+            ensure!(result.dependencies.is_empty(), "{name}: bundled program must not depend on checkout paths");
+        }
+        Ok(())
     }
     #[test]
-    #[ignore = "requires pinned Slang and Python SDK"]
-    fn compute_includes_cloth_templates_with_body_collider() -> Result<()> {
-        check_cloth_templates(Some("body"))
-    }
-    fn check_cloth_templates(collider: Option<&str>) -> Result<()> {
-        let script=r#"
-import json, sys
-from vork.cloth import attach
-scene=dict(buffers=dict(p=dict(type='vec3',data=[[0,1,0],[1,1,0],[0,1,1]]),uv=dict(type='vec2',data=[[0,0],[-1,0],[0,1]]),bp=dict(type='vec3',data=[[-1,0,-1],[1,0,-1],[0,0,1]])),geometry=dict(cloth=dict(attributes=dict(POSITION='p',TEXCOORD_0='uv')),body=dict(attributes=dict(POSITION='bp'))),nodes=[dict(type='mesh',name='cloth',geometry='cloth'),dict(type='mesh',name='body',geometry='body')])
-attach(scene,'cloth',collider=sys.argv[1] or None,pins=[0])
-print(json.dumps(scene))
-"#;
-        let python=if cfg!(target_os="windows") {"python"} else {"python3"};
-        let output=std::process::Command::new(python).args(["-c",script,collider.unwrap_or_default()])
-            .env("PYTHONPATH",Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packages/python"))
-            .output().context("generate configured cloth wrappers with the Python SDK")?;
-        ensure!(output.status.success(),"cloth authoring failed: {}",String::from_utf8_lossy(&output.stderr));
-        let scene: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-        for material in scene["materials"].as_object().unwrap().values() {
-            let name = material["program"].as_str().context("cloth material program")?;
-            let program = &scene["programs"][name];
-            let source = program["source"].as_str().or_else(|| {
-                vork_scene::libraries::compute_program(program["program"].as_str()?)
-            }).with_context(|| format!("resolve cloth program {name}"))?;
-            let mut bindings=String::from("struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;");
-            // The renderer supplies these evaluated-geometry accessors; this
-            // code-only test checks includes/types, while L4 tests exercise sampling.
-            bindings += "
-                float3 geometry_POSITION_load(uint i){return float3(0);}
-                float3 geometry_POSITION_load(Geometry g,uint i){return float3(0);}
-                float3 geometry_to_world(Geometry g,float3 p){return p;}
-                float3 geometry_direction_to_world(Geometry g,float3 direction){return direction;}
-                float3 _vork_geometry_tick_end_position(Geometry g,uint i){return float3(0);}
-                float3 _vork_geometry_tick_end_direction(Geometry g,float3 direction){return direction;}
-            ";
-            for (alias, value) in material["inputs"].as_object().unwrap() {
-                let Some(target) = value["buffer"].as_str() else {continue;};
-                let buffer=&scene["buffers"][target];
-                let ty=match buffer["type"].as_str().unwrap() {"f32"=>"float","u32"=>"uint","vec2"=>"float2","vec3"=>"float3","vec4"=>"float4",_=>unreachable!()};
-                // The renderer defines `<alias>_count` for every bound buffer as a
-                // property read from a runtime binding record (vork-render
-                // compute.rs address_header). A property getter, as there, is never a
-                // compile-time constant, so templates get no stronger contract here.
-                let count=buffer["data"].as_array().map_or(0,|d| d.len());
-                bindings+=&format!("property uint {alias}_count {{get {{return {count}u;}}}} {ty} {alias}_load(uint i){{return {ty}(0);}} void {alias}_store(uint i,{ty} value){{}}");
-                if ty=="uint" {bindings+=&format!("uint {alias}_atomic_max(uint i,uint value){{return 0u;}}");}
+    #[ignore = "requires pinned Slang"]
+    fn compute_compiles_shared_rigid_programs() -> Result<()> {
+        let recipe: serde_json::Value = serde_json::from_str(vork_scene::libraries::RIGID_RECIPE)?;
+        let buffers = recipe["buffers"].as_object().context("rigid recipe buffers")?;
+        let materials = recipe["materials"].as_object().context("rigid recipe materials")?;
+        let slang_ty = |kind: &str| match kind {
+            "f32" => "float",
+            "u32" => "uint",
+            "vec2" => "float2",
+            "vec3" => "float3",
+            "vec4" => "float4",
+            "uvec2" => "uint2",
+            "uvec3" => "uint3",
+            "uvec4" => "uint4",
+            other => panic!("unexpected rigid buffer type {other}"),
+        };
+        let push_binding = |out: &mut String, alias: &str, ty: &str| {
+            *out += &format!(
+                "property uint {alias}_count {{get {{return 16u;}}}} \
+                 {ty} {alias}_load(uint i){{return {ty}(0);}} \
+                 void {alias}_store(uint i,{ty} value){{}}"
+            );
+            if ty == "uint" {
+                *out += &format!(
+                    "uint {alias}_atomic_add(uint i,uint v){{return 0u;}} \
+                     uint {alias}_atomic_min(uint i,uint v){{return 0xffffffffu;}} \
+                     uint {alias}_atomic_max(uint i,uint v){{return 0u;}} \
+                     uint {alias}_atomic_exchange(uint i,uint v){{return 0u;}} \
+                     uint {alias}_atomic_compare_exchange(uint i,uint e,uint d){{return e;}}"
+                );
             }
-            let result = Compiler::discover()
-                .compile_compute(source, Path::new("cloth-include.slang"), &bindings, 64)
-                .with_context(|| format!("compile cloth program {name}"))?;
-            ensure!(result.dependencies.is_empty(),"bundled cloth includes must not depend on checkout paths");
+        };
+        let extra_compound: &[(&str, &str)] = &[
+            ("shape_a", "uint"), ("shape_b", "uint"),
+            ("cached_shape_a", "uint"), ("cached_shape_b", "uint"),
+            ("child_start", "uint"), ("child_count", "uint"),
+            ("part_offset", "float3"), ("part_rotation", "float4"),
+            ("local_min", "float3"), ("local_max", "float3"),
+        ];
+        let extra_joints: &[(&str, &str)] = &[
+            ("joint_offsets", "uint"), ("joint_edges", "uint"),
+            ("joint_endpoint", "uint"), ("joint_broken", "uint"), ("joint_flags", "uint"),
+        ];
+        for (stage, variants) in [
+            ("convex_axes", &["", "_world", "_compound", "_world_compound"][..]),
+            ("convex_axes_sat", &["", "_world", "_compound", "_world_compound"][..]),
+            ("advance_limit", &["", "_world", "_compound", "_world_compound"][..]),
+            ("analytic_contact", &["", "_world", "_compound", "_world_compound"][..]),
+            ("sphere_contact", &["", "_world", "_compound", "_world_compound"][..]),
+            ("face_contact", &["", "_world", "_compound", "_world_compound"][..]),
+            ("edge_contact", &["", "_world", "_compound", "_world_compound"][..]),
+            ("sort_bounds", &[""][..]),
+            ("build_bounds", &[""][..]),
+            ("query_pairs", &["", "_joints", "_compound", "_joints_compound"][..]),
+        ] {
+            let inputs = materials[stage]["inputs"].as_object().context(stage)?;
+            for &suffix in variants {
+                let mut bindings = String::from(
+                    "struct Tick {uint frame;float time;float dt;uint reserved;}; \
+                     [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; \
+                     struct Offset {uint4 value;}; \
+                     [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;",
+                );
+                let mut bound = std::collections::BTreeSet::new();
+                for (alias, value) in inputs {
+                    let Some(buffer) = value.get("buffer").and_then(serde_json::Value::as_str) else { continue };
+                    let ty = slang_ty(buffers[buffer]["type"].as_str().with_context(|| buffer.to_owned())?);
+                    push_binding(&mut bindings, alias, ty);
+                    bound.insert(alias.as_str());
+                }
+                if suffix.contains("compound") {
+                    for &(alias, ty) in extra_compound {
+                        if bound.insert(alias) { push_binding(&mut bindings, alias, ty); }
+                    }
+                    // query_pairs _compound also reads local_left/motion_range/velocity.
+                    for &(alias, ty) in &[("local_left", "float"), ("motion_range", "uint2"), ("velocity", "float3")] {
+                        if bound.insert(alias) { push_binding(&mut bindings, alias, ty); }
+                    }
+                }
+                if suffix.contains("joints") {
+                    for &(alias, ty) in extra_joints {
+                        if bound.insert(alias) { push_binding(&mut bindings, alias, ty); }
+                    }
+                }
+                let name = format!("sim/rigid_{stage}{suffix}");
+                let source = vork_scene::libraries::compute_program(&name)
+                    .with_context(|| format!("resolve {name}"))?;
+                let result = Compiler::discover()
+                    .compile_compute(source, Path::new("rigid-shared.slang"), &bindings, 64)
+                    .with_context(|| format!("compile {name}"))?;
+                ensure!(result.dependencies.is_empty(), "{name}: bundled program must not depend on checkout paths");
+            }
         }
         Ok(())
     }
@@ -687,7 +784,7 @@ print(json.dumps(scene))
     fn fluid_bindings(scene:&serde_json::Value) -> String {
         let mut bindings=String::from("struct Tick {uint frame;float time;float dt;uint reserved;}; [[vk::binding(0,0)]] ConstantBuffer<Tick> vork_tick; struct Offset {uint4 value;}; [[vk::binding(1,0)]] ConstantBuffer<Offset> vork_offset;");
         for (name,b) in scene["buffers"].as_object().unwrap() {
-            if name == "fluid_status" { bindings += "\n#define VORK_FLUID_STATUS_BOUND 1\n"; }
+            bindings += &format!("\n#define VORK_BOUND_{name} 1\n");
             let ty=match b["type"].as_str().unwrap() {"f32"=>"float","u32"=>"uint","vec3"=>"float3","vec4"=>"float4",_=>unreachable!()};
             let dims=b["dims"].as_array().map(|d|d.iter().map(|v|v.as_u64().unwrap()).collect::<Vec<_>>()).unwrap_or_else(||vec![b["data"].as_array().unwrap().len() as u64,1,1]);
             bindings+=&format!("static const uint {name}_count={}u; static const uint3 {name}_dims=uint3({},{},{}); {ty} {name}_load(uint i) {{return {ty}(0);}} void {name}_store(uint i,{ty} v) {{}}",dims.iter().product::<u64>(),dims[0],dims[1],dims[2]);

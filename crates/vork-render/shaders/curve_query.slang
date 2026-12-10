@@ -17,6 +17,7 @@ public struct MetalCurveQuery {
                 p.assume_curve_control_point_count(4);
                 if (flags & 1u) p.force_opacity(raytracing::forced_opacity::opaque);
                 if (flags & 2u) p.force_opacity(raytracing::forced_opacity::non_opaque);
+                if (flags & 4u) p.accept_any_intersection(true);
                 if (flags & 16u) p.set_triangle_cull_mode(raytracing::triangle_cull_mode::back);
                 if (flags & 32u) p.set_triangle_cull_mode(raytracing::triangle_cull_mode::front);
                 if (flags & 64u) p.set_opacity_cull_mode(raytracing::opacity_cull_mode::opaque);

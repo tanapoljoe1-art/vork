@@ -3,9 +3,10 @@
 import argparse
 import os
 from pathlib import Path
-import platform
 import subprocess
 import sys
+
+from release_platforms import host_target
 
 try:
     import tomllib
@@ -22,8 +23,7 @@ work.mkdir(parents=True, exist_ok=True)
 args.output.mkdir(parents=True, exist_ok=True)
 with (root / "Cargo.toml").open("rb") as manifest:
     version = tomllib.load(manifest)["workspace"]["package"]["version"]
-target = {("Linux", "x86_64"): "linux-x64", ("Windows", "AMD64"): "windows-x64",
-          ("Darwin", "arm64"): "darwin-arm64"}[(platform.system(), platform.machine())]
+target = host_target()
 archive = args.output.resolve() / f"vork-usd-{version}-{target}.tar.gz"
 
 def checkout(name, repo, ref):

@@ -1,33 +1,151 @@
 //! Component identities for independently delivered picture and sound.
-use std::{collections::BTreeSet, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}};
 use anyhow::{Context, Result, ensure};
 use vork_scene::Scene;
 use crate::{identity::digest, programs::{self, session_inputs}};
 
+struct ReferencedPrograms<'a> {
+    /// Non-compute authored programs invoked by scene materials, views,
+    /// compositors, or propagation: `(bare, materials)`.
+    standard: BTreeMap<&'a str, (bool, Vec<&'a vork_scene::v2::Material>)>,
+    /// Non-compute authored programs invoked as 2D canvas paints.
+    paint: BTreeSet<&'a str>,
+}
+
+fn referenced_non_compute_programs(scene: &Scene) -> Result<ReferencedPrograms<'_>> {
+    use vork_scene::v2::{Material, NameOr, Node, NodeKind, PaintInput};
+
+    let mut material_names = BTreeSet::new();
+    let mut inline_views = Vec::new();
+    let mut record_view = |view: NameOr<Material>| match view {
+        NameOr::Name(name) => { material_names.insert(name); }
+        NameOr::Inline(material) => inline_views.push(material),
+    };
+    record_view(scene.view());
+    for entry in scene.compositor() {
+        material_names.insert(entry.material().clone());
+    }
+    for image in scene.images.values().filter(|image| image.render.is_some()) {
+        for entry in image.compositor() {
+            material_names.insert(entry.material().clone());
+        }
+    }
+    fn visit_nodes(
+        nodes: &[Node],
+        materials: &mut BTreeSet<String>,
+        inline_views: &mut Vec<Material>,
+    ) {
+        for node in nodes {
+            if let Some(composition) = &node.composition {
+                match composition.local_view() {
+                    NameOr::Name(name) => { materials.insert(name); }
+                    NameOr::Inline(material) => inline_views.push(material),
+                }
+                for entry in &composition.compositor {
+                    materials.insert(entry.material().clone());
+                }
+            }
+            match &node.kind {
+                NodeKind::Mesh { materials: bindings, .. } => {
+                    materials.extend(bindings.iter().cloned());
+                }
+                NodeKind::Asset { materials: bindings, nodes, .. } => {
+                    materials.extend(vork_scene::AssetNodeOverrides::material_names(bindings, nodes).cloned());
+                }
+                NodeKind::Camera { material: Some(material), .. } => {
+                    materials.insert(material.clone());
+                }
+                NodeKind::Light { material, medium, .. } => {
+                    materials.extend(material.iter().chain(medium).cloned());
+                }
+                _ => {}
+            }
+            visit_nodes(&node.children, materials, inline_views);
+        }
+    }
+    visit_nodes(&scene.nodes, &mut material_names, &mut inline_views);
+
+    let mut standard: BTreeMap<&str, (bool, Vec<&Material>)> = BTreeMap::new();
+    if let Some(propagation) = &scene.propagation
+        && let Some((name, program)) = scene.programs.get_key_value(&propagation.program)
+        && !program.is_compute()
+    {
+        standard.entry(name.as_str()).or_default().0 = true;
+    }
+    for name in &material_names {
+        let Some(material) = scene.materials.get(name) else { continue };
+        let Some((program_name, program)) = scene.programs.get_key_value(&material.program) else { continue };
+        if program.is_compute() { continue; }
+        standard.entry(program_name.as_str()).or_default().1.push(material);
+    }
+    for material in &inline_views {
+        let Some((program_name, program)) = scene.programs.get_key_value(&material.program) else { continue };
+        if program.is_compute() { continue; }
+        standard.entry(program_name.as_str()).or_default().0 = true;
+    }
+
+    let reads = scene.paint_reads();
+    reads.check()?;
+    let mut paint = BTreeSet::new();
+    for read in reads.all() {
+        if let PaintInput::Material(name) = &read.input
+            && let Some(material) = scene.materials.get(name)
+            && let Some((program_name, program)) = scene.programs.get_key_value(&material.program)
+            && !program.is_compute()
+        {
+            paint.insert(program_name.as_str());
+        }
+    }
+
+    Ok(ReferencedPrograms { standard, paint })
+}
+
 /// Resolve imports on the CPU with the same compiler receipts as installation.
+/// Only programs that the scene invokes are resolved; unreferenced entries in
+/// `scene.programs` (such as simulation callback templates left in a playback
+/// scene) are skipped, matching `vork check` and single-frame rendering.
 pub(super) fn resolve_programs(scene: &Scene, base: &Path, inputs: &session_inputs::Capture) -> Result<()> {
     if scene.programs.is_empty() { return Ok(()); }
     let store = crate::disk_cache::Store::host();
     let compiler = vork_slang::Compiler::discover();
     let abi = programs::abi();
-    for (name, program) in &scene.programs {
+    for (name, program) in scene.programs.iter().filter(|(_, program)| program.is_compute()) {
         let mut headers = BTreeSet::new();
         for material in scene.materials.values().filter(|m| &m.program == name) {
-            let header = if program.is_compute() {
-                crate::compute::stage_declarations(scene, material)?
-            } else {
-                programs::SurfaceSource::material(material).buffer_header(scene)?
-            };
-            headers.insert(header);
+            headers.insert(crate::compute::stage_declarations(scene, material)?);
         }
         if headers.is_empty() { headers.insert(String::new()); }
-        let (source, origin) = if program.is_compute() {
-            programs::program_source(base, name, program)?
-        } else {
-            programs::material_source(scene, base, name)?
-        };
+        let (source, origin) = programs::program_source(base, name, program)?;
         for header in headers {
             let receipt = programs::bound_program_identity(&store, &compiler, &abi, &source, &origin, &header)
+                .with_context(|| format!("resolve inputs for program {name:?}"))?;
+            inputs.lock().unwrap().record(&receipt)?;
+        }
+    }
+    let referenced = referenced_non_compute_programs(scene)?;
+    for (name, (bare, materials)) in referenced.standard {
+        let mut units = BTreeSet::new();
+        if bare {
+            let (source, origin) = programs::material_source(scene, base, name)?;
+            units.insert((source, origin, String::new()));
+        }
+        for material in materials {
+            let surface = programs::SurfaceSource::material(material);
+            let (source, origin) = surface.source(scene, base)?;
+            let header = surface.buffer_header(scene)?;
+            units.insert((source, origin, header));
+        }
+        for (source, origin, header) in units {
+            let receipt = programs::bound_program_identity(&store, &compiler, &abi, &source, &origin, &header)
+                .with_context(|| format!("resolve inputs for program {name:?}"))?;
+            inputs.lock().unwrap().record(&receipt)?;
+        }
+    }
+    if !referenced.paint.is_empty() {
+        let paint_compiler = compiler.for_paint();
+        for name in referenced.paint {
+            let (source, origin) = programs::material_source(scene, base, name)?;
+            let receipt = programs::bound_program_identity(&store, &paint_compiler, &abi, &source, &origin, "")
                 .with_context(|| format!("resolve inputs for program {name:?}"))?;
             inputs.lock().unwrap().record(&receipt)?;
         }
@@ -302,7 +420,7 @@ pub(super) fn sound<T>(
     scene: &Scene, base: &Path, build_version: Option<&str>, render: impl FnOnce() -> Result<T>,
 ) -> Result<(T, String)> {
     use vork_scene::v2::Node;
-    use sha2::Digest;
+    use crate::sha256::Sha256;
     fn buses(nodes: &[Node], parent: Option<usize>, out: &mut Vec<serde_json::Value>) {
         for node in nodes {
             let address = out.len();
@@ -336,7 +454,7 @@ pub(super) fn sound<T>(
     });
     let numeric = animation_buffers(scene).into_iter().map(|name| {
         let data = crate::buffers::AttributeData::decode_for_scene(scene, name, &base)?;
-        let mut hash = sha2::Sha256::new();
+        let mut hash = Sha256::new();
         for word in data.words.iter() { hash.update(word.to_le_bytes()); }
         Ok((name, data.element_type, format!("{:x}", hash.finalize())))
     }).collect::<Result<Vec<_>>>()?;
@@ -356,7 +474,7 @@ pub(crate) struct Identity {
 
 /// Called after finalization (including mux), while this run owns the destination.
 pub(crate) fn record(meta: &mut serde_json::Value, identity: &Identity, path: &Path) -> Result<()> {
-    use sha2::{Digest, Sha256};
+    use crate::sha256::Sha256;
     let mut hash = Sha256::new();
     std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
     meta["payload_sha256"] = format!("{:x}", hash.finalize()).into();
@@ -621,6 +739,142 @@ mod tests {
             identify(&scene, dir.path(), paths, &profile, None, &Default::default())
         };
         assert_eq!(proof(true)?, proof(false)?);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_programs_skips_unreferenced_simulation_callbacks_and_tracks_referenced_imports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        std::fs::write(base.join("tint.slang"), "module tint; public float3 glow() { return float3(0.2, 0.5, 0.8); }\n")?;
+        let authored = serde_json::json!({
+            "version": 2,
+            "programs": {
+                "ember_force_prog": {
+                    "source": "import sim; public struct Inputs {}; public float3 force(Point p, Inputs i) { return domain_load(0); }"
+                },
+                "unused_file_prog": {
+                    "file": "missing_callback.slang"
+                },
+                "unused_material_prog": {
+                    "source": "struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { return unlit(missing_buf_load(0)); }"
+                },
+                "used_surface": {
+                    "source": "import vork; import tint; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { return unlit(glow()); }"
+                }
+            },
+            "materials": {
+                "unused_mat": {"program": "unused_material_prog"},
+                "used_mat": {"program": "used_surface"}
+            },
+            "geometry": {
+                "tri": {"attributes": {"POSITION": {"type": "vec3", "data": [[0,0,0],[1,0,0],[0,1,0]]}}}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 3]},
+                {"type": "mesh", "name": "card", "geometry": "tri", "materials": ["used_mat"]}
+            ]
+        });
+        let scene: Scene = vork_scene::v2::from_test_value(authored)?;
+        scene.validate()?;
+        let inputs = session_inputs::Capture::default();
+        resolve_programs(&scene, base, &inputs)?;
+        let sealed: Vec<PathBuf> = inputs.lock().unwrap().seal_sources().map(|(path, _)| path.to_path_buf()).collect();
+        let tint = std::path::absolute(base.join("tint.slang"))?;
+        assert!(sealed.iter().any(|path| path == &tint), "referenced import must be captured: {sealed:?}");
+        assert!(!sealed.iter().any(|path| path.ends_with("missing_callback.slang")), "unreferenced program file must not be read: {sealed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_programs_resolves_active_sim_callback_and_skips_template() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        std::fs::write(base.join("wind.slang"), "module wind; public float3 gust() { return float3(1.0, 0.0, 0.0); }\n")?;
+        let authored = serde_json::json!({
+            "version": 2,
+            "buffers": {
+                "domain": {"type": "vec3", "data": [[0,0,0],[0.1,0.1,0.1]]},
+                "alive": {"type": "u32", "data": [1]},
+                "position": {"type": "vec3", "data": [[0,0,0]]},
+                "velocity": {"type": "vec3", "data": [[0,0,0]]},
+                "id": {"type": "u32", "data": [1]},
+                "acceleration": {"type": "vec3", "dims": [1,1,1]},
+                "force_status": {"type": "u32", "data": [4294967295u32, 4294967295u32, 4294967295u32, 4294967295u32]}
+            },
+            "programs": {
+                "ember_force_prog": {
+                    "source": "import sim; import wind; public struct Inputs {}; public float3 force(Point p, Inputs i) { return domain_load(0) + gust(); }"
+                },
+                "ember_force": {
+                    "program": "ember_force_prog",
+                    "sim_callback": "particle_force",
+                    "schedule": "simulation",
+                    "dispatch": 1
+                }
+            },
+            "materials": {
+                "ember_force": {
+                    "program": "ember_force",
+                    "inputs": {
+                        "domain": {"buffer": "domain"},
+                        "__vork_sim_alive": {"buffer": "alive"},
+                        "__vork_sim_position": {"buffer": "position"},
+                        "__vork_sim_velocity": {"buffer": "velocity"},
+                        "__vork_sim_id": {"buffer": "id"},
+                        "__vork_sim_acceleration": {"buffer": "acceleration"},
+                        "__vork_sim_status": {"buffer": "force_status"}
+                    }
+                }
+            },
+            "simulation": {
+                "t0": 0, "dt": "1/60", "seed": 1,
+                "state": ["alive", "position", "velocity", "id", "acceleration", "force_status"],
+                "init": ["ember_force"],
+                "steps": ["ember_force"]
+            },
+            "nodes": [{"type": "camera", "name": "cam", "translation": [0, 0, 3]}]
+        });
+        let scene = Scene::from_json(&serde_json::to_vec(&authored)?)?;
+        scene.validate()?;
+        let inputs = session_inputs::Capture::default();
+        resolve_programs(&scene, base, &inputs)?;
+        let sealed: Vec<PathBuf> = inputs.lock().unwrap().seal_sources().map(|(path, _)| path.to_path_buf()).collect();
+        let wind = std::path::absolute(base.join("wind.slang"))?;
+        assert!(sealed.iter().any(|path| path == &wind), "active callback import must be captured: {sealed:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_programs_handles_canvas_paint_programs_and_skips_unreferenced_programs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        std::fs::write(base.join("ink_helper.slang"), "module ink_helper; import vork; public float4 swatch(PaintContext c) { return float4(c.uv.x, 0.0, 0.0, 1.0); }\n")?;
+        let authored = serde_json::json!({
+            "version": 2,
+            "composition": {"space": "2d", "viewBox": [0, 0, 64, 64]},
+            "programs": {
+                "ink": {
+                    "source": "import vork; import ink_helper; struct Inputs {}; float4 paint(PaintContext c, Inputs i) { return swatch(c); }"
+                },
+                "unused_sim_cb": {
+                    "source": "import sim; public struct Inputs {}; public float3 force(Point p, Inputs i) { return domain_load(0); }"
+                }
+            },
+            "materials": {
+                "ink_mat": {"program": "ink"}
+            },
+            "nodes": [
+                {"type": "path", "name": "box", "d": "M0 0H64V64H0Z", "fill": {"material": "ink_mat"}}
+            ]
+        });
+        let scene: Scene = vork_scene::v2::from_test_value(authored)?;
+        scene.validate()?;
+        let inputs = session_inputs::Capture::default();
+        resolve_programs(&scene, base, &inputs)?;
+        let sealed: Vec<PathBuf> = inputs.lock().unwrap().seal_sources().map(|(path, _)| path.to_path_buf()).collect();
+        let helper = std::path::absolute(base.join("ink_helper.slang"))?;
+        assert!(sealed.iter().any(|path| path == &helper), "canvas paint import must be captured: {sealed:?}");
         Ok(())
     }
 }

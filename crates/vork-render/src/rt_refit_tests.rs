@@ -21,7 +21,7 @@ fn refits_recorded_ahead_of_submission_preserve_query_results() -> anyhow::Resul
             bytemuck::cast_slice(&[0u32, 1, 2]),
             wgpu::BufferUsages::BLAS_INPUT,
         );
-        let size = triangles(false, 3, 3);
+        let size = triangles(false, false, 3, 3);
         let bottom = d.create_blas(
             &wgpu::CreateBlasDescriptor {
                 label: Some("deferred refit BLAS"),
@@ -300,7 +300,7 @@ impl ModeOracle {
         }))?;
         let vertices = init(&d, "mode oracle vertices", bytemuck::cast_slice(&[0f32; 9]), wgpu::BufferUsages::BLAS_INPUT);
         let indices = init(&d, "mode oracle indices", bytemuck::cast_slice(&[0u32, 1, 2]), wgpu::BufferUsages::BLAS_INPUT);
-        let size = triangles(false, 3, 3);
+        let size = triangles(false, false, 3, 3);
         let bottom = d.create_blas(&wgpu::CreateBlasDescriptor {
             label: None, flags: BUILD_FLAGS,
             update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,

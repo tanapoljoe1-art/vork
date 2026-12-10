@@ -10,8 +10,7 @@
 //! - [`spine`]: arc-length placement along the spine.
 //! - [`paint_lerp`]: fills, strokes (paint stacks, gradients) and opacity.
 //! - [`steps`]: spacing, easing, orientation and stacking — [`steps::blend_steps`], the one implementation. The
-//!   engine draws its output ([`expand_blend_node`]); Object ▸ Blend ▸ Expand and the SVG writer read the same
-//!   output through [`blend_steps_json`] (`moda-wasm` `blend_steps`).
+//!   engine draws its output ([`expand_blend_node`]).
 //!
 //! Objects are the shapes a path can stand for: paths, lines, rectangles, ellipses, polygons and stars. Anything
 //! else in `sourceIds` is left out of the chain.
@@ -30,15 +29,14 @@ pub use points::{flatten_path_to_polyline, BlendPathPoint};
 pub use steps::{blend_steps, BlendOptions, BlendSource, BlendStep, Orientation, Spacing};
 
 use crate::scene::Scene;
-use crate::types::{JsonMap, RawNode};
+use crate::types::RawNode;
 use geometry::Shape;
 use crate::value::{json, Value};
 
 /// Node types a blend can blend (and a spine can be).
 pub const BLENDABLE_TYPES: &[&str] = &["path", "line", "rectangle", "ellipse", "polygon", "star"];
 
-/// `Scene.getPathRenderAbsolutePoints` — `computePathRenderAbsolutePoints`
-/// (`core/scene/scene.transforms.ts`): the path as DRAWN, under its canvas affine.
+/// Compute a path node's rendered outline points under its canvas affine.
 ///
 /// `path` has an editable uniform `cornerRadius`, so the drawn outline is no longer the authored `points`; a blend
 /// that interpolated the sharp corners would hand back steps that touch neither end shape.
@@ -66,9 +64,9 @@ pub fn path_absolute_points(scene: &Scene, node: &RawNode) -> Option<Vec<BlendPa
     Some(rounded.iter().map(|p| p.apply_affine(t)).collect())
 }
 
-/// Canvas-space outline points for any blendable node (`shapeNodeToCanvasPathPoints` in
-/// `core/utils/shapeToPath.ts`). The shape → path conversions live engine-side (`tess::shape_paths`,
-/// `line_to_path`), so the engine injects this.
+/// Canvas-space outline points for any blendable node. The shape → path
+/// conversions live engine-side (`tess::shape_paths`, `line_to_path`), so the
+/// engine injects this.
 pub type ShapeToAbsPoints<'a> = dyn Fn(&RawNode) -> Option<Vec<BlendPathPoint>> + 'a;
 
 /// The blend's object ids in chain order.
@@ -195,64 +193,4 @@ pub fn expand_blend_node(
         })
         .collect();
     BlendExpansion::Paths { page_index, nodes }
-}
-
-fn error(code: &str, message: &str) -> String {
-    json!({"status": "error", "code": code, "message": message}).to_string()
-}
-
-/// The `blend_steps` contract (`moda-wasm`, `core/geometry/blendSteps.ts`): the steps for objects given as outlines.
-///
-/// Request: `{ sources: [{ points, closed, fills?, strokes?, opacity?, fillRule? }], spine?: { points, closed },
-/// options: { spacing, steps, distance, orientation, easeIn, easeOut, reverseStack } }`, all in one coordinate
-/// space. Reply: `{ status: "ok", steps: [{ pair, t, points, closed, fillRule, opacity?, fills?, strokes? }] }` back
-/// to front, or `{ status: "error", code, message }`.
-pub fn blend_steps_json(request: &str) -> String {
-    let Ok(req) = crate::value::from_str::<Value>(request) else {
-        return error("bad_request", "request is not JSON");
-    };
-    let parse_shape = |v: &Value| -> Option<Shape> {
-        let pts: Vec<BlendPathPoint> = v
-            .get("points")?
-            .as_array()?
-            .iter()
-            .filter_map(BlendPathPoint::from_json)
-            .collect();
-        let closure = v.get("closed").map_or(false.into(), crate::path_points::PathClosure::from_field);
-        Some(Shape::from_points(&pts, closure))
-    };
-    let Some(items) = req.get("sources").and_then(Value::as_array) else {
-        return error("bad_request", "sources must be an array");
-    };
-    let mut sources = Vec::with_capacity(items.len());
-    for item in items {
-        let (Some(shape), Some(style)) = (parse_shape(item), item.as_object()) else {
-            return error("bad_request", "each source needs points");
-        };
-        sources.push(BlendSource::new(shape, style));
-    }
-    if sources.len() < 2 {
-        return error("too_few_sources", "a blend needs at least two objects");
-    }
-    let spine = req
-        .get("spine")
-        .filter(|v| !v.is_null())
-        .and_then(parse_shape);
-    let empty = JsonMap::new();
-    let opts = BlendOptions::from_json(
-        req.get("options")
-            .and_then(Value::as_object)
-            .unwrap_or(&empty),
-    );
-    let steps: Vec<Value> = blend_steps(&sources, spine.as_ref(), &opts)
-        .iter()
-        .map(|s| {
-            let mut m = s.to_path_node((0.0, 0.0));
-            m.remove("type");
-            m.insert("pair".into(), json!(s.pair));
-            m.insert("t".into(), json!(s.t));
-            Value::Object(m)
-        })
-        .collect();
-    json!({"status": "ok", "steps": steps}).to_string()
 }

@@ -53,11 +53,10 @@ float4 socket_screen_difference(float4 a,float4 b,float4 c,float3 weights,float3
 // plane. At camera-ray hits this is the raster derivative; secondary hits take
 // the footprint a camera ray would have there. Barycentric differentials then
 // difference every hit attribute, so programs and textures see one footprint.
-Coordinates hit_coordinates(HitTriangle t, float3 b, Varying v, float3 geometric, bool object_front, float3 direction, float2 pixel, bool surface_gradient) {
-    let model=object_model(t.object);
-    let w0=mul(float4(t.c[0].POSITION,1.),model).xyz;
-    let e1=mul(float4(t.c[1].POSITION,1.),model).xyz-w0;let e2=mul(float4(t.c[2].POSITION,1.),model).xyz-w0;
-    let n=cross(e1,e2);let area=dot(n,n);
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
+Coordinates hit_coordinates<let need_shadow_offset:bool=true, let load_attributes:bool=true>(HitTriangle t, float3 b, Varying v, float3 geometric, bool object_front, float3 direction, float2 pixel, bool surface_gradient) {
     Coordinates k={};k.incoming=-direction;
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
     attribute_buffer=t.attribute_buffer;
@@ -67,8 +66,13 @@ Coordinates hit_coordinates(HitTriangle t, float3 b, Varying v, float3 geometric
     attribute_db=float4(0.);
     attribute_surface_gradient=surface_gradient;
 #endif
-    if(abs(v.tangent_metadata.x)<2.) {k.shadow_offset=hit_shadow_offset(t,b,object_front);}
-    if (!(area>0.) || all(pixel==float2(0.))) {return k;}
+    if(need_shadow_offset && abs(v.tangent_metadata.x)<2.) {k.shadow_offset=hit_shadow_offset(t,b,object_front);}
+    if (all(pixel==float2(0.))) {return k;}
+    let model=object_model(t.object);
+    let w0=mul(float4(t.c[0].POSITION,1.),model).xyz;
+    let e1=mul(float4(t.c[1].POSITION,1.),model).xyz-w0;let e2=mul(float4(t.c[2].POSITION,1.),model).xyz-w0;
+    let n=cross(e1,e2);let area=dot(n,n);
+    if (!(area>0.)) {return k;}
     let clip=mul(float4(v.world,1.),frame.vp);
     let facing=dot(direction,n);
     let along=direction/(abs(facing)>1e-4*sqrt(area) ? facing : 1e-4*sqrt(area));
@@ -84,32 +88,38 @@ Coordinates hit_coordinates(HitTriangle t, float3 b, Varying v, float3 geometric
 #ifdef VORK_HIT_ATTRIBUTE_TABLE
     attribute_db=float4(db[0],db[1]);
 #endif
-    k.position_dx=dp[0];k.position_dy=dp[1];
-    let uv1_used=abs(v.tangent_metadata.x)<2.;
-    k.uv_dx=(t.c[1].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[0].x+(t.c[2].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[0].y;
-    k.uv_dy=(t.c[1].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[1].x+(t.c[2].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[1].y;
-    k.uv1_dx=uv1_used ? (t.c[1].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[0].x+(t.c[2].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[0].y : float2(0.);
-    k.uv1_dy=uv1_used ? (t.c[1].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[1].x+(t.c[2].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[1].y : float2(0.);
-    k.rest_dx=(t.c[1].rest-t.c[0].rest)*db[0].x+(t.c[2].rest-t.c[0].rest)*db[0].y;
-    k.rest_dy=(t.c[1].rest-t.c[0].rest)*db[1].x+(t.c[2].rest-t.c[0].rest)*db[1].y;
+    if (load_attributes) {
+        k.position_dx=dp[0];k.position_dy=dp[1];
+        let uv1_used=abs(v.tangent_metadata.x)<2.;
+        k.uv_dx=(t.c[1].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[0].x+(t.c[2].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[0].y;
+        k.uv_dy=(t.c[1].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[1].x+(t.c[2].TEXCOORD_0-t.c[0].TEXCOORD_0)*db[1].y;
+        k.uv1_dx=uv1_used ? (t.c[1].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[0].x+(t.c[2].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[0].y : float2(0.);
+        k.uv1_dy=uv1_used ? (t.c[1].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[1].x+(t.c[2].TEXCOORD_1-t.c[0].TEXCOORD_1)*db[1].y : float2(0.);
+        k.rest_dx=(t.c[1].rest-t.c[0].rest)*db[0].x+(t.c[2].rest-t.c[0].rest)*db[0].y;
+        k.rest_dy=(t.c[1].rest-t.c[0].rest)*db[1].x+(t.c[2].rest-t.c[0].rest)*db[1].y;
 #if VORK_ATTRIBUTES > 0
-    [unroll] for(uint i=0u;i<VORK_ATTRIBUTES;i++) {
-        let a=t.c[0].attributes[i];let c1=t.c[1].attributes[i];let c2=t.c[2].attributes[i];
-        if(surface_gradient) {
-            k.attribute_dx[i]=(c1-a)*db[0].x+(c2-a)*db[0].y;
-            k.attribute_dy[i]=(c1-a)*db[1].x+(c2-a)*db[1].y;
-        } else {
-            k.attribute_dx[i]=socket_screen_difference(a,c1,c2,b,b+float3(-db[0].x-db[0].y,db[0]));
-            k.attribute_dy[i]=socket_screen_difference(a,c1,c2,b,b+float3(-db[1].x-db[1].y,db[1]));
+        [unroll] for(uint i=0u;i<VORK_ATTRIBUTES;i++) {
+            let a=t.c[0].attributes[i];let c1=t.c[1].attributes[i];let c2=t.c[2].attributes[i];
+            if(surface_gradient) {
+                k.attribute_dx[i]=(c1-a)*db[0].x+(c2-a)*db[0].y;
+                k.attribute_dy[i]=(c1-a)*db[1].x+(c2-a)*db[1].y;
+            } else {
+                k.attribute_dx[i]=socket_screen_difference(a,c1,c2,b,b+float3(-db[0].x-db[0].y,db[0]));
+                k.attribute_dy[i]=socket_screen_difference(a,c1,c2,b,b+float3(-db[1].x-db[1].y,db[1]));
+            }
         }
-    }
 #endif
+    }
     // A flat triangle has one shading normal at every sample.
     if(any(t.c[1].NORMAL!=t.c[0].NORMAL) || any(t.c[2].NORMAL!=t.c[0].NORMAL)) {
-        let vx=hit_varying(t,b+float3(-db[0].x-db[0].y,db[0]));
-        let vy=hit_varying(t,b+float3(-db[1].x-db[1].y,db[1]));
-        k.normal_dx=surface_geometric(vx,object_front)-geometric;
-        k.normal_dy=surface_geometric(vy,object_front)-geometric;
+        let world_face=mul(t.face,t.normal_matrix);
+        let side=select(object_front,1.,-1.);
+        let bx=b+float3(-db[0].x-db[0].y,db[0]);
+        let by=b+float3(-db[1].x-db[1].y,db[1]);
+        let nx=winding_normal(mul(t.c[0].NORMAL*bx.x+t.c[1].NORMAL*bx.y+t.c[2].NORMAL*bx.z,t.normal_matrix),world_face);
+        let ny=winding_normal(mul(t.c[0].NORMAL*by.x+t.c[1].NORMAL*by.y+t.c[2].NORMAL*by.z,t.normal_matrix),world_face);
+        k.normal_dx=finite_unit_normal(nx,float3(0.,0.,1.))*side-geometric;
+        k.normal_dy=finite_unit_normal(ny,float3(0.,0.,1.))*side-geometric;
     }
     return k;
 }
@@ -122,9 +132,9 @@ public HitSurface hit_surface<V:IVariant, P:IProgram, G:IHitGeometry>(G g,uint i
 public HitSurface hit_surface<V:IVariant, P:IProgram, G:IHitGeometry>(G g,uint instance, uint primitive, uint object, float3x4 world_to_object, float2 barycentrics, float3 direction, float2 pixel, Lobe lobe) {
     return triangle_surface<V,P>(hit_triangle<G>(g,instance,primitive,object,world_to_object),primitive,barycentrics,direction,pixel,lobe);
 }
-public Varying triangle_varying(HitTriangle t,uint primitive,float2 barycentrics) {
-    let b=float3(1.-barycentrics.x-barycentrics.y,barycentrics);
-    var v=hit_varying(t,b);v.primitive=primitive+t.primitive_offset;
+public Varying triangle_varying<let load_attributes:bool=true>(HitTriangle t,uint primitive,float2 barycentrics) {
+    let b=finite_barycentrics(barycentrics);
+    var v=hit_varying<load_attributes>(t,b);v.primitive=primitive+t.primitive_offset;
     return v;
 }
 // Shared retained point/footprint reconstruction, also used to prove that a
@@ -132,17 +142,17 @@ public Varying triangle_varying(HitTriangle t,uint primitive,float2 barycentrics
 #ifdef VORK_METAL
 [ForceInline]
 #endif
-public HitSurface triangle_point(HitTriangle t, uint primitive, float2 barycentrics, float3 direction, float2 pixel, bool surface_gradient=false) {
-    let b=float3(1.-barycentrics.x-barycentrics.y,barycentrics);
+public HitSurface triangle_point<let need_shadow_offset:bool=true, let load_attributes:bool=true>(HitTriangle t, uint primitive, float2 barycentrics, float3 direction, float2 pixel, bool surface_gradient=false) {
+    let b=finite_barycentrics(barycentrics);
     var h=(HitSurface)0;
-    h.v=triangle_varying(t,primitive,barycentrics);
+    h.v=triangle_varying<load_attributes>(t,primitive,barycentrics);
     h.face=hit_face(t);
     h.entering=dot(h.face,direction)<0.;
     let geometric=surface_geometric(h.v,h.entering);
-    h.k=hit_coordinates(t,b,h.v,geometric,h.entering,direction,pixel,surface_gradient);
+    h.k=hit_coordinates<need_shadow_offset,load_attributes>(t,b,h.v,geometric,h.entering,direction,pixel,surface_gradient);
 #ifdef VORK_MESH_SURFACE_CALLS
     h.k.triangle_id=uint2(t.instance,primitive);
-    h.k.bary_pixel=float4(barycentrics,pixel);
+    h.k.bary_pixel=float4(b.yz,pixel);
     h.k.normal_matrix=t.normal_matrix;
 #endif
     return h;

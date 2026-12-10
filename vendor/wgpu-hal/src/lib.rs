@@ -2450,6 +2450,7 @@ pub enum ShaderInput<'a> {
     Msl {
         shader: &'a str,
         num_workgroups: (u32, u32, u32),
+        math_mode: wgt::ShaderMathMode,
     },
     SpirV(&'a [u32]),
     Dxil {

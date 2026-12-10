@@ -3,14 +3,14 @@
 // shadow rays, light sampling, hit shading and raster vertex placement all
 // call these functions. points::disc_frame mirrors point_disc_frame on the host.
 
+import orthonormal_basis;
+
 // A right-handed orthonormal in-plane basis (u, v, normal) for a unit normal
 // (Duff et al. 2017, "Building an Orthonormal Basis, Revisited"). -0 counts as +.
 public void point_disc_frame(float3 n,out float3 u,out float3 v) {
-    let s=n.z>=0. ? 1. : -1.;
-    let a=-1./(s+n.z);
-    let b=n.x*n.y*a;
-    u=float3(1.+s*n.x*n.x*a,s*b,-s*n.x);
-    v=float3(b,s+n.y*n.y*a,-n.y);
+    let basis=orthonormal_basis(n);
+    u=basis[0];
+    v=basis[1];
 }
 
 // One plane crossing in the ray's own parameterization (the object-space

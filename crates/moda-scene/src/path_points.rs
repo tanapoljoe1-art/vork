@@ -348,11 +348,6 @@ impl CompactKind {
         })
     }
 
-    /// The kind stored as `b` (`kind as u8`), `None` for no kind.
-    pub fn try_from_u8(b: u8) -> Option<CompactKind> {
-        (b <= CompactKind::Quadratic as u8).then(|| CompactKind::from_u8(b))
-    }
-
     fn from_u8(b: u8) -> CompactKind {
         match b {
             0 => CompactKind::Move,

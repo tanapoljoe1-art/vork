@@ -16,9 +16,8 @@
 //! Q-68 pin: the mask silhouette is TOP-LEFT anchored — `verticalAlign` moves
 //! the display quad, never the texture content — so the caller-facing entry
 //! forces `vertical_align: top` before layout, and the raster is laid out in
-//! TEXTURE-local coordinates (wrap width = texture content width, exactly like
-//! `canvas2dRichTextRenderer.ts:165-198` and `degraded.rs:388`), not node-box
-//! coordinates.
+//! texture-local coordinates (wrap width = texture content width, matching
+//! `degraded.rs`), not node-box coordinates.
 //!
 //! Scope: silhouette-only sources. Anything whose Canvas2D texture alpha is
 //! not the plain glyph/decoration silhouette (drop shadow / legacy
@@ -35,8 +34,7 @@ use crate::vector::ops::{
 };
 use resvg::tiny_skia;
 
-/// Same texture budget as the Degraded raster (`degraded.rs`): the browser
-/// standalone texture is a GPU texture with the identical ceiling.
+/// Same texture dimension ceiling as the Degraded raster (`degraded.rs`).
 const MAX_TEXTURE_PX: u32 = 8192;
 
 /// Contour-chaining tolerance in em units: quadratic segments come out of the
@@ -47,11 +45,11 @@ const CONTOUR_EPS: f32 = 1e-4;
 /// Render the vector-lane mask raster for one richtext mask source, or
 /// decline (`Err(reason)`) so the caller falls back to the Degraded raster.
 ///
-/// `logical_w`/`logical_h` are the texture logical size the Degraded lane
-/// computed for this node (`DegradedEngine::canvas_logical_size` — the port of
-/// `getRichTextCanvasLogicalSize`): reusing them keeps the coverage-quad
-/// geometry byte-identical to the previous tier (only the pixels change) and
-/// preserves the Q-68 top-left anchor and horizontal texture-local alignment.
+/// `logical_w`/`logical_h` are the texture logical size computed by the
+/// Degraded lane (`DegradedEngine::canvas_logical_size`): reusing them keeps
+/// the coverage-quad geometry identical to the fallback tier (only the pixels
+/// change) and preserves the top-left anchor and horizontal texture-local
+/// alignment.
 pub fn render_mask_raster(
     spec: &TextNodeSpec,
     logical_w: f64,
@@ -86,13 +84,10 @@ pub fn render_mask_raster(
     tex_spec.vertical_align = None;
     // The mask samples texture alpha; the display-quad concerns don't apply.
     tex_spec.distort = None;
-    // The browser's standalone mask texture (`utils/canvas2dRichTextRenderer
-    // .ts::renderRichTextNodeToCanvasWithFixedSize`) draws ONLY htmlContent's
-    // per-run colors — it has no fillPriority handling at all, so the
-    // node-level 'color' fill override never reaches the texture (the
-    // Degraded mask fallback clears it too: moda-engine `effects/mask.rs`).
-    // Clear it here so the vector ops carry the same per-run colors/alphas
-    // as both siblings.
+    // Standalone mask textures draw only htmlContent's per-run colors — the
+    // node-level `fill_override` never reaches the texture (matching the
+    // Degraded mask fallback in `moda-engine`). Clear it here so the vector
+    // ops carry only per-run colors/alphas.
     tex_spec.fill_override = None;
 
     let ops = match build_vector_node_ops(
@@ -163,11 +158,10 @@ fn rasterize(
         let Some(path) = path else { continue };
         let mut paint = tiny_skia::Paint::default();
         paint.anti_alias = true;
-        // NEVER bake node opacity (`op.opacity` = params.y for the plain fill
-        // pass): the browser's standalone mask texture is drawn without node
-        // opacity — that multiplies into the visible DISPLAY quad only — and
-        // the Degraded raster likewise excludes it, so a 50%-opacity node
-        // still clips at full mask strength on every arm.
+        // Never bake node opacity (`op.opacity` = params.y for the plain fill
+        // pass): the mask texture excludes node opacity (which multiplies into
+        // the visible display quad only), matching the Degraded raster so a
+        // 50%-opacity node still clips at full mask strength.
         let a = op.color[3].clamp(0.0, 1.0);
         paint.set_color(
             tiny_skia::Color::from_rgba(
@@ -377,10 +371,9 @@ mod tests {
         assert!(render_mask_raster(&s, 700.0, 200.0, &store, &catalog).is_err());
     }
 
-    /// Node opacity is a DISPLAY-quad concern: the browser's standalone mask
-    /// texture and the Degraded raster both exclude it, so a 50%-opacity node
-    /// must clip at full mask strength — the raster is byte-identical to the
-    /// opaque node's.
+    /// Node opacity is a display-quad concern: the mask raster and Degraded
+    /// raster both exclude it, so a 50%-opacity node clips at full mask
+    /// strength (identical to the opaque node).
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn node_opacity_never_dims_the_mask() {
@@ -447,9 +440,8 @@ mod tests {
         );
     }
 
-    /// Mixed-alpha runs DO bake per-run alpha into the texture (the browser
-    /// skips the opaque-force when `detectMixedAlpha` fires): an opaque run
-    /// and a 0.4-alpha run must land at distinct coverage strengths.
+    /// Mixed-alpha runs bake per-run alpha into the mask texture: an opaque
+    /// run and a 0.4-alpha run must land at distinct coverage strengths.
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn mixed_alpha_bakes_per_run_alpha() {

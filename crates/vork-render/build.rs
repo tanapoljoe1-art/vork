@@ -133,8 +133,10 @@ fn main() {
     println!("cargo:rustc-env=VORK_CLOSURE_WGSL={closure}");
     let out = std::env::var("OUT_DIR").unwrap();
     fs::write(Path::new(&out).join("gpu_object.rs"), object_abi::rust()).unwrap();
+    let lock = fs::read_to_string("../../Cargo.lock").unwrap();
+    let packages = build_lock::RendererPackages::parse(&lock);
     let closure_dir = Path::new(&closure).parent().unwrap();
-    let (slang, shader_sources) = slang::compile(Path::new(&out), closure_dir);
+    let (slang, shader_sources) = slang::compile(Path::new(&out), closure_dir, &packages);
     // Native Slang output is portable across devices and unrelated host builds.
     // Include shader generators as well as their inputs; pipeline descriptors and
     // scene loading do not participate in this artifact's identity.
@@ -188,6 +190,7 @@ fn main() {
         .update(hash.finalize().as_bytes())
         .update(shaders.finalize().as_bytes()).finalize();
     println!("cargo:rustc-env=VORK_PORTABLE_CATALOGUE={portable}");
+    println!("cargo:rustc-env=VORK_NATIVE_CATALOGUE_PROTOCOL=v2");
     for variable in ["TARGET", "OPT_LEVEL", "CARGO_ENCODED_RUSTFLAGS"] {
         println!("cargo:rerun-if-env-changed={variable}");
         let value = std::env::var(variable).unwrap_or_default();
@@ -197,8 +200,6 @@ fn main() {
     println!("cargo:rustc-env=VORK_BUILD_ID={}", hash.finalize());
     // Naga translates the validated shader-module path. A passthrough module
     // already contains the target program and does not depend on this compiler.
-    let lock = fs::read_to_string("../../Cargo.lock").unwrap();
-    let packages = build_lock::RendererPackages::parse(&lock);
     println!("cargo:rustc-env=VORK_NAGA_COMPILER={}", packages.naga_identity());
     simulation_identity(&packages);
 
@@ -210,7 +211,6 @@ fn main() {
         "../moda-assets/src",
         "../moda-color/src",
         "../moda-engine/src",
-        "../moda-plain-text/src",
         "../moda-scene/src",
         "../moda-shaders/src",
         "../moda-shaders/wgsl",

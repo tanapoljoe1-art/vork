@@ -6,16 +6,57 @@ mod spread_tests;
 use super::*;
 pub(crate) mod links;
 
-pub(crate) fn photon_lamp(node: &EvalNode, id: usize, mask: u32, links: &links::Links) -> bool {
+/// Whether a light is eligible for automatic photon caustic transport: small
+/// angular extent as seen from `caster_bounds` (or delta / narrow beam), with
+/// unrestricted lighting links and shadow tracing enabled.
+pub(crate) fn photon_lamp(
+    node: &EvalNode,
+    id: usize,
+    mask: u32,
+    links: &links::Links,
+    world: Mat4,
+    caster_bounds: Option<[f32; 4]>,
+    conservative_dynamic: bool,
+) -> bool {
     let events = constants::RAY_DIFFUSE | constants::RAY_SPECULAR | constants::RAY_TRANSMISSION;
-    let supported = match node.node.kind {
-        NodeKind::Light { shape: vork_scene::LightShape::Sun, .. } => true,
-        NodeKind::Light { shape: vork_scene::LightShape::Rectangle, .. } =>
-            node.embedded.and_then(|entry| entry.3).unwrap_or(0.) <= 0.,
-        _ => false,
+    if mask & events != events
+        || !links.illuminates(id).all
+        || !links.shadowed_by(id).all
+        || !crate::rt::traces_shadows(&node.node.kind)
+    {
+        return false;
+    }
+    let no_range = node.embedded.and_then(|entry| entry.3).unwrap_or(0.) <= 0.;
+    let position = world.transform_point3(Vec3::ZERO);
+    let distance_to_caster = |min_scale: f32| {
+        caster_bounds.map_or(f32::INFINITY, |[cx, cy, cz, cr]| {
+            ((position - Vec3::new(cx, cy, cz)).length() - cr).max(min_scale)
+        })
     };
-    supported && mask & events == events && links.illuminates(id).all
-        && links.shadowed_by(id).all && crate::rt::traces_shadows(&node.node.kind)
+    match &node.node.kind {
+        NodeKind::Light { shape: vork_scene::LightShape::Sun, angle, .. } => {
+            *angle <= 0.25 || (conservative_dynamic && node.dynamic)
+        }
+        NodeKind::Light { shape: vork_scene::LightShape::Point | vork_scene::LightShape::Spot, radius, .. } => {
+            if !no_range { return false; }
+            if *radius <= 0. || (conservative_dynamic && node.dynamic) { return true; }
+            let d = distance_to_caster(*radius);
+            (*radius / d) <= 0.25
+        }
+        NodeKind::Light { shape: vork_scene::LightShape::Rectangle | vork_scene::LightShape::Ellipse, size, size_y, spread, .. } => {
+            if !no_range { return false; }
+            if *spread <= 0.35 || (conservative_dynamic && node.dynamic) { return true; }
+            let w = *size * world.x_axis.truncate().length();
+            let h = size_y.unwrap_or(*size) * world.y_axis.truncate().length();
+            let area = w * h * if matches!(&node.node.kind, NodeKind::Light { shape: vork_scene::LightShape::Ellipse, .. }) {
+                std::f32::consts::FRAC_PI_4
+            } else { 1. };
+            if area <= 0. { return false; }
+            let d = distance_to_caster(area.sqrt());
+            area / (d * d) <= 0.15
+        }
+        _ => false,
+    }
 }
 
 pub(crate) fn sun_powered(energy: Option<f32>, color: Option<[f32; 3]>) -> bool {
@@ -129,6 +170,8 @@ pub(super) struct LightPlan {
     volume: bool,
     pub camera_spheres: bool,
     pub blackbody: Option<crate::light_temperature::Table>,
+    pub photon_caustics: bool,
+    pub light_groups: Vec<String>,
 }
 impl LightPlan {
     pub fn logical(nodes: &[EvalNode], limits: &wgpu::Limits, volume: bool, animated_radii: &std::collections::HashSet<usize>, limit: Option<u32>) -> Result<Self> {
@@ -157,7 +200,7 @@ impl LightPlan {
                 | if volume { constants::RAY_VOLUME } else { 0 };
             (dynamic || mask & consumers != 0).then_some(id)
         }).collect();
-        let plan = Self { nodes, limit, volume, camera_spheres, blackbody: None };
+        let plan = Self { nodes, limit, volume, camera_spheres, blackbody: None, photon_caustics: false, light_groups: Vec::new() };
         let capacity = plan.capacity();
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         let bytes = capacity.max(1) as u64 * std::mem::size_of::<Light>() as u64;
@@ -230,6 +273,7 @@ impl LightPlan {
             spread,
             size: width,
             size_y: height,
+            lightgroup,
             ..
         } = &nodes[id].node.kind
         else {
@@ -348,9 +392,19 @@ impl LightPlan {
                 };
             light.shadow_offsets[constants::LIGHT_RAY_LINK_WORD] = casters.mask;
         }
-        if photon_lamp(&nodes[id], id, light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD], links) {
-            light.shadow_offsets[constants::LIGHT_RAY_WORD] |= vork_slang::registry::LIGHT_RAY_PHOTON;
+        if self.photon_caustics
+            && photon_lamp(&nodes[id], id, light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD], links, worlds[id], None, false)
+        {
+            // Mark static/mask eligibility; photon_bounds::Frame resolves the
+            // distance-dependent LIGHT_RAY_PHOTON bit against the sampled aperture.
+            light.shadow_offsets[constants::LIGHT_RAY_WORD] |= vork_slang::registry::LIGHT_RAY_PHOTON_CANDIDATE;
         }
+        light.shadow_offsets[constants::LIGHT_GROUP_WORD] = if self.light_groups.is_empty() {
+            u32::MAX
+        } else {
+            let target = lightgroup.as_deref().unwrap_or(vork_scene::v2::LIGHTGROUP_UNGROUPED);
+            self.light_groups.iter().position(|g| g == target).map_or(u32::MAX, |i| i as u32)
+        };
         Ok(light)
     }
 }
@@ -362,6 +416,41 @@ fn publish_volume_slots(lights: &mut [Light]) {
         let visible=light.shadow_offsets[constants::LIGHT_CONTRIBUTION_WORD]&constants::RAY_VOLUME!=0;
         light.shadow_offsets[vork_slang::registry::LIGHT_VOLUME_SLOT_WORD]=if visible {slot} else {u32::MAX};
         slot+=u32::from(visible);
+    }
+}
+
+#[test]
+fn photon_lamp_admits_small_and_delta_lights_and_rejects_broad_sources() {
+    let make = |value: serde_json::Value| EvalNode {
+        camera: None,
+        node: vork_scene::v2::from_test_value(value).unwrap(),
+        parent: None,
+        world: Mat4::IDENTITY,
+        dynamic: false,
+        embedded: None,
+    };
+    let mask = constants::RAY_DIFFUSE | constants::RAY_SPECULAR | constants::RAY_TRANSMISSION;
+    let aperture = Some([0., 0., 0., 0.5]);
+    let pos_2m = Mat4::from_translation(Vec3::new(0., 2., 0.));
+    let cases = [
+        (serde_json::json!({"type":"light","shape":"point","energy":100,"radius":0}), true),
+        (serde_json::json!({"type":"light","shape":"point","energy":100,"radius":0.1}), true),
+        (serde_json::json!({"type":"light","shape":"point","energy":100,"radius":0.8}), false),
+        (serde_json::json!({"type":"light","shape":"spot","energy":100,"radius":0,"spot_size":0.7,"spot_blend":0.2}), true),
+        (serde_json::json!({"type":"light","shape":"sun","energy":5,"angle":0.05}), true),
+        (serde_json::json!({"type":"light","shape":"sun","energy":5,"angle":1.0}), false),
+        (serde_json::json!({"type":"light","shape":"rectangle","energy":50,"size":0.4,"size_y":0.4}), true),
+        (serde_json::json!({"type":"light","shape":"rectangle","energy":50,"size":2.0,"size_y":2.0}), false),
+        (serde_json::json!({"type":"light","shape":"ellipse","energy":50,"size":0.4,"size_y":0.4}), true),
+    ];
+    let nodes: Vec<_> = cases.iter().map(|(v, _)| make(v.clone())).collect();
+    let links = links::Links::new(&nodes).unwrap();
+    for (id, (_, expected)) in cases.iter().enumerate() {
+        assert_eq!(
+            photon_lamp(&nodes[id], id, mask, &links, pos_2m, aperture, false),
+            *expected,
+            "case {id}"
+        );
     }
 }
 

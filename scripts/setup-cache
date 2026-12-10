@@ -5,14 +5,101 @@
 # ///
 """Transfer the native cache of a single setup run between installations."""
 import argparse
+import gzip
+import lzma
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import zlib
 from pathlib import Path
 
 from shader_bundle import NATIVE, validate_seed, write_pipeline_seeds
+
+INVALID_ARCHIVE_EXIT = 65
+
+
+def _render_smoke(executable, scene, output, env):
+    output.mkdir(parents=True)
+    for profile in ("previs", "path"):
+        picture = output / f"{profile}.png"
+        subprocess.run([executable, "render", scene, "--profile", f"std/{profile}", "--at", "0",
+                        "--set", "samples=1", "--out", picture], env=env, check=True)
+        if not picture.is_file() or not picture.stat().st_size:
+            raise ValueError(f"std/{profile} smoke render produced no picture")
+        print(f"std/{profile} smoke render: {picture.stat().st_size} bytes", flush=True)
+
+
+def bake(binary, scene, *, setup_only=False, output=None, smoke_output=None):
+    """Warm an installed binary on the target GPU and write .vorkseed files."""
+    binary = binary.resolve(strict=True)
+    output = output.resolve() if output is not None else binary.parent / "shaders/pipeline-seeds"
+    require_pair = sys.platform == "linux" and setup_only
+    with tempfile.TemporaryDirectory(prefix="vork-native-seed-") as tmp:
+        root = Path(tmp)
+        stage = root / "bin"
+        (stage / "shaders").mkdir(parents=True)
+        # Use final executable bytes, with no previously generated seed visible.
+        # current_exe follows symlinks, so the executable itself must be a file.
+        executable = stage / binary.name
+        try:
+            os.link(binary, executable)
+        except OSError:
+            shutil.copy2(binary, executable)
+        for name in ("vork-slang-filesystem", "vork-build.json", "libraries", "slang", "oidn"):
+            source = binary.parent / name
+            if source.exists():
+                (stage / name).symlink_to(source, target_is_directory=source.is_dir())
+        for shader in (binary.parent / "shaders").glob("*.entry.xz"):
+            (stage / "shaders" / shader.name).symlink_to(shader)
+        manifest = binary.parent / "shaders/manifest.json"
+        if manifest.is_file():
+            (stage / "shaders/manifest.json").symlink_to(manifest)
+        cache = root / "cache"
+        env = os.environ.copy()
+        if sys.platform == "linux":
+            # NVIDIA can satisfy creations from its own shader disk cache
+            # without recording them in the Vulkan cache we ship.
+            env["__GL_SHADER_DISK_CACHE"] = "0"
+        for key, path in [("VORK_CACHE_DIR", cache), ("XDG_CACHE_HOME", root / "xdg"),
+                          ("CUDA_CACHE_PATH", root / "cuda"), ("__GL_SHADER_DISK_CACHE_PATH", root / "nv")]:
+            path.mkdir()
+            env[key] = str(path)
+        # Supervised desktop setup can report partial warmup as success.
+        warmup = [executable, "setup", "--warmup-worker"]
+        if sys.platform == "linux":
+            warmup.append("--record-seed-coverage")
+        subprocess.run(warmup, env=env, check=True)
+        if not setup_only:
+            _render_smoke(executable, scene, root / "pictures", env)
+        if require_pair:
+            # Plain Vulkan setup omits the medium first-output family to fit
+            # the desktop deadline. Let the renderer warm the full catalogue.
+            subprocess.run([executable, "setup", "--warmup-worker",
+                            "--medium-first-outputs"], env=env, check=True)
+            # Use the final executable and exactly the seed bytes that will be
+            # published. A fresh writable cache makes local fallback impossible.
+            snapshot = stage / "shaders/pipeline-seeds"
+            seeds = write_pipeline_seeds(executable, cache, snapshot, include_portable=False,
+                                         require_pair=True)
+            probe = root / "probe"
+            probe.mkdir()
+            subprocess.run([executable, "probe-pipeline-seeds", "--require-pair"],
+                           env={**env, "VORK_CACHE_DIR": str(probe)}, check=True)
+            # Render with the published inputs and a separate writable cache.
+            # Let the worker choose the NVIDIA cache mode on both launches.
+            smoke = root / "smoke-cache"
+            smoke.mkdir()
+            smoke_env = {**env, "VORK_CACHE_DIR": str(smoke)}
+            smoke_env.pop("__GL_SHADER_DISK_CACHE")
+            _render_smoke(executable, scene, smoke_output or root / "pictures", smoke_env)
+            output.mkdir(parents=True, exist_ok=True)
+            for seed in seeds:
+                shutil.move(seed, output / seed.name)
+            return [output / seed.name for seed in seeds]
+        return write_pipeline_seeds(executable, cache, output, include_portable=not setup_only)
 
 
 def export(binary, cache, archive):
@@ -66,6 +153,12 @@ if __name__ == "__main__":
         else:
             command.add_argument("--render", action="store_true", help="accept a bounded, partial render generation")
         command.add_argument("archive", type=Path)
+    baker = commands.add_parser("bake", help="warm an installed binary on its GPU and write .vorkseed files")
+    baker.add_argument("--setup-only", action="store_true",
+                       help="include only native pipelines (requires packaged portable shaders)")
+    baker.add_argument("--smoke-output", type=Path, help="keep Linux donor smoke pictures in this directory")
+    baker.add_argument("--output", type=Path, help="seed directory (default: shaders/pipeline-seeds beside BINARY)")
+    baker.add_argument("binary", type=Path)
     args = parser.parse_args()
     if args.command == "export":
         if args.cache is None:
@@ -76,5 +169,13 @@ if __name__ == "__main__":
                 export(binary, Path(cache), args.archive)
         else:
             export(args.binary, args.cache, args.archive)
+    elif args.command == "import":
+        try:
+            install(args.binary, args.archive, render=args.render)
+        except (ValueError, tarfile.TarError, EOFError, zlib.error, lzma.LZMAError, gzip.BadGzipFile) as error:
+            print(f"invalid cache archive: {error}", file=sys.stderr)
+            sys.exit(INVALID_ARCHIVE_EXIT)
     else:
-        install(args.binary, args.archive, render=args.render)
+        for seed in bake(args.binary, Path(__file__).resolve().parents[1] / "scenes/blockout.json",
+                         setup_only=args.setup_only, output=args.output, smoke_output=args.smoke_output):
+            print(seed)

@@ -12,11 +12,10 @@
 //!   non-zero, exactly like lyon's `FillRule::NonZero` in
 //!   `moda-engine/src/tess/tessellator.rs`, which fills one operand's whole
 //!   point list as a single event stream. Direction therefore carries meaning:
-//!   an inner loop wound against its outer is a hole. That is the repo's
-//!   standard hole encoding — `lib/figmaClipboard/convert/vector.ts` relies on
-//!   it for Figma paste, and `core/svg/importSVG.ts` carries SVG's default
-//!   `nonzero` straight onto the node — so a solver that ignored direction
-//!   would answer a question about a different shape than the one on screen.
+//!   an inner loop wound against its outer is a hole. Both Figma paste and SVG
+//!   import rely on standard non-zero hole winding, so a solver that ignored
+//!   direction would answer a question about a different shape than the one on
+//!   screen.
 //! * **even-odd** — parity, which is direction-independent by definition and is
 //!   `path_remove_overlapped_points` unchanged.
 //!
@@ -64,32 +63,8 @@ pub(crate) const MAX_TOTAL_CUBICS: usize = 32_000;
 /// its more specific `too_complex` — rather than pre-empted here. It is not 2×
 /// (as it was at 8_000 cubics) because the byte budget below scales with it.
 pub(crate) const MAX_POINTS_TOTAL: usize = MAX_TOTAL_CUBICS + MAX_TOTAL_CUBICS / 4;
-/// Per-point allowance for the byte budget below. The widest point kind is an
-/// arc — seven keys, five numbers — which is 175 bytes at full f64 precision
-/// compactly encoded and 190 with separator spaces; the editor sends compact
-/// JSON (`JSON.stringify`), so no request it could emit is refused by the byte
-/// gate before its point count is even looked at.
-const MAX_BYTES_PER_POINT: usize = 200;
-/// Room for everything that is not a point: `op`, `accuracy`, and up to
-/// `MAX_OPERANDS` operand wrappers with their `fillRule` and paint fields.
-const REQUEST_HEADER_SLACK: usize = MAX_OPERANDS * 128;
-/// Byte budget for the raw request string, checked *before* `serde_json`
-/// materializes a `Value` tree — the only cap that can be, since every other
-/// one reads a parsed request. Without it a 10M-point operand allocates over a
-/// gigabyte of `Value` (~500 B per point) and is only then refused
-/// `too_many_points`, and on wasm an allocation failure aborts the shared
-/// engine instance rather than this one call.
-///
-/// Derived from the caps it fronts: `MAX_POINTS_TOTAL · MAX_BYTES_PER_POINT`
-/// plus header slack (~8.3 MB). It is a bound on the *parse*, not a second
-/// point cap: points encoded at the 27-byte minimum still fit ~300_000 of them
-/// into the budget (~150 MB of `Value`), which `MAX_POINTS_TOTAL` then refuses
-/// immediately after the parse. Bounded and survivable, where the unguarded
-/// path was neither.
-pub(crate) const MAX_REQUEST_BYTES: usize =
-    MAX_POINTS_TOTAL * MAX_BYTES_PER_POINT + REQUEST_HEADER_SLACK;
 /// Largest coordinate magnitude we will hand the solver.
-pub(crate) const MAX_COORD: f64 = 1e7;
+const MAX_COORD: f64 = 1e7;
 /// Pairwise work bound, in curve-pair comparisons, applied at *every*
 /// flo_curves entry — there is no lane that reaches the solver without passing
 /// through `check_pairwise_work`. A refusal from it hands the group to the
@@ -202,14 +177,13 @@ pub(crate) fn validate(
 /// Run the request. Pure; every failure is a typed `BooleanError`.
 ///
 /// Guard order — each stage refuses before the work the next one would pay for,
-/// and the last one refuses on the way out: request bytes
-/// (`check_request_bytes`, in `boolean_paths_json`, before the parse) → operand
-/// and point counts (`validate`) → coordinates (`validate`) → total cubics
-/// after conversion → flattened vertices (`overlay::flatten`) → output finiteness (`check_output_finite`,
-/// `check_bounds_finite`). Inside the exact lane, pairwise work at every
-/// flo_curves entry (`check_pairwise_work`) and intermediate cubics
-/// (`check_intermediate`) bound flo_curves; a refusal there hands the group to
-/// the polygon lane.
+/// and the last one refuses on the way out: operand and point counts
+/// (`validate`) → coordinates (`validate`) → total cubics after conversion →
+/// flattened vertices (`overlay::flatten`) → output finiteness
+/// (`check_output_finite`, `check_bounds_finite`). Inside the exact lane,
+/// pairwise work at every flo_curves entry (`check_pairwise_work`) and
+/// intermediate cubics (`check_intermediate`) bound flo_curves; a refusal there
+/// hands the group to the polygon lane.
 ///
 /// The operands are bucketed first (`bucket.rs`): groups that cannot interact
 /// are solved separately and their answers concatenated. Each group runs the
@@ -226,6 +200,7 @@ pub(crate) fn solve(request: &BooleanRequest) -> Result<BooleanOutcome, BooleanE
 pub(crate) enum Lane {
     /// Exact, checked against the polygon lane, which answers when they differ.
     Checked,
+    #[cfg(test)]
     Exact,
     #[cfg(test)]
     Polygon,
@@ -240,6 +215,7 @@ pub(crate) fn solve_on(
     };
     let offset = converted.offset;
     let fills: Vec<FillRule> = request.operands.iter().map(|o| o.fill_rule).collect();
+    #[cfg(test)]
     if lane == Lane::Exact {
         return finish_region(solve_exact(request.op, converted, &fills)?, offset);
     }
@@ -645,8 +621,8 @@ pub(crate) fn check_output_finite(points: &[PathPoint]) -> Result<(), BooleanErr
     Ok(())
 }
 
-/// Check the final numeric envelope before serializing a boolean result.
-pub(crate) fn check_bounds_finite(b: &Bounds) -> Result<(), BooleanError> {
+/// Check the final numeric envelope before returning a boolean result.
+fn check_bounds_finite(b: &Bounds) -> Result<(), BooleanError> {
     if [b.min_x, b.min_y, b.max_x, b.max_y]
         .iter()
         .all(|v| v.is_finite())
@@ -654,23 +630,6 @@ pub(crate) fn check_bounds_finite(b: &Bounds) -> Result<(), BooleanError> {
         return Ok(());
     }
     Err(err("solver_failed", "solver produced non-finite bounds"))
-}
-
-/// The single gate for `MAX_REQUEST_BYTES`, and the first guard of all: it runs
-/// on the raw request string, before `serde_json` has allocated anything.
-///
-/// It reuses `too_many_points` rather than introducing a code: the budget is
-/// derived from the point caps and an over-budget request is over-budget *in
-/// points* — `too_complex` is the module's token for geometry that expands too
-/// far once parsed, which this deliberately never gets to find out.
-pub(crate) fn check_request_bytes(len: usize) -> Result<(), BooleanError> {
-    if len > MAX_REQUEST_BYTES {
-        return Err(err(
-            "too_many_points",
-            format!("request is {len} bytes (limit {MAX_REQUEST_BYTES})"),
-        ));
-    }
-    Ok(())
 }
 
 /// The single gate for `MAX_PAIRWISE_WORK`. Every flo_curves entry routes

@@ -1,120 +1,4 @@
-// #include "working-color.wgsl"
-// Common constants
-
-// Mathematical constants
-const INVERSE_SQRT_2: f32 = 0.7071067811865476;
-
-// Shader constants
-const AA_PIXEL_EXPANSION: f32 = 0.5;
-const MIN_BLUR_RADIUS: f32 = 0.01;
-const MIN_GRADIENT_STOP_DIFF: f32 = 0.0001;
-
-
-// Common geometry utilities
-
-// Generate a unit quad (0,0) to (1,1) - used for fill rendering
-fn getUnitQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(0.0, 0.0); }
-    case 1u: { pos = vec2<f32>(1.0, 0.0); }
-    case 2u: { pos = vec2<f32>(0.0, 1.0); }
-    case 3u: { pos = vec2<f32>(0.0, 1.0); }
-    case 4u: { pos = vec2<f32>(1.0, 0.0); }
-    default: { pos = vec2<f32>(1.0, 1.0); }
-  }
-  return pos;
-}
-
-// Generate a normalized quad (-1,-1) to (1,1) - used for stroke rendering
-fn getNormalizedQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(-1.0, -1.0); }
-    case 1u: { pos = vec2<f32>( 1.0, -1.0); }
-    case 2u: { pos = vec2<f32>(-1.0,  1.0); }
-    case 3u: { pos = vec2<f32>(-1.0,  1.0); }
-    case 4u: { pos = vec2<f32>( 1.0, -1.0); }
-    default: { pos = vec2<f32>( 1.0,  1.0); }
-  }
-  return pos;
-}
-
-// Simple 2x2 rotation helper
-fn rotate2(p: vec2<f32>, angle: f32) -> vec2<f32> {
-  let s = sin(angle);
-  let c = cos(angle);
-  return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
-}
-
-// Generate UV coordinates for a quad (0,0) to (1,1)
-fn getQuadUV(vertexIndex: u32) -> vec2<f32> {
-  var uv: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { uv = vec2<f32>(0.0, 0.0); }
-    case 1u: { uv = vec2<f32>(1.0, 0.0); }
-    case 2u: { uv = vec2<f32>(0.0, 1.0); }
-    case 3u: { uv = vec2<f32>(0.0, 1.0); }
-    case 4u: { uv = vec2<f32>(1.0, 0.0); }
-    default: { uv = vec2<f32>(1.0, 1.0); }
-  }
-  return uv;
-}
-
-// Generate a centered unit quad (-0.5,-0.5) to (0.5,0.5)
-fn getCenteredQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(-0.5, -0.5); }
-    case 1u: { pos = vec2<f32>( 0.5, -0.5); }
-    case 2u: { pos = vec2<f32>(-0.5,  0.5); }
-    case 3u: { pos = vec2<f32>(-0.5,  0.5); }
-    case 4u: { pos = vec2<f32>( 0.5, -0.5); }
-    default: { pos = vec2<f32>( 0.5,  0.5); }
-  }
-  return pos;
-}
-
-// Common color utilities
-
-// Premultiply RGB by alpha for correct blending with premultiplied alpha mode
-fn premultiplyAlpha(color: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(workingRgb(color.rgb) * color.a, color.a);
-}
-
-// Convert from sRGB to linear color space
-fn srgbToLinear(srgb: vec3<f32>) -> vec3<f32> {
-    return pow(srgb, vec3<f32>(2.2));
-}
-
-// Convert from linear to sRGB color space
-fn linearToSrgb(linear: vec3<f32>) -> vec3<f32> {
-    return pow(linear, vec3<f32>(1.0 / 2.2));
-}
-
-// Luminance calculation using standard weights
-fn luminance(color: vec3<f32>) -> f32 {
-    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-// Desaturate a color by a given amount (0 = full color, 1 = grayscale)
-fn desaturate(color: vec3<f32>, amount: f32) -> vec3<f32> {
-    let gray = vec3<f32>(luminance(color));
-    return mix(color, gray, amount);
-}
-
-// Apply opacity to a color (non-premultiplied)
-fn applyOpacity(color: vec4<f32>, opacity: f32) -> vec4<f32> {
-    return vec4<f32>(color.rgb, color.a * opacity);
-}
-
-// Blend two colors using normal blend mode
-fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
-    let alpha = blend.a + base.a * (1.0 - blend.a);
-    let rgb = (blend.rgb * blend.a + base.rgb * base.a * (1.0 - blend.a)) / alpha;
-    return vec4<f32>(rgb, alpha);
-}
-
+// #include "premultiply-alpha.wgsl"
 
 @group(1) @binding(1) var<storage, read> gradientWords: array<f32>;
 
@@ -232,9 +116,8 @@ fn gradientWord(word: u32) -> f32 {
 // #include "gradient-geometry.wgsl"
 // #include "gradient-fill.wgsl"
 
-    // Freeform gradient colour (E8.18, Illustrator's Freeform). The TS twin, and the model's
-    // description, is core/scene/freeformGradient.ts `freeformColorAt`: a weighted mean of the
-    // primitives' values, weight 1 / (e³ + ε) with e the distance past the spread radius r, softened
+    // Freeform gradient colour: a weighted mean of the primitives' values,
+    // weight 1 / (e³ + ε) with e the distance past the spread radius r, softened
     // over r: e = (d − r + √((d − r)² + r²)) / 2; a lone
     // point's value is its colour plus its slope term (faded past its reach, starting at its spread's
     // edge), a segment's the ends' mix; clamped to the colours' range. `pos` is box-local (origin at
@@ -366,7 +249,7 @@ fn gradientWord(word: u32) -> f32 {
               return vec4<f32>(0.0);
             }
             scolor.a *= maskAlpha;
-            return premultiplyAlpha(scolor);
+            return premultiplyAuthoredAlpha(scolor);
           }
 
           // Fill branch
@@ -397,7 +280,7 @@ fn gradientWord(word: u32) -> f32 {
           }
           if (color.a <= 0.0) { discard; }
           color.a *= maskAlpha;
-          return premultiplyAlpha(color);
+          return premultiplyAuthoredAlpha(color);
         }
 
 @fragment fn resetStroke() -> @location(0) vec4f { return vec4f(0.0); }

@@ -88,3 +88,5 @@ available under MIT).
 
 - `src/catalog.rs`, `src/host.rs`, `src/vector/measure.rs`, and `src/wrap.rs`: removed uncalled
   fallback selection, emoji miss recording, manifest checks, PDF font byte access and a wrap helper.
+- `Cargo.toml`, `src/lib.rs`: removed the unused `moda-plain-text` dependency and `plain_text` re-export
+  along with the retired `crates/moda-plain-text` crate.

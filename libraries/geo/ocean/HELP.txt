@@ -1,0 +1,12 @@
+Build an animated spectral ocean with a seamless 25 km horizon and default water shader.
+Animate a seeded JONSWAP/TMA finite-depth wind spectrum on the scene clock with two GPU Fourier transforms.
+Size and depth are in metres. Resolution is a power of two from 4 to 512.
+Wind speed is in metres per second and direction is in radians from +X toward +Z.
+Choppiness scales horizontal motion. Time offset advances the spectrum in seconds.
+The <name>_mesh tile is periodic at size along X and Z; <name>_horizon extends seamlessly to the horizon.
+Both nodes bind the built-in <name>_water material with capillary ripples, depth-aware optics, and cellular foam lace;
+override <name>_water or bind the scalar _FOAM attribute (and rest-metre TEXCOORD_0) for custom shading.
+
+<!-- help-example builder -->
+<!-- geo-example -->
+<!-- /help-example -->

@@ -85,6 +85,9 @@ fn subdivide_mesh<'a>(
     mesh: &ufbx::Mesh,
     budget: &'a Budget,
 ) -> Result<(ufbx::MeshRoot, Reservation<'a>), String> {
+    if mesh.num_empty_faces > 0 || mesh.num_point_faces > 0 || mesh.num_line_faces > 0 {
+        return Err("mesh contains non-polygon faces".to_owned());
+    }
     let levels = mesh.subdivision_render_levels;
     let (temp_min, result_min) = subdivide_floor(mesh, levels)?;
     let available = budget.available();
@@ -394,7 +397,7 @@ impl Geometry {
     }
 }
 
-pub(super) fn open(bytes: &[u8], file: &Path) -> Result<gltf::Gltf> {
+pub(crate) fn open(bytes: &[u8], file: &Path) -> Result<gltf::Gltf> {
     open_resolved(bytes, file, None, true)
 }
 
@@ -452,7 +455,7 @@ fn load_with_limit(
     })
 }
 
-pub(super) fn dependencies(
+pub(crate) fn dependencies(
     bytes: &[u8],
     file: &Path,
     base: &Path,
@@ -638,7 +641,7 @@ pub(crate) fn open_resolved(
                     bake.to_cols_array().map(f64::to_bits),
                     slots.clone(),
                 );
-                let smooth = mesh.num_indices > 0
+                let smooth = mesh.num_triangles > 0
                     && mesh.subdivision_render_levels > 0
                     && matches!(
                         mesh.subdivision_display_mode,

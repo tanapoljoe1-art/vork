@@ -12,6 +12,16 @@ public float curve_segments(FloatGrid segments, float x) {
     if(vork_input_word(base)!=0xffffffffu || vork_input_word(base+1u)!=4u ||
        vork_input_word(base+3u)!=1u || count==0u) return 0.;
     uint left=0u,right=count;
+    if(count>16u) {
+        uint guess=min(uint(max(x,0.)*float(count)),count-1u);
+        if(x<asfloat(vork_input_word(base+6u+4u*guess))) {
+            right=guess;
+            if(guess>16u && x>=asfloat(vork_input_word(base+6u+4u*(guess-16u)))) left=guess-16u;
+        } else {
+            left=guess;
+            if(guess+16u<count && x<asfloat(vork_input_word(base+6u+4u*(guess+16u)))) right=guess+16u;
+        }
+    }
     [loop] while(left+1u<right) {
         uint mid=left+(right-left)/2u;
         if(x<asfloat(vork_input_word(base+6u+4u*mid))) right=mid;

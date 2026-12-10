@@ -1,120 +1,4 @@
-// #include "working-color.wgsl"
-// Common constants
-
-// Mathematical constants
-const INVERSE_SQRT_2: f32 = 0.7071067811865476;
-
-// Shader constants
-const AA_PIXEL_EXPANSION: f32 = 0.5;
-const MIN_BLUR_RADIUS: f32 = 0.01;
-const MIN_GRADIENT_STOP_DIFF: f32 = 0.0001;
-
-
-// Common geometry utilities
-
-// Generate a unit quad (0,0) to (1,1) - used for fill rendering
-fn getUnitQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(0.0, 0.0); }
-    case 1u: { pos = vec2<f32>(1.0, 0.0); }
-    case 2u: { pos = vec2<f32>(0.0, 1.0); }
-    case 3u: { pos = vec2<f32>(0.0, 1.0); }
-    case 4u: { pos = vec2<f32>(1.0, 0.0); }
-    default: { pos = vec2<f32>(1.0, 1.0); }
-  }
-  return pos;
-}
-
-// Generate a normalized quad (-1,-1) to (1,1) - used for stroke rendering
-fn getNormalizedQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(-1.0, -1.0); }
-    case 1u: { pos = vec2<f32>( 1.0, -1.0); }
-    case 2u: { pos = vec2<f32>(-1.0,  1.0); }
-    case 3u: { pos = vec2<f32>(-1.0,  1.0); }
-    case 4u: { pos = vec2<f32>( 1.0, -1.0); }
-    default: { pos = vec2<f32>( 1.0,  1.0); }
-  }
-  return pos;
-}
-
-// Simple 2x2 rotation helper
-fn rotate2(p: vec2<f32>, angle: f32) -> vec2<f32> {
-  let s = sin(angle);
-  let c = cos(angle);
-  return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
-}
-
-// Generate UV coordinates for a quad (0,0) to (1,1)
-fn getQuadUV(vertexIndex: u32) -> vec2<f32> {
-  var uv: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { uv = vec2<f32>(0.0, 0.0); }
-    case 1u: { uv = vec2<f32>(1.0, 0.0); }
-    case 2u: { uv = vec2<f32>(0.0, 1.0); }
-    case 3u: { uv = vec2<f32>(0.0, 1.0); }
-    case 4u: { uv = vec2<f32>(1.0, 0.0); }
-    default: { uv = vec2<f32>(1.0, 1.0); }
-  }
-  return uv;
-}
-
-// Generate a centered unit quad (-0.5,-0.5) to (0.5,0.5)
-fn getCenteredQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(-0.5, -0.5); }
-    case 1u: { pos = vec2<f32>( 0.5, -0.5); }
-    case 2u: { pos = vec2<f32>(-0.5,  0.5); }
-    case 3u: { pos = vec2<f32>(-0.5,  0.5); }
-    case 4u: { pos = vec2<f32>( 0.5, -0.5); }
-    default: { pos = vec2<f32>( 0.5,  0.5); }
-  }
-  return pos;
-}
-
-// Common color utilities
-
-// Premultiply RGB by alpha for correct blending with premultiplied alpha mode
-fn premultiplyAlpha(color: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(color.rgb * color.a, color.a);
-}
-
-// Convert from sRGB to linear color space
-fn srgbToLinear(srgb: vec3<f32>) -> vec3<f32> {
-    return pow(srgb, vec3<f32>(2.2));
-}
-
-// Convert from linear to sRGB color space
-fn linearToSrgb(linear: vec3<f32>) -> vec3<f32> {
-    return pow(linear, vec3<f32>(1.0 / 2.2));
-}
-
-// Luminance calculation using standard weights
-fn luminance(color: vec3<f32>) -> f32 {
-    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-// Desaturate a color by a given amount (0 = full color, 1 = grayscale)
-fn desaturate(color: vec3<f32>, amount: f32) -> vec3<f32> {
-    let gray = vec3<f32>(luminance(color));
-    return mix(color, gray, amount);
-}
-
-// Apply opacity to a color (non-premultiplied)
-fn applyOpacity(color: vec4<f32>, opacity: f32) -> vec4<f32> {
-    return vec4<f32>(color.rgb, color.a * opacity);
-}
-
-// Blend two colors using normal blend mode
-fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
-    let alpha = blend.a + base.a * (1.0 - blend.a);
-    let rgb = (blend.rgb * blend.a + base.rgb * base.a * (1.0 - blend.a)) / alpha;
-    return vec4<f32>(rgb, alpha);
-}
-
+// #include "premultiply-alpha.wgsl"
 
 // Main shader code
 
@@ -192,27 +76,20 @@ fn hsvToRgb(hsv: vec3<f32>) -> vec3<f32> {
 //    + shadows (1 - smoothstep(0, 0.5, L)));
 // 4. saturation: mix(L, c, 1 + saturation).
 // Every step clamps to 0..1.
-fn adjustSrgbToLinear(c: vec3<f32>) -> vec3<f32> {
-  return select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
-}
-
-fn adjustLinearToSrgb(l: vec3<f32>) -> vec3<f32> {
-  return select(1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), l * 12.92, l <= vec3<f32>(0.0031308));
-}
+// #include "srgb.wgsl"
 
 fn applyImageAdjust(color: vec4<f32>, a: vec4<f32>, b: vec2<f32>, shadows: f32) -> vec4<f32> {
   if (all(a == vec4<f32>(0.0)) && all(b == vec2<f32>(0.0)) && shadows == 0.0) {
     return color;
   }
-  let rec709 = vec3<f32>(0.2126, 0.7152, 0.0722);
   let whiteBalance = vec3<f32>(1.0 + 0.2 * a.w, 1.0 - 0.2 * b.x, 1.0 - 0.2 * a.w);
-  let lin = clamp(adjustSrgbToLinear(clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * exp2(2.0 * a.x) * whiteBalance, vec3<f32>(0.0), vec3<f32>(1.0));
-  var c = clamp(adjustLinearToSrgb(lin), vec3<f32>(0.0), vec3<f32>(1.0));
+  let lin = clamp(iecSrgbToLinear(clamp(color.rgb, vec3<f32>(0.0), vec3<f32>(1.0))) * exp2(2.0 * a.x) * whiteBalance, vec3<f32>(0.0), vec3<f32>(1.0));
+  var c = clamp(iecLinearToSrgb(lin), vec3<f32>(0.0), vec3<f32>(1.0));
   c = clamp((c - vec3<f32>(0.5)) * (1.0 + a.y) + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-  let l = dot(c, rec709);
+  let l = dot(c, REC709_LUMINANCE);
   let tone = 0.25 * (b.y * smoothstep(0.5, 1.0, l) + shadows * (1.0 - smoothstep(0.0, 0.5, l)));
   c = clamp(c + vec3<f32>(tone), vec3<f32>(0.0), vec3<f32>(1.0));
-  let l2 = dot(c, rec709);
+  let l2 = dot(c, REC709_LUMINANCE);
   c = clamp(mix(vec3<f32>(l2), c, 1.0 + a.z), vec3<f32>(0.0), vec3<f32>(1.0));
   return vec4<f32>(c, color.a);
 }
@@ -513,7 +390,7 @@ fn applyColorChange(
           // Figma's image adjustments (E7.18), identity when all are 0.
           textureColor = applyImageAdjust(textureColor, path.adjustA, path.adjustB, path.adjustShadows);
           if (path.colorize.x > 0.5 && textureColor.a > 0.0) {
-            let l = dot(textureColor.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let l = dot(textureColor.rgb, REC709_LUMINANCE);
             let chroma = (1.0 - abs(2.0 * l - 1.0)) * path.colorize.z;
             let h = fract(path.colorize.y) * 6.0;
             let base = clamp(abs(fract(vec3<f32>(h / 6.0) + vec3<f32>(0.0, 2.0/3.0, 1.0/3.0)) * 6.0 - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0));

@@ -272,12 +272,13 @@ impl<'a> Report<'a> {
             Self::Native(status @ (Metal(2) | Cuda(702))) => {
                 Terminal(TerminalCause::Native("GPU timeout", status))
             }
-            // VK_ERROR_DEVICE_LOST, NV_ENC_ERR_DEVICE_NOT_EXIST, Metal DeviceRemoved,
-            // CUDA context destruction and fatal device execution errors.
+            // VK_ERROR_DEVICE_LOST, NV_ENC_ERR_DEVICE_NOT_EXIST, Metal Internal
+            // (including ImpactingInteractivity watchdog and InnocentVictim),
+            // PageFault, AccessRevoked and DeviceRemoved, plus fatal CUDA errors.
             Self::Native(
                 status @ (Vulkan(-4)
                 | Nvenc(5)
-                | Metal(11)
+                | Metal(1 | 3 | 4 | 11)
                 | Cuda(214 | 700 | 709 | 710 | 714..=719)),
             ) => Terminal(TerminalCause::Native("GPU device lost", status)),
             _ => Recoverable,
@@ -311,6 +312,193 @@ unsafe extern "C" fn vork_encoder_release_loss(loss: *mut SessionLoss) {
     drop(unsafe { Box::from_raw(loss) });
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// Select the first Vulkan memory type permitted by `memory_type_bits` that has
+/// `DEVICE_LOCAL`, matching the requirement for dedicated external buffers.
+pub fn select_device_local_memory_type(
+    memory_type_bits: u32,
+    memory_types: &[ash::vk::MemoryType],
+) -> anyhow::Result<u32> {
+    use anyhow::Context as _;
+    memory_types
+        .iter()
+        .enumerate()
+        .find(|&(i, m)| {
+            u32::try_from(i)
+                .ok()
+                .and_then(|bit| 1u32.checked_shl(bit))
+                .is_some_and(|mask| memory_type_bits & mask != 0)
+                && m.property_flags
+                    .contains(ash::vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        })
+        .context("no device-local external memory type")
+        .map(|(i, _)| i as u32)
+}
+
+/// Dedicated device-local Vulkan buffer allocated for `OPAQUE_FD` export.
+/// Owns its raw Vulkan handles and external-memory reservation until
+/// [`Self::into_wgpu`] transfers them to `wgpu`.
+///
+/// Callers importing an exported fd into CUDA must drop that import before
+/// dropping this allocation or the `wgpu::Buffer` returned by [`Self::into_wgpu`].
+#[cfg(target_os = "linux")]
+pub struct ExternalVulkanBuffer {
+    device: ash::Device,
+    buffer: ash::vk::Buffer,
+    memory: ash::vk::DeviceMemory,
+    charge: Option<wgpu::hal::vulkan::ExternalMemoryCharge>,
+    size: u64,
+    allocation_size: u64,
+    label: &'static str,
+}
+
+#[cfg(target_os = "linux")]
+impl ExternalVulkanBuffer {
+    /// Create a Vulkan buffer configured for `OPAQUE_FD` export, reserve its
+    /// backing size under `label`, allocate dedicated device-local memory, and
+    /// bind it at offset 0.
+    pub fn allocate_opaque_fd(
+        hal: &wgpu::hal::vulkan::Device,
+        health: &DeviceHealth,
+        label: &'static str,
+        size: u64,
+        usage: ash::vk::BufferUsageFlags,
+    ) -> anyhow::Result<Self> {
+        use anyhow::ensure;
+        use ash::{khr::external_memory_fd, vk};
+
+        ensure!(size > 0, "external Vulkan buffer size must be positive");
+        ensure!(
+            hal.enabled_device_extensions()
+                .contains(&external_memory_fd::NAME),
+            "VK_KHR_external_memory_fd unavailable"
+        );
+        let device = hal.raw_device();
+        let instance = hal.shared_instance().raw_instance();
+        let physical = hal.raw_physical_device();
+
+        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .push_next(&mut external);
+        let raw_buffer = health.api(unsafe { device.create_buffer(&info, None) })?;
+        let mut allocation = Self {
+            device: device.clone(),
+            buffer: raw_buffer,
+            memory: vk::DeviceMemory::null(),
+            charge: None,
+            size,
+            allocation_size: 0,
+            label,
+        };
+        let requirements = unsafe { device.get_buffer_memory_requirements(raw_buffer) };
+        let memory_properties =
+            unsafe { instance.get_physical_device_memory_properties(physical) };
+        let memory_type = select_device_local_memory_type(
+            requirements.memory_type_bits,
+            memory_properties.memory_types_as_slice(),
+        )?;
+        let mut export = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw_buffer);
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type)
+            .push_next(&mut export)
+            .push_next(&mut dedicated);
+        allocation.charge = hal.reserve_external(label, requirements.size)?;
+        allocation.memory = health.api(unsafe { device.allocate_memory(&allocate, None) })?;
+        allocation.allocation_size = requirements.size;
+        health.api(unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) })?;
+        Ok(allocation)
+    }
+
+    /// Raw Vulkan buffer handle (valid for the lifetime of this allocation or
+    /// the `wgpu::Buffer` returned by [`Self::into_wgpu`]).
+    pub fn raw_buffer(&self) -> ash::vk::Buffer {
+        self.buffer
+    }
+
+    /// Backing Vulkan allocation size (`VkMemoryRequirements::size`).
+    pub fn allocation_size(&self) -> u64 {
+        self.allocation_size
+    }
+
+    /// Export a new `OPAQUE_FD` file descriptor for this dedicated allocation.
+    pub fn export_opaque_fd(
+        &self,
+        hal: &wgpu::hal::vulkan::Device,
+        health: &DeviceHealth,
+    ) -> anyhow::Result<std::os::fd::OwnedFd> {
+        use ash::{khr::external_memory_fd, vk};
+        use std::os::fd::{FromRawFd, OwnedFd};
+
+        let instance = hal.shared_instance().raw_instance();
+        let export_api = external_memory_fd::Device::new(instance, &self.device);
+        let fd = health.api(unsafe {
+            export_api.get_memory_fd(
+                &vk::MemoryGetFdInfoKHR::default()
+                    .memory(self.memory)
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
+            )
+        })?;
+        // SAFETY: `vkGetMemoryFdKHR` returns ownership of a fresh fd.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Transfer ownership of the Vulkan buffer, dedicated memory, and
+    /// accounting charge into a managed `wgpu::Buffer`.
+    pub fn into_wgpu(
+        mut self,
+        device: &wgpu::Device,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        use ash::vk;
+        use wgpu::hal::{api::Vulkan, vulkan};
+
+        let raw_buffer = std::mem::replace(&mut self.buffer, vk::Buffer::null());
+        let memory = std::mem::replace(&mut self.memory, vk::DeviceMemory::null());
+        let charge = self.charge.take();
+        // SAFETY: `raw_buffer` and `memory` are bound at offset 0 with size
+        // `self.allocation_size` and reserved under `charge`. Replacing both
+        // handles with null prevents `Drop` from freeing transferred ownership.
+        unsafe {
+            device.create_buffer_from_hal::<Vulkan>(
+                vulkan::Buffer::from_raw_managed(
+                    raw_buffer,
+                    memory,
+                    0,
+                    self.allocation_size,
+                    charge,
+                ),
+                &wgpu::BufferDescriptor {
+                    label: Some(self.label),
+                    size: self.size,
+                    usage,
+                    mapped_at_creation: false,
+                },
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ExternalVulkanBuffer {
+    fn drop(&mut self) {
+        use ash::vk;
+        unsafe {
+            if self.buffer != vk::Buffer::null() {
+                self.device.destroy_buffer(self.buffer, None);
+            }
+            if self.memory != vk::DeviceMemory::null() {
+                self.device.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,8 +509,12 @@ mod tests {
             (NativeStatus::Cuda(5), false),
             (NativeStatus::Cuda(702), true),
             (NativeStatus::Cuda(2), false),
+            (NativeStatus::Metal(1), true),
             (NativeStatus::Metal(2), true),
+            (NativeStatus::Metal(3), true),
+            (NativeStatus::Metal(4), true),
             (NativeStatus::Metal(8), false),
+            (NativeStatus::Metal(11), true),
             (NativeStatus::Vulkan(-4), true),
             (NativeStatus::Vulkan(2), false),
         ] {
@@ -374,6 +566,102 @@ mod tests {
         let error = session.check().unwrap_err();
         assert!(error.is::<GpuLost>());
         assert!(format!("{error:#}").contains("GPU timeout (MTLCommandBufferErrorDomain code 2)"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn selects_first_eligible_device_local_memory_type() {
+        use ash::vk;
+        let types = [
+            vk::MemoryType::default().property_flags(
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            ),
+            vk::MemoryType::default().property_flags(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            vk::MemoryType::default().property_flags(
+                vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE,
+            ),
+        ];
+        // Skips host-only index 0, picks first eligible DEVICE_LOCAL index 1.
+        assert_eq!(select_device_local_memory_type(0b111, &types).unwrap(), 1);
+        // Skips ineligible DEVICE_LOCAL index 1, picks DEVICE_LOCAL|HOST_VISIBLE index 2.
+        assert_eq!(select_device_local_memory_type(0b101, &types).unwrap(), 2);
+        // Rejects when only non-DEVICE_LOCAL or no bits are eligible.
+        for (bits, slice) in [(0b001, &types[..]), (0b000, &types[..]), (u32::MAX, &[][..])] {
+            let error = select_device_local_memory_type(bits, slice).unwrap_err();
+            assert!(
+                error.to_string().contains("no device-local external memory type"),
+                "{error}"
+            );
+        }
+        // Does not overflow shifts when given more than 32 entries.
+        let mut oversized = vec![vk::MemoryType::default(); 33];
+        oversized[32] =
+            vk::MemoryType::default().property_flags(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+        assert!(select_device_local_memory_type(u32::MAX, &oversized).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Vulkan device with VK_KHR_external_memory_fd"]
+    fn external_vulkan_buffer_exports_opaque_fd_and_transfers_to_wgpu() -> anyhow::Result<()> {
+        use ash::vk;
+        use std::os::fd::AsRawFd;
+        use wgpu::hal::api::Vulkan;
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        let hal = unsafe { device.as_hal::<Vulkan>() }
+            .ok_or_else(|| anyhow::anyhow!("Vulkan HAL unavailable"))?;
+        let health = DeviceHealth::default();
+
+        // Zero-sized allocations are rejected before calling Vulkan.
+        assert!(ExternalVulkanBuffer::allocate_opaque_fd(
+            &hal,
+            &health,
+            "zero-size external test",
+            0,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )
+        .is_err());
+
+        // Dropping before handoff frees raw Vulkan handles and releases reservation cleanly.
+        let dropped = ExternalVulkanBuffer::allocate_opaque_fd(
+            &hal,
+            &health,
+            "dropped external test",
+            4096,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        assert_ne!(dropped.raw_buffer(), vk::Buffer::null());
+        assert!(dropped.allocation_size() >= 4096);
+        let fd = dropped.export_opaque_fd(&hal, &health)?;
+        assert!(fd.as_raw_fd() >= 0);
+        drop(fd);
+        drop(dropped);
+
+        // Handoff transfers ownership to wgpu and supports normal copy commands.
+        let allocation = ExternalVulkanBuffer::allocate_opaque_fd(
+            &hal,
+            &health,
+            "transferred external test",
+            4096,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let fd = allocation.export_opaque_fd(&hal, &health)?;
+        assert!(fd.as_raw_fd() >= 0);
+        let buffer = allocation.into_wgpu(
+            &device,
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        );
+        assert_eq!(buffer.size(), 4096);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&buffer, 0, None);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely())?;
+        drop(fd);
+        drop(buffer);
+        Ok(())
     }
 }
 

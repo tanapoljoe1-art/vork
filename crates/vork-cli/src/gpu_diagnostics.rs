@@ -1,4 +1,5 @@
 //! Linux ICD diagnostics and EGL retry for loaders without direct driver loading.
+#[cfg(target_os = "linux")]
 use std::io::Write as _;
 #[cfg(not(target_os = "linux"))]
 pub fn report() -> Option<String> {
@@ -98,7 +99,7 @@ fn glx_only_manifests(files: impl Iterator<Item = std::path::PathBuf>) -> Vec<st
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn retry_with_egl(setup: bool) -> anyhow::Result<()> {
+pub(crate) fn retry_with_egl() -> anyhow::Result<()> {
     use anyhow::Context;
     use std::{env, io::Write, os::unix::process::CommandExt, process::Command};
     let Some(journal) = env::var_os(crate::supervise::JOURNAL) else {
@@ -115,7 +116,7 @@ pub(crate) fn retry_with_egl(setup: bool) -> anyhow::Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let Some(default_error) = vork_render::legacy_vulkan_failure(setup) else {
+    let Some(default_error) = vork_render::legacy_vulkan_failure() else {
         return Ok(());
     };
 

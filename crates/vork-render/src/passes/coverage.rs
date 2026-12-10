@@ -70,9 +70,14 @@ impl Coverage {
         }
         let bytes = end * 4;
         gpu_memory::storage_binding(&r.device.limits(), "raster coverage", bytes, "reduce resolution or requested coverage planes")?;
+        let sequence_copy = if s.render.settings.integrator.denoiser().is_some_and(|d| d.sequence) {
+            wgpu::BufferUsages::COPY_SRC
+        } else {
+            wgpu::BufferUsages::empty()
+        };
         let buffer = gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
             label: Some("camera composition weights and coverage"), size: bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | sequence_copy, mapped_at_creation: false,
         });
         r.queue.write_buffer(&buffer, prefix, bytemuck::cast_slice(&params));
         Ok(Some(Self { buffer, header, ranks, overflow_nodes:params[COV_HEADER_CAPACITY], masks, clear_start }))
@@ -108,7 +113,7 @@ float4 composite(CompositeContext ctx, Inputs i) {
 }"#});
     input["composition"]["compositor"] = json!([{"material":{"program":"check","inputs":{
         "ranks":{"channel":"object_index_coverage"},"mask":{"coverage":{"object_index":[12]}},
-        "heat":{"aov":"heat","resolve":"coverage"}
+        "heat":{"channel":"aov:heat","resolve":"coverage"}
     }}}]);
     let scene = renderer.install(vork_scene::v2::from_test_value(input)?, std::path::Path::new("."))?;
     let render = |slot: &mut FrameSlot, window| -> Result<_> {
@@ -121,7 +126,7 @@ float4 composite(CompositeContext ctx, Inputs i) {
     let mut slot = scene.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
     let reference = render(&mut slot, None)?;
     for (first, end) in [(0,1),(1,4),(4,8)] {
-        let pixels = render(&mut slot, Some(crate::shot::SampleWindow {first,end,budget:8}))?;
+        let pixels = render(&mut slot, Some(crate::shot::SampleWindow {first,end,budget:8, denoise: None}))?;
         assert_eq!(pixels[40], [1.;4], "center at {end} samples");
         if end == 8 { assert_eq!(pixels, reference); }
     }
@@ -173,9 +178,9 @@ float4 composite(CompositeContext ctx, Inputs i) {
         let pixels = scene.render_frame_readback(&renderer, &mut slot, 0.25, outputs)?.unpack()?.linear_rgba.unwrap();
         Ok((pixels, scene.reservations.coverage_nodes > before))
     };
-    let (prefix, _) = render(Some(SampleWindow { first: 0, end: 1, budget: 8 }))?;
+    let (prefix, _) = render(Some(SampleWindow { first: 0, end: 1, budget: 8, denoise: None }))?;
     assert_eq!(prefix[40][2], 1.);
-    let (retried, grew) = render(Some(SampleWindow { first: 1, end: 8, budget: 8 }))?;
+    let (retried, grew) = render(Some(SampleWindow { first: 1, end: 8, budget: 8, denoise: None }))?;
     assert!(grew, "continuation must exhaust the ranked-ID pool");
     let (reference, grew_again) = render(None)?;
     assert!(!grew_again);

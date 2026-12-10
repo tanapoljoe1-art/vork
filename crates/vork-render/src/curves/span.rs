@@ -101,21 +101,16 @@ mod tests {
     }
 
     #[test]
-    fn linear_basis_keeps_corners_and_updates_coincident_keys() {
-        let mut keys = [
+    fn linear_basis_keeps_corners() {
+        let keys = [
             [0., 0., 0., 1.],
             [3., 0., 0., 1.],
             [3., 0., 0., 1.],
             [3., 3., 0., 1.],
         ];
-        let mut geometry = BezierGeometry::new(&keys, &[4], true).unwrap();
+        let geometry = BezierGeometry::new(&keys, &[4], true).unwrap();
         assert_eq!(geometry.controls[2], [2., 0., 0., 1.]);
         assert_eq!(geometry.controls[3..7], [keys[1]; 4]);
-        keys[2][1] = 1.5;
-        assert_eq!(positions_changed(&mut geometry, &keys, 2..3).unwrap(), 1..3);
-        let rebuilt = BezierGeometry::new(&keys, &[4], true).unwrap();
-        assert_eq!(geometry.controls, rebuilt.controls);
-        assert_eq!(geometry.controls[4], [3., 0.5, 0., 1.]);
     }
 
     #[test]
@@ -213,75 +208,9 @@ impl BezierGeometry {
     }
 }
 
-/// Re-evaluate the spans that depend on changed keys. Returned segment IDs
-/// index the bounds to update on refit. The key buffer includes the existing
-/// radii, and the caller retains the previous frame's controls for motion.
-pub(crate) fn positions_changed(
-    geometry: &mut BezierGeometry,
-    keys: &[[f32; 4]],
-    changed: std::ops::Range<usize>,
-) -> Result<std::ops::Range<usize>, &'static str> {
-    let expected = geometry.source.last().map_or(0, |s| s[0] as usize + 2);
-    if keys.len() != expected || changed.end > expected || changed.start > changed.end {
-        return Err("curve position update must preserve the authored point count");
-    }
-    if keys[changed.clone()]
-        .iter()
-        .any(|p| !p.iter().all(|v| v.is_finite()) || p[3] < 0.)
-    {
-        return Err("curve centres must be finite and radii finite and nonnegative");
-    }
-    if changed.is_empty() {
-        return Ok(0..0);
-    }
-    let source = &geometry.source;
-    let neighbours = |id: usize| {
-        let [key, strand] = source[id];
-        let key = key as usize;
-        let before = !geometry.linear && id > 0 && source[id - 1][1] == strand;
-        let after = !geometry.linear && id + 1 < source.len() && source[id + 1][1] == strand;
-        [
-            key - usize::from(before),
-            key,
-            key + 1,
-            key + 1 + usize::from(after),
-        ]
-    };
-    // Each affected span starts at most two keys before the change and
-    // at most one key after its last changed row. Trim at strand boundaries.
-    let mut lo = source.partition_point(|s| (s[0] as usize) < changed.start.saturating_sub(2));
-    let mut hi = source.partition_point(|s| (s[0] as usize) <= changed.end);
-    while lo < hi && neighbours(lo)[3] < changed.start {
-        lo += 1;
-    }
-    while lo < hi && neighbours(hi - 1)[0] >= changed.end {
-        hi -= 1;
-    }
-    let affected = lo..hi;
-    for id in affected.clone() {
-        let controls = bezier_controls(neighbours(id).map(|i| keys[i]));
-        let start = geometry.segments[id] as usize;
-        geometry.controls[start..start + 4].copy_from_slice(&controls);
-    }
-    Ok(affected)
-}
-
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
-
-    #[test]
-    fn separating_coincident_points_preserves_ids_and_matches_fresh_controls() {
-        let mut keys = [[1., 0., 0., 1.]; 8];
-        let mut geometry = BezierGeometry::new(&keys, &[2, 6], false).unwrap();
-        keys[4][1] = 2.;
-        let affected = positions_changed(&mut geometry, &keys, 4..5).unwrap();
-        assert_eq!(affected, 1..5);
-        let fresh = BezierGeometry::new(&keys, &[2, 6], false).unwrap();
-        assert_eq!(geometry.controls, fresh.controls);
-        assert_eq!(geometry.segments, fresh.segments);
-        assert_eq!(geometry.source, fresh.source);
-    }
 
     #[test]
     fn coincident_keys_preserve_distinct_authored_radii() {

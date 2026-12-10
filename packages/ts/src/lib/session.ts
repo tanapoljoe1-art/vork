@@ -51,13 +51,14 @@ export class Session {
   private queue: Promise<unknown> = Promise.resolve();
   private next = 1;
   private closed = false;
+  private spawnError?: Error;
   private terminalError?: string;
   constructor(options: SessionOptions = {}) {
     checkOptions(options, ['gpuMemoryMiB','gpu']);
     const args = ['session', ...(options.gpu !== undefined ? ['--gpu', String(options.gpu)] : [])];
     if (options.gpuMemoryMiB !== undefined) args.push('--gpu-memory-mib', String(options.gpuMemoryMiB));
     this.child = spawn(engine(), args, { stdio: ['pipe', 'pipe', 'inherit'] });
-    this.child.on('error', () => {});
+    this.child.on('error', error => { this.spawnError ??= error; });
     this.replies = createInterface({ input: this.child.stdout!, crlfDelay: Infinity })[Symbol.asyncIterator]();
   }
   /** Install the whole scene, a file path or a scene object; omitted fields are defaults. Opening again
@@ -79,11 +80,16 @@ export class Session {
     });
   }
   /** Render the open document with today's render options. `provisional: true` returns the first
-   * picture available (one sample, no denoise), labelled; render again for the final. */
+   * picture available (one sample, no denoise), labelled; render again for the final.
+   * Use file destinations for this SDK. The raw session protocol also supports binary replies. */
   render(options: SessionRenderOptions): Promise<SessionRenderResult> {
     checkOptions(options, ['out', 'at', 'frameStart', 'frameEnd', 'profile', 'set', 'channels', 'provisional']);
     for (const key of Object.keys(options.set ?? {})) checkOptions({ [key]: true }, callKeys);
-    const body: Record<string, unknown> = { op: 'render', out: Array.isArray(options.out) ? options.out : [options.out] };
+    const out = Array.isArray(options.out) ? options.out : [options.out];
+    if (out.some(destination => typeof destination === 'object' && destination !== null && 'reply' in destination)) {
+      throw new TypeError('TypeScript Session.render requires file destinations. Use the raw session protocol for binary replies.');
+    }
+    const body: Record<string, unknown> = { op: 'render', out };
     if (options.at !== undefined) body.at = options.at;
     if (options.frameStart !== undefined) body.frame_start = options.frameStart;
     if (options.frameEnd !== undefined) body.frame_end = options.frameEnd;
@@ -118,6 +124,7 @@ export class Session {
         if (closing) return {};
         throw new Error(this.terminalError);
       }
+      if (this.spawnError) launchError(this.spawnError);
       // Request-local handlers, removed when the request settles so a long
       // session does not accumulate listeners on the child.
       let onError!: (error: Error) => void;

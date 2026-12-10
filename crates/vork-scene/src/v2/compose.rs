@@ -51,6 +51,7 @@ impl Scene {
         self.node_with_ancestors(name).is_some_and(|(node, _)| node.composition.as_ref().is_some_and(|c| c.space == Space::Canvas))
     }
     /// Whether `name` is a node whose composition makes it a closed 3D world.
+    #[cfg(test)]
     pub fn is_world_node(&self, name: &str) -> bool {
         self.node_with_ancestors(name).is_some_and(|(node, _)| node.composition.as_ref().is_some_and(|c| c.space == Space::World))
     }

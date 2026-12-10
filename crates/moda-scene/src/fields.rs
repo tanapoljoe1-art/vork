@@ -1,23 +1,20 @@
-//! Known-field tables per node type — the permissive-serde "spillover"
-//! detector (PLAN M0c). A field on a node that is not in its type's table is
-//! reported as the manifest axis `unknown:node-field` with status `unknown`
-//! (PLAN §3: "the schema evolved and a human should look").
+//! Known-field tables per node type for permissive-serde spillover detection.
 //!
-//! Tables are transcribed from `core/scene/nodes.ts` via
-//! `research/inventory/scene-schema.md` §3–§4. There are no load-time
-//! migrations, so old field names are not listed: a document still carrying
-//! one reports it as unknown.
+//! A field on a node that is not in its type's table is reported as the
+//! manifest axis `unknown:node-field` with status `unknown`. There are no
+//! load-time migrations, so retired field names are not listed: a document
+//! still carrying one reports it as unknown.
 
-/// `BaseNodeProperties` (nodes.ts) + transient render-time fields.
+/// Common node properties shared across all node types, plus transient render-time fields.
 const BASE: &[&str] = &[
     "id",
     "type",
     "locked",
     "hidden",
     "opacity",
-    // Node-level normalized pivot in [0,1] (`pivotX`/`pivotY`, BaseNodeProperties)
-    // — the rotation/scale origin (nodePivot.ts). Omitting them here would
-    // false-decline docs that set a node pivot over a supported field.
+    // Node-level normalized pivot in [0,1] (`pivotX`/`pivotY`) — the
+    // rotation/scale origin. Omitting them here would report unknown fields
+    // on docs that set a node pivot.
     "pivotX",
     "pivotY",
     // The node's shear in degrees (`skewX`, BaseNodeProperties): `T · R · Shear · S`, read by
@@ -73,51 +70,37 @@ const BASE: &[&str] = &[
     "styleRefs",
     "metadata",
     "name",
-    // Duplicated/pasted node's reference to its source node id. Not a declared
-    // schema field — the duplication/paste bookkeeping writes it as an untyped
-    // `(node as any).originalId` (DuplicationService.ts `offsetTopLevelNodes`,
-    // PastePlacementService.ts) purely to map a copy back to its original for
-    // offsetting; the renderer never reads it. Measured on live prod as a
-    // residual false-decline driver, so recognize it on every node kind.
+    // Duplicated/pasted node's reference to its source node id. Bookkeeping
+    // metadata written when duplicating or pasting to offset copies relative to
+    // their original; the renderer never reads it.
     "originalId",
     "_pageClipBoundsOverride",
     "_pageOrigin",
     "_maskContext",
     "_transformSourceId",
     // Natural (intrinsic) dimensions of a pattern-image fill's source image,
-    // stashed for pattern-editing UX. Not a declared schema field — the image
-    // placement path writes it as an untyped `(rectNode as any)._patternImageInfo`
-    // (ImageService.ts) purely so the editor can reason about the source image;
-    // the renderer never reads it (the render-affecting fields are
-    // image paint's `src` + `placement.naturalSize`, in `fills`,
-    // which carries the same dims). Measured on live prod (2026-07-03) as a
-    // residual false-decline driver on thumbnail + vision renders, same class as
-    // `name` / `originalId`, so recognize it on every node kind.
+    // stashed as UX metadata; the renderer never reads it (render-affecting
+    // fields live on the image paint's `src` and `placement.naturalSize` in
+    // `fills`).
     //
     // NOTE (why not a blanket "ignore any `_`-prefixed field" rule): the four
-    // underscore fields above are DECLARED `BaseNodeProperties` schema
-    // (nodes.ts) AND render-affecting — the engine reads them (e.g.
-    // `_transformSourceId` in scene.rs `paint_transform_id`; `_pageOrigin` /
-    // `_pageClipBoundsOverride` in frame.rs). So the `_` prefix is NOT a reliable
-    // "internal / non-render-affecting" signal here; a blanket ignore would
-    // silence exactly the schema-drift the spillover detector exists to catch (a
-    // future render-affecting `_`-field would silently mis-render natively instead
-    // of safely declining). Recognize benign internal fields one at a time.
+    // underscore fields above are declared schema fields AND render-affecting —
+    // the engine reads them (e.g. `_transformSourceId` in `scene.rs`
+    // `paint_transform_id`; `_pageOrigin` / `_pageClipBoundsOverride` in
+    // `frame.rs`). So the `_` prefix is not a reliable non-render-affecting
+    // signal; recognize benign internal fields one at a time.
     "_patternImageInfo",
-    // Illustrator's Text Wrap (E8.14): area and box text below this layer flow around its outline
+    // Illustrator's Text Wrap: area and box text below this layer flow around its outline
     // (`moda_engine::text_area`).
     "wrapsText",
-    // A layer's 2.5D transform (`transform3d`, motion-model.md §12.6, 3D phase 1): moda-render's graph lane projects
-    // it (moda-cli `graph_space.rs`); a plain render draws the layer in 2D.
+    // A layer's 2.5D transform (`transform3d`): a plain 2D render ignores it.
     "transform3d",
-    // A 3D layer (`model3d`, motion-model.md §12.6 phase 2): moda-render's graph lane draws it as a lit solid
-    // (moda-cli `graph_solid.rs`); a plain render draws the layer as it is.
+    // A 3D layer (`model3d`): a plain 2D render draws the layer as it is.
     "model3d",
-    // A reference layer (`reference`, raster-layers.md §12.1): the editor's bucket, magic wand and Select ▸ Painted
-    // pixels read the composite of these layers. Editor-only: it never changes what renders.
+    // A reference layer (`reference`): editor-only metadata; does not affect rendering.
     "reference",
-    // A reference image (`exportExcluded`): the export hosts drop the layer before a job reaches the renderer
-    // (export-hosts `exportExcluded.mjs`), so a render here draws it like any layer (screenshots show it).
+    // A reference image (`exportExcluded`): callers may strip it before export,
+    // while direct renders draw it like any layer.
     "exportExcluded",
     "genKey",
     "genHash",
@@ -134,9 +117,9 @@ const STROKE: &[&str] = &["strokes"];
 /// `contents`) bottom to top.
 const APPEARANCE: &[&str] = &["appearanceOrder"];
 
-/// `TrimPathProperties` (nodes.ts) — After-Effects-style stroke trim. Scalar
-/// fractions of arc length; absent = identity. Carried by the strokeable
-/// geometric shapes and lines (not container/table/richtext).
+/// After-Effects-style stroke trim properties. Scalar fractions of arc length;
+/// absent = identity. Carried by strokeable geometric shapes and lines (not
+/// container/table/richtext).
 const TRIM_PATH: &[&str] = &[
     "trimPathStart",
     "trimPathEnd",
@@ -145,7 +128,7 @@ const TRIM_PATH: &[&str] = &[
     "trimPathBy",
 ];
 
-/// `TextFrameProperties` (nodes.ts:631-667).
+/// Text-in-shape frame properties.
 const TEXT_FRAME: &[&str] = &[
     "textContent",
     "textPadding",
@@ -154,7 +137,7 @@ const TEXT_FRAME: &[&str] = &[
     "textResizeMode",
 ];
 
-/// AABB geometry shared by most shapes (scene-schema.md §2).
+/// AABB geometry shared by most shapes.
 const GEOM: &[&str] = &[
     "x",
     "y",
@@ -165,22 +148,18 @@ const GEOM: &[&str] = &[
     "aspectRatio",
 ];
 
-/// `EffectsProperties` (effect.ts): the one effect list (drop / inner
-/// shadows, blurs, backdrops, shaders, text effects; `moda_scene::effect`).
+/// Unified effect list (drop / inner shadows, blurs, backdrops, shaders, text
+/// effects; see `crate::effect`).
 const EFFECTS: &[&str] = &["effects"];
 
 // `cornerSmoothing`: Figma's squircle corners (0–1), drawn through
-// `corner_smoothing::smoothed_rect_path` (E7.11).
+// `corner_smoothing::smoothed_rect_path`.
 // `cornerStyle`: live corners (round / inverted / chamfer), drawn through the outline
 // (`round_path_corners_with`) instead of the SDF.
 const RECTANGLE_ONLY: &[&str] = &["cornerRadius", "cornerSmoothing", "cornerStyle", "blendMode"];
 
-// Canonical planar distortion on every distort-capable box type
-// (`DISTORT_CAPABLE_NODE_TYPES`, core/scene/distortGeometry.ts). KNOWN as of
-// node-distort PR 2: the native engine renders the warp (moda-engine
-// `paint::node_distort` → geometry pre-warp / pattern UV inverse map / vector
-// text DrawUniforms rows), so a distort-carrying doc no longer declines to the
-// fallback renderer.
+// Canonical planar distortion on distort-capable box types (rendered by
+// `moda-engine` `paint::node_distort`).
 const DISTORT: &[&str] = &["distort"];
 
 const CONTAINER_ONLY: &[&str] = &[
@@ -191,33 +170,31 @@ const CONTAINER_ONLY: &[&str] = &[
     "cornerRadius",
     "cornerSmoothing",
     "flexLayout",
-    // Figma's layout grids (`layoutGrids`, ContainerNode): an editor overlay and snapping / constraint aid,
+    // Figma's layout grids (`layoutGrids`): an editor overlay and snapping / constraint aid,
     // never drawn by the renderer (grids don't export).
     "layoutGrids",
-    // Ruler guides of a top-level frame (`guides`, ContainerNode; core/scene/guides.ts): an editor overlay and
+    // Ruler guides of a top-level frame (`guides`): an editor overlay and
     // snapping aid, never drawn by the renderer.
     "guides",
-    // A top-level frame's print bleed (`bleed`, ContainerNode; core/scene/print.ts): drawn as an editor guide; a print
+    // A top-level frame's print bleed (`bleed`): drawn as an editor guide; a print
     // PDF export grows the page by it before rendering, so the renderer never reads it.
     "bleed",
-    // Components (design-systems.md §6): a main component's `component` and an instance's `instance` (source and
-    // overrides). The editor stores an instance's layers as ordinary child nodes (a derived cache), so nothing here
+    // Components: a main component's `component` and an instance's `instance` (source and
+    // overrides). An instance's layers are stored as ordinary child nodes, so nothing here
     // reads either: an instance renders as the frame it is.
     "component",
     "instance",
-    // A component set (variants, design-systems.md §6.2): the frame holding the variants and their shared
+    // A component set (variants): the frame holding the variants and their shared
     // properties. Editor-only; the set renders as the frame it is.
     "componentSet",
-    // The frame's motion graph (`graph`, format 26, motion-model.md §2.1; moda-motion `FrameGraph`). The static design
-    // is the tree; nothing here evaluates the graph yet.
+    // Optional frame motion graph (`graph`); ignored by static 2D rendering.
     "graph",
-    // A main component's 2D rig (`rig`, character-assets.md §3.1; moda-motion `rig`): bones, parts, slots, poses.
-    // The tree is the rest pose; the motion overlay writes posed parts onto their own fields, so nothing here reads it.
+    // Optional 2D rig (`rig`: bones, parts, slots, poses); ignored by static 2D rendering.
     "rig",
 ];
 
-/// `SectionNode` (nodes.ts, design-editor E7.10): Figma's section. Its box, children, fill and stroke; no
-/// rotation, scale or effects. `contentsHidden` (Hide contents) skips its children in the z-order.
+/// Section node: box, children, fill and stroke; no rotation, scale or effects.
+/// `contentsHidden` skips its children in the z-order.
 const SECTION_ONLY: &[&str] = &[
     "x",
     "y",
@@ -247,7 +224,7 @@ const LINE_ONLY: &[&str] = &[
     // Arrowheads live on the stroke (`strokes[].startArrow` / `endArrow`, E3.1).
     "startAnchor",
     "endAnchor",
-    // ConnectorTextProperties (nodes.ts:675-729)
+    // Connector label properties
     "textContent",
     "textPosition",
     "textOffsetX",
@@ -301,11 +278,11 @@ const GROUP_ONLY: &[&str] = &[
     // hidden source child. Editor-only: the group renders as its children (paths shown, the
     // source image hidden), so nothing here reads it.
     "imageTrace",
-    // A flipbook drawing's exposure in timeline frames (`hold`, motion-model.md §12.10), read through its flipbook.
+    // A flipbook drawing's exposure in timeline frames (`hold`), read through its flipbook.
 
 ];
 
-/// `BooleanNode` (nodes.ts, E7.1): a group-like transform, its children, the operation, and
+/// Boolean node: a group-like transform, its children, the operation, and
 /// the node's own paint and effects (the EFFECTS / FILL / STROKE tables).
 const BOOLEAN_ONLY: &[&str] = &[
     "x",
@@ -466,14 +443,10 @@ pub fn unknown_fields(node: &crate::types::RawNode) -> Vec<String> {
     let t = node.node_type();
     node.fields()
         .iter()
-        // A `null` value means the field is absent/unset, not schema drift. Pydantic
-        // `model_dump()` without `exclude_none` emits EVERY optional field as null, so a plain
-        // node round-tripped through a backend save carries e.g. `distort: null` (and dozens of
-        // others). A null carries no renderable data, so it must not spill as
-        // `unknown:node-field` — otherwise a not-yet-recognized optional field (like `distort`
-        // before its follow-up renderer) would false-decline every saved doc to the fallback.
-        // Real (non-null) unknown values still spill; static TS↔Rust schema drift is still caught
-        // by the `scene_schema_parity` gate, which checks the declared surface, not runtime values.
+        // A `null` value means the field is absent/unset, not schema drift.
+        // Serializers that emit unset optionals as `null` carry e.g. `distort: null`;
+        // a null carries no renderable data, so it must not spill as `unknown:node-field`.
+        // Non-null unknown values still spill.
         .filter(|(k, v)| !v.is_null() && !is_known_field(t, k))
         .map(|(k, _)| k.to_string())
         .collect()
@@ -481,20 +454,10 @@ pub fn unknown_fields(node: &crate::types::RawNode) -> Vec<String> {
 
 /// Known top-level keys of the `canvas_data` envelope.
 ///
-/// The authoritative producer is the collab projection
-/// (`backend/app/collab/projection.py` `project_doc_to_canvas_data`), which
-/// spreads every `meta` Y.Map key to the top level: the enumerated `META_KEYS`
-/// (`kind` / `documentType` / `category` / `authoringModel` / `schemaVersion` / `layoutMode` /
-/// `gridColumns` / `activeTemplatePackageIds` / `width` / `height`) PLUS any
-/// undeclared top-level key the round-trip parks in `meta` (e.g. a legacy/agent
-/// `name`). These are benign document metadata — classification, version, legacy
-/// single-page dims, display label — that the assess walker never reads. Before
-/// they were listed here every collab-projected doc carrying them tripped
-/// `unknown:envelope-field` and false-declined to Chromium. The
-/// `tests/scene_schema_parity.rs` guard keeps this in lockstep with BOTH canonical
-/// top-level producers — the projection `META_KEYS` and the frontend serializer's
-/// `getSceneState()` return-type key set — which is the parity proof that lets
-/// `unknown:envelope-field` be non-gating (assess.rs `axis_elevates_verdict`).
+/// Includes core scene fields alongside benign document metadata keys
+/// (`kind`, `documentType`, `schemaVersion`, `width`, `height`, `name`,
+/// `metadata`) that round-trip through document serialization without
+/// affecting rendering.
 pub const ENVELOPE_KEYS: &[&str] = &[
     "nodes",
     "pages",
@@ -505,8 +468,8 @@ pub const ENVELOPE_KEYS: &[&str] = &[
     "activeTemplatePackageIds",
     "config",
     "canvasRootNodeIds",
-    // A Design document's pages (docs/roadmap/design-pages.md): the scene draws
-    // one of them (`activeCanvasId`, else the first) as its canvas root.
+    // Multi-canvas document pages: the scene draws one of them
+    // (`activeCanvasId`, else the first) as its canvas root.
     "canvases",
     "activeCanvasId",
     "layoutMode",
@@ -653,7 +616,6 @@ mod tests {
     }
     #[test]
     fn known_fields_accept_documented_schema() {
-        // nodes.ts:741-762 (rectangle), 1275-1375 (richtext)
         assert!(is_known_field("rectangle", "cornerRadius"));
         assert!(is_known_field("rectangle", "cornerSmoothing"));
         assert!(is_known_field("container", "cornerSmoothing"));
@@ -764,8 +726,8 @@ mod tests {
         assert!(is_known_field("rectangle", "originalId"));
         assert!(is_known_field("group", "originalId"));
         assert!(is_known_field("richtext", "originalId"));
-        // Internal pattern-image annotation (ImageService.ts) — non-render-affecting
-        // UX metadata; recognized on every kind (measured live-prod decline).
+        // Internal pattern-image annotation — non-render-affecting UX metadata;
+        // recognized on every kind.
         assert!(is_known_field("rectangle", "_patternImageInfo"));
         assert!(is_known_field("ellipse", "_patternImageInfo"));
         // NARROW fix, NOT a blanket underscore rule: an arbitrary unrecognized

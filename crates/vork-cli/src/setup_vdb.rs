@@ -1,8 +1,10 @@
 use super::component_source::ComponentSource;
-use super::setup_component::{download, download_checksums, lock_install, verify};
-use anyhow::{Context, Result, bail, ensure};
-use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
+use super::setup_component::{
+    download, download_checksums, extract_tar_gz, http_agent, lock_install,
+    record_component_manifest, replace_directory_atomically, verify, write_file_atomically,
+};
+use anyhow::{Context, Result, ensure};
+use vork_render::sha256::Sha256;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -25,19 +27,11 @@ fn valid_notice(name: &str) -> bool {
 }
 
 fn extract(bytes: &[u8], stage: &Path, executable: &str) -> Result<()> {
-    let mut archive = tar::Archive::new(GzDecoder::new(bytes));
-    let mut expanded = 0;
     fs::create_dir(stage.join("licenses"))?;
-    for record in archive.entries()? {
-        let mut record = record?;
-        let path = record.path()?;
+    extract_tar_gz(bytes, stage, LIMIT, false, "converter", |path, _| {
         let name = path
             .to_str()
             .context("invalid converter archive filename")?;
-        ensure!(
-            record.header().entry_type().is_file(),
-            "unexpected converter archive entry {name}"
-        );
         if let Some(license) = name.strip_prefix("licenses/") {
             ensure!(
                 valid_notice(license),
@@ -49,18 +43,8 @@ fn extract(bytes: &[u8], stage: &Path, executable: &str) -> Result<()> {
                 "unexpected converter archive entry {name}"
             );
         }
-        expanded += record.size().min(LIMIT + 1);
-        ensure!(
-            expanded <= LIMIT,
-            "converter archive exceeds its installed size limit"
-        );
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(stage.join(name))?;
-        let actual = io::copy(&mut record, &mut file)?;
-        ensure!(actual == record.size(), "truncated converter archive entry");
-    }
+        Ok(())
+    })?;
     ensure!(
         payload_complete(&stage.join(executable)),
         "converter archive must include the helper, licence manifest and declared notices"
@@ -179,6 +163,15 @@ pub fn install_for_setup() -> Result<()> {
     )
 }
 
+fn active_and_installed(executable: &Path, helper: &Path) -> bool {
+    vork_render::vdb_managed_helper(executable)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(helper)
+        && installed(helper)
+}
+
 fn setup_converter(
     executable: &Path,
     platform: Option<&str>,
@@ -195,12 +188,7 @@ fn setup_converter(
         (source, version, key, helper)
     });
     if let Ok((_, _, _, helper)) = &selection
-        && vork_render::vdb_managed_helper(executable)
-            .ok()
-            .flatten()
-            .as_ref()
-            == Some(helper)
-        && installed(helper)
+        && active_and_installed(executable, helper)
     {
         return Ok(());
     }
@@ -214,6 +202,11 @@ fn setup_converter(
             return Ok(());
         }
     };
+    if let Ok((_, _, _, helper)) = &selection
+        && active_and_installed(executable, helper)
+    {
+        return Ok(());
+    }
     let result = match selection {
         Ok((source, version, key, helper)) => {
             if installed(&helper) {
@@ -225,13 +218,13 @@ fn setup_converter(
         }
         Err(error) => Err(error),
     };
-    let receipt = match result {
+    let (receipt, ready_key) = match result {
         Ok((key, helper, changed)) => {
-            let receipt = record_state(executable, &VdbSetupState::Ready(key));
+            let receipt = record_state(executable, &VdbSetupState::Ready(key.clone()));
             if changed && receipt.is_ok() {
                 output!("Installed OpenVDB converter at {}", helper.display());
             }
-            receipt
+            (receipt, Some(key))
         }
         Err(error) => {
             let cause = format!("{error:#}");
@@ -239,7 +232,7 @@ fn setup_converter(
                 io::stderr(),
                 "warning: OpenVDB converter setup failed: {cause}"
             );
-            record_state(executable, &VdbSetupState::Failed(cause))
+            (record_state(executable, &VdbSetupState::Failed(cause)), None)
         }
     };
     if let Err(error) = receipt {
@@ -247,27 +240,71 @@ fn setup_converter(
             io::stderr(),
             "warning: OpenVDB converter selection unchanged: {error:#}"
         );
+    } else if let Err(error) = record_vdb_manifest(executable, ready_key.as_deref()) {
+        let _ = writeln!(
+            io::stderr(),
+            "warning: OpenVDB converter ownership manifest unchanged: {error:#}"
+        );
     }
     Ok(())
 }
 
+fn record_vdb_manifest(executable: &Path, ready_key: Option<&str>) -> Result<()> {
+    let state_path = vdb_setup_state_path(executable);
+    let directory = state_path.parent().context("find vork component directory")?;
+    let state_name = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid OpenVDB setup receipt name")?
+        .to_string();
+    let lock_name = state_path
+        .with_extension("setup-lock")
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("invalid OpenVDB setup lock name")?
+        .to_string();
+    let mut files = vec![state_name, lock_name];
+    let mut dirs = Vec::new();
+    if let Some(key) = ready_key {
+        let helper = vdb_helper_path(executable, key);
+        if let Ok(rel_helper) = helper.strip_prefix(directory)
+            && let Some(parent_rel) = rel_helper.parent()
+            && let Some(exe_name) = helper.file_name().and_then(|n| n.to_str())
+        {
+            let prefix = parent_rel.to_string_lossy().replace('\\', "/");
+            files.push(format!("{prefix}/{exe_name}"));
+            files.push(format!("{prefix}/dependencies.json"));
+            files.push(format!("{prefix}/{HELPER_DIGEST}"));
+            dirs.push(prefix.clone());
+            dirs.push(format!("{prefix}/licenses"));
+            if let Some(manifest) = dependency_manifest(&helper.with_file_name("dependencies.json")) {
+                for notice in manifest.notices() {
+                    if valid_notice(notice) {
+                        files.push(format!("{prefix}/licenses/{notice}"));
+                    }
+                }
+            }
+        }
+    }
+    record_component_manifest(directory, &files, &dirs)
+}
+
 fn record_state(executable: &Path, state: &VdbSetupState) -> Result<()> {
     let path = vdb_setup_state_path(executable);
-    let directory = path.parent().context("find vork component directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut file, state)?;
-    #[cfg(unix)]
-    if let VdbSetupState::Ready(key) = state {
-        use std::os::unix::fs::PermissionsExt;
-        let helper = vdb_helper_path(executable, key);
-        let read_bits = fs::metadata(helper)?.permissions().mode() & 0o444;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o200 | read_bits))
-            .context("set OpenVDB setup receipt permissions")?;
-    }
-    file.persist(path)
-        .context("publish OpenVDB setup receipt")?;
-    Ok(())
+    write_file_atomically(&path, |file| {
+        serde_json::to_writer(&mut *file, state)?;
+        #[cfg(unix)]
+        if let VdbSetupState::Ready(key) = state {
+            use std::os::unix::fs::PermissionsExt;
+            let helper = vdb_helper_path(executable, key);
+            let read_bits = fs::metadata(helper)?.permissions().mode() & 0o444;
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o200 | read_bits))
+                .context("set OpenVDB setup receipt permissions")?;
+        }
+        Ok(())
+    })
+    .context("publish OpenVDB setup receipt")
 }
 
 fn install(helper: &Path, base: &str, version: &str, platform: &str) -> Result<()> {
@@ -277,11 +314,7 @@ fn install(helper: &Path, base: &str, version: &str, platform: &str) -> Result<(
     let parent = destination
         .parent()
         .context("find vork component directory")?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(5)))
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into();
+    let agent = http_agent(Duration::from_secs(30));
     let name = format!("vork-vdb-{version}-{platform}.tar.gz");
     let sums = download_checksums(&agent, base, version)?;
     let bytes = download(&agent, base, &name, LIMIT)?;
@@ -299,80 +332,53 @@ fn install(helper: &Path, base: &str, version: &str, platform: &str) -> Result<(
             .and_then(|name| name.to_str())
             .context("converter filename")?,
     )?;
-    let previous = staging.path().join("previous");
-    let replaced = match fs::symlink_metadata(destination) {
-        Ok(metadata) => {
+    replace_directory_atomically(&tree, destination, "converter", |existing| {
+        // Only retire a tree with the converter's expected file layout.
+        let previous_manifest = dependency_manifest(&existing.join("dependencies.json"));
+        for entry in fs::read_dir(existing)? {
+            let entry = entry?;
+            let expected =
+                fs::symlink_metadata(tree.join(entry.file_name())).with_context(|| {
+                    format!(
+                        "unexpected file in converter directory: {}",
+                        entry.path().display()
+                    )
+                })?;
+            let kind = entry.file_type()?;
             ensure!(
-                metadata.is_dir(),
-                "expected a converter directory at {}",
-                destination.display()
+                kind == expected.file_type(),
+                "unexpected file type at {}",
+                entry.path().display()
             );
-            // Only retire a tree with the converter's expected file layout.
-            let previous_manifest = dependency_manifest(&destination.join("dependencies.json"));
-            for entry in fs::read_dir(destination)? {
-                let entry = entry?;
-                let expected =
-                    fs::symlink_metadata(tree.join(entry.file_name())).with_context(|| {
-                        format!(
-                            "unexpected file in converter directory: {}",
-                            entry.path().display()
-                        )
-                    })?;
-                let kind = entry.file_type()?;
-                ensure!(
-                    kind == expected.file_type(),
-                    "unexpected file type at {}",
-                    entry.path().display()
-                );
-                if kind.is_dir() {
-                    for notice in fs::read_dir(entry.path())? {
-                        let notice = notice?;
-                        let name = notice.file_name();
-                        let previously_declared = name.to_str().is_some_and(|name| {
-                            valid_notice(name)
-                                && previous_manifest
-                                    .iter()
-                                    .flat_map(Manifest::notices)
-                                    .any(|notice| notice == name)
-                        });
-                        ensure!(
-                            notice.file_type()?.is_file()
-                                && (previously_declared
-                                    || tree.join("licenses").join(name).is_file()),
-                            "unexpected file in converter directory: {}",
-                            notice.path().display()
-                        );
-                    }
+            if kind.is_dir() {
+                for notice in fs::read_dir(entry.path())? {
+                    let notice = notice?;
+                    let name = notice.file_name();
+                    let previously_declared = name.to_str().is_some_and(|name| {
+                        valid_notice(name)
+                            && previous_manifest
+                                .iter()
+                                .flat_map(Manifest::notices)
+                                .any(|notice| notice == name)
+                    });
+                    ensure!(
+                        notice.file_type()?.is_file()
+                            && (previously_declared
+                                || tree.join("licenses").join(name).is_file()),
+                        "unexpected file in converter directory: {}",
+                        notice.path().display()
+                    );
                 }
             }
-            fs::rename(destination, &previous).with_context(|| {
-                format!("move aside previous converter at {}", destination.display())
-            })?;
-            true
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect {}", destination.display()));
-        }
-    };
-    if let Err(error) = fs::rename(&tree, destination) {
-        if replaced && let Err(restore) = fs::rename(&previous, destination) {
-            let saved = staging.keep().join("previous");
-            bail!(
-                "install converter at {}: {error}; restore failed: {restore}; previous files are at {}",
-                destination.display(),
-                saved.display()
-            );
-        }
-        return Err(error)
-            .with_context(|| format!("install converter at {}", destination.display()));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 mod tests {
     use super::*;
+    use anyhow::bail;
 
     use std::{
         io::{BufRead, BufReader},
@@ -441,7 +447,11 @@ mod tests {
             }
             let (mut source, version) = ComponentSource::select_vdb(&runtime, None, None)?;
             let selected_url = url::Url::parse(&source.base)?;
-            let served_version = if released { VERSION } else { "0.8.0" };
+            let served_version = if released {
+                VERSION
+            } else {
+                crate::component_source::DEVELOPMENT_VDB_VERSION
+            };
             let route = format!("/voyager-so/vork/releases/download/v{served_version}");
             let name = format!("vork-vdb-{served_version}-{PLATFORM}.tar.gz");
             let digest = if valid {
@@ -557,6 +567,12 @@ mod tests {
             !lock.exists(),
             "reusing the active converter must be read-only"
         );
+        {
+            let _read_only = super::super::setup_component::ReadOnlyTreeGuard::apply(&runtime.join("vdb"))?;
+            setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_a))?;
+            assert!(!lock.exists());
+            assert_eq!(active()?, Some(a.clone()));
+        }
         fs::create_dir(&lock)?;
         setup_converter(&executable, Some(PLATFORM), |_| mirror(&files_b))?;
         assert_eq!(active()?, Some(a.clone()));

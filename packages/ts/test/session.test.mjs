@@ -76,6 +76,43 @@ test('Session speaks the worker protocol and surfaces refusals as errors', async
  } finally {await rm(directory,{recursive:true,force:true});}
 });
 
+test('Session refuses binary reply destinations before submission and forwards rational at-times', async () => {
+ const directory=await mkdtemp(join(tmpdir(),'vork-sdk-session-reply-'));
+ try {
+  const capture=join(directory,'requests.json'),executable=join(directory,'vork');
+  writeExecutable(executable,WORKER,{mode:0o700});
+  const module=new URL('../dist/index.js',import.meta.url).href;
+  const source=`import {Session} from ${JSON.stringify(module)};
+   const s=new Session();
+   await s.open('scene.json');
+   const rejected=[];
+   for (const out of [
+    {reply:'rgba8'},
+    {reply:'object_index'},
+    [{file:'frame.png'},{reply:'rgba8'}],
+    [{reply:'rgba8'},{reply:'object_index'}],
+   ]) {
+    try { s.render({out}); } catch (e) { rejected.push({type:e.name,message:e.message}); }
+   }
+   const rendered=await s.render({out:'still.png',at:'1/24'});
+   await s.close();
+   console.log(JSON.stringify({rejected,revision:rendered.revision}));`;
+  const output=execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable,VORK_ARGS_CAPTURE:capture},encoding:'utf8'});
+  const result=JSON.parse(output.trim().split('\n').at(-1));
+  assert.equal(result.rejected.length,4);
+  for (const entry of result.rejected) {
+   assert.equal(entry.type,'TypeError');
+   assert.match(entry.message,/file destinations/);
+  }
+  assert.equal(result.revision,1);
+  const {requests}=JSON.parse(await readFile(capture,'utf8'));
+  assert.deepEqual(requests.map(r=>r.op),['open','render','close']);
+  assert.deepEqual(requests.map(r=>r.id),[1,2,3]);
+  assert.deepEqual(requests[1].out,['still.png']);
+  assert.equal(requests[1].at,'1/24');
+ } finally {await rm(directory,{recursive:true,force:true});}
+});
+
 test('Session keeps its listener count flat over a long request sequence', async () => {
  const directory=await mkdtemp(join(tmpdir(),'vork-sdk-session-long-'));
  try {

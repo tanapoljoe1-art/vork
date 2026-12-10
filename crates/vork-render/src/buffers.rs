@@ -4,6 +4,79 @@ use crate::install::{Draw, EvalNode, MeshRoot};
 use serde_json::json;
 use vork_limits::{MAX_INSTALL_POINT_TRIANGLE_INSTANCES, MAX_OBJECT_ID, MIN_OBJECT_ID};
 
+/// Maximum radial sides for a raster point sphere/disc so tessellation stays
+/// smooth without growing unboundedly with render resolution or near-plane sweeps.
+const MAX_RASTER_POINT_SIDES: usize = 64;
+/// Per-geometry triangle budget for raster point clouds (e.g. 60k points at
+/// 8 sides = 2.88M triangles, well under u32 index/instance limits).
+const RASTER_POINT_TRIANGLE_BUDGET: u64 = 4_000_000;
+/// Per-geometry expanded vertex budget for multi-point clouds so expanded
+/// raster point spheres stay well below ~50 MB instead of ~1 MB/point.
+const RASTER_EXPANDED_POINT_VERTEX_BUDGET: u64 = 500_000;
+
+/// Bound a raster point geometry's radial sides independently of render
+/// resolution while keeping triangle and expanded-vertex counts modest.
+pub(crate) fn bounded_raster_point_sides(
+    raw_sides: usize,
+    shape: vork_scene::v2::PointShape,
+    points: u64,
+    instances: u64,
+) -> usize {
+    use vork_limits::MIN_RADIAL_SIDES;
+    let mut sides = raw_sides.clamp(MIN_RADIAL_SIDES, MAX_RASTER_POINT_SIDES);
+    let total_points = points.saturating_mul(instances.max(1));
+    while sides > MIN_RADIAL_SIDES {
+        let tris_ok = crate::points::triangles_per_point(sides, shape)
+            .ok()
+            .and_then(|t| t.checked_mul(total_points))
+            .is_some_and(|total| total <= RASTER_POINT_TRIANGLE_BUDGET);
+        let verts_ok = points <= 1
+            || crate::points::vertices_per_point(sides, shape)
+                .ok()
+                .and_then(|v| (v as u64).checked_mul(points))
+                .is_some_and(|total| total <= RASTER_EXPANDED_POINT_VERTEX_BUDGET);
+        if tris_ok && verts_ok {
+            break;
+        }
+        sides -= 1;
+    }
+    sides
+}
+
+/// Cap projected raster point sides for every non-adaptive point geometry.
+pub(crate) fn cap_raster_point_sides(
+    scene: &Scene,
+    nodes: &[EvalNode],
+    projection: &std::collections::HashMap<usize, crate::curves::ProjectionGeometry>,
+    sides: &mut std::collections::HashMap<String, usize>,
+) {
+    let mut counts: std::collections::HashMap<&str, (u64, u64)> = std::collections::HashMap::new();
+    for (&index, proj) in projection {
+        let NodeKind::Mesh { geometry, .. } = &nodes[index].node.kind else { continue };
+        let source = &scene.geometry[geometry];
+        if !matches!(source.topology, vork_scene::v2::Topology::Points) { continue; }
+        if crate::computed_geometry::dynamic(scene, source)
+            && source.point_shape() == vork_scene::v2::PointShape::Sphere
+        {
+            continue;
+        }
+        let (points, instances) = proj.point_counts();
+        counts
+            .entry(geometry.as_str())
+            .and_modify(|(p, i)| {
+                *p = (*p).max(points);
+                *i = i.saturating_add(instances);
+            })
+            .or_insert((points, instances));
+    }
+    for (name, (points, instances)) in counts {
+        if let Some(entry) = sides.get_mut(name) {
+            let shape = scene.geometry[name].point_shape();
+            *entry = bounded_raster_point_sides(*entry, shape, points, instances);
+        }
+    }
+}
+
 fn admit_point_triangle_instances(triangles: u64, instances: u64, total: &mut u64) -> Result<()> {
     let expanded = triangles.checked_mul(instances).context("expanded triangle instance count overflow")?;
     *total = total.checked_add(expanded).context("expanded triangle instance count overflow")?;
@@ -13,8 +86,24 @@ fn admit_point_triangle_instances(triangles: u64, instances: u64, total: &mut u6
 }
 
 /// Check point expansion before allocating its sphere meshes or installing GPU work.
-pub(crate) fn admit_points(scene: &Scene, attributes: &SceneBuffers, sides: &std::collections::HashMap<String, usize>) -> Result<()> {
-    fn visit(scene: &Scene, nodes: &[Node], attributes: &SceneBuffers, sides: &std::collections::HashMap<String, usize>, total: &mut u64) -> Result<()> {
+/// When `omit_on_limit` is true (raster profiles approximating path looks), nodes
+/// that exceed the install-time point limits are returned in the omission map
+/// `(node_name, geometry_name) -> reason` instead of refusing the scene.
+pub(crate) fn admit_points_collect(
+    scene: &Scene,
+    attributes: &SceneBuffers,
+    sides: &std::collections::HashMap<String, usize>,
+    omit_on_limit: bool,
+) -> Result<std::collections::HashMap<(String, String), String>> {
+    fn visit(
+        scene: &Scene,
+        nodes: &[Node],
+        attributes: &SceneBuffers,
+        sides: &std::collections::HashMap<String, usize>,
+        omit_on_limit: bool,
+        total: &mut u64,
+        omitted: &mut std::collections::HashMap<(String, String), String>,
+    ) -> Result<()> {
         for node in nodes {
             if let NodeKind::Mesh { geometry, instances, .. } = &node.kind {
                 let name = geometry;
@@ -22,17 +111,52 @@ pub(crate) fn admit_points(scene: &Scene, attributes: &SceneBuffers, sides: &std
                 if matches!(geometry.topology, vork_scene::v2::Topology::Points) {
                     let points = attributes.data[&geometry.attributes["POSITION"]].count() as u64;
                     let instances = instances.as_ref().map(|i| instance_count(i, attributes)).transpose()?.unwrap_or(1) as u64;
-                    let radial_sides = sides[name];
-                    let triangles = crate::points::triangles_per_point(radial_sides, geometry.point_shape())?;
-                    admit_point_triangle_instances(points.checked_mul(triangles).context("point triangle count overflow")?, instances, total)
-                        .with_context(|| format!("node {:?}: {points} points, {radial_sides} sides per {:?}, {instances} instances", node.name, geometry.point_shape()))?;
+                    let mut candidate_total = *total;
+                    let check = if crate::computed_geometry::dynamic(scene, geometry)
+                        && geometry.point_shape() == vork_scene::v2::PointShape::Sphere
+                    {
+                        let triangles = u64::from(crate::points::ADAPTIVE_RT_TRIANGLES);
+                        admit_point_triangle_instances(points.checked_mul(triangles).context("point triangle count overflow")?, instances, &mut candidate_total)
+                            .with_context(|| format!("node {:?}: {points} adaptive sphere points, {instances} instances", node.name))
+                    } else {
+                        let radial_sides = sides[name];
+                        let triangles = crate::points::triangles_per_point(radial_sides, geometry.point_shape())?;
+                        let point_tris = points.checked_mul(triangles).context("point triangle count overflow")?;
+                        admit_point_triangle_instances(point_tris, instances, &mut candidate_total)
+                            .and_then(|()| {
+                                let point_indices = point_tris.checked_mul(3).context("point index count overflow")?;
+                                ensure!(
+                                    u32::try_from(point_indices).is_ok(),
+                                    "point spheres expand to {point_indices} triangle indices, exceeding the u32 index limit of {}; reduce geometry density or point count",
+                                    u32::MAX
+                                );
+                                Ok(())
+                            })
+                            .with_context(|| format!("node {:?}: {points} points, {radial_sides} sides per {:?}, {instances} instances", node.name, geometry.point_shape()))
+                    };
+                    match check {
+                        Ok(()) => *total = candidate_total,
+                        Err(error) if omit_on_limit => {
+                            omitted.insert((node.name.clone(), name.clone()), format!("{error:#}"));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
-            visit(scene, &node.children, attributes, sides, total)?;
+            visit(scene, &node.children, attributes, sides, omit_on_limit, total, omitted)?;
         }
         Ok(())
     }
-    visit(scene, &scene.nodes, attributes, sides, &mut 0)
+    let mut omitted = std::collections::HashMap::new();
+    visit(scene, &scene.nodes, attributes, sides, omit_on_limit, &mut 0, &mut omitted)?;
+    Ok(omitted)
+}
+
+/// Check point expansion before allocating its sphere meshes or installing GPU work.
+#[cfg(test)]
+pub(crate) fn admit_points(scene: &Scene, attributes: &SceneBuffers, sides: &std::collections::HashMap<String, usize>) -> Result<()> {
+    admit_points_collect(scene, attributes, sides, false)?;
+    Ok(())
 }
 
 pub(crate) fn instance_count(definition: &vork_scene::Instances, buffers: &SceneBuffers) -> Result<usize> {
@@ -1362,13 +1486,16 @@ fn seed_column_placement(sizes: &[u64], limit: u64) -> Result<Vec<(usize, u64)>>
 mod grow_tests;
 
 impl ProgramBuffers {
+    #[cfg(test)]
     pub fn install(r: &Renderer, scene: &Scene, decoded: &SceneBuffers) -> Result<Self> {
         Self::install_with_page_limit(r, scene, decoded, constants::SCENE_BUFFER_PAGE_BYTES)
     }
+    #[cfg(test)]
     pub(crate) fn install_with_page_limit(r: &Renderer, scene: &Scene, decoded: &SceneBuffers, page_bytes: usize) -> Result<Self> {
         Self::install_with_page_limit_and_features(r, scene, decoded, page_bytes, r.device.features())
     }
 
+    #[cfg(test)]
     pub(crate) fn install_with_page_limit_and_features(
         r: &Renderer,
         scene: &Scene,
@@ -1382,7 +1509,16 @@ impl ProgramBuffers {
     }
 
     pub(crate) fn seed(r: &Renderer, scene: &Scene, decoded: &SceneBuffers) -> Result<SeedBuffers> {
-        Self::prepare_seed(r, scene, decoded, constants::SCENE_BUFFER_PAGE_BYTES, r.device.features())
+        // Keep simulation static columns on one page up to 1 GiB (clamped by
+        // device binding limits) so scaling from 100 to 1M bodies preserves the
+        // same page count and avoids cold shader recompilation. Large pages
+        // stream through the renderer's bounded staging ring in storage_upload.
+        let page_bytes = if scene.simulation.is_some() {
+            1024 * 1024 * 1024
+        } else {
+            constants::SCENE_BUFFER_PAGE_BYTES
+        };
+        Self::prepare_seed(r, scene, decoded, page_bytes, r.device.features())
     }
 
     pub(crate) fn prepare_seed(
@@ -1406,8 +1542,17 @@ impl ProgramBuffers {
                     ..
                 } = &node.kind
                 {
-                    if crate::compute::places_instances(scene, node) {
-                        names.extend(inst.ids.iter().chain(inst.attributes.values()).cloned());
+                    if inst.take.is_some()
+                        || crate::compute::places_instances(scene, node)
+                        || inst.take_columns().any(|(_, name)| scene.writes_buffer(name))
+                    {
+                        names.extend(
+                            inst.ids
+                                .iter()
+                                .chain(inst.attributes.values())
+                                .chain(inst.count.iter())
+                                .cloned(),
+                        );
                     }
                 }
                 instances(scene, &node.children, names);
@@ -1437,8 +1582,11 @@ impl ProgramBuffers {
                 }
             }
         }
-        let page_class = |name: &str| (owners.get(name).map(|&(owner, _)| owner), separate_state && scene.is_simulation_state(name),
-            floats && scene.buffers[name].element_type == vork_scene::v2::BufferType::F32);
+        let page_class = |name: &str| (
+            owners.get(name).map(|&(owner, _)| owner),
+            separate_state && scene.is_simulation_state(name),
+            floats && scene.buffers[name].element_type == vork_scene::v2::BufferType::F32,
+        );
         names.sort_by_key(|name| (page_class(name), owners.get(name.as_str()).map(|&(_, ordinal)| ordinal)));
         let limit = binding_words.min(page_bytes / 4);
         let mut pages: Vec<Vec<u32>> = vec![vec![]];
@@ -1566,20 +1714,22 @@ impl SeedBuffers {
     }
 
     pub fn reserve(&self, r: &Renderer) -> Result<Vec<wgpu::Buffer>> {
+        let usage = wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_SRC
+            | wgpu::BufferUsages::COPY_DST;
         self.pages
             .iter()
             .map(|words| {
+                let bytes: &[u8] = if words.is_empty() {
+                    &[0; 4]
+                } else {
+                    bytemuck::cast_slice(words)
+                };
                 crate::compute::storage_upload(
                     &r.device,
                     "persistent scene buffer page",
-                    if words.is_empty() {
-                        &[0; 4]
-                    } else {
-                        bytemuck::cast_slice(words)
-                    },
-                    wgpu::BufferUsages::STORAGE
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
+                    bytes,
+                    usage,
                 )
             })
             .collect()
@@ -1613,3 +1763,7 @@ pub(crate) fn node_matte_flags<N: std::ops::Index<usize, Output = EvalNode> + ?S
 #[cfg(test)]
 #[path = "buffers_flat_normal_tests.rs"]
 mod flat_normal_tests;
+
+#[cfg(test)]
+#[path = "buffers_seed_upload_tests.rs"]
+mod seed_upload_tests;

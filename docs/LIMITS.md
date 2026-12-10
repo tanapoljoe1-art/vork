@@ -34,7 +34,7 @@ fallback. Run `vork setup` to check the adapter; see [installation](../README.md
 
 Mac packages need macOS 15.0 or newer: every packaged binary and library, the
 bundled Slang compiler included, is built for that deployment target and checked
-against it when the package is made. See [Mac installation](../README.md#mac).
+against it when the package is made. See [Mac installation](../README.md#mac-and-linux).
 
 ## Items in one canvas frame
 
@@ -116,7 +116,7 @@ See [materials](help/materials.md).
 
 ## Solid glass on Mac
 
-On Apple Silicon, `std/final` and `std/draft` now spread solid glass (`transmission_weight`
+On Apple Silicon, `std/final` now spreads solid glass (`transmission_weight`
 above 0, not thin-walled, not metallic) across several GPU dispatches. Glass aborts that
 were intermittent at any resolution stopped in testing: measured on an M2 Ultra at
 `a845df3ae`, small and window glass scenes failed 0 of 40 runs, against 5 of 40 for the
@@ -162,20 +162,27 @@ Free VRAM alone does not remove a per-buffer binding limit.
 
 ## Named material attributes
 
-A scene that draws meshes or imported models can bind a limited number of
-distinct attribute names across all its materials, whether or not each material
-is used. Up to eight need 20 vertex-input locations and nothing more. Past
-eight, each name takes one vertex-input location (20 plus the names past eight
-must fit the device's `max_vertex_attributes`) and one inter-stage location (14
-plus the names must fit `max_inter_stage_shader_variables`). On Apple Silicon
-Metal both limits are 31, so the ceiling is **17 names**; 19 names were refused
-on an M2 Ultra at `c8cf2b626` with the inter-stage limit. On Vulkan the device's
-own two limits decide. The refusal names the limit that failed and how many
-names the device fits.
+In raster profiles (`std/final`, `std/previs`), a scene that draws meshes or
+imported models binds named attributes as vertex inputs and inter-stage
+varyings, whether or not each material is used. Up to eight need 20 vertex-input
+locations and nothing more. Past eight, each name takes one vertex-input
+location (20 plus the names past eight must fit the device's
+`max_vertex_attributes`) and one inter-stage location (14 plus the names must
+fit `max_inter_stage_shader_variables`). On Apple Silicon Metal both limits are
+31, so the raster ceiling is **17 names**; 19 names were refused on an M2 Ultra
+at `c8cf2b626` with the inter-stage limit. On Vulkan the device's own two limits
+decide. The refusal names the limit that failed and how many names the device
+fits.
+
+In `std/path`, path transport reads named attributes from storage buffers rather
+than raster vertex inputs or inter-stage varyings, so scenes with more than 17
+named attributes (up to **255** distinct names per scene) render on both Vulkan
+and Metal.
 
 A Gaussian capture binds 1, 4, 9 or 16 names at SH degree 0, 1, 2 or 3. A scene of
-Gaussian captures alone has no ceiling. A degree-3 capture beside meshes leaves
-one more name on Metal. Bind fewer distinct names.
+Gaussian captures alone has no raster ceiling. A degree-3 capture beside meshes
+leaves one more name in raster profiles on Metal. Bind fewer distinct names if
+you need raster profiles.
 
 ## Large imported scenes and dense transparency
 

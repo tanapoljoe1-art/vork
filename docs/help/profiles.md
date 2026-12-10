@@ -23,7 +23,7 @@ Resolution leaves the per-pixel budget unchanged.
 Final and previs report raster simplifications in the log and receipt. They omit fog
 and media, draw physical hair as lit curves, and use a pinhole for open apertures.
 Final samples the authored shutter for motion blur. Previs captures a single instant.
-Use std/path for these effects and multi-bounce lighting. For glass shadows and caustics under small lights, see vork help lights --all.
+Use std/path for these effects, multi-bounce lighting and automatic progressive photon caustics (under small lights, compact emitters and suns; see vork help lights --all).
 Screen refraction can miss surfaces hidden from the camera.
 Final allows up to twelve secondary events, with limits of one diffuse, one glossy and twelve transmission events.
 Final's approximate GI can omit bounced paths such as camera → diffuse → glossy → light.
@@ -34,7 +34,8 @@ custom path profile, see vork help profiles --all.
 Previs and final use a cheaper implicit-field boundary test; exact zero
 faces, edges and tangencies can differ. Use path to judge those shapes.
 Final and path denoise with bundled OIDN by default. --set denoise=false uses the profile
-reconstruction (raw path samples for path); --set seed=42 makes sampling repeatable with
+reconstruction (raw path samples for path); --set denoise=sequence adds cross-frame denoising across neighbouring frames for animations (off by default).
+--set seed=42 makes sampling repeatable with
 unchanged evaluated scene inputs, frame identity, render settings and backend.
 Compare on the same machine and build. Reauthoring a pose can change its float
 transform; other GPUs/drivers can change numeric results.
@@ -68,21 +69,32 @@ delivery=std/delivery/previs supplies 720p24 when the scene omits those fields.
 Other installed fragments and delivery defaults use the same naming convention
 in libraries/std/fragments and libraries/std/delivery.
 
-secondary.bounces defaults to zero. diffuse, glossy and transmission inherit
-the total bounce limit. secondary.indirect_clamp defaults to zero (unclamped).
-Raster accepts total and transmission limits from 0 through 12. Solid glass
-counts entry, internal reflections and exit against the smaller limit. Diffuse
-and glossy accept 0 or 1 and inherit at most one bounce. A positive indirect clamp
-requires primary=ray.
+secondary.bounces defaults to zero. Per-lobe limits are nested objects with a
+bounces field (secondary.diffuse.bounces, secondary.glossy.bounces and
+secondary.transmission.bounces) that inherit the total bounce limit when
+omitted, for example
+<!-- help-example secondary-bounces -->
+{"version":1,"base":"std/path","secondary":{"bounces":6,"diffuse":{"bounces":3},"glossy":{"bounces":4},"transmission":{"bounces":6}}}.
+<!-- /help-example -->
+secondary.indirect_clamp defaults to zero (unclamped).
+Raster accepts total and transmission limits from 0 through 12, and diffuse and
+glossy limits of 0 or 1 (inheriting at most one bounce). Solid glass counts
+entry, internal reflections and exit against the smaller limit. In ray
+profiles, straight/matched solid crossings also spend min(secondary.bounces,
+secondary.transmission.bounces) (12 in std/path), while cutouts, thin transparent
+sheets and submerged lower-priority overlapping dielectric boundaries share a
+fixed internal 64-crossing per-path safety limit; truncating either emits
+transparent_crossing_limit. A positive indirect clamp requires primary=ray.
 sampling.samples accepts 1..4096 or auto. For auto, set sampling.auto_samples
 for the preferred budget and sampling.fallback_samples for native reconstruction.
 Both budgets accept 1..4096. sampling.seed defaults to zero.
 sampling.noise_target sets a positive relative error target for path sampling.
-Use null for fixed sampling. reconstruct accepts auto, oidn, film or none.
+Use null for fixed sampling. reconstruct accepts auto, oidn, sequence, film or none.
 sampling.budget_ms and sampling.ray_budget are reserved. Omit both fields.
 
 --set accepts resolution, fps, camera, samples, seed and denoise. Explicit call
-values win. --set denoise=true requests OIDN and permits CPU execution.
+values win. --set denoise=true requests OIDN and permits CPU execution; --set denoise=sequence
+adds cross-frame temporal denoising on sequences (and matches true on stills).
 With reconstruct=auto, ray profiles use OIDN with a CPU fallback.
 --set denoise=false uses raw samples for ray. For raster it preserves
 reconstruct=none and uses film for the other reconstruction modes.
@@ -91,4 +103,4 @@ The bundled std/path sets secondary.indirect_clamp to 10. To compare bright indi
 <!-- help-example unclamped-path -->
 with an unclamped reference, derive {"version":1,"base":"std/path","secondary":{"indirect_clamp":0}}.
 <!-- /help-example -->
-The clamp limits individual indirect path contributions.
+The clamp limits individual indirect path contributions; direct lighting and automatic photon caustics bypass it. Automatic photon caustics respect secondary.bounces and per-lobe bounce limits (see vork help lights --all for eligible lights, materials and fallback warnings).

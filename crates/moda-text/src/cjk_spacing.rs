@@ -1,5 +1,4 @@
-//! CJK spacing (`text-spacing-trim`, `text-autospace`; `crate::paragraph_format::CjkSpacing`). Mirrored by
-//! `utils/richtext/cjkSpacing.ts` (same classes, same adjustments, same lines).
+//! CJK spacing (`text-spacing-trim`, `text-autospace`; `crate::paragraph_format::CjkSpacing`).
 //!
 //! Fullwidth punctuation is drawn in the middle or on one side of a square em; trimming removes its blank half:
 //! - opening marks (`「『（【〔〈《［｛〖〘〚｟〝`) are blank on the left, closing marks (`」』）】〕〉》］｝〗〙〛｠〞〟`) and the

@@ -1,5 +1,5 @@
 //! The file identity shared by session installation, export proofs and host asset caches.
-use std::{collections::{BTreeMap, BTreeSet}, io, sync::{Arc, Mutex}};
+use std::{collections::BTreeMap, io, sync::{Arc, Mutex}};
 use tempfile::{Builder, TempPath};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +40,8 @@ pub(crate) fn content(path: &Path) -> io::Result<blake3::Hash> {
 }
 
 /// Snapshot the source closure enumerated by admission.
-pub(crate) fn file_versions(paths: BTreeSet<PathBuf>, opened: &crate::footage::Opened) -> Option<Vec<(PathBuf, FileVersion)>> {
+#[cfg(test)]
+pub(crate) fn file_versions(paths: std::collections::BTreeSet<PathBuf>, opened: &crate::footage::Opened) -> Option<Vec<(PathBuf, FileVersion)>> {
     paths.into_iter().map(|path| opened.file_version(&path).ok().map(|version| (path, version))).collect()
 }
 
@@ -255,11 +256,23 @@ impl SourceFile {
     }
     pub fn dimensions(&self, upright: bool) -> image::ImageResult<(u32, u32)> {
         if let Backing::Export(files) = &self.backing {
-            let mut reader = image::ImageReader::new(io::Cursor::new(files.read_regular(&self.name)?));
-            if let Some(format) = image::ImageFormat::from_path(&self.name).ok() { reader.set_format(format); }
+            let bytes = files.read_regular(&self.name)?;
+            let format = image::ImageFormat::from_path(&self.name)
+                .ok()
+                .or_else(|| vork_std::hdr::guess_format(&bytes).ok());
+            if format == Some(image::ImageFormat::Hdr) {
+                return vork_std::hdr::dimensions_from_bytes(&bytes);
+            }
+            let mut reader = image::ImageReader::new(io::Cursor::new(bytes));
+            if let Some(format) = format { reader.set_format(format); }
             return if upright { moda_assets::decode::raster_dimensions(reader) } else { reader.into_dimensions() };
         }
         let path = self.backing()?;
+        if image::ImageFormat::from_path(&self.name).ok() == Some(image::ImageFormat::Hdr)
+            || image::ImageFormat::from_path(path).ok() == Some(image::ImageFormat::Hdr)
+        {
+            return vork_std::hdr::dimensions_from_read(io::BufReader::new(crate::source_file(path)?));
+        }
         if upright { moda_assets::decode::upright_dimensions(path) } else { image::image_dimensions(path) }
     }
 }
@@ -298,6 +311,23 @@ mod tests {
         assert_eq!(published.source(&file).read()?, b"first");
         drop(published);
         assert_eq!(source.read()?, b"first");
+        Ok(())
+    }
+
+    #[test]
+    fn dimensions_reads_rgbe_radiance_hdr() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("sky.hdr");
+        std::fs::write(
+            &file,
+            b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 3\n\
+              \x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\
+              \x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80",
+        )?;
+        let files = SourceFiles::default();
+        let source = files.source(&file);
+        assert_eq!(source.dimensions(false).unwrap(), (3, 2));
+        assert_eq!(source.dimensions(true).unwrap(), (3, 2));
         Ok(())
     }
 }

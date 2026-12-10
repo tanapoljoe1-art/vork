@@ -1,19 +1,15 @@
-//! Separable-Gaussian kernel math — line-for-line port of
-//! `WebGPUBlurUtils.generateGaussianWeights` / `generateOptimizedGaussianKernel`
-//! (`renderers/webgpu/utils/WebGPUBlurUtils.ts:36-117`).
+//! Separable-Gaussian kernel math.
 //!
-//! Quirk contract (DECISION §1.3): σ = max(radius/3, 0.5); kernel size
-//! `min(ceil(6σ) | 1, 31)`; weights normalized; pairs folded into
-//! linear-sampling (weight, offset) taps, ≤ 16 taps per side
-//! (`MAX_BLUR_KERNEL_SIZE` in `WebGPUBackdropBlurRenderer.ts:5`).
+//! Parameters: σ = max(radius/3, 0.5); kernel size `min(ceil(6σ) | 1, 31)`;
+//! weights normalized; adjacent pairs folded into linear-sampling
+//! `(weight, offset)` taps, up to 16 taps per side (`MAX_BLUR_KERNEL_SIZE`).
 //!
-//! The TS stores into `Float32Array` (f32) but computes in f64; mirrored here:
-//! all arithmetic in f64, each store rounds to f32.
+//! All arithmetic is performed in f64 with each weight stored as f32.
 //!
 //! `radius` here is the blur's 3σ reach. A node's blur radius R follows Figma
 //! (σ = R / 2), so the planners pass 1.5 R (`BLUR_REACH_PER_RADIUS`).
 
-/// `MAX_BLUR_KERNEL_SIZE` (`WebGPUBackdropBlurRenderer.ts:5`).
+/// Maximum number of linear-sampled blur taps per side.
 pub const MAX_BLUR_KERNEL_SIZE: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,40 +19,37 @@ pub struct BlurKernel {
     pub size: usize,
 }
 
-/// `generateGaussianWeights(sigma, kernelSize)` — TS stores each weight into a
-/// Float32Array as it goes, then normalizes **the f32 values** with f64
-/// division; mirror that exactly.
+/// Compute normalized 1D Gaussian weights for `sigma` and `kernel_size`.
+/// Each weight is rounded to f32 before normalization while `sum` accumulates
+/// in f64, then each f32 weight is divided by `sum` in f64 and stored as f32.
 fn generate_gaussian_weights(sigma: f64, kernel_size: usize) -> Vec<f32> {
     let mut weights = vec![0f32; kernel_size];
-    let center = (kernel_size / 2) as f64; // Math.floor(kernelSize / 2)
-                                           // TS: `weights[i] = weight; sum += weight;` — the sum accumulates the f64
-                                           // weights (the Float32Array store is a separate rounding).
+    let center = (kernel_size / 2) as f64;
+    // Accumulate `sum` in f64 while storing individual weights rounded to f32.
     let mut sum = 0f64;
     for (i, w) in weights.iter_mut().enumerate() {
         let x = i as f64 - center;
         let weight = (-(x * x) / (2.0 * sigma * sigma)).exp();
-        *w = weight as f32; // Float32Array store
+        *w = weight as f32;
         sum += weight;
     }
     for w in weights.iter_mut() {
-        // TS: `weights[i] /= sum` — reads back the f32 store, divides in f64,
-        // stores f32.
+        // Normalize each f32 weight via f64 division and round back to f32.
         *w = ((*w as f64) / sum) as f32;
     }
     weights
 }
 
-/// `generateOptimizedGaussianKernel(radius)`.
+/// Build an optimized linear-sampling Gaussian blur kernel for the given 3σ `radius`.
 pub fn generate_optimized_gaussian_kernel(radius: f64) -> BlurKernel {
     // sigma = max(radius / 3, 0.5)
     let sigma = (radius / 3.0).max(0.5);
-    // kernelSize = min(ceil(sigma * 6) | 1, 31)  — JS `| 1` on the ceil'd
-    // number (int32 coercion + bitwise-or).
+    // kernelSize = min(ceil(sigma * 6) | 1, 31) — odd integer clamped to 31.
     let kernel_size = (((sigma * 6.0).ceil() as i64) | 1).min(31) as usize;
 
     let base_weights = generate_gaussian_weights(sigma, kernel_size);
 
-    let optimized_size = kernel_size.div_ceil(2); // Math.ceil(kernelSize / 2)
+    let optimized_size = kernel_size.div_ceil(2);
     let mut weights = vec![0f32; optimized_size];
     let mut offsets = vec![0f32; optimized_size];
 
@@ -166,13 +159,8 @@ fn strided_gaussian_pass(sigma_steps: f64, stride: f64) -> BlurPass {
 mod tests {
     use super::*;
 
-    /// Reference values produced by running the production TS in Node:
-    /// ```text
-    /// npx tsx -e "import { WebGPUBlurUtils } from './renderers/webgpu/utils/WebGPUBlurUtils';
-    ///   for (const r of [0.5, 24, 60]) console.log(JSON.stringify(
-    ///     WebGPUBlurUtils.generateOptimizedGaussianKernel(r)))"
-    /// ```
-    /// Exact f32 equality is expected (same f64 math, f32 stores).
+    /// Compare generated kernel weights and offsets against precomputed
+    /// reference values (f64 math rounded to f32 per store).
     fn assert_kernel(radius: f64, weights: &[f32], offsets: &[f32]) {
         let k = generate_optimized_gaussian_kernel(radius);
         assert_eq!(k.size, weights.len(), "size for r={radius}");

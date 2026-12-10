@@ -112,8 +112,8 @@ pub fn export(source: &Path, destination: &Path) -> Result<()> {
         let times = reader.sample_times(&name)?.collect::<Vec<_>>();
         for time in times {
             let sample = reader.read(&name, &Germ::point(time.exact()))?;
-            ensure!(!matches!(sample.topology, Topology::Instances { .. }),
-                "take output {name} contains rigid instances; use the native .vtake archive");
+            ensure!(!matches!(sample.topology, Topology::Instances { .. } | Topology::InstanceRows | Topology::Curves { .. }),
+                "take output {name} contains instance or curve rows; use the native .vtake archive");
             let entry = Entry {
                 time,
                 file,
@@ -178,6 +178,14 @@ impl Interchange {
             .get(name)
             .context("unknown take output")?;
         Ok(samples[held_index(samples, time, |s| s.time)].time)
+    }
+    pub fn elapsed_in_interval(&self, name: &str, at: &Germ) -> Result<f32> {
+        let samples = self
+            .index
+            .outputs
+            .get(name)
+            .context("unknown take output")?;
+        crate::interval_elapsed(samples, self.index.clocks.get(name), at, |s| s.time)
     }
     pub fn hold(&self, name: &str, at: &Germ) -> Result<Hold> {
         let samples = self.index.outputs.get(name).context("unknown take output")?;
@@ -257,6 +265,34 @@ mod tests {
             assert_eq!(snapshot.time, held);
             values[52..56].copy_from_slice(&distance.to_le_bytes());
             assert_eq!(snapshot.arrays[0].1, values);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn export_refuses_instance_and_curve_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let id = Array { scalar: Scalar::U32, components: 1, count: 1, semantic: "ids".into() };
+        let bytes = 0u32.to_le_bytes();
+        for (name, topology) in [
+            ("rigid_pieces_0", Topology::Instances { certified: true }),
+            ("sparks_instances", Topology::InstanceRows),
+            ("hair_guides", Topology::Curves { basis: CurveBasis::Centripetal }),
+        ] {
+            let take = dir.path().join(format!("{name}.vtake"));
+            let out = dir.path().join(format!("{name}_export"));
+            let mut writer = Writer::new(dir.path(), "g".into())?;
+            writer.append(name, Time::ZERO, topology, &[(id.clone(), &bytes)])?;
+            writer.publish(&take)?;
+            let err = export(&take, &out).expect_err("instance and curve outputs must be refused");
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(name)
+                    && message.contains("instance or curve rows")
+                    && message.contains("native .vtake archive"),
+                "{message}"
+            );
+            assert!(!out.exists(), "refused export must not create destination {out:?}");
         }
         Ok(())
     }

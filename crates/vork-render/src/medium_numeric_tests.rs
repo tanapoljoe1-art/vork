@@ -90,7 +90,16 @@ import vork_constants;
         let flight=medium_free_flight(float3(extreme),2.,float2(.5,.2));
         values[29]=float4(medium_channel_mean(float3(extreme*.8))/extreme,
             medium_channel_mean(float3(REG_FP32_MAX))/REG_FP32_MAX,
-            flight.weight.x*extreme, float(flight.event));
+            flight.weight.x*medium_rescale(float3(extreme),flight.log_scale).x, float(flight.event));
+        let chromatic=float3(2e38,1e38,0.);
+        let cflight=medium_free_flight(chromatic,2.,float2(.1,.2));
+        let cprod=cflight.weight*medium_rescale(chromatic,cflight.log_scale);
+        values[30]=float4(cprod,float(cflight.event));
+        let low=float3(2e-38);
+        let lflight=medium_free_flight(low,REG_FP32_MAX,float2(.5,.99),true);
+        let maxflight=medium_free_flight(float3(REG_FP32_MAX),2.,float2(.5,0.));
+        values[31]=float4(lflight.weight.x*medium_rescale(low,lflight.log_scale).x, float(lflight.event),
+            maxflight.weight.x*medium_rescale(float3(REG_FP32_MAX),maxflight.log_scale).x, float(maxflight.event));
     }
     float gs[9]={-1.,-.999,-.6,-.000001,0.,.000001,.6,.999,1.};
     let g=gs[id.x];let sigma=id.x%3u==0u ? float3(0.) : id.x%3u==1u ? float3(.2,.8,1.3) : float3(0.,.7,1.2);
@@ -108,7 +117,7 @@ import vork_constants;
     values[id.x*3u+1u]=float4(collisions/24576.,0.);
     values[id.x*3u+2u]=float4(mean/8192.,second/8192.,norm/8192.,medium_phase_sample(g,.5).delta ? 1. : 0.);
 }"#;
-    let bytes=30*16;
+    let bytes=32*16;
     let output=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("path medium measures"),size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
     let readback=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:None,size:bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
     let entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false})];
@@ -132,6 +141,16 @@ import vork_constants;
     assert_eq!(values[29][1],1.,"maximum finite density");
     assert!((values[29][2]-1.).abs()<1e-5,"extreme flight weight: {:?}",values[29]);
     assert_eq!(values[29][3],1.,"extreme flight must collide");
+    let t_y = (0.8_f64).sqrt();
+    let mean_c = (2. * 0.8 + t_y) / 3.;
+    assert!((f64::from(values[30][0]) - 2. * 0.8 / mean_c).abs() < 1e-5, "chromatic extreme flight: {:?}", values[30]);
+    assert!((f64::from(values[30][1]) - t_y / mean_c).abs() < 1e-5, "chromatic extreme flight: {:?}", values[30]);
+    assert_eq!(values[30][2], 0., "zero-extinction chromatic channel: {:?}", values[30]);
+    assert_eq!(values[30][3], 1., "chromatic extreme flight must collide");
+    assert!((values[31][0] - 1.).abs() < 1e-5, "extreme low flight weight: {:?}", values[31]);
+    assert_eq!(values[31][1], 1., "extreme low flight must collide");
+    assert!((values[31][2] - 1.).abs() < 1e-5, "FP32_MAX flight weight: {:?}", values[31]);
+    assert_eq!(values[31][3], 1., "FP32_MAX flight must collide");
     for (i,g) in [-1_f32,-0.999,-0.6,-0.000001,0.,0.000001,0.6,0.999,1.].into_iter().enumerate() {
         let sigma=match i%3 {0=>[0_f32;3],1=>[0.2,0.8,1.3],_=>[0.,0.7,1.2]};
         for c in 0..3 {
@@ -517,86 +536,6 @@ fn decision_d_packet_refusals() -> Result<()> {
     Ok(())
 }
 
-/// External fixed-packet driver. Fixtures and evidence stay outside the tree;
-/// this uses the ordinary frame slot, denoiser, readback and publication boundary.
-#[test]
-#[ignore = "Decision D packet: real GPU, pinned runtimes and VORK_FOG_PACKET_INPUT required"]
-fn decision_d_convex_packet() -> Result<()> {
-    let process_start=std::time::Instant::now();
-    let input=PathBuf::from(std::env::var("VORK_FOG_PACKET_INPUT").context("set VORK_FOG_PACKET_INPUT")?);
-    let output=PathBuf::from(std::env::var("VORK_FOG_PACKET_OUT").context("set VORK_FOG_PACKET_OUT")?);
-    let packet:serde_json::Value=serde_json::from_slice(&std::fs::read(&input)?)?;
-    let scene:vork_scene::v2::Scene=vork_scene::v2::from_test_value(packet["scene"].clone())?;
-    let times:Vec<f32>=serde_json::from_value(packet["times"].clone())?;
-    let repetitions=packet["repetitions"].as_u64().context("packet repetitions missing")?;
-    ensure!(!times.is_empty() && repetitions>0,"empty packet");
-    let guarded=std::env::var("VORK_FOG_GUARDED").as_deref()==Ok("1");
-    let general=std::env::var("VORK_FOG_GENERAL").as_deref()==Ok("1");
-    let uncapped=packet["uncapped"].as_bool()==Some(true);
-    let renderer_start=std::time::Instant::now();
-    let mut r = crate::test_renderer()?;
-    let renderer_ms=renderer_start.elapsed().as_secs_f64()*1000.;
-    let install_start=std::time::Instant::now();
-    let roi:Option<[u32;4]>=packet.get("float_roi").map(|v|serde_json::from_value(v.clone())).transpose()?;
-    if let Some([x,y,w,h])=roi {ensure!(w>0 && h>0 && u64::from(x)+u64::from(w)<=u64::from(scene.render.resolution[0]) && u64::from(y)+u64::from(h)<=u64::from(scene.render.resolution[1]),"invalid float ROI");}
-    if packet["reference"].as_bool()==Some(true) {r.reference_transport_bounces=Some(64);}
-    if packet["measure_segments"].as_bool()==Some(true) {r.test_gpu_segment_times=Some(Default::default());}
-    let outputs=ReadbackOutputs {color:true,float:FloatOutputs {color:roi.is_some(),..Default::default()},..Default::default()};
-    let installed=r.install_with_options(scene.clone(),input.parent().unwrap(),InstallOptions {
-        test_participating_media:!general || uncapped,
-        test_convex_media:!general && !uncapped,test_convex_work_limit:packet["work_limit"].as_u64().map(|v|u32::try_from(v)).transpose()?.or(guarded.then_some(131072)),
-        test_force_general_media:std::env::var("VORK_FOG_FORCE_BVH").as_deref()==Ok("1"),
-        test_medium_batch_rows:std::env::var("VORK_FOG_BATCH_ROWS").ok().map(|v|v.parse()).transpose()?,
-        test_volume_bounces:64,..Default::default()
-    })?;
-    let install_ms=install_start.elapsed().as_secs_f64()*1000.;
-    let slot_start=std::time::Instant::now();
-    let mut frame=installed.create_frame_slot(&r,if roi.is_some() {ReadbackPrecision::Float}else{ReadbackPrecision::Packed})?;
-    frame.profile=true;
-    println!("FOG_SETUP {}",serde_json::json!({"renderer_ms":renderer_ms,"install_ms":install_ms,"slot_ms":slot_start.elapsed().as_secs_f64()*1000.,"before_warm_ms":process_start.elapsed().as_secs_f64()*1000.,"shader_creation":crate::timing::creations(&r.device)}));
-    // Each newly installed variant gets an untimed first run.
-    let warm_start=std::time::Instant::now();
-    frame.submit_outputs(&installed,&r,times[0],outputs)?;
-    if let Err(error)=frame.collect(&r) {
-        println!("FOG_REFUSED_WALL_MS {}",warm_start.elapsed().as_secs_f64()*1000.);
-        if let Some(segments)=&r.test_gpu_segment_times {
-            std::fs::create_dir_all(&output)?;
-            std::fs::write(output.join("segments.json"),serde_json::to_vec_pretty(&*segments.lock().unwrap())?)?;
-        }
-        return Err(error);
-    }
-    println!("FOG_WARM_WALL_MS {}",warm_start.elapsed().as_secs_f64()*1000.);
-    std::fs::create_dir_all(&output)?;
-    if let Some(segments)=&r.test_gpu_segment_times {
-        std::fs::write(output.join("warm-segments.json"),serde_json::to_vec_pretty(&*segments.lock().unwrap())?)?;
-        segments.lock().unwrap().clear();
-    }
-    let mut rows=Vec::new();
-    for repetition in 0..repetitions {for (index,&time) in times.iter().enumerate() {
-        let start=std::time::Instant::now();
-        frame.submit_outputs(&installed,&r,time,outputs)?;
-        let pixels=frame.collect(&r)?;
-        let collected_ms=start.elapsed().as_secs_f64()*1000.;
-        let name=format!("{repetition:02}-{index:03}.png");
-        if let Some([x,y,w,h])=roi {
-            let linear=pixels.linear_rgba.as_ref().context("missing float ROI output")?;
-            let stride=scene.render.resolution[0] as usize;let mut crop=Vec::with_capacity((w*h) as usize);
-            for row in y..y+h {crop.extend_from_slice(&linear[row as usize*stride+x as usize..row as usize*stride+(x+w) as usize]);}
-            std::fs::write(output.join(format!("{repetition:02}-{index:03}.f32")),bytemuck::cast_slice(&crop))?;
-        }
-        let segments=r.test_gpu_segment_times.as_ref().map(|v|std::mem::take(&mut *v.lock().unwrap()));
-        image::save_buffer(output.join(&name),&pixels.rgba,scene.render.resolution[0],scene.render.resolution[1],image::ColorType::Rgba8)?;
-        let row=serde_json::json!({"repetition":repetition,"index":index,"time":time,"collected_ms":collected_ms,
-            "timing_source":pixels.timing.timing_source,"gpu_ms":pixels.timing.gpu_ms,"gpu_elapsed_ms":pixels.timing.gpu_elapsed_ms,
-            "gpu_spans_ms":pixels.timing.gpu_spans_ms,"sample_count":pixels.timing.sample_count,
-            "terminated_medium_paths":pixels.timing.terminated_medium_paths,"dropped_path_samples":pixels.timing.dropped_path_samples,"discarded_medium_radiance":pixels.timing.discarded_medium_radiance,
-            "gpu_segments":segments,"rgba_blake3":blake3::hash(&pixels.rgba).to_hex().as_str(),"image":name});
-        println!("FOG_PACKET {}",serde_json::to_string(&row)?);rows.push(row);
-    }}
-    std::fs::write(output.join("rows.json"),serde_json::to_vec_pretty(&rows)?)?;
-    Ok(())
-}
-
 /// Independent single-scatter integral: both camera and opposing sunlight travel
 /// the same distance x through a unit slab, so integral_0^1 sigma_s*exp(-2*sigma_t*x) dx.
 #[test]
@@ -681,6 +620,63 @@ fn decision_d_world_infinity_closure() -> Result<()> {
                 ensure!((f64::from(pixel[c])-expected).abs()<=1e-6+1e-4*expected.abs(),"world absorption={absorption:?} emission={emission:?}, {pixel:?} vs channel {c}: {expected}");
             }}
             control=Some(pixels);
+        }
+    }
+    Ok(())
+}
+
+/// Extreme homogeneous extinction (2e38) must preserve scattered energy across
+/// volume bounces on FTZ GPUs, both in world-only and bounded-medium layouts.
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn extreme_homogeneous_scattering_preserves_energy_across_bounces() -> Result<()> {
+    let r = crate::test_renderer()?;
+    for bounded in [false, true] {
+        let mut s: serde_json::Value = vork_scene::v2::with_test_settings(
+            include_str!("../tests/fixtures/analytic.json"),
+            include_str!("../tests/presets/analytic-7fefd52a.json"),
+        )?;
+        s["animation"] = serde_json::json!([]);
+        if bounded {
+            s["buffers"].as_object_mut().unwrap().retain(|name, _| name.starts_with("shape_box_"));
+            s["geometry"].as_object_mut().unwrap().retain(|name, _| name == "shape_box");
+        } else {
+            s["buffers"] = serde_json::json!({});
+            s["geometry"] = serde_json::json!({});
+        }
+        s["render"] = serde_json::json!({"resolution":[3,3],"background":"environment","settings":{"integrator":"path","denoiser":null,"samples":1}});
+        s["programs"] = serde_json::json!({"coefficients":{"source":include_str!("../tests/fixtures/fog-constant.slang")}});
+        s["materials"] = serde_json::json!({
+            "fog":{"program":"coefficients","inputs":{"absorption":[1e38,1e38,1e38],"scattering":[1e38,1e38,1e38],"emission":[1e38,1e38,1e38]}},
+            "empty":{"program":"coefficients","inputs":{"absorption":[0,0,0],"scattering":[0,0,0],"emission":[0,0,0]}}
+        });
+        let mut nodes = vec![
+            serde_json::json!({"name":"camera","type":"camera","translation":[0,0,2],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":0.1,"clip_start":0.0001}}}),
+            serde_json::json!({"name":"world","type":"light","shape":"environment","energy":0,"color":[1,1,1],"medium":"fog"}),
+        ];
+        if bounded {
+            nodes.push(serde_json::json!({"name":"carrier","type":"mesh","geometry":"shape_box","materials":["empty"],"translation":[0,0,-10],"scale":[1,1,1]}));
+        }
+        s["nodes"] = serde_json::json!(nodes);
+        let scene: vork_scene::v2::Scene = vork_scene::v2::from_test_value(s)?;
+        let installed = r.install_with_options(scene, Path::new("."), InstallOptions {
+            test_volume_bounces: 1,
+            ..Default::default()
+        })?;
+        let mut frame = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+        frame.submit_outputs(&installed, &r, 0., ReadbackOutputs {
+            float: FloatOutputs { color: true, ..Default::default() },
+            ..Default::default()
+        })?;
+        let pixels = frame.collect(&r)?.linear_rgba.context("missing float output")?;
+        // Single-bounce equilibrium: (j/sigma_t) * (1 + sigma_s/sigma_t) = 0.5 * 1.5 = 0.75.
+        for pixel in &pixels {
+            for c in 0..3 {
+                ensure!(
+                    (f64::from(pixel[c]) - 0.75).abs() < 1e-4,
+                    "extreme homogeneous scatter bounded={bounded}: {pixel:?}, expected 0.75"
+                );
+            }
         }
     }
     Ok(())

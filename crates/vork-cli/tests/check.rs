@@ -241,19 +241,52 @@ Connections: {{
 }
 
 #[test]
-#[cfg(vork_private_tests)] // Exercises the private Cycles benchmark generator.
-fn generated_cycles_profile_passes_production_check() {
+fn cycles_matched_profile_passes_production_check() {
     let directory = tempfile::tempdir().unwrap();
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/path_cycles.py");
-    assert!(Command::new("python3").arg(script).arg(directory.path()).status().unwrap().success());
     let profile = directory.path().join("diffuse.profile.json");
-    let scene = serde_json::from_slice(&std::fs::read(directory.path().join("diffuse.json")).unwrap()).unwrap();
+    std::fs::write(
+        &profile,
+        serde_json::to_vec_pretty(&json!({
+            "version": 5,
+            "base": "std/path",
+            "sampling": {"samples": 256, "noise_target": null},
+            "reconstruct": "none",
+            "secondary": {
+                "bounces": 16,
+                "indirect_clamp": 0,
+                "diffuse": {"bounces": 16},
+                "glossy": {"bounces": 16},
+                "transmission": {"bounces": 16},
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let scene = json!({
+        "version": 2,
+        "composition": {"space": "3d", "view": {"program": "std/agx"}},
+        "render": {"resolution": [128, 128], "fps": 24, "duration": 1, "background": "environment"},
+        "materials": {
+            "subject": {"inputs": {"base_color": [0.55, 0.15, 0.055], "specular_weight": 0, "specular_roughness": 0.35}},
+            "floor": {"inputs": {"base_color": [0.35, 0.35, 0.35], "specular_weight": 0, "specular_roughness": 0.5}}
+        },
+        "nodes": [
+            {"type": "camera", "name": "camera", "translation": [0, 1.5, 5], "target": [0, 1, 0],
+             "material": {"program": "std/camera", "inputs": {"lens": 50, "sensor_width": 36, "sensor_height": 36}}},
+            {"type": "mesh", "name": "subject", "geometry": {"std": "sphere"}, "materials": ["subject"], "translation": [0, 1, 0]},
+            {"type": "mesh", "name": "floor", "geometry": {"std": "box"}, "materials": ["floor"], "translation": [0, -0.1, 0], "scale": [12, 0.2, 12]},
+            {"type": "light", "name": "world", "shape": "environment", "color": [0.02, 0.02, 0.02]},
+            {"type": "light", "name": "key", "shape": "rectangle", "energy": 500, "size": 2, "size_y": 2, "translation": [-3, 4, 3], "target": [0, 1, 0]}
+        ]
+    });
     let result = check_with(&scene, profile.to_str().unwrap());
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 }
 
 fn build_scene(builder: [&str; 2], request: Value) -> Value {
+    let dir = tempfile::tempdir().unwrap();
     let output = Command::new(support::binary())
+        .current_dir(dir.path())
         .args(builder)
         .arg(request.to_string())
         .output()
@@ -374,11 +407,16 @@ fn recorded_builder_replies_check_after_a_windows_round_trip() {
     let cases = [
         ("smoke", starter(), json!({"name": "gas"})),
         ("smoke", smoke, json!({"name": "fire",
-            "domain": {"origin": [-0.4, 0, -0.4], "size": [0.8, 1.2, 0.8], "resolution": [16, 24, 16]},
-            "boundary": "open", "expansion": 0.2, "radius": 0.15, "source": [{"rate": [1, 600, 1]}, {"rate": [0.2, 0, 0]}],
-            "force": {"program": "push"}, "emission": [2, 1, 0.5], "extinction": 3, "cooling_rate": 2, "collider": ["slab"]})),
+            "domain": {"center": [0, 0.6, 0], "size": [0.8, 1.2, 0.8], "voxel_size": 0.05},
+            "boundary": "open", "expansion": 0.2,
+            "sources": [
+                {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "density", "operation": "add", "value": 1.2},
+                {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "temperature", "operation": "add", "value": 600},
+                {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "fuel", "operation": "add", "value": 1}
+            ],
+            "force": {"program": "push"}, "look": {"emission": [2, 1, 0.5], "extinction": 3}, "cooling_rate": 2, "collider": ["slab"]})),
         ("rigid", rigid.clone(), json!({"name": "load", "body": [crate_body]})),
-        ("rigid", rigid, json!({"name": "load", "gravity": [0, -5, 0], "sleep": false, "dt": "1/120", "seed": 7,
+        ("rigid", rigid, json!({"name": "load", "gravity": [0, -5, 0], "sleep": false, "dt": (1.0 / 120.0), "seed": 7,
             "force": {"program": "wind", "inputs": {"k": 0.5}},
             "body": [{"geometry": "crate", "shape": {"type": "box", "size": [0.3, 0.3, 0.3]}, "translation": [0, 1, 0],
                       "mass": 2, "friction": 0.3, "bounciness": 0.4, "velocity": [0.5, 0, 0]},
@@ -461,14 +499,19 @@ fn open_stock_fire_requires_opt_in_to_build_and_replay() {
         }
         command.output().unwrap()
     };
-    let message = "For the closed-boundary fire recipe, set boundary to \"closed\" and expansion to 0.";
+    let message = "Leave boundary at its default (closed floor) or close y_min, or add a floor collider.";
     let refused = |output: Output| {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success(), "{stderr}");
         assert!(stderr.contains("stock fire with an open floor boundary") && stderr.contains(message)
             && stderr.contains("VORK_EXPERIMENTAL=1"), "{stderr}");
     };
-    let mut request = json!({"scene": starter(), "options": {"name":"fire", "boundary":"open"}});
+    let fire_sources = json!([
+        {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "density", "operation": "add", "value": 0.9},
+        {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "temperature", "operation": "add", "value": 2880},
+        {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "fuel", "operation": "add", "value": 1}
+    ]);
+    let mut request = json!({"scene": starter(), "options": {"name":"fire", "boundary":"open", "sources": fire_sources}});
     let write_request = |request: &Value| {
         std::fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
     };
@@ -487,12 +530,15 @@ fn open_stock_fire_requires_opt_in_to_build_and_replay() {
     let checked = run(Some("1"), &check);
     assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
 
-    request["options"]["source"] = json!({"rate": [1, 200, 0]});
+    request["options"]["sources"] = json!([
+        {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "density", "operation": "add", "value": 1},
+        {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "temperature", "operation": "add", "value": 200}
+    ]);
     write_request(&request);
     let smoke = run(None, &sim);
     assert!(smoke.status.success(), "{}", String::from_utf8_lossy(&smoke.stderr));
-    request["options"]["boundary"] = json!("closed");
-    request["options"].as_object_mut().unwrap().remove("source");
+    request["options"]["sources"] = fire_sources;
+    request["options"].as_object_mut().unwrap().remove("boundary");
     write_request(&request);
     let fire = run(None, &sim);
     assert!(fire.status.success(), "{}", String::from_utf8_lossy(&fire.stderr));
@@ -722,6 +768,7 @@ fn geo_bevel_ignores_an_unrelated_resource_with_the_operands_name() {
 
 #[test]
 fn geo_help_examples_run_and_builders_share_a_scene_document() {
+    let dir = tempfile::tempdir().unwrap();
     let mut requests = Vec::new();
     let mut scene = json!({"version": 2, "nodes": [], "geometry": {}, "buffers": {}});
     for builder in ["boolean", "bevel", "scatter", "terrain"] {
@@ -737,6 +784,7 @@ fn geo_help_examples_run_and_builders_share_a_scene_document() {
             .find_map(|line| line.strip_prefix(&prefix)?.strip_suffix('\''))
             .expect("copyable geo help example");
         let result = Command::new(support::binary())
+            .current_dir(dir.path())
             .args(["geo", builder, example])
             .output()
             .unwrap();
@@ -1128,6 +1176,24 @@ fn check_uses_fog_feature_admission() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     scene["materials"]["custom"] = json!({"program":{"source":"import vork; struct Inputs {}; Closure surface(ShadingContext c, Inputs i) { Closure s = {}; s.geometry_opacity=1; s.base_weight=1; s.base_color=float3(.65,.12,.04); return s; }"}});
     scene["nodes"].as_array_mut().unwrap().push(json!({"type":"mesh", "geometry":"field", "translation":[0,1,1.3], "materials":["custom"]}));
+    let output = check(&scene);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
+fn check_accepts_medium_comments_with_hash_and_target_tokens() {
+    let mut scene = starter();
+    let source = "// Hearth coal fire medium (sim-look Rank #1):\n\
+/* Notes mentioning SLANG, VORK_NATIVE_MEDIUM, __target_switch, and 50%: */\n\
+import vork;\n\
+struct Inputs {};\n\
+MediumCoefficients medium(MediumContext ctx, Inputs inputs) {\n\
+    MediumCoefficients m = {};\n\
+    m.scattering = float3(0.02); // Channel #0..#2\n\
+    return m;\n\
+}\n";
+    scene["materials"] = json!({"hearth_fire":{"program":{"source":source}}});
+    scene["nodes"].as_array_mut().unwrap().push(json!({"type":"light", "shape":"environment", "medium":"hearth_fire"}));
     let output = check(&scene);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
@@ -1739,6 +1805,117 @@ fn dense_smoke_colliders_require_opt_in_for_build_and_replay() {
     refuse(replay("check", false));
     refuse(replay("render", false));
     accept(replay("check", true));
+
+    // A single stationary dense collider is subject to the same admission gate,
+    // while a valid stationary 512-tri collider is admitted with SMOKE_FIXED.
+    scene["animation"] = json!([]);
+    let build_single = |scene: &Value, opt_in: bool| {
+        let request = json!({"scene":scene,"options":{"name":"gas","collider":["smoke_ball"]}});
+        std::fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
+        Command::new(support::binary())
+            .current_dir(dir.path())
+            .args(["sim","smoke","request.json","--output","reply.json"])
+            .env("VORK_EXPERIMENTAL", if opt_in { "1" } else { "0" })
+            .output().unwrap()
+    };
+    refuse(build_single(&scene, false));
+    accept(build_single(&scene, true));
+    save_expansion();
+    refuse(replay("check", false));
+    refuse(replay("render", false));
+    accept(replay("check", true));
+
+    scene["nodes"][ball]["geometry"]["segments"] = json!(16);
+    scene["nodes"][ball]["geometry"]["rings"] = json!(17);
+    accept(build_single(&scene, false));
+    save_expansion();
+    let expanded: Value = serde_json::from_slice(&std::fs::read(dir.path().join("scene.json")).unwrap()).unwrap();
+    assert!(expanded["buffers"].get("gas_collider_0_fixed_positions").is_some());
+    assert!(expanded["buffers"].get("gas_fixed_page").is_some());
+    let steps = expanded["simulation"]["steps"].as_array().unwrap();
+    assert!(!steps.iter().any(|s| s == "gas_collider_0_columns" || s == "gas_collider_0_cells"));
+    assert!(steps.iter().any(|s| s == "gas_restore_fixed_solids"));
+    accept(replay("check", false));
+}
+
+#[test]
+#[ignore = "requires a GPU and pinned Slang"]
+fn fixed_smoke_collider_completes_cfl_retry_through_frame_two() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scene = starter();
+    scene["render"]["fps"] = json!(24);
+    scene["render"]["duration"] = json!(1);
+    scene["render"]["resolution"] = json!([64, 64]);
+    // A closed 512-triangle sphere contained inside a single 1/32 m cell
+    // certifies at 512 projected candidates (>256). With dt=1/24 and a hot
+    // source, CFL subdivision retries display frame 2; cached fixed work must
+    // complete without aborting or requiring VORK_EXPERIMENTAL=1.
+    scene["nodes"].as_array_mut().unwrap().push(json!({
+        "type": "mesh",
+        "name": "tiny_ball",
+        "translation": [0.015625, 0.515625, 0.015625],
+        "geometry": {"std": "sphere", "radius": 0.005, "segments": 16, "rings": 17}
+    }));
+    let request = json!({
+        "scene": scene,
+        "options": {
+            "name": "gas",
+            "dt": 1.0 / 24.0,
+            "buoyancy": 0.02,
+            "collider": ["tiny_ball"],
+            "sources": [
+                {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "density", "operation": "add", "value": 2.0},
+                {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "temperature", "operation": "add", "value": 200000.0},
+                {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "fuel", "operation": "add", "value": 4.0}
+            ]
+        }
+    });
+    std::fs::write(dir.path().join("request.json"), request.to_string()).unwrap();
+    let build = Command::new(support::binary())
+        .current_dir(dir.path())
+        .args(["sim", "smoke", "request.json", "--output", "reply.json"])
+        .env("VORK_EXPERIMENTAL", "0")
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let reply: Value = serde_json::from_slice(&std::fs::read(dir.path().join("reply.json")).unwrap()).unwrap();
+    let expanded = &reply["scene"];
+    assert!(expanded["buffers"].get("gas_collider_0_fixed_positions").is_some());
+    assert!(!expanded["simulation"]["steps"].as_array().unwrap().iter()
+        .any(|s| s == "gas_collider_0_columns" || s == "gas_collider_0_cells"));
+    std::fs::write(dir.path().join("scene.json"), expanded.to_string()).unwrap();
+
+    // Confirm CFL subdivision actually triggers on or before frame 2.
+    let ask_req = json!([
+        {"at": 0.125, "buffer": "gas_substeps"}
+    ]);
+    let ask = Command::new(support::binary())
+        .current_dir(dir.path())
+        .args(["ask", "scene.json", &ask_req.to_string()])
+        .env("VORK_EXPERIMENTAL", "0")
+        .output()
+        .unwrap();
+    assert!(ask.status.success(), "{}", String::from_utf8_lossy(&ask.stderr));
+    let ask_out: Value = serde_json::from_slice(&ask.stdout).unwrap();
+    let substeps = ask_out[0][2].as_u64().unwrap_or(0);
+    assert!(substeps > 1, "expected CFL subdivision (>1 substep), got {ask_out}");
+
+    // Render past display frame 2 without VORK_EXPERIMENTAL=1.
+    let render = Command::new(support::binary())
+        .current_dir(dir.path())
+        .args([
+            "render", "scene.json",
+            "--profile", "std/path",
+            "--set", "samples=1",
+            "--set", "denoise=false",
+            "--at", "3/24",
+            "--out", "frame2.png",
+        ])
+        .env("VORK_EXPERIMENTAL", "0")
+        .output()
+        .unwrap();
+    assert!(render.status.success(), "{}", String::from_utf8_lossy(&render.stderr));
+    assert!(dir.path().join("frame2.png").is_file());
 }
 
 #[test]
@@ -1774,4 +1951,490 @@ fn check_solid_glass_requires_closed_point_surfaces() {
     scene["geometry"]["points"]["attributes"].as_object_mut().unwrap().remove("NORMAL");
     let sphere = check(&scene);
     assert!(sphere.status.success(), "{}", String::from_utf8_lossy(&sphere.stderr));
+}
+
+#[test]
+fn sim_builder_asset_bases_and_rebasing_are_explicit_and_non_compounding() {
+    use std::io::Write;
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    std::fs::create_dir_all(root.join("scene/shaders")).unwrap();
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    std::fs::create_dir_all(root.join("frames")).unwrap();
+    std::fs::create_dir_all(root.join("generated")).unwrap();
+
+    let smoke_slang = "import sim;\npublic struct Inputs {};\npublic SmokeRate source(Cell c, Inputs i) { return {0., 0., 0.}; }\n";
+    std::fs::write(root.join("scene/shaders/candle_smoke_source.slang"), smoke_slang).unwrap();
+    let particle_slang = "import sim;\npublic struct Inputs {};\npublic float3 force(Point p, Inputs i) { return float3(0., 0., 0.); }\n";
+    std::fs::write(root.join("scene/shaders/gust_force.slang"), particle_slang).unwrap();
+
+    let quad_bytes = |y: f32| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for v in [
+            -2.0_f32, y, -2.0,
+            2.0, y, -2.0,
+            2.0, y, 2.0,
+            -2.0, y, -2.0,
+            2.0, y, 2.0,
+            -2.0, y, 2.0,
+        ] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes
+    };
+    let mut norm_bytes = Vec::new();
+    for _ in 0..6 {
+        for v in [0.0_f32, 1.0, 0.0] {
+            norm_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    std::fs::write(root.join("assets/lh_tower_pos.bin"), quad_bytes(0.0)).unwrap();
+    std::fs::write(root.join("assets/lh_tower_norm.bin"), &norm_bytes).unwrap();
+
+    // Valid 1x1 opaque white PNG for image sequence testing.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xff, 0xff, 0x3f,
+        0x00, 0x05, 0xfe, 0x02, 0xfe, 0xdc, 0xcc, 0x59, 0xe7, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(root.join("frames/plate_0001.png"), PNG_1X1).unwrap();
+
+    let run_stdin = |cwd: &std::path::Path, args: &[&str], request: &Value| -> Output {
+        let mut child = Command::new(support::binary())
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let check_file = |rel: &str| {
+        let output = Command::new(support::binary())
+            .current_dir(root)
+            .args(["check", rel])
+            .env("VORK_GPU", "not-a-device")
+            .env("VK_ICD_FILENAMES", "/missing/check-must-not-open-vulkan.json")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "vork check {rel}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+
+    let make_scene = |shader: &str, pos: &str, norm: &str, plate: &str| json!({
+        "version": 2,
+        "buffers": {
+            "lh_tower_pos": {"type": "vec3", "file": pos, "count": 6},
+            "lh_tower_norm": {"type": "vec3", "file": norm, "count": 6},
+            "lh_tower_uv": {"type": "vec2", "data": [[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]]},
+        },
+        "geometry": {
+            "tower": {"attributes": {"POSITION": "lh_tower_pos", "NORMAL": "lh_tower_norm", "TEXCOORD_0": "lh_tower_uv"}},
+            "crate": {"std": "box", "size": [0.5, 0.5, 0.5]},
+            "cloth_mesh": {"std": "grid", "size": [1.0, 1.0], "segments": [4, 4]},
+        },
+        "images": {"plate": {"file": plate}},
+        "materials": {"painted": {"inputs": {"base_color": {"image": "plate"}}}},
+        "programs": {"candle": {"file": shader}},
+        "nodes": [
+            {"type": "camera", "name": "cam", "translation": [0, 2, 5], "target": [0, 0.5, 0]},
+            {"type": "light", "name": "key", "shape": "sun", "energy": 2, "translation": [1, 3, 1], "target": [0, 0, 0]},
+            {"type": "mesh", "name": "tower_mesh", "geometry": "tower", "materials": ["painted"]},
+            {"type": "mesh", "name": "cloth", "geometry": "cloth_mesh", "translation": [0, 1.5, 0]},
+        ],
+    });
+
+    // 1) Chain 4 builders through stdin -> stdout (keeping CWD as the single base)
+    //    and rebase once on the final --output into generated/.
+    let mut scene = make_scene(
+        "scene/shaders/candle_smoke_source.slang",
+        "assets/lh_tower_pos.bin",
+        "assets/lh_tower_norm.bin",
+        "frames/plate_%04d.png",
+    );
+    let out1 = run_stdin(root, &["sim", "smoke", "-"], &json!({
+        "scene": scene,
+        "options": {"name": "smoke1", "sources": [{"program": "candle"}]},
+    }));
+    assert!(out1.status.success(), "{}", String::from_utf8_lossy(&out1.stderr));
+    scene = serde_json::from_slice::<Value>(&out1.stdout).unwrap()["scene"].clone();
+    assert_eq!(scene["programs"]["candle"]["file"], "scene/shaders/candle_smoke_source.slang");
+
+    scene["programs"]["gust_force"] = json!({"file": "scene/shaders/gust_force.slang"});
+    let out2 = run_stdin(root, &["sim", "particles", "-"], &json!({
+        "scene": scene,
+        "options": {"name": "rain", "rate": 2000, "lifetime": 1.0, "force": {"program": "gust_force"}},
+    }));
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    scene = serde_json::from_slice::<Value>(&out2.stdout).unwrap()["scene"].clone();
+
+    let out3 = run_stdin(root, &["sim", "rigid", "-"], &json!({
+        "scene": scene,
+        "options": {
+            "name": "rig",
+            "body": [{"geometry": "crate", "translation": [0, 2, 0], "shape": {"type": "box", "size": [0.5, 0.5, 0.5]}}],
+            "collider": [{"node": "tower_mesh", "shape": {"type": "triangle_mesh"}}],
+        },
+    }));
+    assert!(out3.status.success(), "{}", String::from_utf8_lossy(&out3.stderr));
+    scene = serde_json::from_slice::<Value>(&out3.stdout).unwrap()["scene"].clone();
+
+    let out4 = run_stdin(root, &["sim", "soft", "-", "--output", "generated/stdin_chain.json"], &json!({
+        "scene": scene,
+        "options": {"name": "drape", "body": "cloth", "collider": "tower_mesh", "pins": [0, 4]},
+    }));
+    assert!(out4.status.success(), "{}", String::from_utf8_lossy(&out4.stderr));
+    let final_scene = serde_json::from_slice::<Value>(&std::fs::read(root.join("generated/stdin_chain.json")).unwrap()).unwrap()["scene"].clone();
+    assert_eq!(final_scene["programs"]["candle"]["file"], "../scene/shaders/candle_smoke_source.slang");
+    assert_eq!(final_scene["programs"]["gust_force"]["file"], "../scene/shaders/gust_force.slang");
+    assert_eq!(final_scene["buffers"]["lh_tower_pos"]["file"], "../assets/lh_tower_pos.bin");
+    assert_eq!(final_scene["images"]["plate"]["file"], "../frames/plate_%04d.png");
+    std::fs::write(root.join("generated/stdin_chain_scene.json"), final_scene.to_string()).unwrap();
+    check_file("generated/stdin_chain_scene.json");
+
+    // 2) Sequential outputs across DIFFERENT directories using named request files:
+    //    cwd (stdin) -> dir_a/step1.json -> dir_b/step2.json -> dir_b/step3.json -> dir_c/step4.json.
+    let start_scene = make_scene(
+        "scene/shaders/candle_smoke_source.slang",
+        "assets/lh_tower_pos.bin",
+        "assets/lh_tower_norm.bin",
+        "frames/plate_%04d.png",
+    );
+    let step1_out = run_stdin(root, &["sim", "smoke", "-", "--output", "dir_a/step1.json"], &json!({
+        "scene": start_scene,
+        "options": {"name": "smoke1", "sources": [{"program": "candle"}]},
+    }));
+    assert!(step1_out.status.success(), "{}", String::from_utf8_lossy(&step1_out.stderr));
+    let step1_scene = serde_json::from_slice::<Value>(&std::fs::read(root.join("dir_a/step1.json")).unwrap()).unwrap()["scene"].clone();
+    assert_eq!(step1_scene["programs"]["candle"]["file"], "../scene/shaders/candle_smoke_source.slang");
+
+    std::fs::write(
+        root.join("dir_a/req2.json"),
+        json!({"scene": step1_scene, "options": {"name": "rain", "rate": 2000, "lifetime": 1.0}}).to_string(),
+    ).unwrap();
+    let step2_out = Command::new(support::binary())
+        .current_dir(root)
+        .args(["sim", "particles", "dir_a/req2.json", "--output", "dir_b/step2.json"])
+        .output()
+        .unwrap();
+    assert!(step2_out.status.success(), "{}", String::from_utf8_lossy(&step2_out.stderr));
+    let step2_scene = serde_json::from_slice::<Value>(&std::fs::read(root.join("dir_b/step2.json")).unwrap()).unwrap()["scene"].clone();
+    assert_eq!(step2_scene["programs"]["candle"]["file"], "../scene/shaders/candle_smoke_source.slang");
+    assert_eq!(step2_scene["buffers"]["lh_tower_pos"]["file"], "../assets/lh_tower_pos.bin");
+    assert_eq!(step2_scene["images"]["plate"]["file"], "../frames/plate_%04d.png");
+
+    // Same-directory named request -> output must never compound prefixes.
+    std::fs::write(
+        root.join("dir_b/req3.json"),
+        json!({
+            "scene": step2_scene,
+            "options": {
+                "name": "rig",
+                "body": [{"geometry": "crate", "translation": [0, 2, 0], "shape": {"type": "box", "size": [0.5, 0.5, 0.5]}}],
+                "collider": [{"node": "tower_mesh", "shape": {"type": "triangle_mesh"}}],
+            },
+        }).to_string(),
+    ).unwrap();
+    let step3_out = Command::new(support::binary())
+        .current_dir(root)
+        .args(["sim", "rigid", "dir_b/req3.json", "--output", "dir_b/step3.json"])
+        .output()
+        .unwrap();
+    assert!(step3_out.status.success(), "{}", String::from_utf8_lossy(&step3_out.stderr));
+    let step3_scene = serde_json::from_slice::<Value>(&std::fs::read(root.join("dir_b/step3.json")).unwrap()).unwrap()["scene"].clone();
+    assert_eq!(step3_scene["programs"]["candle"]["file"], "../scene/shaders/candle_smoke_source.slang");
+    assert_eq!(step3_scene["buffers"]["lh_tower_pos"]["file"], "../assets/lh_tower_pos.bin");
+
+    // Named request -> different output dir_c/ rebases every earlier sidecar once cleanly.
+    std::fs::write(
+        root.join("dir_b/req4.json"),
+        json!({
+            "scene": step3_scene,
+            "options": {"name": "drape", "body": "cloth", "collider": "tower_mesh", "pins": [0, 4]},
+        }).to_string(),
+    ).unwrap();
+    let step4_out = Command::new(support::binary())
+        .current_dir(root)
+        .args(["sim", "soft", "dir_b/req4.json", "--output", "dir_c/step4.json"])
+        .output()
+        .unwrap();
+    assert!(step4_out.status.success(), "{}", String::from_utf8_lossy(&step4_out.stderr));
+    let step4_scene = serde_json::from_slice::<Value>(&std::fs::read(root.join("dir_c/step4.json")).unwrap()).unwrap()["scene"].clone();
+    assert_eq!(step4_scene["programs"]["candle"]["file"], "../scene/shaders/candle_smoke_source.slang");
+    assert_eq!(step4_scene["buffers"]["lh_tower_pos"]["file"], "../assets/lh_tower_pos.bin");
+    assert_eq!(step4_scene["images"]["plate"]["file"], "../frames/plate_%04d.png");
+    std::fs::write(root.join("dir_c/final_scene.json"), step4_scene.to_string()).unwrap();
+    check_file("dir_c/final_scene.json");
+
+    // Named request to stdout (and --inline) rebases paths once to cwd so stdout matches cwd.
+    for extra in [&[][..], &["--inline"][..]] {
+        let mut cmd = Command::new(support::binary());
+        cmd.current_dir(root).args(["sim", "rigid", "dir_b/req3.json"]).args(extra);
+        let stdout_out = cmd.output().unwrap();
+        assert!(stdout_out.status.success(), "{}", String::from_utf8_lossy(&stdout_out.stderr));
+        let stdout_scene = serde_json::from_slice::<Value>(&stdout_out.stdout).unwrap()["scene"].clone();
+        assert_eq!(stdout_scene["programs"]["candle"]["file"], "scene/shaders/candle_smoke_source.slang");
+        assert_eq!(stdout_scene["buffers"]["lh_tower_pos"]["file"], "assets/lh_tower_pos.bin");
+        std::fs::write(root.join("stdout_from_file_scene.json"), stdout_scene.to_string()).unwrap();
+        check_file("stdout_from_file_scene.json");
+    }
+
+    // 3) Piping a previous --output reply on stdin without its location is refused cleanly
+    //    instead of compounding ../ prefixes or guessing --output's directory.
+    let bad_pipe = run_stdin(root, &["sim", "particles", "-", "--output", "dir_a/bad_step2.json"], &json!({
+        "scene": step1_scene,
+        "options": {"name": "rain", "rate": 2000, "lifetime": 1.0},
+    }));
+    assert!(!bad_pipe.status.success(), "expected piped dir_a reply from cwd to fail");
+    let bad_stderr = String::from_utf8_lossy(&bad_pipe.stderr);
+    assert!(bad_stderr.contains("../scene/shaders/candle_smoke_source.slang"), "{bad_stderr}");
+    assert!(!root.join("dir_a/bad_step2.json").exists());
+
+    // Running stdin from inside dir_a/ (matching the scene's base) succeeds without compounding.
+    let in_dir_a = run_stdin(&root.join("dir_a"), &["sim", "particles", "-", "--output", "in_dir_step2.json"], &json!({
+        "scene": step1_scene,
+        "options": {"name": "rain", "rate": 2000, "lifetime": 1.0},
+    }));
+    assert!(in_dir_a.status.success(), "{}", String::from_utf8_lossy(&in_dir_a.stderr));
+    let in_dir_scene = serde_json::from_slice::<Value>(&std::fs::read(root.join("dir_a/in_dir_step2.json")).unwrap()).unwrap()["scene"].clone();
+    assert_eq!(in_dir_scene["programs"]["candle"]["file"], "../scene/shaders/candle_smoke_source.slang");
+
+    // Cathedral pattern: ../scene/shaders/... piped on stdin with a non-existent output folder is refused cleanly.
+    let cathedral_bad = run_stdin(root, &["sim", "smoke", "-", "--output", "fresh_out/smoke.json"], &json!({
+        "scene": {
+            "version": 2,
+            "programs": {"candle": {"file": "../scene/shaders/candle_smoke_source.slang"}},
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 1, 4], "target": [0, 0.5, 0]},
+                {"type": "light", "name": "key", "shape": "sun", "energy": 2, "translation": [1, 2, 1], "target": [0, 0, 0]},
+            ],
+        },
+        "options": {"name": "candle_smoke", "sources": [{"program": "candle"}]},
+    }));
+    assert!(!cathedral_bad.status.success(), "expected output-relative stdin path to be refused");
+    assert!(!root.join("fresh_out/smoke.json").exists());
+
+    // 4) Colliding filenames with distinct contents across cwd, req_dir, and out (issue #6243).
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::create_dir_all(root.join("req_dir")).unwrap();
+    std::fs::write(root.join("mesh.bin"), quad_bytes(0.0)).unwrap();
+    std::fs::write(root.join("out/mesh.bin"), quad_bytes(5.0)).unwrap();
+    std::fs::write(root.join("req_dir/mesh.bin"), quad_bytes(3.0)).unwrap();
+    std::fs::write(root.join("out/only-in-out.bin"), 42.0_f32.to_le_bytes()).unwrap();
+
+    let make_rigid_req = |extra_file: Option<&str>, collider_file: &str| {
+        let mut buffers = serde_json::Map::new();
+        buffers.insert("mesh".into(), json!({"type": "vec3", "file": collider_file, "count": 6}));
+        if let Some(extra) = extra_file {
+            buffers.insert("extra".into(), json!({"type": "f32", "file": extra, "count": 1}));
+        }
+        json!({
+            "scene": {
+                "version": 2,
+                "buffers": buffers,
+                "geometry": {
+                    "floor_geo": {"attributes": {"POSITION": "mesh"}},
+                    "crate": {"std": "box", "size": [0.5, 0.5, 0.5]},
+                },
+                "nodes": [
+                    {"type": "camera", "name": "cam", "translation": [0, 2, 5]},
+                    {"type": "mesh", "name": "floor", "geometry": "floor_geo"},
+                ],
+            },
+            "options": {
+                "name": "rig",
+                "body": [{"geometry": "crate", "translation": [0, 2, 0], "shape": {"type": "box", "size": [0.5, 0.5, 0.5]}}],
+                "collider": [{"node": "floor", "shape": {"type": "triangle_mesh"}}],
+            },
+        })
+    };
+    let baked_y = |reply: &Value| -> f64 {
+        reply["scene"]["buffers"]["rig_mesh_lower"]["data"][0][1].as_f64().unwrap()
+    };
+
+    // 4a) Exact #6243 repro: stdin referring to mesh.bin + only-in-out.bin with --output out/r1.json
+    //     must fail with an actionable ambiguity error and never silently select out/mesh.bin.
+    let amb = run_stdin(root, &["sim", "rigid", "-", "--output", "out/r1.json"], &make_rigid_req(Some("only-in-out.bin"), "mesh.bin"));
+    assert!(!amb.status.success(), "expected ambiguous stdin request to fail");
+    let amb_err = String::from_utf8_lossy(&amb.stderr);
+    assert!(amb_err.contains("only-in-out.bin") && amb_err.contains("mesh.bin"), "{amb_err}");
+    assert!(!root.join("out/r1.json").exists());
+
+    // 4b) Removing only-in-out.bin resolves mesh.bin strictly against cwd (y = 0.0), never out/mesh.bin (y = 5.0).
+    let cwd_only = run_stdin(root, &["sim", "rigid", "-", "--output", "out/r2.json"], &make_rigid_req(None, "mesh.bin"));
+    assert!(cwd_only.status.success(), "{}", String::from_utf8_lossy(&cwd_only.stderr));
+    let r2: Value = serde_json::from_slice(&std::fs::read(root.join("out/r2.json")).unwrap()).unwrap();
+    assert_eq!(r2["scene"]["buffers"]["mesh"]["file"], "../mesh.bin");
+    assert_eq!(baked_y(&r2), 0.0);
+
+    // 4c) Changing --output to other/r3.json (where only-in-out.bin does not exist) still resolves mesh.bin to cwd (y = 0.0)
+    //     and rebases the missing reference once from cwd to ../only-in-out.bin.
+    let other_out = run_stdin(root, &["sim", "rigid", "-", "--output", "other/r3.json"], &make_rigid_req(Some("only-in-out.bin"), "mesh.bin"));
+    assert!(other_out.status.success(), "{}", String::from_utf8_lossy(&other_out.stderr));
+    let r3: Value = serde_json::from_slice(&std::fs::read(root.join("other/r3.json")).unwrap()).unwrap();
+    assert_eq!(r3["scene"]["buffers"]["mesh"]["file"], "../mesh.bin");
+    assert_eq!(r3["scene"]["buffers"]["extra"]["file"], "../only-in-out.bin");
+    assert_eq!(baked_y(&r3), 0.0);
+
+    // 4d) Named request file in req_dir/ resolves strictly against req_dir/ (y = 3.0), even when
+    //     cwd/mesh.bin (y = 0.0), out/mesh.bin (y = 5.0), and out/only-in-out.bin all exist.
+    std::fs::write(root.join("req_dir/req.json"), make_rigid_req(Some("only-in-out.bin"), "mesh.bin").to_string()).unwrap();
+    let named_out = Command::new(support::binary())
+        .current_dir(root)
+        .args(["sim", "rigid", "req_dir/req.json", "--output", "out/r4.json"])
+        .output()
+        .unwrap();
+    assert!(named_out.status.success(), "{}", String::from_utf8_lossy(&named_out.stderr));
+    let r4: Value = serde_json::from_slice(&std::fs::read(root.join("out/r4.json")).unwrap()).unwrap();
+    assert_eq!(r4["scene"]["buffers"]["mesh"]["file"], "../req_dir/mesh.bin");
+    assert_eq!(r4["scene"]["buffers"]["extra"]["file"], "../req_dir/only-in-out.bin");
+    assert_eq!(baked_y(&r4), 3.0);
+
+    // 4e) Missing collider file in req_dir/ fails cleanly instead of falling back to cwd or out.
+    std::fs::write(root.join("req_dir/missing_req.json"), make_rigid_req(None, "only-in-out.bin").to_string()).unwrap();
+    let missing_named = Command::new(support::binary())
+        .current_dir(root)
+        .args(["sim", "rigid", "req_dir/missing_req.json", "--output", "out/r5.json"])
+        .output()
+        .unwrap();
+    assert!(!missing_named.status.success(), "expected missing collider under req_dir to fail");
+    assert!(!root.join("out/r5.json").exists());
+
+    // 5) vork write-scene without --base-dir uses named file's folder and guards ambiguous stdin.
+    let ws_scene = json!({
+        "version": 2,
+        "nodes": [],
+        "buffers": {
+            "mesh": {"type": "vec3", "file": "mesh.bin", "count": 6},
+            "extra": {"type": "f32", "file": "only-in-out.bin", "count": 1},
+        },
+    });
+    std::fs::write(root.join("req_dir/scene.json"), ws_scene.to_string()).unwrap();
+    let ws_named = Command::new(support::binary())
+        .current_dir(root)
+        .args(["write-scene", "req_dir/scene.json", "--output", "out/ws_named.json"])
+        .output()
+        .unwrap();
+    assert!(ws_named.status.success(), "{}", String::from_utf8_lossy(&ws_named.stderr));
+    let ws_saved: Value = serde_json::from_slice(&std::fs::read(root.join("out/ws_named.json")).unwrap()).unwrap();
+    assert_eq!(ws_saved["buffers"]["mesh"]["file"], "../req_dir/mesh.bin");
+    assert_eq!(ws_saved["buffers"]["extra"]["file"], "../req_dir/only-in-out.bin");
+
+    let ws_amb = run_stdin(root, &["write-scene", "-", "--output", "out/ws_amb.json"], &ws_scene);
+    assert!(!ws_amb.status.success(), "expected ambiguous write-scene stdin without --base-dir to fail");
+    let ws_err = String::from_utf8_lossy(&ws_amb.stderr);
+    assert!(ws_err.contains("--base-dir") && ws_err.contains("only-in-out.bin") && ws_err.contains("mesh.bin"), "{ws_err}");
+    assert!(!root.join("out/ws_amb.json").exists());
+}
+
+#[test]
+fn check_missing_asset_attribute_lists_available_primitive_attributes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = Vec::new();
+    for f in [0f32, 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 1.] {
+        bytes.extend_from_slice(&f.to_le_bytes());
+    }
+    std::fs::write(dir.path().join("mesh.bin"), bytes).unwrap();
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}]}],
+        "materials": [{"name": "paint"}],
+        "buffers": [{"byteLength": 60, "uri": "mesh.bin"}],
+        "bufferViews": [{"buffer": 0, "byteLength": 36},
+                        {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+             "min": [0, 0, 0], "max": [1, 1, 0]},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}
+        ]
+    });
+    std::fs::write(dir.path().join("mesh.gltf"), serde_json::to_vec(&gltf).unwrap()).unwrap();
+    let program = "import vork;\nstruct Inputs { Attribute<float2> uv; };\nClosure surface(ShadingContext ctx, Inputs inputs) { Closure c = {}; c.base_color = float3(read_attribute(inputs.uv, ctx).value, 0.); return c; }\n";
+    let scene_for = |attr: &str| json!({
+        "version": 2,
+        "programs": {"uv_shader": {"source": program}},
+        "materials": {"finish": {"program": "uv_shader", "inputs": {"uv": {"attribute": attr}}}},
+        "nodes": [
+            {"type": "camera", "translation": [0, 0, 3]},
+            {"type": "asset", "file": "mesh.gltf", "materials": {"paint": "finish"}}
+        ]
+    });
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, scene_for("UV0").to_string()).unwrap();
+    let out = Command::new(support::binary()).args(["check", bad.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success(), "expected missing UV0 to fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("asset material input uv: missing attribute \"UV0\"; available: POSITION, TEXCOORD_0"),
+        "{stderr}"
+    );
+
+    let good = dir.path().join("good.json");
+    std::fs::write(&good, scene_for("TEXCOORD_0").to_string()).unwrap();
+    let out = Command::new(support::binary()).args(["check", good.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "expected TEXCOORD_0 to succeed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn particle_collider_accepts_hidden_mesh_and_warns_when_unmatched() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = |nodes: Value| -> Value {
+        let base = json!({
+            "version": 2,
+            "geometry": {
+                "floor_geo": {"std": "box", "size": [4.0, 0.2, 4.0]},
+            },
+            "nodes": nodes,
+            "render": {"camera": "cam", "resolution": [64, 64], "fps": 24, "duration": 0.25},
+        });
+        let req = json!({
+            "scene": base,
+            "options": {
+                "name": "grit",
+                "rate": 60,
+                "lifetime": 1.0,
+                "collider": {"object": 10, "response": "stick"},
+            },
+        });
+        let mut child = Command::new(support::binary())
+            .current_dir(dir.path())
+            .args(["sim", "particles", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(req.to_string().as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "vork sim particles failed: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["scene"].clone()
+    };
+
+    let hidden_scene = build(json!([
+        {"type": "camera", "name": "cam", "translation": [0, 1, 3], "target": [0, 0, 0]},
+        {"type": "mesh", "name": "pcol_floor", "geometry": "floor_geo", "translation": [0, -0.5, 0], "pass_index": 10, "visible": false},
+    ]));
+    let hidden_out = check(&hidden_scene);
+    assert!(hidden_out.status.success(), "hidden collider check failed: {}", String::from_utf8_lossy(&hidden_out.stderr));
+    let hidden_err = String::from_utf8_lossy(&hidden_out.stderr);
+    assert!(!hidden_err.contains("matched zero static collider meshes"), "unexpected unmatched warning for hidden collider: {hidden_err}");
+
+    let unmatched_scene = build(json!([
+        {"type": "camera", "name": "cam", "translation": [0, 1, 3], "target": [0, 0, 0]},
+        {"type": "mesh", "name": "other_floor", "geometry": "floor_geo", "translation": [0, -0.5, 0], "pass_index": 11, "visible": true},
+    ]));
+    let unmatched_out = check(&unmatched_scene);
+    assert!(unmatched_out.status.success(), "unmatched collider check failed: {}", String::from_utf8_lossy(&unmatched_out.stderr));
+    let unmatched_err = String::from_utf8_lossy(&unmatched_out.stderr);
+    assert!(
+        unmatched_err.contains("sim/particles collider object 10 matched zero static collider meshes"),
+        "expected unmatched collider warning, got: {unmatched_err}"
+    );
 }

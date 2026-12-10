@@ -20,6 +20,7 @@ moda-text = { path = "../moda-text" }
 moda-engine = { path = "../moda-engine" }
 svgtypes = "0.16"
 vork-time = { path = "../vork-time" }
+vork-take = { path = "../vork-take" }
 anyhow = "1"
 glam = {version="0.30",features=["serde"]}
 image = {version="0.25",default-features=false,features=["png","jpeg","hdr","exr","tiff"]}
@@ -27,7 +28,6 @@ blake3 = "1"
 bytemuck = "1"
 exr = { version="1.74",default-features=false }
 tempfile = "3"
-rquickjs = "0.12.2"
 serde_json = { package = "vork-json", path = "../vork-json" }
 
 serde = { version = "1", features = ["derive"] }
@@ -35,9 +35,6 @@ serde = { version = "1", features = ["derive"] }
 ttf-parser = { package = "xberg-ttf-parser", version = "1.1" }
 lyon_path = "1"
 lyon_tessellation = "1"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [features]
 # Counters tests read; absent from ordinary builds.

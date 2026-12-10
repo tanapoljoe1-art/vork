@@ -277,7 +277,10 @@ impl super::Instance {
             extensions.push(khr::get_display_properties2::NAME);
         }
 
-        if flags.contains(wgt::InstanceFlags::DEBUG) || super::fault::requested() {
+        if flags.contains(wgt::InstanceFlags::DEBUG)
+            || super::fault::requested()
+            || std::env::var_os("VORK_VK_STATS_LOG").is_some_and(|v| !v.is_empty())
+        {
             // VK_EXT_debug_utils
             extensions.push(ext::debug_utils::NAME);
         }

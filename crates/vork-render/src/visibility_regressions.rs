@@ -7,8 +7,8 @@ mod capture_test;
 fn hidden_world_medium_has_no_absorption_or_emission() -> Result<()> {
     let renderer = crate::test_renderer()?;
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    // Point into the dense lower exterior: constant-emission height fog diverges
-    // upward. Keep the bounded volume and capture screen centered on this view.
+    // Point into the dense lower exterior and keep the bounded volume centered
+    // on this view.
     for (falloff,capture,bounded) in [(0.,false,false),(0.2,false,false),(0.,true,false),(0.,false,true),(0.2,false,true)] {
         eprintln!("world visibility: falloff={falloff}, capture={capture}, bounded={bounded}");
         let mut input = serde_json::json!({"version":2,
@@ -37,8 +37,12 @@ fn hidden_world_medium_has_no_absorption_or_emission() -> Result<()> {
             let error = renderer.install(vork_scene::v2::from_test_value(input.clone())?, &base)
                 .err().expect("authored varying world fog must require a finite domain");
             assert!(format!("{error:#}").contains("std/height_fog"), "{error:#}");
+            // A uniform absorbing second layer (falloff2 = 0) bounds the
+            // constant-emission integral towards +Y while keeping scattering at
+            // zero and the primary layer height-varying.
             input["materials"]["fog"]=serde_json::json!({"program":"std/height_fog","inputs":{
-                "density":0.5,"falloff":falloff,"absorption_color":[1,1,1],"color":[0,0,0],"emission":[0.3,0,0]}});
+                "density":0.5,"falloff":falloff,"absorption_color":[1,1,1],"color":[0,0,0],
+                "density2":0.1,"absorption_color2":[1,1,1],"color2":[0,0,0],"emission":[0.3,0,0]}});
         }
         let mut installed = renderer.install(vork_scene::v2::from_test_value(input.clone())?,&base)?;
         let mut frame = installed.create_frame_slot(&renderer,Default::default())?;

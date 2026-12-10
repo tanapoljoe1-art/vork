@@ -83,6 +83,65 @@ impl WorkingColorSpace {
     /// One colour converted to `destination` (`conversion`).
     pub fn convert_rgb(self, destination: Self, rgb: [f32; 3]) -> [f32; 3] { self.conversion(destination).apply(rgb) }
 }
+/// Rec.709 linear RGB luminance coefficients for its primaries and D65 white.
+pub const LUMINANCE_REC709: [f32; 3] = [0.2126, 0.7152, 0.0722];
+/// IEC 61966-2-1 sRGB decoding curve: cutoff, linear divisor, offset, scale, exponent.
+pub const SRGB_DECODE_CURVE: [f32; 5] = [0.04045, 12.92, 0.055, 1.055, 2.4];
+/// IEC 61966-2-1 sRGB encoding linear cutoff.
+pub const SRGB_ENCODE_CUTOFF: f32 = 0.0031308;
+
+/// Extended IEC 61966-2-1 sRGB EOTF (code value to linear light; linear below zero).
+#[inline]
+pub fn srgb_to_linear(v: f32) -> f32 {
+    if v <= SRGB_DECODE_CURVE[0] {
+        v / SRGB_DECODE_CURVE[1]
+    } else {
+        ((v + SRGB_DECODE_CURVE[2]) / SRGB_DECODE_CURVE[3]).powf(SRGB_DECODE_CURVE[4])
+    }
+}
+
+/// Extended IEC 61966-2-1 sRGB OETF (linear light to code value; linear below zero).
+#[inline]
+pub fn linear_to_srgb(v: f32) -> f32 {
+    if v <= SRGB_ENCODE_CUTOFF {
+        SRGB_DECODE_CURVE[1] * v
+    } else {
+        SRGB_DECODE_CURVE[3] * v.powf(1. / SRGB_DECODE_CURVE[4]) - SRGB_DECODE_CURVE[2]
+    }
+}
+
+/// Extended IEC 61966-2-1 sRGB EOTF in double precision.
+#[inline]
+pub fn srgb_to_linear_f64(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Extended IEC 61966-2-1 sRGB OETF in double precision.
+#[inline]
+pub fn linear_to_srgb_f64(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1. / 2.4) - 0.055
+    }
+}
+
+/// Rec.709 luminance of an RGB triple.
+#[inline]
+pub fn luminance_rec709(rgb: [f32; 3]) -> f32 {
+    LUMINANCE_REC709[0] * rgb[0] + LUMINANCE_REC709[1] * rgb[1] + LUMINANCE_REC709[2] * rgb[2]
+}
+
+/// Rec.709 luminance of an RGB triple in double precision.
+#[inline]
+pub fn luminance_rec709_f64(rgb: [f64; 3]) -> f64 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
 /// `WorkingColorSpace::conversion`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorConversion {
@@ -91,6 +150,12 @@ pub struct ColorConversion {
     encode: bool,
 }
 impl ColorConversion {
+    /// Identity conversion: passes colour values unchanged.
+    pub const IDENTITY: Self = Self { decode: false, matrix: None, encode: false };
+    /// Construct a conversion from explicit transfer and primary-matrix steps.
+    pub fn new(decode: bool, matrix: Option<glam::Mat3>, encode: bool) -> Self {
+        Self { decode, matrix, encode }
+    }
     /// Whether colours pass as they are, bit for bit.
     pub fn is_identity(&self) -> bool { !self.decode && self.matrix.is_none() && !self.encode }
     /// The conversion's steps in order, for a caller that runs it elsewhere (a shader): whether the sRGB
@@ -100,10 +165,36 @@ impl ColorConversion {
     /// that decodes or encodes a transfer curve does not, and takes unassociated colour.
     pub fn is_linear(&self) -> bool { !self.decode && !self.encode }
     pub fn apply(&self, mut rgb: [f32; 3]) -> [f32; 3] {
-        if self.decode { rgb = rgb.map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }); }
+        if self.decode { rgb = rgb.map(srgb_to_linear); }
         if let Some(matrix) = self.matrix { rgb = (matrix * glam::Vec3::from_array(rgb)).to_array(); }
-        if self.encode { rgb = rgb.map(|v| if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1. / 2.4) - 0.055 }); }
+        if self.encode { rgb = rgb.map(linear_to_srgb); }
         rgb
+    }
+    /// WGSL expression decoding extended sRGB `expr` (`vec3<f32>`) to linear light,
+    /// clamping the `pow` base non-negative so negative values never produce NaN.
+    pub fn wgsl_decode_srgb(expr: &str) -> String {
+        format!("select(pow(max(({expr} + vec3<f32>(0.055)) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4)), {expr} / 12.92, {expr} <= vec3<f32>(0.04045))")
+    }
+    /// WGSL expression encoding linear light `expr` (`vec3<f32>`) to extended sRGB,
+    /// clamping the `pow` base non-negative so negative values never produce NaN.
+    pub fn wgsl_encode_srgb(expr: &str) -> String {
+        format!("select(1.055 * pow(max({expr}, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), {expr} * 12.92, {expr} <= vec3<f32>(0.0031308))")
+    }
+    /// The conversion as the WGSL function `fn <name>(c: vec3<f32>) -> vec3<f32>`, of unassociated colour.
+    pub fn wgsl(&self, name: &str) -> String {
+        let mut body = String::new();
+        if self.decode {
+            body.push_str(&format!("  v = {};\n", Self::wgsl_decode_srgb("v")));
+        }
+        if let Some(m) = self.matrix {
+            let cols = m.to_cols_array_2d();
+            let column = |c: [f32; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", c[0], c[1], c[2]);
+            body.push_str(&format!("  v = mat3x3<f32>({}, {}, {}) * v;\n", column(cols[0]), column(cols[1]), column(cols[2])));
+        }
+        if self.encode {
+            body.push_str(&format!("  v = {};\n", Self::wgsl_encode_srgb("v")));
+        }
+        format!("fn {name}(c: vec3<f32>) -> vec3<f32> {{\n  var v = c;\n{body}  return v;\n}}\n")
     }
 }
 impl OutputDisplay {
@@ -224,6 +315,13 @@ mod tests {
         }
         // sRGB and linear Rec.709 share primaries: only the transfer runs.
         assert!((S::Srgb.convert_rgb(S::LinearRec709, [0.5, 0.5, 0.5])[0] - 0.21404114).abs() < 1e-6);
+        assert!((luminance_rec709([1., 1., 1.]) - 1.).abs() < 1e-6);
+        assert!((luminance_rec709_f64([1., 0., 0.]) - 0.2126).abs() < 1e-12);
+        // Generated WGSL guards pow() bases non-negative so extended/negative values never produce NaN.
+        let decode_wgsl = S::Srgb.conversion(S::LinearRec709).wgsl("decode");
+        assert!(decode_wgsl.contains("pow(max("), "{decode_wgsl}");
+        let encode_wgsl = S::LinearRec709.conversion(S::Srgb).wgsl("encode");
+        assert!(encode_wgsl.contains("pow(max("), "{encode_wgsl}");
     }
     #[test]
     fn target_defaults_and_invalid_luminance_contract() {

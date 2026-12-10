@@ -120,16 +120,139 @@ fn observe_local(query: &Query) -> Option<Vec<u8>> {
         _ => None,
     }
 }
-struct State {
+pub(super) struct VirtualFiles {
+    files: BTreeMap<String, Vec<u8>>,
+    dirs: BTreeSet<String>,
+    stdlib: Option<std::sync::Arc<crate::stdlib_cache::PrecompiledStdlib>>,
+}
+
+impl VirtualFiles {
+    pub(super) fn new(
+        files: BTreeMap<String, Vec<u8>>,
+        stdlib: Option<std::sync::Arc<crate::stdlib_cache::PrecompiledStdlib>>,
+    ) -> Self {
+        let mut dirs = BTreeSet::new();
+        for rel in files.keys() {
+            let mut pos = 0;
+            while let Some(slash) = rel[pos..].find('/') {
+                dirs.insert(rel[..pos + slash].to_owned());
+                pos += slash + 1;
+            }
+        }
+        Self { files, dirs, stdlib }
+    }
+
+    fn lookup_bytes(&self, rel: &str) -> Option<&[u8]> {
+        if let Some(bytes) = self.files.get(rel) {
+            return Some(bytes.as_slice());
+        }
+        self.stdlib
+            .as_ref()
+            .and_then(|s| s.blobs.get(rel).map(Vec::as_slice))
+    }
+
+    fn observe(&self, op: u8, rel: &str, full_path: &Path) -> Option<Vec<u8>> {
+        match op {
+            0 => self.lookup_bytes(rel).map(|b| b.to_vec()),
+            1 => self
+                .lookup_bytes(rel)
+                .map(|_| compiler_path(full_path).into_bytes()),
+            2 => {
+                if self.lookup_bytes(rel).is_some() {
+                    Some(vec![1])
+                } else if rel.is_empty() || self.dirs.contains(rel) {
+                    Some(vec![0])
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+fn virtual_relative(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut parts: Vec<&str> = Vec::new();
+    for part in relative.components() {
+        match part {
+            std::path::Component::Normal(s) => parts.push(s.to_str()?),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+pub(super) struct State {
     root: PathBuf,
-    observations: Observations,
+    pub(super) observations: Observations,
     replay: bool,
-    unobserved: Vec<Query>,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    dependencies: BTreeMap<PathBuf, Vec<PathBuf>>,
+    pub(super) unobserved: Vec<Query>,
+    pub(super) stdout: Vec<u8>,
+    pub(super) stderr: Vec<u8>,
+    pub(super) dependencies: BTreeMap<PathBuf, Vec<PathBuf>>,
+    virtual_files: Option<VirtualFiles>,
 }
 impl State {
+    pub(super) fn new(
+        root: PathBuf,
+        observations: Option<&Observations>,
+        virtual_files: Option<VirtualFiles>,
+    ) -> Self {
+        let mut state = Self {
+            root,
+            observations: observations.cloned().unwrap_or_default(),
+            replay: observations.is_some(),
+            unobserved: Vec::new(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            dependencies: BTreeMap::new(),
+            virtual_files,
+        };
+        if let Some(obs) = observations {
+            for (query, bytes) in obs {
+                if query.op != 0 {
+                    continue;
+                }
+                let Some(bytes) = bytes else {
+                    continue;
+                };
+                let identity = Query {
+                    op: 1,
+                    path: query.path.clone(),
+                };
+                let Some(Some(canonical)) = obs.get(&identity) else {
+                    continue;
+                };
+                if let Ok(text) = std::str::from_utf8(canonical) {
+                    let canonical_path = path(text);
+                    for (op, value) in [(0, bytes.clone()), (1, canonical.clone()), (2, vec![1])] {
+                        state
+                            .observations
+                            .entry(Query {
+                                op,
+                                path: canonical_path.clone(),
+                            })
+                            .or_insert(Some(value));
+                    }
+                }
+            }
+        }
+        state
+    }
+
+    pub(super) fn record_dependency(&mut self, name: &str, dep: &str) {
+        let name = self.absolute(path(name));
+        self.dependencies
+            .entry(name)
+            .or_default()
+            .push(path(dep));
+    }
+
     fn absolute(&self, p: PathBuf) -> PathBuf {
         if p.is_absolute() {
             p
@@ -137,7 +260,9 @@ impl State {
             self.root.join(p)
         }
     }
-    fn read(&mut self, op: i32, name: &str, extra: Option<&str>) -> Option<Vec<u8>> {
+    pub(super) fn read(&mut self, op: i32, name: &str, extra: Option<&str>) -> Option<Vec<u8>> {
+        let peek = (op & 0x100) != 0;
+        let op = op & !0x100;
         let p = path(name);
         if op == 4 || op == 5 {
             let from = if op == 4 {
@@ -145,14 +270,28 @@ impl State {
             } else {
                 p
             };
-            return Some(
-                from.join(path(extra?))
-                    .to_string_lossy()
-                    .as_bytes()
-                    .to_vec(),
-            );
+            let combined = from.join(path(extra?));
+            let resolved = if let Some(rel) = virtual_relative(&self.root, &combined) {
+                if rel.is_empty() {
+                    self.root.clone()
+                } else {
+                    self.root.join(rel)
+                }
+            } else {
+                combined
+            };
+            return Some(resolved.to_string_lossy().as_bytes().to_vec());
         }
         let p = self.absolute(p);
+        let p = if let Some(rel) = virtual_relative(&self.root, &p) {
+            if rel.is_empty() {
+                self.root.clone()
+            } else {
+                self.root.join(rel)
+            }
+        } else {
+            p
+        };
         if op == 3 {
             return Some(p.to_string_lossy().as_bytes().to_vec());
         }
@@ -164,17 +303,35 @@ impl State {
             return value.clone();
         }
         if self.replay {
-            self.unobserved.push(query);
+            if !peek {
+                self.unobserved.push(query);
+            }
             return None;
         }
         // The request writes its generated modules here. They have no authored
         // pathname and a later compile gets a different private directory.
-        let generated = query.path.strip_prefix(&self.root).is_ok_and(|relative|
-            relative.components().all(|part| matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)));
-        let value = if generated { observe_local(&query) } else { observe(&query) };
-        self.observations.insert(query, value.clone());
+        let value = if let Some(rel) = virtual_relative(&self.root, &query.path) {
+            if let Some(vfs) = &self.virtual_files {
+                let canonical = if rel.is_empty() {
+                    self.root.clone()
+                } else {
+                    self.root.join(&rel)
+                };
+                vfs.observe(query.op, &rel, &canonical)
+            } else {
+                observe_local(&query)
+            }
+        } else {
+            observe(&query)
+        };
+        if !peek {
+            self.observations.insert(query, value.clone());
+        }
         value
     }
+}
+pub(super) fn library_path(executable: &Path) -> Result<PathBuf> {
+    library(executable)
 }
 fn library(executable: &Path) -> Result<PathBuf> {
     let executable = executable.canonicalize()?;
@@ -244,6 +401,65 @@ fn adapter() -> Result<PathBuf> {
     Ok(adapter_identity()?.path().to_owned())
 }
 
+fn cargo_build_profile_dir(executable: &Path) -> Option<&Path> {
+    let directory = executable.parent()?;
+    let stem = executable.file_stem()?.to_str()?;
+    // Legacy Cargo build scripts live in <profile>/build/<crate>-<hash>/build-script-<name>.
+    if stem.starts_with("build-script-")
+        && let Some(build) = directory
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+    {
+        return build.parent();
+    }
+    // Nightly Cargo places build scripts (build_script_*) and test binaries
+    // in <profile>/build/<crate>/<hash>/out/<exe>.
+    if directory.file_name().and_then(|n| n.to_str()) == Some("out")
+        && let Some(hash) = directory.parent()
+        && let Some(hash_name) = hash.file_name().and_then(|n| n.to_str())
+        && (stem.starts_with("build_script_")
+            || (hash_name.len() >= 8
+                && hash_name
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))))
+        && let Some(build) = hash
+            .parent()
+            .and_then(Path::parent)
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("build"))
+    {
+        return build.parent();
+    }
+    None
+}
+
+fn adapter_path_for(executable: &Path, name: &str) -> Option<PathBuf> {
+    let directory = executable.parent()?;
+    let direct = directory.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // Cargo test executables and packaged profile workers live one directory
+    // below the CLI. They share that package's compiler companion.
+    if matches!(
+        directory.file_name().and_then(|n| n.to_str()),
+        Some("examples" | "deps")
+    ) {
+        let parent = directory.parent()?.join(name);
+        if parent.is_file() {
+            return Some(parent);
+        }
+    }
+    // Cargo build scripts and nightly build-dir test binaries share the
+    // profile's published companion.
+    if let Some(profile) = cargo_build_profile_dir(executable) {
+        let companion = profile.join(name);
+        if companion.is_file() {
+            return Some(companion);
+        }
+    }
+    None
+}
+
 fn adapter_path() -> Result<PathBuf> {
     let executable = std::env::current_exe()?;
     // Resolve launch symlinks when possible. Replacing a running executable
@@ -255,40 +471,18 @@ fn adapter_path() -> Result<PathBuf> {
     } else {
         "vork-slang-filesystem"
     };
-    let directory = executable.parent().context("executable directory")?;
-    let mut packaged = directory.join(name);
-    // Cargo test executables and packaged profile workers live one directory
-    // below the CLI. They share that package's compiler companion.
-    if !packaged.is_file()
-        && matches!(
-            directory.file_name().and_then(|n| n.to_str()),
-            Some("examples" | "deps")
-        )
-    {
-        packaged = directory
-            .parent()
-            .context("compiler companion directory")?
-            .join(name);
-    }
-    // Cargo build scripts can compile bundled programs with the same
-    // companion. Their executable lives in <profile>/build/<crate-hash>/.
-    if !packaged.is_file()
-        && executable.file_stem().and_then(|n| n.to_str()) == Some("build-script-build")
-        && let Some(build) = directory.parent().filter(|p| p.ends_with("build"))
-    {
-        packaged = build.parent().context("Cargo profile directory")?.join(name);
+    if let Some(packaged) = adapter_path_for(&executable, name) {
+        return Ok(packaged);
     }
     // Installed release packages never execute a build-machine OUT_DIR path.
     #[cfg(any(debug_assertions, test))]
-    if !packaged.is_file() {
-        packaged = PathBuf::from(env!("VORK_SLANG_FILESYSTEM_ADAPTER"));
+    {
+        let adapter = PathBuf::from(env!("VORK_SLANG_FILESYSTEM_ADAPTER"));
+        if adapter.is_file() {
+            return Ok(adapter);
+        }
     }
-    let adapter = packaged;
-    ensure!(
-        adapter.is_file(),
-        "Slang filesystem adapter missing; reinstall the complete vork package"
-    );
-    Ok(adapter)
+    bail!("Slang filesystem adapter missing; reinstall the complete vork package")
 }
 
 /// A companion is private to one compiler worker thread. Slang's global
@@ -358,23 +552,104 @@ impl Worker {
         Ok(worker)
     }
 }
+struct ThreadWorker(Option<(blake3::Hash, Worker)>);
+
+impl Drop for ThreadWorker {
+    fn drop(&mut self) {
+        if let Some((key, worker)) = self.0.take() {
+            return_pooled_worker(key, worker);
+        }
+    }
+}
+
 thread_local! {
-    static WORKER: std::cell::RefCell<Option<(blake3::Hash, Worker)>> = const { std::cell::RefCell::new(None) };
+    static WORKER: std::cell::RefCell<ThreadWorker> = const { std::cell::RefCell::new(ThreadWorker(None)) };
+    #[cfg(test)]
+    static SKIP_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static WORKER_POOL: std::sync::OnceLock<Mutex<Vec<(blake3::Hash, Worker)>>> =
+    std::sync::OnceLock::new();
+
+fn worker_pool() -> &'static Mutex<Vec<(blake3::Hash, Worker)>> {
+    WORKER_POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_pooled_worker(key: Option<blake3::Hash>) -> Option<Worker> {
+    #[cfg(test)]
+    if SKIP_POOL.get() {
+        return None;
+    }
+    let key = key?;
+    let mut pool = worker_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let index = pool.iter().rposition(|(previous, _)| *previous == key)?;
+    Some(pool.remove(index).1)
+}
+
+fn take_live_pooled_worker(key: Option<blake3::Hash>, command: &Command, adapter: &Path) -> Result<Worker> {
+    loop {
+        match take_pooled_worker(key) {
+            Some(mut worker) => {
+                // Unregister before try_wait can reap a reclaimed child.
+                let reusable = worker.idle.take().is_none_or(crate::compile_memory::Idle::resume);
+                if reusable && worker.child.try_wait()?.is_none() {
+                    return Ok(worker);
+                }
+                drop(worker);
+            }
+            None => return Worker::start(command, adapter),
+        }
+    }
+}
+
+fn return_pooled_worker(key: blake3::Hash, worker: Worker) {
+    #[cfg(test)]
+    if SKIP_POOL.get() {
+        return;
+    }
+    let limit = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(16);
+    let mut pool = worker_pool().lock().unwrap_or_else(|e| e.into_inner());
+    pool.retain(|(previous, _)| *previous == key);
+    if pool.len() < limit {
+        pool.push((key, worker));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn isolate_worker<T>(run: impl FnOnce() -> T) -> T {
+    let _inproc = crate::inproc::isolate_guard();
+    let previous_skip = SKIP_POOL.replace(true);
+    let previous_worker = WORKER.with(|slot| slot.borrow_mut().0.take());
+    struct Guard(bool, Option<(blake3::Hash, Worker)>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            WORKER.with(|slot| slot.borrow_mut().0 = self.1.take());
+            SKIP_POOL.set(self.0);
+        }
+    }
+    let _guard = Guard(previous_skip, previous_worker);
+    run()
 }
 
 pub(super) fn compile(
     command: &Command,
     observations: Option<&Observations>,
+    work: crate::compile_memory::SlangWork,
 ) -> Result<(std::process::Output, Observations)> {
-    compile_unit(command, observations, None)
+    compile_unit(command, observations, None, work)
 }
 
 /// Rust-side opt-in to the checked sessions described in checked_imports.md.
 #[derive(Clone, Copy)]
 pub(super) enum CheckedImport<'a> {
     Identity,
+    IdProbe,
+    Probe,
     Effects,
     Wrapper,
+    Dual,
     Native(&'a str),
     Engine,
 }
@@ -403,26 +678,104 @@ impl<'a> CheckedImport<'a> {
         .then_some(Self::Identity)
     }
 
-    pub(super) fn codegen(probe: bool, precise: bool, optimize: bool, expected: Option<&InputIdentity>, source: &str) -> Option<Self> {
-        if probe || precise || optimize || !expected.is_some_and(InputIdentity::supplied_only) {
+    pub(super) fn codegen(probe: bool, precise: bool, _optimize: bool, expected: Option<&InputIdentity>, source: &str) -> Option<Self> {
+        if precise || !expected.is_some_and(InputIdentity::supplied_only) {
             return None;
+        }
+        if probe {
+            return Some(Self::Probe);
         }
         Some(if source.contains(EFFECTS_DECLARATION) { Self::Effects } else { Self::Wrapper })
     }
 
-    fn wire_name(self) -> &'a str {
+    pub(super) fn wire_name(self) -> &'a str {
         match self {
             Self::Identity => "@identity",
+            Self::IdProbe => "@idprobe",
+            Self::Probe => "@probe",
             Self::Effects => "@effects",
             Self::Wrapper => "@wrapper",
+            Self::Dual => "@dual",
             Self::Native(module) => module,
             Self::Engine => "@engine",
         }
     }
 }
 
-#[cfg(test)]
+pub(super) fn exit_status_ok() -> std::process::ExitStatus {
+    exit_status_from_ok(true)
+}
+
+pub(super) fn mark_checked_route_ordinary() {
+    CHECKED_ROUTE.with(|route| {
+        if route.borrow().is_some() {
+            route.replace(Some(b"ordinary".to_vec()));
+        }
+    });
+}
+
+fn exit_status_from_ok(ok: bool) -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(if ok { 0 } else { 1 << 8 })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(if ok { 0 } else { 1 })
+    }
+}
+
+fn write_depfiles(dependencies: &BTreeMap<PathBuf, Vec<PathBuf>>) -> Result<()> {
+    for (path, deps) in dependencies {
+        let mut text = String::from("output:");
+        for dep in deps {
+            text.push(' ');
+            text.push_str(
+                &dep.to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace(' ', "\\ ")
+                    .replace('#', "\\#"),
+            );
+        }
+        text.push('\n');
+        fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+pub(super) fn compile_unit_virtual(
+    executable: &Path,
+    root: &Path,
+    args: &[String],
+    checked_import: CheckedImport<'_>,
+    virtual_files: VirtualFiles,
+) -> Result<Option<crate::inproc::InMemoryResult>> {
+    #[cfg(test)]
+    if ORDINARY_ONLY.get() {
+        return Ok(None);
+    }
+    if let Ok(Some(res)) = crate::inproc::try_compile_checked(
+        executable,
+        root,
+        args,
+        checked_import,
+        Some(virtual_files),
+        true,
+    ) {
+        CHECKED_ROUTE.with(|route| {
+            if route.borrow().is_some() {
+                route.replace(Some(res.route.to_vec()));
+            }
+        });
+        return Ok(Some(res));
+    }
+    Ok(None)
+}
+
 thread_local! {
+    #[cfg(test)]
     static ORDINARY_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CHECKED_ROUTE: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
 }
@@ -435,25 +788,91 @@ pub(super) fn ordinary_only<T>(run: impl FnOnce() -> T) -> T {
     result
 }
 
-#[cfg(test)]
-pub(super) fn checked_route<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<u8>)> {
+#[doc(hidden)]
+pub fn checked_route<T>(run: impl FnOnce() -> Result<T>) -> Result<(T, Vec<u8>)> {
     CHECKED_ROUTE.with(|route| {
         assert!(route.replace(Some(Vec::new())).is_none());
         let result = run();
         let completed = route.take().unwrap();
+        let value = result?;
         ensure!(!completed.is_empty(), "missing checked-import route event");
-        Ok((result?, completed))
+        Ok((value, completed))
     })
 }
 
 pub(super) fn compile_unit(
-    command: &Command, observations: Option<&Observations>, checked_import: Option<CheckedImport<'_>>,
+    command: &Command,
+    observations: Option<&Observations>,
+    checked_import: Option<CheckedImport<'_>>,
+    work: crate::compile_memory::SlangWork,
 ) -> Result<(std::process::Output, Observations)> {
-    match compile_admitted(command, observations, checked_import, false) {
+    #[cfg(test)]
+    let checked_import = checked_import.filter(|_| !ORDINARY_ONLY.get());
+    let root = command
+        .get_current_dir()
+        .context("Slang request must have an owned working directory")?
+        .to_path_buf();
+    // Native material codegen runs concurrently across the callable bank. Give each
+    // worker a separate Slang process and retain its checked imports across jobs.
+    let in_process = checked_import.filter(|mode| !matches!(mode, CheckedImport::Native(_)));
+    let utf8_args: Option<Vec<String>> = command
+        .get_args()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect();
+    if let Some(args) = &utf8_args {
+        if let Some(obs) = observations
+            && args.iter().any(|a| a == "-E")
+            && !args.iter().any(|a| a == "-o" || a == "-depfile")
+            && let Ok((ok, stdout, stderr)) =
+                crate::inproc::preprocess(Path::new(command.get_program()), &root, args, obs)
+        {
+            return Ok((
+                std::process::Output {
+                    status: exit_status_from_ok(ok),
+                    stdout,
+                    stderr,
+                },
+                obs.clone(),
+            ));
+        }
+        if let Some(mode) = in_process
+            && observations.is_none()
+            && let Ok(Some(res)) = crate::inproc::try_compile_checked(
+                Path::new(command.get_program()),
+                &root,
+                args,
+                mode,
+                None,
+                false,
+            )
+        {
+            CHECKED_ROUTE.with(|route| {
+                if route.borrow().is_some() {
+                    route.replace(Some(res.route.to_vec()));
+                }
+            });
+            write_depfiles(&res.dependencies)?;
+            return Ok((
+                std::process::Output {
+                    status: exit_status_from_ok(true),
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                },
+                res.observations,
+            ));
+        }
+    }
+    let fallback_checked = if in_process.is_some() && observations.is_none() {
+        mark_checked_route_ordinary();
+        None
+    } else {
+        checked_import
+    };
+    match compile_admitted(command, observations, fallback_checked, work, false) {
         Err(error) if error.downcast_ref::<crate::compile_memory::Pressure>()
             .is_some_and(|pressure| pressure.concurrent) =>
         {
-            compile_admitted(command, observations, checked_import, true)
+            compile_admitted(command, observations, fallback_checked, work, true)
         }
         first => first,
     }
@@ -463,54 +882,17 @@ fn compile_admitted(
     command: &Command,
     observations: Option<&Observations>,
     checked_import: Option<CheckedImport<'_>>,
+    work: crate::compile_memory::SlangWork,
     alone: bool,
 ) -> Result<(std::process::Output, Observations)> {
     #[cfg(test)]
     let checked_import = checked_import.filter(|_| !ORDINARY_ONLY.get());
-    let permit = crate::compile_memory::slang(command, observations, alone);
+    let permit = crate::compile_memory::slang(work, observations, alone);
     let root = command
         .get_current_dir()
         .context("Slang request must have an owned working directory")?
         .to_path_buf();
-    let mut state = State {
-        root,
-        observations: observations.cloned().unwrap_or_default(),
-        replay: observations.is_some(),
-        unobserved: Vec::new(),
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-        dependencies: BTreeMap::new(),
-    };
-    if state.replay {
-        // Code generation may ask for the type/bytes of a canonical dependency
-        // which capture opened through an alias. These answers follow directly
-        // from the recorded identity and bytes; no new filesystem lookup occurs.
-        for (query, bytes) in observations.unwrap() {
-            if query.op != 0 {
-                continue;
-            }
-            let Some(bytes) = bytes else {
-                continue;
-            };
-            let identity = Query {
-                op: 1,
-                path: query.path.clone(),
-            };
-            let Some(Some(canonical)) = observations.unwrap().get(&identity) else {
-                continue;
-            };
-            let canonical_path = path(std::str::from_utf8(canonical)?);
-            for (op, value) in [(0, bytes.clone()), (1, canonical.clone()), (2, vec![1])] {
-                state
-                    .observations
-                    .entry(Query {
-                        op,
-                        path: canonical_path.clone(),
-                    })
-                    .or_insert(Some(value));
-            }
-        }
-    }
+    let mut state = State::new(root, observations, None);
     let adapter = adapter()?;
     // Replacing a toolchain/adapter or changing loader search state cannot keep
     // using the previously loaded compiler. Unidentifiable loaders get one-shot workers.
@@ -521,28 +903,30 @@ fn compile_admitted(
         hash.update(adapter_identity().ok()?.digest().as_bytes());
         Some(hash.finalize())
     });
-    let retained = WORKER.with(|slot| slot.borrow_mut().take());
+    let retained = WORKER.with(|slot| slot.borrow_mut().0.take());
     let mut worker = match retained {
         Some((previous, mut worker)) if Some(previous) == key => {
-            // Unregister before try_wait can reap a reclaimed child.
             let reusable = worker.idle.take().is_none_or(crate::compile_memory::Idle::resume);
             if reusable && worker.child.try_wait()?.is_none() {
                 worker
             } else {
                 drop(worker);
-                Worker::start(command, &adapter)?
+                take_live_pooled_worker(key, command, &adapter)?
             }
-        },
-        _ => Worker::start(command, &adapter)?,
+        }
+        other => {
+            if let Some((previous, worker)) = other {
+                return_pooled_worker(previous, worker);
+            }
+            take_live_pooled_worker(key, command, &adapter)?
+        }
     };
     let watch = permit.watch_child(worker.child.id());
     let input = &mut worker.input;
     let output = &mut worker.output;
     let exchange = (|| -> Result<i32> {
         if let Some(mode) = checked_import {
-            let tag = b"M";
-            #[cfg(test)]
-            let tag = if CHECKED_ROUTE.with(|route| route.borrow().is_some()) { b"T" } else { tag };
+            let tag = if CHECKED_ROUTE.with(|route| route.borrow().is_some()) { b"T" } else { b"M" };
             input.write_all(tag)?;
             put(input, mode.wire_name().as_bytes())?;
         } else {
@@ -589,7 +973,6 @@ fn compile_admitted(
                                 .or_default()
                                 .push(path(&String::from_utf8(bytes)?));
                         }
-                        #[cfg(test)]
                         4 => { CHECKED_ROUTE.with(|route| route.replace(Some(bytes))); }
                         _ => bail!("unknown Slang output channel"),
                     }
@@ -614,7 +997,7 @@ fn compile_admitted(
     // before releasing the permit or handing the code to an in-process driver.
     if status >= 0 && let Some(key) = key && let Some(idle) = crate::compile_memory::retain(worker.child.id()) {
         worker.idle = Some(idle);
-        WORKER.with(|slot| *slot.borrow_mut() = Some((key, worker)));
+        WORKER.with(|slot| slot.borrow_mut().0 = Some((key, worker)));
     } else {
         drop(worker);
     }
@@ -679,11 +1062,13 @@ mod tests {
                     "main", &[("main", "compute")], &["-target", "spirv"],
                 )?.compile()?;
                 ensure!(!output.is_empty(), "empty compiler output");
-                WORKER.with(|slot| assert!(slot.borrow().is_some()));
+                WORKER.with(|slot| assert!(slot.borrow().0.is_some()));
                 eprintln!("compiled; exiting thread with retained companion");
                 Ok(())
             });
             thread.join().expect("compiler thread panicked")?;
+            assert!(!worker_pool().lock().unwrap().is_empty());
+            worker_pool().lock().unwrap().clear();
             return Ok(());
         }
         // Keep a Windows loader-lock regression from hanging the test runner.
@@ -711,31 +1096,33 @@ mod tests {
 
     #[test]
     fn retained_global_session_keeps_requests_isolated() -> Result<()> {
-        let compiler = Compiler::discover();
-        let build = |value: &str| -> Result<Vec<u8>> {
-            compiler.prepare_modules(&[
-                ("main", "import helper; RWStructuredBuffer<float> result; [numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID){result[id.x]=value();}"),
-                ("helper", &format!("public float value() {{ return {value}; }}")),
-            ], "main", &[("main", "compute")], &["-target", "spirv"])?.compile()
-        };
-        let first = build("0.25")?;
-        let pid = WORKER.with(|slot| slot.borrow().as_ref().unwrap().1.child.id());
-        let second = build("0.75")?;
-        assert_ne!(first, second, "a retained module hid changed source");
-        assert_eq!(first, build("0.25")?);
-        assert_eq!(pid, WORKER.with(|slot| slot.borrow().as_ref().unwrap().1.child.id()));
-        // A killed compiler must be replaced without retaining any request state.
-        WORKER.with(|slot| -> Result<()> {
-            let mut slot = slot.borrow_mut();
-            let worker = &mut slot.as_mut().unwrap().1;
-            drop(worker.idle.take());
-            worker.child.kill()?;
-            worker.child.wait()?;
+        isolate_worker(|| {
+            let compiler = Compiler::discover();
+            let build = |value: &str| -> Result<Vec<u8>> {
+                compiler.prepare_modules(&[
+                    ("main", "import helper; RWStructuredBuffer<float> result; [numthreads(1,1,1)] void main(uint3 id:SV_DispatchThreadID){result[id.x]=value();}"),
+                    ("helper", &format!("public float value() {{ return {value}; }}")),
+                ], "main", &[("main", "compute")], &["-target", "spirv"])?.compile()
+            };
+            let first = build("0.25")?;
+            let pid = WORKER.with(|slot| slot.borrow().0.as_ref().unwrap().1.child.id());
+            let second = build("0.75")?;
+            assert_ne!(first, second, "a retained module hid changed source");
+            assert_eq!(first, build("0.25")?);
+            assert_eq!(pid, WORKER.with(|slot| slot.borrow().0.as_ref().unwrap().1.child.id()));
+            // A killed compiler must be replaced without retaining any request state.
+            WORKER.with(|slot| -> Result<()> {
+                let mut slot = slot.borrow_mut();
+                let worker = &mut slot.0.as_mut().unwrap().1;
+                drop(worker.idle.take());
+                worker.child.kill()?;
+                worker.child.wait()?;
+                Ok(())
+            })?;
+            assert_eq!(first, build("0.25")?);
+            assert_ne!(pid, WORKER.with(|slot| slot.borrow().0.as_ref().unwrap().1.child.id()));
             Ok(())
-        })?;
-        assert_eq!(first, build("0.25")?);
-        assert_ne!(pid, WORKER.with(|slot| slot.borrow().as_ref().unwrap().1.child.id()));
-        Ok(())
+        })
     }
 
     #[test]
@@ -752,12 +1139,12 @@ mod tests {
             "main",
             "-no-codegen",
         ]);
-        let (_, mut observations) = compile(&command, None)?;
+        let (_, mut observations) = compile(&command, None, crate::compile_memory::SlangWork::Frontend)?;
         observations.remove(&Query {
             op: 0,
             path: source,
         });
-        let error = compile(&command, Some(&observations)).unwrap_err();
+        let error = compile(&command, Some(&observations), crate::compile_memory::SlangWork::Frontend).unwrap_err();
         assert!(
             error.to_string().contains("uncaptured filesystem inputs"),
             "{error:#}"
@@ -853,5 +1240,49 @@ mod tests {
         assert!(unadmitted.is_file());
         assert_eq!(RevisionFiles::read(unadmitted).unwrap_err().kind(), std::io::ErrorKind::Other);
         assert_eq!(observe(&Query { op: 0, path: unadmitted.into() }), None);
+    }
+
+    #[test]
+    fn adapter_path_resolves_legacy_and_nightly_cargo_layouts() -> Result<()> {
+        let work = Workspace::new()?;
+        let profile = work.0.join("release");
+        fs::create_dir_all(&profile)?;
+        let companion = profile.join("vork-slang-filesystem");
+        fs::write(&companion, b"adapter")?;
+
+        let matching_exes = [
+            profile.join("vork"),
+            profile.join("examples/profile_conformance"),
+            profile.join("deps/vork_render-048dae7edb6e1474"),
+            profile.join("build/vork-render-3efe3ae0ad1c718d/build-script-build"),
+            profile.join("build/vork-render-3efe3ae0ad1c718d/build-script-custom.exe"),
+            profile.join("build/vork-render/88fb7e1c98434119/out/build_script_build"),
+            profile.join("build/vork-render/88fb7e1c98434119/out/build_script_custom.exe"),
+            profile.join("build/vork-render/048dae7edb6e1474/out/shader_contracts-048dae7edb6e1474"),
+        ];
+        for exe in &matching_exes {
+            assert_eq!(
+                adapter_path_for(exe, "vork-slang-filesystem").as_deref(),
+                Some(companion.as_path()),
+                "failed to resolve companion for {}",
+                exe.display(),
+            );
+        }
+
+        // Relocated or non-Cargo layouts must not fall back to an unrelated ancestor.
+        let non_matching_exes = [
+            profile.join("nested/vork"),
+            profile.join("build/vork-render/not-a-hash/out/vork"),
+            work.0.join("relocated/vork"),
+        ];
+        for exe in &non_matching_exes {
+            assert_eq!(
+                adapter_path_for(exe, "vork-slang-filesystem"),
+                None,
+                "unexpectedly resolved companion for {}",
+                exe.display(),
+            );
+        }
+        Ok(())
     }
 }

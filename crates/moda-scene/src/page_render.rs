@@ -1,37 +1,21 @@
-//! page_render.rs — port of the page-quad fill resolution the export /
-//! screenshot paths bake under every page (`pages_getPageRenderData`,
-//! `core/scene/scene.pages.ts:249-270`), plus its helpers
-//! `sampleRepresentativeShaderColor` (scene.pages.ts:210-237) and
-//! `averageHexColors` (scene.pages.ts:185-208).
+//! Page-quad solid fill resolution.
 //!
-//! WHY THIS EXISTS (WF5 v3 grind, shaders/page-background): the browser's
-//! export coordinator gets `pageData` from `scene.getPageRenderData()` and
-//! bakes `createPageBackgroundData(pageData)` for both the export and the
-//! agent-screenshot configs (`renderers/webgpu/export/WebGPUExportCoordinator.ts:267-331,605-650`).
-//! For a page whose top background layer is a shader paint, the quad UNDER
-//! the transient shader rectangle is NOT a stored colour — it is the
-//! "representative" color sampled from the shader params (the average of the
-//! first known palette key). A page-background shader whose own `background`
-//! param is the default transparent `#00000000` (shape-grid / shape-grid-dots)
-//! therefore composites its dots over that representative color, not over
-//! the page colour. Rendering the page colour instead (the old native behavior) made
-//! same-color dots invisible (canvas d463d8b5 page 4: dots #0B0C10 over page
-//! fill #0b0c10 vs the browser's avg(#0B0C10,#00F5FF) ≈ teal #058188 quad).
-//! Opaque page-bg shaders mask the divergence, which is why only the
-//! shape-grid family exposed it.
+//! Determines the solid background color drawn on a page quad beneath any
+//! page background fill layers.
 
 use crate::types::RawPage;
 
-/// `PAGE_DEFAULTS.backgroundColor` (`core/config/canvasDefaults.ts:147`).
+/// Default page background color.
 pub const PAGE_DEFAULT_BACKGROUND: &str = "#ffffff";
 
-/// The `fill` field of `PageRenderData` (`pageRenderFill`,
-/// `core/scene/scene.pages.ts`): the page quad's solid colour. The top
-/// background layer decides: a solid's colour string, a shader's
-/// representative colour (else the default), and the default under a
-/// gradient or image (the page's background rectangle draws over it). A page
-/// without a background has no quad: the empty string (the page system's
-/// `if (page.fill)` skips it).
+/// Resolve a page quad's solid fill color.
+///
+/// The top visible background layer decides: an opaque solid uses its color
+/// string, while a multi-layer stack whose top layer does not fully cover the
+/// layers below (or a gradient/image fill, which draws on the page background
+/// rectangle above the quad) falls back to [`PAGE_DEFAULT_BACKGROUND`]. A page
+/// with no visible background layer returns the empty string so the renderer
+/// skips drawing the quad.
 /// A colour string that may carry alpha (`#rgba`, `#rrggbbaa`, `rgba()`, `hsla()`, `transparent`).
 fn may_be_translucent(color: &str) -> bool {
     let c = color.trim().to_ascii_lowercase();
@@ -97,8 +81,7 @@ mod tests {
 
     #[test]
     fn solid_non_string_color_is_white() {
-        // Scene.pages.ts `typeof fill === 'string'` guard (an unresolved
-        // variable reference).
+        // Non-string color (e.g. an unresolved variable reference) falls back to white.
         let p = page_with(json!({"type": "solid", "color": {"type": "variable", "variableId": "v1"}}));
         assert_eq!(page_render_fill(&p), "#ffffff");
     }
@@ -128,10 +111,9 @@ mod tests {
 
     #[test]
     fn no_background_has_no_quad() {
-        // WebGPUPageSystem.ts `if (page.fill)`: the ENGINE skips the quad for
-        // '' (JS falsy). A page with no visible background layer (`fills: []`,
-        // every layer hidden) has none [Q5]; the white default of a colour
-        // page lives in the document codemod (024-paint-stacks).
+        // An empty string causes the renderer to skip the page quad. A page
+        // with no visible background layer (`fills: []` or all layers hidden)
+        // has no quad.
         assert_eq!(page_render_fill(&page(json!({"id": "p", "fills": []}))), "");
         let hidden = page(json!({"id": "p", "fills": [
             {"id": "fill-0", "visible": false, "paint": {"type": "solid", "color": "#123456"}}

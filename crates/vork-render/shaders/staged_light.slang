@@ -1,7 +1,4 @@
 import loop_bound;
-#ifdef VORK_NATIVE_CURVES
-import curve_geometry;
-#endif
 #ifdef VORK_PATH_CONTEXT
 // Position-dependent analytic source proposal; both direct strategies divide
 // by this same complete mixture mass at the scattering vertex.
@@ -11,49 +8,7 @@ uint pick_light(float2 u, float3 world, out float probability) {
     probability=pick.probability;
     return pick.identity;
 }
-// The shared evaluation's shadows at a path hit (lit stages): one shadow ray per
-// light toward a sampled point of it, seeded by `pixel`, as next events trace.
-struct PathShadows<V:IVariant,P:IProgram> : IShadows {
-#ifdef VORK_NATIVE_CURVES
-    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
-        return curve_strand_origin(path_scene,PathGeometry(path_words,path_hit_buffers),object,strand,world,error,outward,direction);
-    }
-#endif
-    static const bool probe_rays=true;
-    static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return true;}
-    static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
-    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
-    static uint sample_count() {return uint(frame.temporal.y);}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
-        let flags=lights[light].shadow_offsets[REG_LIGHT_RAY_WORD];
-        var rng=pixel_hash(index^pixel_hash(light)^pixel_hash(asuint(world.x))^pixel_hash(asuint(world.y))^pixel_hash(asuint(world.z)));
-#ifdef VORK_MEDIUM_WORK_LIMIT
-        PathMediumWork medium_work={VORK_MEDIUM_WORK_LIMIT,false};
-#endif
-        let attenuation=participating_transmittance(world,direction,distance,rng VORK_WORK_ARGUMENT,true);
-#ifndef VORK_PROPAGATION
-        if ((flags&REG_LIGHT_RAY_SHADOWED)==0u) {
-#ifdef VORK_MEDIUM_WORK_LIMIT
-            if(medium_work.failed) {medium_boundary_capped=true;}
-#endif
-            return attenuation;}
-#endif
-        let origin=surface_ray_origin(world,position_error,normal,direction);
-        let connection=surface_ray_connection(origin,world,direction,distance);
-        let result=attenuation*path_shadow_transmittance<V,P>(origin,connection.xyz,connection.w,lights[light].shadow_offsets[REG_LIGHT_RAY_LINK_WORD],(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u,0u,path_segment(path_air()),(flags&REG_LIGHT_RAY_SHADOWED)!=0u VORK_GAUSSIAN_SOURCE_ARGUMENT((uint2(0xffffffffu))) VORK_WORK_ARGUMENT);
-#ifdef VORK_MEDIUM_WORK_LIMIT
-        if(medium_work.failed) {medium_boundary_capped=true;}
-#endif
-        return result;
-    }
-    static const bool subsurface=true;
-    static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(path_scene,object,world,direction);}
-};
 
-float mis_power(float sampled, float other) {
-    if (sampled<=0.) {return 0.;}
-    let ratio=other/sampled;return 1./(1.+ratio*ratio);
-}
 bool path_event_hemisphere(Closure c,uint event,float3 direction,float3 face,float3 smooth) {
     if(event==REG_RAY_TRANSMISSION) {return dot(face,direction)<0. && dot(smooth,direction)<0.;}
     return (event==REG_RAY_DIFFUSE && c.geometry_thin_walled) || dot(smooth,direction)>0.;
@@ -65,8 +20,11 @@ float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 ge
         let event=i==0u ? REG_RAY_DIFFUSE : (i==1u ? REG_RAY_SPECULAR : REG_RAY_TRANSMISSION);
         if ((event==REG_RAY_TRANSMISSION && c.transmission_weight==0.) ||
             (contribution&event)==0u || !path_event_hemisphere(c,event,direction,geometric,prepared.smooth_normal)) {continue;}
-        let weight=light_pdf>0. ? mis_power(light_pdf,transport_pdf_mask(c,view,direction,event,prepared)) : 1.;
-        value+=transport_eval_mask(c,view,direction,event,prepared)*weight;
+        float pdf;
+        let response=transport_eval_and_pdf_mask(c,view,direction,event,prepared,light_pdf>0.,pdf);
+        if (!any(response!=float3(0.))) {continue;}
+        let weight=light_pdf>0. ? mis_power(light_pdf,pdf) : 1.;
+        value+=response*weight;
     }
     return value;
 }
@@ -74,75 +32,11 @@ float3 analytic_mis_response(Closure c, float3 view, float3 direction, float3 ge
 // Both strategies use the same joint event / solid-angle measure. Scaling by
 // the largest density avoids overflow for tiny or nearly edge-on emitters.
 uint mesh_emitters() {return asuint(path_settings.adaptive.y);}
-// Uniform solid angle on close triangles. The area swept around b fixes
-// the sampled meridian; uniform height on that meridian fixes the point.
-struct AngularTriangle { float3 a,b,c,delta,e1,e2; float omega; };
-float triangle_angle(float3 a,float3 b,float3 c) {
-    return 2.*atan2(abs(dot(a,cross(b,c))),1.+dot(a,b)+dot(b,c)+dot(c,a));
-}
-AngularTriangle angular_triangle(HitTriangle t,float3 from) {
-    AngularTriangle shape={};
-    let model=object_model(t.object);
-    shape.delta=from-mul(float4(t.c[0].POSITION,1.),model).xyz;
-    shape.e1=mul(float4(t.c[1].POSITION-t.c[0].POSITION,0.),model).xyz;
-    shape.e2=mul(float4(t.c[2].POSITION-t.c[0].POSITION,0.),model).xyz;
-    shape.a=normalize(-shape.delta);
-    shape.b=normalize(shape.e1-shape.delta);
-    shape.c=normalize(shape.e2-shape.delta);
-    // Ray-plane intersection amplifies direction error by the reciprocal
-    // cosine. Choose the fallback for the whole triangle, before drawing.
-    let face=normalize(cross(shape.e1,shape.e2));
-    if(min(abs(dot(face,shape.a)),min(abs(dot(face,shape.b)),abs(dot(face,shape.c))))<=1./2048.) return shape;
-    // The angular inverse and solid-angle determinant lose precision when a
-    // pair of corner rays nearly cancels. Use the area proposal (and its hit
-    // PDF) there. Keep at least twelve mantissa bits in 1 + dot(i,j).
-    let closest_to_opposite=min(dot(shape.a,shape.b),min(dot(shape.b,shape.c),dot(shape.c,shape.a)));
-    if(1.+closest_to_opposite<=1./2048.) return shape;
-    shape.omega=triangle_angle(shape.a,shape.b,shape.c);
-    if(!(shape.omega>.02 && shape.omega<5.5)) shape.omega=0.;
-    return shape;
-}
-float2 angular_barycentrics(AngularTriangle shape,float2 sample) {
-    let normal=normalize(cross(shape.a,shape.c));
-    let tangent=cross(normal,shape.a);
-    // For corner = a cos(phi) + tangent sin(phi), the solid-angle
-    // determinant gives cot(phi/2) = (k cot(omega/2) - b.t)/(1+a.b).
-    // Recover the corner from half-angle coordinates without a search.
-    float sine,cosine_half;
-    sincos(.5*sample.x*shape.omega,sine,cosine_half);
-    let y=(1.+dot(shape.a,shape.b))*sine;
-    let x=abs(dot(shape.b,normal))*cosine_half-dot(shape.b,tangent)*sine;
-    let corner=((x*x-y*y)*shape.a+(2.*x*y)*tangent)/(x*x+y*y);
-    let cosine=dot(corner,shape.b);
-    let z=1.-sample.y*(1.-cosine);
-    let axis=z*shape.b+sqrt(max(0.,1.-z*z))*normalize(corner-cosine*shape.b);
-    let h=cross(axis,shape.e2);
-    return float2(dot(shape.delta,h),dot(axis,cross(shape.delta,shape.e1)))/dot(shape.e1,h);
-}
 float mesh_pdf<V:IVariant>(DielectricHit hit, float3 from, float3 point, float3 face,bool unclamped) {
     if(hit.field) {return field_emitter_pdf<PathGeometry>(PathGeometry(path_words,path_hit_buffers),path_fields<V>(),hit.instance,from);}
-    let base=mesh_emitters();
-    if (path_words[base]==0u || path_words[base+3u+hit.instance]==0xffffffffu) {return 0.;}
-    let geometry=PathGeometry(path_words,path_hit_buffers);
-    let record=instance_hit_record(geometry,hit.instance);
-    float area;
-    let kind=hit_geometry_kind(geometry,record);
-    if(kind==REG_HIT_KIND_SPHERE) {
-        let pose=point_pose(geometry,record,hit.primitive);
-        let local=mul(hit.world_to_object,float4(point,1.));
-        area=sphere_emitter_area(pose.w,normalize(local-pose.xyz),(float3x3)object_model(hit.object),(float3x3)hit.world_to_object);
-    } else if(kind==REG_HIT_KIND_DISC) {
-        area=disc_emitter_area(point_pose(geometry,record,hit.primitive).w,point_disc_normal(geometry,record,hit.primitive),
-            (float3x3)object_model(hit.object),(float3x3)hit.world_to_object);
-    } else {
-        let triangle=hit_triangle<PathGeometry>(geometry,hit.instance,hit.primitive,hit.object,hit.world_to_object);
-        if(unclamped) {
-            let shape=angular_triangle(triangle,from);
-            if(shape.omega>0.) return emitter_mesh_probability<PathGeometry>(geometry,base,hit.instance,hit.primitive,path_emitter_weights)/shape.omega;
-        }
-        area=triangle_emitter_area(triangle);
-    }
-    return emitter_mesh_pdf<PathGeometry>(PathGeometry(path_words,path_hit_buffers),base,hit.instance,area,from,point,face)*emitter_mesh_probability<PathGeometry>(PathGeometry(path_words,path_hit_buffers),base,hit.instance,hit.primitive,path_emitter_weights);
+    return emitter_mesh_surface_pdf<PathGeometry>(
+        PathGeometry(path_words,path_hit_buffers),mesh_emitters(),path_emitter_weights,
+        hit.instance,hit.primitive,hit.object,hit.world_to_object,from,point,face,unclamped);
 }
 uint continuation_mask(uint bounce, uint diffuse, uint glossy, uint transmission) {
     if (bounce>=path_settings.bounces.x) {return 0u;}
@@ -247,32 +141,4 @@ bool segment_event_hemisphere(Closure c,uint event,float3 direction,float3 geome
     return (event==REG_RAY_DIFFUSE && c.geometry_thin_walled) ||
         (event==REG_RAY_TRANSMISSION)==(dot(geometric,direction)<0.);
 }
-#ifdef VORK_PROPAGATION
-// Sample launch solid angle, then follow the same authored segments as beauty.
-// Its PDF stays in launch coordinates: no inverse bending map or endpoint
-// Jacobian is assumed. Small emitters can have high variance.
-// Finite analytic lights keep their own shadow links and shadow-enable flag.
-// Evaluate their shape along the authored path; no straight endpoint PDF is used.
-float3 segment_analytic<V:IVariant,P:IProgram>(float3 origin,float3 direction,uint light,uint transparent,DielectricSegment optical,float optical_length,inout uint rng VORK_GAUSSIAN_SOURCE_PARAMETER VORK_WORK_PARAMETER) {
-    let l=light_values<V>(light);
-    let flags=lights[light].shadow_offsets[REG_LIGHT_RAY_WORD];
-    let shadowed=(flags&REG_LIGHT_RAY_SHADOWED)!=0u;
-    var escaped=false;var previous_distance=0.;var throughput=float3(1.);
-    PropagationCycle cycle={};
-    for(uint steps=0u;;steps++) {
-        if(loop_exhausted(steps,REG_FLIGHT_DISPATCH_STEPS,REG_LOOP_SITE_ANALYTIC_FLIGHT)) return float3(0.);
-        if(!escaped && flight_repeats(cycle,origin,direction,previous_distance,0.,throughput,rng)) return float3(0.);
-        float limit;float3 transfer;
-        if(!propagation_segment(origin,direction,escaped,previous_distance,limit,transfer)) return float3(0.);
-        throughput*=transfer;
-        var distance=limit;float3 radiance;
-        let found=emitter_segment_hit<V>(l,origin,direction,distance,radiance);
-        throughput*=straight_participating_transmittance(origin,direction,distance,rng VORK_WORK_ARGUMENT,optical.object,true)*segment_attenuation(optical,distance);
-        if(shadowed) throughput*=straight_shadow_transmittance<V,P>(origin,direction,distance,lights[light].shadow_offsets[REG_LIGHT_RAY_LINK_WORD],(flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u,transparent,optical VORK_GAUSSIAN_SOURCE_ARGUMENT(launch_point) VORK_WORK_ARGUMENT);
-        if(found) return throughput*path_spectrum(radiance,true)*connection_arrival(optical_length,distance,optical.ior);
-        if(limit==REG_FP32_MAX || !any(throughput>float3(0.))) return float3(0.);
-        origin+=direction*limit;optical_length+=limit*optical.ior;
-    }
-}
-#endif
 #endif

@@ -40,8 +40,9 @@ pub(crate) const VEC_ARENA_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Snapshot of the cache counters, flat-merged into the residency stats JSON as
 /// `vec_arena_*` keys (mirrors the `tess_*` / `text_*` counter conventions).
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
-pub struct VecArenaStats {
+pub(crate) struct VecArenaStats {
     pub entries: u64,
     pub bytes: u64,
     pub hits: u64,
@@ -70,8 +71,11 @@ pub(crate) struct VecArenaCache<V> {
     budget_bytes: usize,
     tick: u64,
     enabled: bool,
+    #[cfg(test)]
     hits: u64,
+    #[cfg(test)]
     misses: u64,
+    #[cfg(test)]
     evictions: u64,
 }
 
@@ -83,8 +87,11 @@ impl<V: Clone> VecArenaCache<V> {
             budget_bytes,
             tick: 0,
             enabled: true,
+            #[cfg(test)]
             hits: 0,
+            #[cfg(test)]
             misses: 0,
+            #[cfg(test)]
             evictions: 0,
         }
     }
@@ -130,11 +137,17 @@ impl<V: Clone> VecArenaCache<V> {
         match self.map.get_mut(&key) {
             Some(e) if e.content_len == content_len => {
                 e.tick = self.tick;
-                self.hits += 1;
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
                 Some(e.value.clone())
             }
             _ => {
-                self.misses += 1;
+                #[cfg(test)]
+                {
+                    self.misses += 1;
+                }
                 None
             }
         }
@@ -179,11 +192,15 @@ impl<V: Clone> VecArenaCache<V> {
             };
             if let Some(e) = self.map.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
-                self.evictions += 1;
+                #[cfg(test)]
+                {
+                    self.evictions += 1;
+                }
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn stats(&self) -> VecArenaStats {
         VecArenaStats {
             entries: self.map.len() as u64,

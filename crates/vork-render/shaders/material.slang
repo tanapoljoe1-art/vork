@@ -68,15 +68,22 @@ float material_occlusion<V:IVariant>(Varying v, MaterialUv m) {
 // Current local bounds enclose every triangle used by raster and ray queries.
 // gamma(7) covers non-FMA interpolation, triangle intersection (NVIDIA's 3u
 // extent bound), and each affine transform. Keep absolute products before sums
-// so translated geometry does not lose its uncertainty through cancellation.
+// so translated geometry does not lose its uncertainty through cancellation,
+// and scale before summing or transforming so huge finite bounds do not
+// overflow to Inf and turn into NaN through zero matrix entries.
 float3 surface_position_error(uint object,float3 world) {
     let base=objects[object].reserved+6u;
     let lo=float3(asfloat(material_words[base]),asfloat(material_words[base+1u]),asfloat(material_words[base+2u]));
     let hi=float3(asfloat(material_words[base+3u]),asfloat(material_words[base+4u]),asfloat(material_words[base+5u]));
-    let magnitude=max(abs(lo),abs(hi));let span=abs(hi-lo);
-    let extent=max(span.x,max(span.y,span.z));
+    let g=REG_FP32_GAMMA7;
+    let g_lo=g*lo;let g_hi=g*hi;
+    let g_magnitude=max(abs(g_lo),abs(g_hi));
+    let g_span=abs(g_hi-g_lo);
+    let g_extent=max(g_span.x,max(g_span.y,g_span.z));
     let model=object_model(object);let inverse=transpose(object_normal(object));
-    let local_error=REG_FP32_GAMMA7*(magnitude+extent+mul(float4(abs(world),1.),abs(inverse)).xyz);
-    return mul(float4(local_error,0.),abs(model)).xyz
-        +REG_FP32_GAMMA7*mul(float4(magnitude,1.),abs(model)).xyz;
+    let raw_local=g_magnitude+g_extent+mul(float4(g*abs(world),g),abs(inverse)).xyz;
+    let local_error=select(isfinite(raw_local),raw_local,float3(REG_FP32_MAX));
+    let world_error=mul(float4(local_error,0.),abs(model)).xyz
+        +mul(float4(g_magnitude,g),abs(model)).xyz;
+    return select(isfinite(world_error),world_error,float3(REG_FP32_MAX));
 }

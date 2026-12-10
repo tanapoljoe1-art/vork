@@ -44,7 +44,7 @@ pub(super) fn retire(
         let Some(opened) = open_regular(&source) else {
             continue;
         };
-        let Ok(record) = serde_json::from_reader::<_, Value>(opened) else {
+        let Ok(record) = read_record::<Value>(opened) else {
             continue;
         };
         let Ok(head) = serde_json::from_value::<Head>(record.clone()) else {
@@ -65,8 +65,43 @@ pub(super) fn retire(
             continue;
         }
         run.inputs.refuse(std::iter::once(&source))?;
+        // Only frames whose recorded files remain intact on disk survive into
+        // split completion receipts. Deleted or externally modified frames are
+        // already incomplete; any untouched sibling channels stay vouched for
+        // via `progress.retired` below.
+        let mut by_frame: BTreeMap<u32, Vec<&Value>> = BTreeMap::new();
+        for file in files {
+            if let Some(i) = frame_of(&run.path, &file["name"])
+                && !replaced.contains(&i)
+            {
+                by_frame.entry(i).or_default().push(file);
+            }
+        }
         let mut groups: Vec<RangeInclusive<u32>> = Vec::new();
-        for i in indices.into_iter().filter(|i| !replaced.contains(i)) {
+        let mut surviving = HashSet::new();
+        for (i, frame_files) in by_frame {
+            let mut verified = Vec::with_capacity(frame_files.len());
+            for file in frame_files {
+                let Some(name) = stored_bytes(&file["name"]) else {
+                    verified.clear();
+                    break;
+                };
+                let Some(entry) = entries.get(name.as_slice()) else {
+                    verified.clear();
+                    break;
+                };
+                if payload_digest(&run.dir.join(entry))
+                    .is_none_or(|digest| file["sha256"] != digest)
+                {
+                    verified.clear();
+                    break;
+                }
+                verified.push(name);
+            }
+            if verified.is_empty() {
+                continue;
+            }
+            surviving.extend(verified);
             if let Some(last) = groups.last_mut()
                 && last.end().checked_add(1) == Some(i)
             {
@@ -76,7 +111,6 @@ pub(super) fn retire(
             }
         }
         let mut fragments = Vec::new();
-        let mut surviving = HashSet::new();
         for group in groups {
             let target = sidecar(&run.path, "meta.json", Some(&group));
             let mut part = record.clone();
@@ -87,21 +121,6 @@ pub(super) fn retire(
                 })
                 .cloned()
                 .collect();
-            for file in part["files"].as_array().unwrap() {
-                let name =
-                    stored_bytes(&file["name"]).context("invalid sequence receipt filename")?;
-                let entry = entries
-                    .get(name.as_slice())
-                    .with_context(|| format!("missing frame listed by {}", source.display()))?;
-                let path = run.dir.join(entry);
-                anyhow::ensure!(
-                    payload_digest(&path).is_some_and(|digest| file["sha256"] == digest),
-                    "cannot split {}: {} no longer matches its recorded digest",
-                    source.display(),
-                    path.display()
-                );
-                surviving.insert(name);
-            }
             if let Some(rows) = part["frames"].as_array_mut() {
                 rows.retain(|row| row_index(row).is_some_and(|i| group.contains(&i)));
             }
@@ -121,7 +140,7 @@ pub(super) fn retire(
                 }
             }
             if open_regular(&target)
-                .and_then(|f| serde_json::from_reader::<_, Value>(f).ok())
+                .and_then(|f| read_record::<Value>(f).ok())
                 .as_ref()
                 == Some(&part)
             {
@@ -165,7 +184,7 @@ pub(super) fn retire(
         move_noclobber(&source, &aside)?;
         crash_point("retire", &source);
         if open_regular(&aside)
-            .and_then(|f| serde_json::from_reader::<_, Value>(f).ok())
+            .and_then(|f| read_record::<Value>(f).ok())
             .as_ref()
             != Some(&record)
         {

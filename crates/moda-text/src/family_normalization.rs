@@ -1,5 +1,4 @@
-//! Conservative font-family name normalization — the Rust mirror of
-//! `utils/fonts/familyNormalization.ts`.
+//! Conservative font-family name normalization.
 //!
 //! A family name that misses an exact catalog lookup is very often a name for a
 //! family we DO host, spelled the way some importer wrote it: a weight encoded as
@@ -20,16 +19,9 @@
 //! `font_resolver.py` is no longer quite this verbatim: it also matches a family
 //! whose spelling differs only in spacing or hyphens, so a PDF's camelCase-split
 //! `Jet Brains Mono` finds the catalog's `JetBrains Mono`. That belongs to the
-//! importer, which writes the CATALOG's spelling into the canvas — a stored node
+//! importer, which writes the catalog's spelling into the node — a stored node
 //! never carries the fuzzy spelling, so this path never resolves one. Do not
-//! mirror it here: at render time it would apply to names no importer vetted.
-//!
-//! The weight table mirrors `parse_font_family_weight`
-//! (`backend/app/services/pptx/font_utils.py`) 1:1.
-//!
-//! **This file and its TypeScript twin MUST stay in step**: the WASM/native renderer
-//! resolves families here while the editor UI and the export lane resolve them in
-//! TS. A divergence means the canvas and the exported file render different fonts.
+//! add fuzzy matching here: at render time it would apply to names no importer vetted.
 
 /// How faithful a candidate is to what the user asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +43,8 @@ pub struct FamilyCandidate {
     pub kind: CandidateKind,
 }
 
-/// `_WEIGHT_VARIANTS` (`backend/app/services/pptx/font_utils.py`), lowercased and
-/// ordered longest-first so "extra bold" wins over "bold".
+/// Weight suffix table, lowercased and ordered longest-first so `"extra bold"`
+/// wins over `"bold"`.
 const WEIGHT_SUFFIXES: &[(&str, i64)] = &[
     ("extra light", 200),
     ("ultra light", 200),
@@ -80,8 +72,8 @@ const WEIGHT_SUFFIXES: &[(&str, i64)] = &[
 
 const ITALIC_SUFFIXES: &[&str] = &["italic", "oblique"];
 
-/// `RENAMED_FAMILY_ALIASES` (`familyNormalization.ts`). Sources are lowercase;
-/// every target is a family the catalog actually hosts. These are RENAMES of the
+/// Known typeface renames (lowercase source → catalog family name). Every
+/// target is a family the catalog actually hosts; these are renames of the
 /// same typeface, never lookalike substitutions.
 const RENAMED_FAMILY_ALIASES: &[(&str, &str)] = &[
     ("source sans pro", "Source Sans 3"),
@@ -124,8 +116,8 @@ pub fn is_theme_font_token(raw: &str) -> bool {
 }
 
 /// `ABCDEF+Roboto` — the six-letter subset tag PDF embedders prepend.
-/// `>= 7` (not `> 7`) so a bare `"ABCDEF+"` strips to empty exactly as the TS
-/// regex does; a shorter/longer tag or a lowercase letter is not one.
+/// Uses `>= 7` (not `> 7`) so a bare `"ABCDEF+"` strips to empty; a shorter or
+/// longer tag or a lowercase letter is not a subset prefix.
 fn strip_subset_prefix(name: &str) -> &str {
     let bytes = name.as_bytes();
     if bytes.len() >= 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase()) {
@@ -135,8 +127,8 @@ fn strip_subset_prefix(name: &str) -> &str {
     }
 }
 
-/// Foundry tags on PostScript names, only ever stripped after a lowercase letter
-/// (the TS `(?<=[a-z])(PSMT|MT|PS)$`).
+/// Foundry tags on PostScript names, only ever stripped after an ASCII
+/// lowercase letter (`(?<=[a-z])(PSMT|MT|PS)$`).
 fn strip_vendor_suffix(name: &str) -> &str {
     for tag in ["PSMT", "MT", "PS"] {
         if let Some(head) = name.strip_suffix(tag) {
@@ -154,12 +146,9 @@ fn strip_vendor_suffix(name: &str) -> &str {
 
 /// `TimesNewRoman` → `Times New Roman`, `IBMPlexSans` → `IBM Plex Sans`.
 ///
-/// Mirrors the two TS regexes: split lower/digit→Upper, then acronym→Titlecase.
-/// The case tests are deliberately ASCII-ONLY, because the TS side uses the ASCII
-/// character classes `([a-z0-9])([A-Z])` / `([A-Z]+)([A-Z][a-z])`. Using Unicode
-/// `char::is_lowercase` here would split `"CaféSans"` in Rust but not in TS, and a
-/// space-free family name with a non-ASCII letter would then resolve in the primary
-/// renderer while missing in the editor and the export lane.
+/// Splits lower/digit→Upper, then acronym→Titlecase, using ASCII character
+/// classes (`[a-z0-9][A-Z]` / `[A-Z]+[A-Z][a-z]`) so non-ASCII letters like
+/// `"CaféSans"` are not split unexpectedly.
 fn de_camel(name: &str) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len() + 4);
@@ -312,7 +301,7 @@ fn post_script_split(name: &str) -> Option<SuffixSplit> {
 }
 
 /// Ordered, conservative reinterpretations of a family name that missed the
-/// catalog. `familyNameCandidates` (`familyNormalization.ts`).
+/// catalog.
 pub fn family_name_candidates(raw: &str) -> Vec<FamilyCandidate> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -400,7 +389,6 @@ mod tests {
 
     #[test]
     fn strips_weight_suffixes_and_keeps_the_weight() {
-        // Mirrors the TS suite; the weight table is the backend's.
         for (raw, base, weight) in [
             ("Open Sans Light", "Open Sans", 300),
             ("Roboto Thin", "Roboto", 100),
@@ -503,9 +491,8 @@ mod tests {
         assert!(names("MT").is_empty());
     }
 
-    /// The TS `deCamel` uses ASCII character classes, so a non-ASCII lowercase
-    /// letter must NOT trigger a split here either — otherwise a space-free family
-    /// name resolves in the primary renderer and misses in the editor/export lane.
+    /// `de_camel` uses ASCII character classes, so a non-ASCII lowercase
+    /// letter must not trigger a split.
     #[test]
     fn de_camel_splits_on_ascii_only_matching_the_ts_regexes() {
         assert_eq!(de_camel("TimesNewRoman"), "Times New Roman");

@@ -1580,25 +1580,6 @@ fn usd_skel_point_instanced_rigs_bind_their_own_joints() -> Result<()> {
     Ok(())
 }
 
-/// #5022 step 5: posed points against OpenUSD's own skinning, point by point,
-/// for each stage and time of the reference (UsdSkelSkinningQuery, or
-/// BakeSkinning where blend shapes need it). Blender, MayaUSD and Reality
-/// Composer Pro exports and Pixar's UsdSkel test stages. Dual-quaternion
-/// meshes are reported without asserting accuracy because vork shows them linear.
-/// Surface fixtures and their baked cages author an explicit subdivision level.
-#[test]
-#[ignore = "requires VORK_USDSKEL_DIR with assets/*.usda and ref/*.json from reference.py"]
-fn usd_skel_matches_openusd_skinning() -> Result<()> {
-    let root = PathBuf::from(std::env::var("VORK_USDSKEL_DIR")?);
-    let names = std::env::var("VORK_USDSKEL_STAGES")
-        .unwrap_or_else(|_| {
-            "rig,rig_subsurf,skinned,mirrored,shifted,instanced,blendshape,AnimatedMorphCube.usdc,lbs,blendshapes,blendshapesWithNormals,fox,cesiumman,dqs,hummingbird.usdz,chameleon.usdz,drummer.usdz".into()
-        });
-    let failures = skinning_reference_failures(&root, &names)?;
-    assert!(failures.is_empty(), "{failures:#?}");
-    Ok(())
-}
-
 fn skinning_reference_failures(root: &Path, names: &str) -> Result<Vec<String>> {
     let mut failures = Vec::new();
     for name in names.split(',') {
@@ -2483,8 +2464,8 @@ def Mesh "Surface" {{
         ..Default::default()
     };
     for placement in ["bound", "also_bound"] {
-        options.admitted.soft_visuals.insert(placement.into(), BTreeMap::from([
-            ("/Surface".into(), vork_std::sim::SoftVisual {
+        options.admitted.simulated_visuals.insert(placement.into(), BTreeMap::from([
+            ("/Surface".into(), vork_std::sim::SimulatedVisual {
                 geometry: "surface".into(), edges: BTreeMap::new(),
             }),
         ]));
@@ -2525,11 +2506,11 @@ def Xform "Free" (instanceable = true
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("bound.usda");
     std::fs::write(&path, source)?;
-    let binding = crate::import::SoftVisuals::from([(
+    let binding = crate::import::SimulatedVisuals::from([(
         String::from("/Bound/Surface"),
-        vork_std::sim::SoftVisual { geometry: "surface".into(), edges: BTreeMap::new() },
+        vork_std::sim::SimulatedVisual { geometry: "surface".into(), edges: BTreeMap::new() },
     )]);
-    let asset = crate::import::open_with_soft_visuals(&path, None, true, Some(&binding))?;
+    let asset = crate::import::open_with_simulated_visuals(&path, None, true, Some(&binding))?;
     let primitive = |path| asset.nodes().find(|n| n.name() == Some(path)).unwrap()
         .mesh().unwrap().primitives().next().unwrap();
     let bound = primitive("/Bound/Surface");

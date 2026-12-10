@@ -132,7 +132,7 @@ pub(crate) fn panicked(what: &str, payload: Box<dyn std::any::Any + Send>) -> an
 /// met while installing a scene.
 /// The causes are for crates below vork-render and for results the device hands
 /// back; vork-render code attaches a FailureKind where it knows one.
-pub(crate) fn kind(error: &anyhow::Error) -> Option<FailureKind> {
+pub fn kind(error: &anyhow::Error) -> Option<FailureKind> {
     own_kind(error).or_else(|| listed(error).and_then(kind))
 }
 fn own_kind(error: &anyhow::Error) -> Option<FailureKind> {
@@ -165,7 +165,13 @@ pub fn suggests_setup(error: &anyhow::Error) -> bool {
 /// known to be the scene's: it exits 4 with the device, encoder and setup failures.
 pub fn exit_code(error: &anyhow::Error) -> u8 {
     match kind(error) {
-        Some(FailureKind::Usage | FailureKind::Output) => 2,
+        Some(
+            FailureKind::Usage
+            | FailureKind::InvalidView
+            | FailureKind::NoOpenScene
+            | FailureKind::Requires3dScene
+            | FailureKind::Output,
+        ) => 2,
         Some(FailureKind::Scene) => 3,
         Some(FailureKind::BufferValue) => 6,
         Some(FailureKind::Device | FailureKind::Setup) => 4,

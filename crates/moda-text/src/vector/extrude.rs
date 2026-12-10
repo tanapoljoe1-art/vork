@@ -1,38 +1,34 @@
-//! Solid 3D extrude wall geometry for vector text — the Rust port of
-//! `renderers/webgpu/text/vector/vectorTextExtrude.ts` (task #142).
+//! Solid 3D extrude wall geometry for vector text.
 //!
-//! The extrude effect is a SWEPT side wall behind a crisp analytic front
-//! face — NOT a copy stack. Each glyph outline edge is swept from the front
+//! The extrude effect is a swept side wall behind a crisp analytic front
+//! face — not a copy stack. Each glyph outline edge is swept from the front
 //! face (offset 0) to the back (offset = depth at angle), producing one quad
 //! (two triangles) per flattened outline segment: together one continuous
 //! wall, drawn once through the solid triangles-in-local-space pipeline
 //! (`VectorOpPipeline::Tess`). The front face is the node's own fill, drawn
-//! on top by the normal fill passes (vectorTextExtrude.ts:4-22).
+//! on top by the normal fill passes.
 //!
-//! Outline flattening mirrors `glyphTessellation.ts`'s
-//! `flattenCommandsToRings` byte-for-byte: outlines are flattened at a fixed
-//! 256 px size (`EXTRUDE_FLATTEN_PX`, flatness 0.3 px) then normalized back
-//! to em — one fixed resolution, no pixel bucketing, because the wall is a
-//! side surface (vectorTextExtrude.ts:33-42). Contours are cached per glyph
-//! on `OtjsFont` (`glyph_em_contours`), the per-font partition of the
-//! browser's global `CONTOUR_CACHE` keyed `${fontKey}|${glyphIndex}`.
+//! Outlines are flattened at a fixed 256 px size (`EXTRUDE_FLATTEN_PX`,
+//! flatness 0.3 px) then normalized back to em — one fixed resolution, no
+//! pixel bucketing, because the wall is a side surface. Contours are cached
+//! per glyph on `OtjsFont` (`glyph_em_contours`).
 
 use std::rc::Rc;
 
 use crate::vector::curves::PathCommand;
 use crate::vector::otjs::{OtjsFont, ShapeError};
 
-/// `EXTRUDE_FLATTEN_PX` / `EXTRUDE_FLATNESS_PX` (vectorTextExtrude.ts:36-37).
+/// Fixed pixel size and flatness tolerance used to flatten glyph outlines for extrusion.
 pub const EXTRUDE_FLATTEN_PX: f64 = 256.0;
 pub const EXTRUDE_FLATNESS_PX: f64 = 0.3;
-/// `MAX_FLATTEN_DEPTH` (glyphTessellation.ts:8).
+/// Maximum recursive subdivision depth when flattening Beziers.
 const MAX_FLATTEN_DEPTH: u32 = 16;
 
-/// `Ring` (glyphTessellation.ts:5-6): a closed contour as flat points.
+/// A closed contour represented as flat 2D points.
 pub type Ring = Vec<[f64; 2]>;
 
-/// `distToSegment` (glyphTessellation.ts:228-235): perpendicular distance to
-/// the infinite line through a→b (point distance for degenerate segments).
+/// Perpendicular distance from `(px, py)` to the infinite line through `a→b`
+/// (point distance for degenerate segments).
 fn dist_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
     let dx = bx - ax;
     let dy = by - ay;
@@ -43,7 +39,7 @@ fn dist_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 
     ((px - ax) * dy - (py - ay) * dx).abs() / len2.sqrt()
 }
 
-/// `flattenQuad` (glyphTessellation.ts:168-192).
+/// Recursively flatten a quadratic Bezier onto `ring` within `flatness`.
 #[allow(clippy::too_many_arguments)]
 fn flatten_quad(
     ring: &mut Ring,
@@ -70,7 +66,7 @@ fn flatten_quad(
     flatten_quad(ring, mx, my, bx, by, x1, y1, flatness, depth + 1);
 }
 
-/// `flattenCubic` (glyphTessellation.ts:194-226).
+/// Recursively flatten a cubic Bezier onto `ring` within `flatness`.
 #[allow(clippy::too_many_arguments)]
 fn flatten_cubic(
     ring: &mut Ring,
@@ -132,8 +128,8 @@ fn flatten_cubic(
     );
 }
 
-/// `flattenCommandsToRings` (glyphTessellation.ts:129-166): rings with fewer
-/// than 3 points are dropped (degenerate; no wall area).
+/// Flatten path commands into closed polyline rings; rings with fewer than
+/// 3 points are dropped (degenerate; no wall area).
 pub fn flatten_commands_to_rings(commands: &[PathCommand], flatness: f64) -> Vec<Ring> {
     let mut rings: Vec<Ring> = Vec::new();
     let mut ring: Option<Ring> = None;
@@ -197,11 +193,9 @@ pub fn flatten_commands_to_rings(commands: &[PathCommand], flatness: f64) -> Vec
     rings
 }
 
-/// Em-normalized contours from em-normalized path commands —
-/// `getGlyphEmContours`'s flatten step (vectorTextExtrude.ts:49-65): scale
-/// to `EXTRUDE_FLATTEN_PX` (the browser's `glyph.getPath(0, 0, 256)`),
-/// flatten at 0.3 px, scale back. ×256 / ÷256 are exact in binary FP, so the
-/// round-trip matches the browser's `x * inv` bit-for-bit.
+/// Flatten em-normalized path commands into em-normalized contours: scale to
+/// `EXTRUDE_FLATTEN_PX` (256 px), flatten at 0.3 px, and scale back. Multiplying
+/// and dividing by 256 are exact in binary floating point.
 pub fn em_contours_from_commands(commands_em: &[PathCommand]) -> Vec<Ring> {
     let s = EXTRUDE_FLATTEN_PX;
     let scaled: Vec<PathCommand> = commands_em
@@ -240,8 +234,8 @@ pub fn em_contours_from_commands(commands_em: &[PathCommand]) -> Vec<Ring> {
         .collect()
 }
 
-/// `ExtrudePlacedGlyph` (vectorTextExtrude.ts:25-31) — a glyph placed by the
-/// fill walk, retained for wall sweeping when an extrude pass is active.
+/// A glyph placed by the fill walk, retained for wall sweeping when an extrude
+/// pass is active.
 pub struct ExtrudePlacedGlyph {
     pub font: Rc<OtjsFont>,
     pub gid: u32,
@@ -258,10 +252,9 @@ pub struct ExtrudePlacedGlyph {
     pub xform: crate::vector::ops::GlyphXform,
 }
 
-/// `buildExtrudeWallTriangles` (vectorTextExtrude.ts:76-103): sweep every
-/// placed glyph's outline by `depth_px` at `angle_deg` (node-LOCAL y-down:
-/// 0° = right, 90° = down) into a flat `[x0,y0, x1,y1, ...]` triangle list —
-/// two triangles per outline segment. Depth is in local px (NOT em-scaled).
+/// Sweep every placed glyph's outline by `depth_px` at `angle_deg` (node-local
+/// y-down: 0° = right, 90° = down) into a flat `[x0, y0, x1, y1, ...]` triangle
+/// list — two triangles per outline segment. Depth is in local px (not em-scaled).
 /// An outline read failure unwinds like any other vector-path throw
 /// (renderWithVector's catch → whole-node MSDF fallback).
 pub fn build_extrude_wall_triangles(
@@ -273,9 +266,8 @@ pub fn build_extrude_wall_triangles(
     if depth_px <= 0.0 {
         return Ok(tris);
     }
-    // NOT `to_radians()`: the browser computes `(angleDeg * Math.PI) / 180`
-    // (vectorTextExtrude.ts:79); `to_radians()` is `x * (PI/180)` which can
-    // differ in the last ULP, breaking byte parity with the oracle.
+    // Compute `(angle_deg * PI) / 180` directly rather than `to_radians()` for
+    // deterministic ULP rounding.
     let angle_rad = angle_deg * std::f64::consts::PI / 180.0;
     let dx = angle_rad.cos() * depth_px;
     let dy = angle_rad.sin() * depth_px;
@@ -286,13 +278,12 @@ pub fn build_extrude_wall_triangles(
         }
         // KineticText: a glyph at opacity 0 contributes ZERO on every
         // pass, extrude included — emit no walls for it. NOTE the extrude lane
-        // honors opacity as BINARY visibility, not continuous alpha: the walls are
+        // honors opacity as binary visibility, not continuous alpha: the walls are
         // tessellated through `VectorOpPipeline::Tess`, whose triangles carry no
-        // per-vertex alpha (only the pass-level `VectorOp.opacity`), and the
-        // browser oracle (`vectorTextExtrude.ts`) predates per-glyph opacity and
-        // has the same structure. So a partial-opacity glyph (e.g. 0.5) fades on
-        // the analytic fill/effect passes but its extrude wall stays solid — a
-        // known limitation; continuous wall opacity would need a per-vertex-alpha
+        // per-vertex alpha (only the pass-level `VectorOp.opacity`). So a
+        // partial-opacity glyph (e.g. 0.5) fades on the analytic fill/effect
+        // passes while its extrude wall stays solid — a known limitation;
+        // continuous wall opacity would need a per-vertex-alpha
         // Tess ABI, deferred past this foundation slice.
         if g.xform.opacity <= 0.0 {
             continue;
@@ -335,8 +326,7 @@ pub fn build_extrude_wall_triangles(
                     g.pen_x + b[0] * g.font_size_px,
                     g.baseline_y + b[1] * g.font_size_px,
                 );
-                // Quad [a, b, b+d, a+d] as two triangles. No backface
-                // distinction (vectorTextExtrude.ts:94-99).
+                // Quad [a, b, b+d, a+d] as two triangles (no backface culling).
                 tris.extend_from_slice(&[
                     ax as f32,
                     ay as f32,

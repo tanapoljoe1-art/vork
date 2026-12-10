@@ -1,13 +1,11 @@
-//! CJK wrap segmentation — port of
-//! `renderers/webgpu/text/vector/cjkLineBreaking.ts`. The coverage split +
-//! font fallback that used to live here (`cjkFallback.ts`) moved to
-//! `script_fallback.rs` when main generalized it per-script (Phase 3,
-//! `scriptFallback.ts`); script classification is `unicode_scripts.rs`.
+//! CJK wrap segmentation and kinsoku line-breaking rules. Per-script coverage
+//! splitting and fallback live in `script_fallback.rs`; script classification
+//! lives in `unicode_scripts.rs`.
 
 use crate::paragraph_format::{LineBreak, LineBreaking, WordBreak};
 
-/// JS `/\s/` (the exact set RegExp matches): used by `scriptFallback.ts`,
-/// `vectorLayout.normalizeTextForShaping` and `segmentTextForWrap`.
+/// ECMAScript `/\s/` whitespace predicate used by `script_fallback`,
+/// `normalize_text_for_shaping`, and `segment_text_for_wrap`.
 pub fn js_whitespace(ch: char) -> bool {
     matches!(
         ch,
@@ -28,7 +26,7 @@ pub fn is_no_break_space(ch: char) -> bool {
     matches!(ch, '\u{00A0}' | '\u{2007}' | '\u{202F}')
 }
 
-/// `CJK_BREAKABLE_RANGES` (cjkLineBreaking.ts:17-33).
+/// Codepoint ranges where CJK characters allow line-break opportunities.
 const CJK_BREAKABLE_RANGES: &[(u32, u32)] = &[
     (0x2e80, 0x2fdf),
     (0x3000, 0x30ff),
@@ -44,7 +42,7 @@ const CJK_BREAKABLE_RANGES: &[(u32, u32)] = &[
     (0x20000, 0x3ffff),
 ];
 
-/// `isCjkBreakableCodepoint` (cjkLineBreaking.ts:36-41).
+/// Whether `cp` falls in a CJK breakable range.
 pub fn is_cjk_breakable_codepoint(cp: u32) -> bool {
     CJK_BREAKABLE_RANGES
         .iter()
@@ -52,7 +50,7 @@ pub fn is_cjk_breakable_codepoint(cp: u32) -> bool {
 }
 
 /// Closing brackets and quotes and sentence punctuation: never at a line's start under any `line-break` but
-/// `anywhere` (UAX #14 CL, CP, IS, EX and the closing QU). `KINSOKU_ALWAYS_NO_START` in cjkLineBreaking.ts.
+/// `anywhere` (UAX #14 CL, CP, IS, EX and the closing QU).
 const KINSOKU_ALWAYS_NO_START: CharSet =
     CharSet::new(")]}）］｝〉》」』】〕〗〙〛｠｣”’»›〞〟、。，．,.:;!?！？｡､");
 /// Kept off a line's start by `normal` and `strict` (UAX #14 NS, CJ, IN and PO): small kana, the prolonged sound
@@ -60,8 +58,7 @@ const KINSOKU_ALWAYS_NO_START: CharSet =
 const KINSOKU_NORMAL_NO_START: CharSet = CharSet::new("ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯーｰ々ゝゞヽヾ〻・：；･‥…〜～％%ﾞﾟ");
 /// Kept off a line's start by `strict` only: hyphens and doubled exclamation / question marks.
 const KINSOKU_STRICT_NO_START: CharSet = CharSet::new("‐–゠‼⁇⁈⁉");
-/// Opening brackets and quotes: never at a line's end (UAX #14 OP and the opening QU). `KINSOKU_NO_END` in
-/// cjkLineBreaking.ts.
+/// Opening brackets and quotes: never at a line's end (UAX #14 OP and the opening QU).
 const KINSOKU_NO_END: CharSet = CharSet::new("([{（［｛〈《「『【〔〖〘〚｟｢“‘«‹〝");
 
 /// A kinsoku set: its ASCII members as a bit mask, the rest scanned. Most text is ASCII, and scanning the UTF-8 lists
@@ -145,7 +142,6 @@ fn is_regional_indicator(ch: char) -> bool {
 }
 
 /// Dashes a line may break AFTER inside a word (UAX #14 HY / BA / B2): hyphen-minus, hyphen, en dash, em dash.
-/// `isBreakAfterDash` in cjkLineBreaking.ts.
 pub fn is_break_after_dash(ch: char) -> bool {
     matches!(ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}')
 }
@@ -168,8 +164,8 @@ enum Letter {
     Cjk,
 }
 
-/// `segmentTextForWrap` (cjkLineBreaking.ts): split a space-free word into wrap tokens, a break opportunity
-/// between each two. Tokens concatenate back to `text`.
+/// Split a space-free word into wrap tokens with a break opportunity
+/// between each pair. Tokens concatenate back to `text`.
 ///
 /// - Whitespace runs are tokens of their own; a no-break space ([`is_no_break_space`]) joins the tokens on both
 ///   sides (`line-break: anywhere` still breaks around it).
@@ -386,7 +382,6 @@ mod tests {
 
     #[test]
     fn no_break_spaces_hold_their_neighbours() {
-        // cjkLineBreaking.ts `isNoBreakSpace` (textBreakRules.test.ts has the same cases).
         assert_eq!(seg("30\u{202F}mg"), ["30\u{202F}mg"]);
         assert_eq!(seg("1\u{2007}000\u{00A0}€"), ["1\u{2007}000\u{00A0}€"]);
         assert_eq!(seg("«\u{202F}oui\u{202F}»"), ["«\u{202F}oui\u{202F}»"]);

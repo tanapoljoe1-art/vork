@@ -19,7 +19,7 @@ pub(crate) use shading::{Coordinates, SourceColorSpace, TextureInput, texture_in
 pub(crate) use vork_usd::is_file;
 pub use vork_usd::{usd_component, validate_reader};
 use vork_usd::{Scene, Stage};
-pub(super) fn dependencies(
+pub(crate) fn dependencies(
     path: &Path,
     bytes: &[u8],
     read: impl FnMut(&Path) -> Result<Vec<u8>>,
@@ -52,12 +52,12 @@ pub(crate) fn published_dependencies(
     dependencies(path, &bytes, |layer| Ok(files.source(layer).read()?))
 }
 
-pub(super) fn open(
+pub(crate) fn open(
     path: &Path,
     bytes: &[u8],
     files: Option<&crate::asset_revision::SourceFiles>,
     animation: bool,
-    soft_visuals: Option<&super::SoftVisuals>,
+    simulated_visuals: Option<&super::SimulatedVisuals>,
 ) -> Result<gltf::Gltf> {
     let scene = Scene::read(path, bytes, |p| {
         Ok(if let Some(files) = files {
@@ -66,7 +66,7 @@ pub(super) fn open(
             vork_inputs::bytes(p)?.to_vec()
         })
     })?;
-    stage::lower(&scene, path, animation, soft_visuals)
+    stage::lower(&scene, path, animation, simulated_visuals)
 }
 
 fn loss(file: &Path, path: &str, field: &str, message: &str) {

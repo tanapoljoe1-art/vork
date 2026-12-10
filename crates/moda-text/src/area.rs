@@ -215,8 +215,7 @@ impl AreaSpec {
         &self.frames[self.index.min(self.frames.len().saturating_sub(1))]
     }
 
-    /// Parse the resolved area input the renderers and the editor both build (see `moda_engine::text_area` and
-    /// `utils/text/areaTextResolve.ts`):
+    /// Parse the resolved area input (`moda_engine::text_area`):
     ///
     /// ```json
     /// { "index": 1, "frames": [ { "width": 200, "height": 300, "autoHeight": false, "verticalAlign": "top",

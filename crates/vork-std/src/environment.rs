@@ -263,28 +263,7 @@ fn asset_reference(absolute: &Path, scene_dir: &Path) -> Result<PathBuf> {
     Ok(absolute.to_path_buf())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Options {
-    file: String,
-    output: String,
-    #[serde(default)]
-    scene_dir: Option<PathBuf>,
-    #[serde(default = "name")]
-    name: String,
-    #[serde(default)]
-    color_space: Option<String>,
-    #[serde(default)]
-    fps: Option<vork_time::Time>,
-    #[serde(default = "threshold")]
-    threshold: f32,
-}
-fn name() -> String {
-    "environment".into()
-}
-fn threshold() -> f32 {
-    10.
-}
+use vork_scene::libraries::std_helpers::EnvironmentImageOptions as Options;
 fn options(argument: &str) -> Result<Options> {
     let o: Options = serde_json::from_str(argument).context("read environment arguments")?;
     ensure!(
@@ -403,17 +382,13 @@ pub fn prepare(
     let bytes =
         std::fs::read(&o.file).with_context(|| format!("read environment image {}", o.file))?;
     let decode_image = || -> Result<image::Rgb32FImage> {
-        let mut image = image::load_from_memory_with_format(&bytes, format)
+        let mut image = crate::hdr::load_from_memory_with_format(&bytes, format)
             .with_context(|| format!("decode environment image {}", o.file))?
             .into_rgb32f();
         if srgb {
             for p in image.pixels_mut() {
                 for v in &mut p.0 {
-                    *v = if *v <= 0.04045 {
-                        *v / 12.92
-                    } else {
-                        ((*v + 0.055) / 1.055).powf(2.4)
-                    };
+                    *v = vork_scene::v2::srgb_to_linear(*v);
                 }
             }
         }
@@ -526,45 +501,7 @@ fn sequence_attributes() -> exr::prelude::LayerAttributes {
 // Follow symlinks and identify hard links without retaining one open file per
 // frame. Only missing paths lack an identity; other errors must stop the write.
 fn file_identity(path: &Path) -> std::io::Result<Option<(u64, u128)>> {
-    let identity: std::io::Result<_> = (|| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = std::fs::metadata(path)?;
-            Ok((metadata.dev(), metadata.ino() as u128))
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-            };
-            let file = std::fs::File::open(path)?;
-            let mut info = FILE_ID_INFO::default();
-            // SAFETY: the live file owns the handle and info is a writable,
-            // correctly sized FILE_ID_INFO for the requested information class.
-            let ok = unsafe {
-                GetFileInformationByHandleEx(
-                    file.as_raw_handle(),
-                    FileIdInfo,
-                    (&mut info as *mut FILE_ID_INFO).cast(),
-                    std::mem::size_of::<FILE_ID_INFO>() as u32,
-                )
-            };
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok((
-                info.VolumeSerialNumber,
-                u128::from_le_bytes(info.FileId.Identifier),
-            ))
-        }
-    })();
-    match identity {
-        Ok(identity) => Ok(Some(identity)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    vork_inputs::path_file_identity(path)
 }
 
 /// The host supplies the opened source files and streams decoded frames; std owns splitting.
@@ -1008,6 +945,39 @@ mod tests {
         assert!((clocks["keys"][2][1].as_f64().unwrap() - 2.5).abs() < 1e-6);
         assert!(root.join("weighted.000002.exr").exists());
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_accepts_rgbe_radiance_hdr() -> Result<()> {
+        let mut pixels = vec![image::Rgb([1.0f32, 2.0, 4.0]); 64 * 32];
+        pixels[16 * 64 + 32] = image::Rgb([1000.0, 500.0, 250.0]);
+        let mut radiance = Vec::new();
+        image::codecs::hdr::HdrEncoder::new(&mut radiance).encode(&pixels, 64, 32)?;
+        let rest = radiance
+            .strip_prefix(b"#?RADIANCE\n")
+            .context("encoded HDR starts with #?RADIANCE")?;
+        let mut rgbe = Vec::with_capacity(b"#?RGBE\n".len() + rest.len());
+        rgbe.extend_from_slice(b"#?RGBE\n");
+        rgbe.extend_from_slice(rest);
+
+        let dir = tempfile::tempdir()?;
+        let rad_path = dir.path().join("rad.hdr");
+        let rgbe_path = dir.path().join("rgbe.hdr");
+        let rad_out = dir.path().join("rad-weight.exr");
+        let rgbe_out = dir.path().join("rgbe-weight.exr");
+        std::fs::write(&rad_path, &radiance)?;
+        std::fs::write(&rgbe_path, &rgbe)?;
+
+        let rad_arg = serde_json::json!({"file": rad_path, "output": rad_out, "scene_dir": dir.path()}).to_string();
+        let rgbe_arg = serde_json::json!({"file": rgbe_path, "output": rgbe_out, "scene_dir": dir.path()}).to_string();
+        let rad_res: serde_json::Value = serde_json::from_str(&prepare(&rad_arg, |_| None, |_, _| {})?)?;
+        let rgbe_res: serde_json::Value = serde_json::from_str(&prepare(&rgbe_arg, |_| None, |_, _| {})?)?;
+        assert_eq!(rgbe_res["nodes"], rad_res["nodes"]);
+        assert_eq!(
+            image::open(&rgbe_out)?.into_rgba32f().into_raw(),
+            image::open(&rad_out)?.into_rgba32f().into_raw(),
+        );
         Ok(())
     }
 }

@@ -4,7 +4,10 @@ import closure;
 import vork_material_table;
 import material_layout;
 import variant;
-#if defined(VORK_CAMERA_SPLIT) || defined(VORK_MEDIUM_CAMERA_COVERAGE)
+#if defined(VORK_CAMERA_SPLIT) || defined(VORK_QUEUED_PATH) || defined(VORK_SURFACE_SLANG_OUTLINE)
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
 Closure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3 tangent) {
     var c=closure_defaults(normal,tangent);
     c.base_weight=material_value(r,0u);
@@ -125,3 +128,20 @@ Closure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3
     return c;
 }
 #endif
+Closure material_boundary_inputs<V:IVariant>(uint r, MaterialUv m) {
+    Closure c={};
+    c.base_color=material_color<V>(r,1u,1u,m);
+    c.base_metalness=material_float<V>(r,2u,4u,m);
+    c.specular_weight=material_float<V>(r,3u,5u,m);
+    c.specular_ior=material_float<V>(r,7u,11u,m);
+    c.transmission_weight=material_float<V>(r,8u,12u,m);
+    c.transmission_color=material_color<V>(r,9u,13u,m);
+    c.transmission_depth=material_float<V>(r,10u,16u,m);
+    c.coat_weight=material_float<V>(r,16u,26u,m);
+    c.fuzz_weight=material_float<V>(r,22u,34u,m);
+    c.thin_film_weight=V.has_film ? material_float<V>(r,27u,43u,m) : 0.;
+    c.geometry_thin_walled=material_value(r,47u)>.5;
+    c.transmission_dispersion_scale=material_float<V>(r,36u,60u,m);
+    c.transmission_dispersion_abbe_number=material_float<V>(r,37u,61u,m);
+    return c;
+}

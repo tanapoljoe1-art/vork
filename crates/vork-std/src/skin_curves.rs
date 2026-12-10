@@ -164,6 +164,10 @@ pub(super) fn evaluate(argument: &str) -> Result<String> {
             let root = delta[first];
             for point in &mut delta[first..first + length as usize] {
                 *point = std::array::from_fn(|i| point[i] - root[i]);
+                ensure!(
+                    point.iter().all(|x| x.is_finite()),
+                    "strand offsets exceed finite geometry range"
+                );
             }
             first += length as usize;
         }
@@ -280,6 +284,65 @@ mod tests {
         assert_eq!(
             result["buffers"]["fur_weights"]["data"],
             json!([[0.75, 0.25, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn attachment_rejects_non_finite_strand_offsets() -> Result<()> {
+        for positions in [
+            json!([[-3e38, 0, 0], [3e38, 0, 0]]),
+            json!([[3e38, 0, 0], [-3e38, 0, 0]]),
+            json!([[0, -3e38, 0], [0, 0, 0], [0, 3e38, 0]]),
+            json!([[0, 0, 3e38], [0, 0, -3e38]]),
+        ] {
+            let count = positions.as_array().unwrap().len();
+            let args = json!({
+                "name": "h",
+                "attachment": {
+                    "node": "m",
+                    "seeds": [{"triangle": 0, "barycentric": [1, 0, 0]}]
+                },
+                "POSITION": positions,
+                "widths": vec![0.1; count],
+                "curve_vertex_counts": [count]
+            });
+            let error = evaluate(&args.to_string()).unwrap_err().to_string();
+            assert_eq!(error, "strand offsets exceed finite geometry range");
+        }
+
+        let second_strand = json!({
+            "name": "h",
+            "attachment": {
+                "node": "m",
+                "seeds": [
+                    {"triangle": 0, "barycentric": [1, 0, 0]},
+                    {"triangle": 0, "barycentric": [0, 1, 0]}
+                ]
+            },
+            "POSITION": [[0, 0, 0], [1, 0, 0], [-3e38, 0, 0], [3e38, 0, 0]],
+            "widths": [0.1, 0.1, 0.1, 0.1],
+            "curve_vertex_counts": [2, 2]
+        });
+        assert_eq!(
+            evaluate(&second_strand.to_string()).unwrap_err().to_string(),
+            "strand offsets exceed finite geometry range"
+        );
+
+        let finite = json!({
+            "name": "h",
+            "attachment": {
+                "node": "m",
+                "seeds": [{"triangle": 0, "barycentric": [1, 0, 0]}]
+            },
+            "POSITION": [[1, 2, 3], [4, 6, 8]],
+            "widths": [0.1, 0.1],
+            "curve_vertex_counts": [2]
+        });
+        let result: serde_json::Value = serde_json::from_str(&evaluate(&finite.to_string())?)?;
+        assert_eq!(
+            result["buffers"]["h_offset"]["data"],
+            json!([[0.0, 0.0, 0.0], [3.0, 4.0, 5.0]])
         );
         Ok(())
     }

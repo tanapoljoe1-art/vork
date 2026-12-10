@@ -63,6 +63,8 @@ pub(crate) fn target(destinations: &[OutputDestination]) -> Result<Target> {
             }
             let asked = Target::of(destination);
             let display = asked.display;
+            ensure!(crate::output_run::Destination::of(&destination.file) != crate::output_run::Destination::Jpeg || display == OutputDisplay::Srgb,
+                "JPEG requires sRGB output");
             // An SDR display shows unit white at code value one; its luminance is the viewer's. The fields are
             // refused there whatever they say, 100 included: what is authored decides, not what it resolves to.
             ensure!(display.is_hdr() || (destination.peak_luminance.is_none() && destination.reference_white.is_none()),
@@ -119,6 +121,8 @@ impl RawColor {
     pub(crate) fn reference_domain(self) -> &'static str {
         if self.display_referred { "display" } else { "scene" }
     }
+    /// Whether the picture's stored colour values match the source values verbatim.
+    pub(crate) fn is_identity(self) -> bool { self.conversion.is_identity() }
     /// One unassociated colour in the storage space.
     pub(crate) fn store(self, rgb: [f32; 3]) -> [f32; 3] { self.conversion.apply(rgb) }
     /// One associated pixel in the storage space. Between linear spaces the conversion is a matrix: it commutes

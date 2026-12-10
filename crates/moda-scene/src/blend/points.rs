@@ -7,7 +7,7 @@ use crate::value::{json, Value};
 // Path points (PathNode JSON `points` ↔ internal repr) + flatten/resample
 // ---------------------------------------------------------------------------
 
-/// PathNode point (`core/scene/nodes.ts` PathPoint), JSON-backed.
+/// PathNode point, JSON-backed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BlendPathPoint {
     Move {
@@ -110,8 +110,7 @@ impl BlendPathPoint {
         }
     }
 
-    /// Apply an affine to anchors AND control points
-    /// (`utils/pathTransformHelpers.transformPathPointsWithAffine`).
+    /// Apply an affine transform to anchors and control points.
     pub fn apply_affine(&self, m: crate::types::Affine) -> BlendPathPoint {
         let ap = |x: f64, y: f64| transform::apply_point((x, y), m);
         match self {
@@ -149,8 +148,8 @@ impl BlendPathPoint {
                 large_arc,
                 sweep,
             } => {
-                // Production transformPathPoints translates arc anchors only
-                // (radii untouched) — blends never carry arcs in practice.
+                // Arc transforms translate the anchor only (radii untouched);
+                // blends never carry arcs in practice.
                 let (x, y) = ap(*x, *y);
                 BlendPathPoint::Arc {
                     x,
@@ -165,8 +164,7 @@ impl BlendPathPoint {
         }
     }
 
-    /// Translate by (dx, dy) — anchors and control points
-    /// (blendUtils.ts:993-1017 absolute-point mapping).
+    /// Translate anchors and control points by `(dx, dy)`.
     pub fn offset(&self, dx: f64, dy: f64) -> BlendPathPoint {
         self.apply_affine(transform::translate(dx, dy))
     }
@@ -174,7 +172,7 @@ impl BlendPathPoint {
 
 const DEFAULT_CURVE_SEGMENTS: usize = 16;
 
-/// `flattenPathToPolyline` (`core/utils/pathSampling.ts:11-103`).
+/// Flatten a path point sequence into a polyline, sampling curves and arcs.
 pub fn flatten_path_to_polyline(points: &[BlendPathPoint], closed: bool) -> Vec<(f64, f64)> {
     let mut result: Vec<(f64, f64)> = Vec::new();
     let mut current: Option<(f64, f64)> = None;
@@ -250,7 +248,7 @@ pub fn flatten_path_to_polyline(points: &[BlendPathPoint], closed: bool) -> Vec<
                     result.push((*x, *y));
                 }
                 Some(c) => {
-                    // tessellateArc (arcUtils.ts:149-189), 8 segs/quadrant.
+                    // Tessellate elliptical arc at 8 segments per quadrant.
                     let arc = ArcParams {
                         rx: *rx, ry: *ry, x_axis_rotation: *x_axis_rotation,
                         large_arc: *large_arc, sweep: *sweep, x: *x, y: *y,

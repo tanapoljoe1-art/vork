@@ -794,6 +794,17 @@ impl super::Device {
         &self.shared.raw
     }
 
+    /// Attach a Vulkan debug object name when `VK_EXT_debug_utils` is enabled
+    /// (and record it for device-fault reporting).
+    ///
+    /// # Safety
+    ///
+    /// `object` must be a valid handle created from this device and externally
+    /// synchronized for the duration of the call.
+    pub unsafe fn set_object_name<H: vk::Handle>(&self, object: H, name: &str) {
+        unsafe { self.shared.set_object_name(object, name) };
+    }
+
     pub fn variable_descriptor_count_enabled(&self) -> bool {
         self.shared.private_caps.variable_descriptor_count
     }
@@ -2440,7 +2451,7 @@ impl crate::Device for super::Device {
         let raw = unsafe { self.shared.raw.create_pipeline_cache(&info, None) }
             .map_err(super::map_host_device_oom_err)?;
 
-        Ok(super::PipelineCache { raw, incremental: Default::default() })
+        Ok(super::PipelineCache { raw, seeded: desc.data.is_some(), incremental: Default::default() })
     }
     fn pipeline_cache_validation_key(&self) -> Option<[u8; 16]> {
         Some(self.shared.pipeline_cache_validation_key)
@@ -2587,8 +2598,7 @@ impl crate::Device for super::Device {
     unsafe fn pipeline_cache_get_data(&self, cache: &super::PipelineCache) -> Option<Vec<u8>> {
         // Keep the cache size stable across the driver's size query and fill.
         // Creations take a read guard and merges take a write guard on this lock.
-        let _exclusive = cache.incremental.write();
-        unsafe { self.raw_device().get_pipeline_cache_data(cache.raw) }.ok()
+        self.export_pipeline_cache(cache).ok()
     }
 
     unsafe fn get_acceleration_structure_build_sizes<'a>(

@@ -1,5 +1,5 @@
 {
- "_comment": "Catalog SUBSET (full entries for vendored families only — run-variant snapping needs the complete variant list per family, core/config/msdfFonts.ts:79-114). dump-linebox loads this via setFontCatalog. Families absent here but present in families-index.json with msdf_ready=true need a fetch-fonts re-run.",
+ "_comment": "Catalog subset for test fixtures (full variant lists for vendored families).",
  "platform_fonts": [
   {
    "family_id": "9bac53df-b802-4b23-a83d-18db37029c65",

@@ -89,10 +89,7 @@ struct Version {
     len: u64,
     modified: SystemTime,
     changed: SystemTime,
-    #[cfg(unix)]
-    identity: (u64, u64),
-    #[cfg(windows)]
-    identity: (u64, [u8; 16]),
+    identity: (u64, u128),
 }
 
 #[cfg(unix)]
@@ -107,7 +104,7 @@ fn version(_: &Path, meta: &std::fs::Metadata) -> Option<Version> {
         len: meta.len(),
         modified: meta.modified().ok()?,
         changed,
-        identity: (meta.dev(), meta.ino()),
+        identity: (meta.dev(), meta.ino().into()),
     })
 }
 
@@ -115,8 +112,8 @@ fn version(_: &Path, meta: &std::fs::Metadata) -> Option<Version> {
 fn version(path: &Path, _: &std::fs::Metadata) -> Option<Version> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
-        FILE_BASIC_INFO, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FileBasicInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+        FILE_BASIC_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
 
     // Query the kernel change time, which advances even when the write time is
@@ -129,7 +126,6 @@ fn version(path: &Path, _: &std::fs::Metadata) -> Option<Version> {
     let handle = file.as_raw_handle();
     let mut filesystem = [0u16; 8];
     let mut basic = FILE_BASIC_INFO::default();
-    let mut id = FILE_ID_INFO::default();
     // SAFETY: the handle is live and each output points to its correctly sized buffer.
     let reliable = unsafe {
         GetVolumeInformationByHandleW(handle, std::ptr::null_mut(), 0,
@@ -140,11 +136,8 @@ fn version(path: &Path, _: &std::fs::Metadata) -> Option<Version> {
             && GetFileInformationByHandleEx(handle, FileBasicInfo,
                 (&mut basic as *mut FILE_BASIC_INFO).cast(),
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32) != 0
-            && GetFileInformationByHandleEx(handle, FileIdInfo,
-                (&mut id as *mut FILE_ID_INFO).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32) != 0
     };
-    if !reliable || basic.ChangeTime <= 0 || id.FileId.Identifier == [0; 16] {
+    if !reliable || basic.ChangeTime <= 0 {
         return None;
     }
     let change = u64::try_from(basic.ChangeTime).ok()?;
@@ -152,11 +145,12 @@ fn version(path: &Path, _: &std::fs::Metadata) -> Option<Version> {
         .checked_sub(Duration::from_secs(11_644_473_600))?
         .checked_add(Duration::new(change / 10_000_000, (change % 10_000_000) as u32 * 100))?;
     let metadata = file.metadata().ok()?;
+    let identity = vork_inputs::file_identity(&file, &metadata)?;
     Some(Version {
         len: metadata.len(),
         modified: metadata.modified().ok()?,
         changed,
-        identity: (id.VolumeSerialNumber, id.FileId.Identifier),
+        identity,
     })
 }
 

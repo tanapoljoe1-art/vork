@@ -1,8 +1,6 @@
 use super::*;
-use std::{
-    f64::consts::{FRAC_PI_2, TAU},
-    ffi::CStr,
-};
+use std::ffi::CStr;
+use vork_std::shapes::{SHAPE_LONGITUDES, SPHERE_RINGS, azimuth, capsule_profile, frustum_side_normal};
 
 pub(super) fn supported(kind: &str) -> bool {
     matches!(
@@ -62,13 +60,12 @@ impl Shape {
 
     /// Revolve bottom-to-top cross sections (radius, z, radial normal, z normal).
     fn revolve(&mut self, profile: &[[f64; 4]], caps: bool) {
-        const SIDES: usize = 32;
         let mut normals = Vec::new();
         let mut rings = Vec::new();
         for &[r, z, nr, nz] in profile {
             let mut ring = Vec::new();
-            for j in 0..if r == 0. { 1 } else { SIDES } {
-                let (sin, cos) = (TAU * j as f64 / SIDES as f64).sin_cos();
+            for j in 0..if r == 0. { 1 } else { SHAPE_LONGITUDES } {
+                let [cos, sin] = azimuth(j, SHAPE_LONGITUDES);
                 ring.push(self.point([r * cos, r * sin, z]));
                 normals.push([nr * cos, nr * sin, nz]);
             }
@@ -76,8 +73,8 @@ impl Shape {
         }
         for pair in rings.windows(2) {
             let (bottom, top) = (&pair[0], &pair[1]);
-            for j in 0..SIDES {
-                let k = (j + 1) % SIDES;
+            for j in 0..SHAPE_LONGITUDES {
+                let k = (j + 1) % SHAPE_LONGITUDES;
                 let a = bottom[j % bottom.len()];
                 let b = bottom[k % bottom.len()];
                 let c = top[k % top.len()];
@@ -169,23 +166,17 @@ pub(super) fn read(input: &mesh::MeshInput<'_>, prim: usize, kind: &str) -> Resu
             };
             if positive(r) && (positive(h) || h == 0. && matches!(kind, "Sphere" | "Capsule")) {
                 match kind {
-                    "Cylinder" => shape.revolve(&[[r, -h, 1., 0.], [r, h, 1., 0.]], true),
+                    "Cylinder" => {
+                        let [nr, nz] = frustum_side_normal(r, r, 2. * h);
+                        shape.revolve(&[[r, -h, nr, nz], [r, h, nr, nz]], true);
+                    }
                     "Cone" => {
-                        let n = (2. * h).hypot(r);
-                        shape.revolve(&[[r, -h, 2. * h / n, r / n], [0., h, 0., 0.]], true);
+                        let [nr, nz] = frustum_side_normal(r, 0., 2. * h);
+                        shape.revolve(&[[r, -h, nr, nz], [0., h, 0., 0.]], true);
                     }
                     _ => {
-                        const STEPS: i32 = 8;
-                        let mut profile = vec![[0., -h - r, 0., -1.]];
-                        for i in 1 - STEPS..STEPS {
-                            let angle = FRAC_PI_2 * f64::from(i) / f64::from(STEPS);
-                            let (sin, cos) = angle.sin_cos();
-                            if i == 0 && h > 0. {
-                                profile.push([r, -h, 1., 0.]);
-                            }
-                            profile.push([r * cos, r * sin + if i < 0 { -h } else { h }, cos, sin]);
-                        }
-                        profile.push([0., h + r, 0., 1.]);
+                        let mut profile = capsule_profile(r, h, SPHERE_RINGS / 2);
+                        profile.reverse();
                         shape.revolve(&profile, false);
                     }
                 }
@@ -213,4 +204,68 @@ pub(super) fn read(input: &mesh::MeshInput<'_>, prim: usize, kind: &str) -> Resu
         *n = orient(*n).map(|v| v * sign);
     }
     Ok(Some(shape))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+
+    fn assert_outward_and_bounds(shape: &Shape, expected_half: [f32; 3]) {
+        let positions: Vec<Vec3> = shape
+            .points
+            .chunks_exact(3)
+            .map(|c| Vec3::new(c[0], c[1], c[2]))
+            .collect();
+        let min = positions.iter().copied().reduce(Vec3::min).unwrap();
+        let max = positions.iter().copied().reduce(Vec3::max).unwrap();
+        let half = Vec3::from(expected_half);
+        assert!(min.abs_diff_eq(-half, 1e-6) && max.abs_diff_eq(half, 1e-6), "{min}..{max} != ±{half}");
+        let mut offset = 0usize;
+        for &count in &shape.counts {
+            let n = count as usize;
+            let face = &shape.indices[offset..offset + n];
+            let face_normals = &shape.normals[offset..offset + n];
+            let a = positions[face[0] as usize];
+            let b = positions[face[1] as usize];
+            let c = positions[face[2] as usize];
+            let cross = (b - a).cross(c - a);
+            for &normal in face_normals {
+                let normal = Vec3::from(normal);
+                assert!((normal.length() - 1.).abs() < 1e-5, "non-unit normal {normal}");
+                assert!(cross.dot(normal) > 0., "winding disagrees with normal {normal}");
+            }
+            offset += n;
+        }
+        assert_eq!(offset, shape.indices.len());
+    }
+
+    #[test]
+    fn shared_std_profiles_produce_valid_usd_gprims() {
+        let mut cylinder = Shape::default();
+        let [nr, nz] = frustum_side_normal(1.5, 1.5, 4.);
+        cylinder.revolve(&[[1.5, -2., nr, nz], [1.5, 2., nr, nz]], true);
+        assert_outward_and_bounds(&cylinder, [1.5, 1.5, 2.]);
+        assert_eq!(cylinder.counts.iter().filter(|&&c| c == 4).count(), SHAPE_LONGITUDES);
+        assert_eq!(cylinder.counts.iter().filter(|&&c| c == SHAPE_LONGITUDES as i32).count(), 2);
+
+        let mut cone = Shape::default();
+        let [nr, nz] = frustum_side_normal(1.25, 0., 3.);
+        cone.revolve(&[[1.25, -1.5, nr, nz], [0., 1.5, 0., 0.]], true);
+        assert_outward_and_bounds(&cone, [1.25, 1.25, 1.5]);
+        assert_eq!(cone.counts.iter().filter(|&&c| c == 3).count(), SHAPE_LONGITUDES);
+        assert_eq!(cone.counts.iter().filter(|&&c| c == SHAPE_LONGITUDES as i32).count(), 1);
+
+        let mut sphere = Shape::default();
+        let mut profile = capsule_profile(1.25, 0., SPHERE_RINGS / 2);
+        profile.reverse();
+        sphere.revolve(&profile, false);
+        assert_outward_and_bounds(&sphere, [1.25, 1.25, 1.25]);
+
+        let mut capsule = Shape::default();
+        let mut profile = capsule_profile(0.5, 1.5, SPHERE_RINGS / 2);
+        profile.reverse();
+        capsule.revolve(&profile, false);
+        assert_outward_and_bounds(&capsule, [0.5, 0.5, 2.]);
+    }
 }

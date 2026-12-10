@@ -22,6 +22,9 @@ def qualify(binary, root, work):
         assert (result.returncode == 0) == success, (args, setting, result)
         return result.stdout + result.stderr
 
+    version_line = run(["--version"], None, True).strip()
+    release_version = version_line.split()[-1].split("-")[0]
+
     for explicit in (False, True):
         if explicit:
             document["$schema"] = None
@@ -31,7 +34,7 @@ def qualify(binary, root, work):
             for args in (["check", scene], ["render", scene, "--at", "0", "--out", output]):
                 message = run(args, setting, allowed)
                 if not allowed:
-                    assert f"{scene}/$schema uses editor schema fixture, held back from 0.9.0. Set VORK_EXPERIMENTAL=1 and retry." in message, message
+                    assert f"{scene}/$schema uses editor schema fixture, held back from {release_version}. Set VORK_EXPERIMENTAL=1 and retry." in message, message
                 elif args[0] == "render":
                     assert output.read_bytes().startswith(b"\x89PNG")
                     output.unlink()

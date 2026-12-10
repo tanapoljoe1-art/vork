@@ -302,15 +302,26 @@ impl super::CommandEncoder {
         }
     }
 
+    fn encode_timestamp_event_barrier(&mut self) {
+        self.leave_blit();
+        self.leave_acceleration_structure_builder();
+        debug_assert!(self.state.render.is_none() && self.state.compute.is_none());
+        let value = self
+            .queue_shared
+            .timestamp_value
+            .fetch_add(1, atomic::Ordering::AcqRel)
+            + 1;
+        let raw = self.raw_cmd_buf.as_ref().unwrap();
+        let event = self.queue_shared.timestamp_event.as_ref();
+        raw.encodeSignalEvent_value(event, value);
+        raw.encodeWaitForEvent_value(event, value);
+    }
+
     fn order_timestamp_reuse(&mut self) {
         if !self.timestamp_barrier_needed {
-            self.leave_blit();
-            let event = self.timestamp_event.as_ref().unwrap();
-            self.timestamp_value += 1;
-            let raw = self.raw_cmd_buf.as_ref().unwrap();
-            raw.encodeSignalEvent_value(event.as_ref(), self.timestamp_value);
-            raw.encodeWaitForEvent_value(event.as_ref(), self.timestamp_value);
+            self.encode_timestamp_event_barrier();
             self.timestamp_barrier_needed = true;
+            self.cmd_buf_resolved_timestamps = false;
         }
     }
 
@@ -522,11 +533,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         })?;
 
         self.raw_cmd_buf = Some(raw);
-        // Independently submitted command buffers must not satisfy one
-        // another's timestamp-readback wait with a shared event value.
-        self.timestamp_event = None;
-        self.timestamp_value = 0;
         self.timestamp_barrier_needed = true;
+        self.cmd_buf_resolved_timestamps = false;
 
         Ok(())
     }
@@ -542,11 +550,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
         if let Some(encoder) = self.state.compute.take() {
             encoder.endEncoding();
         }
-        let had_command_buffer = self.raw_cmd_buf.is_some();
-        // Clear the Option first so the underlying `metal::CommandBuffer` is
+        let had_cmd_buf = self.raw_cmd_buf.is_some();
+        // Clear the buffer first so the underlying `metal::CommandBuffer` is
         // dropped before we update the counter.
         self.raw_cmd_buf = None;
-        if had_command_buffer {
+        self.timestamp_barrier_needed = true;
+        self.cmd_buf_resolved_timestamps = false;
+        if had_cmd_buf {
             self.queue_shared
                 .command_buffer_created_not_submitted
                 .fetch_sub(1, atomic::Ordering::AcqRel);
@@ -556,8 +566,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
     unsafe fn end_encoding(&mut self) -> Result<super::CommandBuffer, crate::DeviceError> {
         // Handle pending timer query if any.
         if !self.state.pending_timer_queries.is_empty() {
-            self.leave_blit();
             self.enter_blit();
+        }
+
+        if self.cmd_buf_resolved_timestamps {
+            // Ensure counter resolution finishes before a subsequent command
+            // buffer reuses the same counter sample buffer.
+            self.encode_timestamp_event_barrier();
         }
 
         self.leave_blit();
@@ -566,8 +581,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
         debug_assert!(self.state.compute.is_none());
         debug_assert!(self.state.pending_timer_queries.is_empty());
 
+        let raw = self.raw_cmd_buf.take().unwrap();
+        self.timestamp_barrier_needed = true;
+        self.cmd_buf_resolved_timestamps = false;
+
         Ok(super::CommandBuffer {
-            raw: self.raw_cmd_buf.take().unwrap(),
+            raw,
             queue_shared: Arc::clone(&self.queue_shared),
         })
     }
@@ -798,7 +817,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
     }
     unsafe fn write_timestamp(&mut self, set: &super::QuerySet, index: u32) {
-        self.order_timestamp_reuse();
+        if self.state.render.is_none() && self.state.compute.is_none() {
+            self.order_timestamp_reuse();
+        }
         self.timestamp_barrier_needed = true;
         let support = self.shared.private_caps.timestamp_query_support;
         debug_assert!(
@@ -814,6 +835,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             support.contains(TimestampQuerySupport::ON_BLIT_ENCODER),
             self.state.blit.as_ref(),
         ) {
+            self.timestamp_barrier_needed = true;
             unsafe {
                 encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
                     sample_buffer,
@@ -825,6 +847,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             support.contains(TimestampQuerySupport::ON_RENDER_ENCODER),
             self.state.render.as_ref(),
         ) {
+            self.timestamp_barrier_needed = true;
             unsafe {
                 encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
                     sample_buffer,
@@ -836,6 +859,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
             support.contains(TimestampQuerySupport::ON_COMPUTE_ENCODER),
             self.state.compute.as_ref(),
         ) {
+            self.timestamp_barrier_needed = true;
             unsafe {
                 encoder.sampleCountersInBuffer_atSampleIndex_withBarrier(
                     sample_buffer,
@@ -874,18 +898,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
         _: wgt::BufferSize, // Metal doesn't support queries that are bigger than a single element are not supported
     ) {
         if matches!(set.ty, wgt::QueryType::Timestamp) && self.timestamp_barrier_needed {
-            // Counter samples are not tracked buffer accesses. A blit can resolve
-            // the previous value before an earlier encoder's end sample arrives.
-            // Finish pending standalone samples, then order this readback batch
-            // after prior encoders without adding dummy GPU work.
-            if !self.state.pending_timer_queries.is_empty() { self.enter_blit(); }
-            self.leave_blit();
-            self.leave_acceleration_structure_builder();
-            let event = self.timestamp_event.get_or_insert_with(|| self.shared.device.newSharedEvent().unwrap());
-            self.timestamp_value += 1;
-            let raw = self.raw_cmd_buf.as_ref().unwrap();
-            raw.encodeSignalEvent_value(event.as_ref(), self.timestamp_value);
-            raw.encodeWaitForEvent_value(event.as_ref(), self.timestamp_value);
+            // Counter samples are not tracked buffer accesses, and on Apple M4
+            // neither MTLFence nor GPU-local MTLEvent serializes resolveCounters
+            // with pass counter writes. Use the queue-owned MTLSharedEvent
+            // (retained for the queue lifetime and immediately signaled to
+            // u64::MAX on any queue error/drop to prevent teardown stalls).
+            if !self.state.pending_timer_queries.is_empty() {
+                self.enter_blit();
+            }
+            self.encode_timestamp_event_barrier();
             self.timestamp_barrier_needed = false;
         }
         let encoder = self.enter_blit();
@@ -903,6 +924,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 };
             }
             wgt::QueryType::Timestamp => {
+                self.cmd_buf_resolved_timestamps = true;
                 unsafe {
                     encoder.resolveCounters_inRange_destinationBuffer_destinationOffset(
                         set.counter_sample_buffer.as_ref().unwrap(),

@@ -29008,7 +29008,7 @@ static ufbxi_noinline int ufbxi_subdivide_layer(ufbxi_subdivide_context *sc, ufb
 		ufbx_face face = mesh->faces.data[fi];
 		char *dst = face_values + fi * stride;
 
-		ufbx_real weight = 1.0f / (ufbx_real)face.num_indices;
+		ufbx_real weight = face.num_indices > 0 ? 1.0f / (ufbx_real)face.num_indices : 0.0f;
 		for (uint32_t ci = 0; ci < face.num_indices; ci++) {
 			uint32_t ix = face.index_begin + ci;
 			inputs[ci].data = (const char*)input->values + input->indices[ix] * stride;
@@ -29650,6 +29650,11 @@ ufbxi_nodiscard static ufbxi_noinline int ufbxi_subdivide_mesh_level(ufbxi_subdi
 	result->num_indices = mesh->num_indices * 4;
 	result->num_faces = mesh->num_indices;
 	result->num_triangles = mesh->num_indices * 2;
+	// Subdivision always results in a mesh that consists only of quads
+	result->max_face_triangles = result->num_faces > 0 ? 2 : 0;
+	result->num_empty_faces = 0;
+	result->num_point_faces = 0;
+	result->num_line_faces = 0;
 
 	result->vertex_indices.data = result->vertex_position.indices.data;
 	result->vertex_indices.count = result->num_indices;
@@ -29850,12 +29855,6 @@ ufbxi_nodiscard static ufbxi_noinline int ufbxi_subdivide_mesh_imp(ufbxi_subdivi
 	ufbxi_buf_free(&sc->tmp);
 
 	ufbx_mesh *mesh = &sc->dst_mesh;
-
-	// Subdivision always results in a mesh that consists only of quads
-	mesh->max_face_triangles = 2;
-	mesh->num_empty_faces = 0;
-	mesh->num_point_faces = 0;
-	mesh->num_line_faces = 0;
 
 	if (!sc->opts.interpolate_normals) {
 		memset(&mesh->vertex_normal, 0, sizeof(mesh->vertex_normal));

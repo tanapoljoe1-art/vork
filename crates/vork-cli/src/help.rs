@@ -99,7 +99,7 @@ fn field_lines(path: &str) -> Vec<&'static str> {
         "node"
     } else { path };
     let name = |line: &'static str| line.split_once(':').map(|(name, _)| name);
-    reference().lines().chain(program_input_lines()).filter(|line| {
+    let mut lines: Vec<_> = reference().lines().chain(program_input_lines()).filter(|line| {
         if let Some(kind) = kind_alias {
             if let Some((_, variant)) = name(line).unwrap_or("").split_once(" [type=") {
                 if variant != format!("\"{kind}\"]") { return false; }
@@ -111,7 +111,19 @@ fn field_lines(path: &str) -> Vec<&'static str> {
         name(line).is_some_and(|name| name == path || {
             name.strip_prefix(path).is_some_and(|rest| rest.starts_with('.') || rest.starts_with(' ') || rest.starts_with("[]"))
         })
-    }).collect()
+    }).collect();
+    // Surface node-type-specific fields before the long list of common node.* fields.
+    if let Some(kind) = kind_alias {
+        let specific_tag = format!(" ({kind})");
+        let variant_tag = format!(" [type=\"{kind}\"]");
+        lines.sort_by_key(|line| {
+            let head = name(line).unwrap_or("");
+            if head.ends_with(&specific_tag) { 0u8 }
+            else if head.ends_with(&variant_tag) { 1u8 }
+            else { 2u8 }
+        });
+    }
+    lines
 }
 pub(crate) const TERRAIN_TOPIC: &str = "geo/terrain";
 
@@ -226,18 +238,14 @@ fn serve(topic: Option<&str>, field: Option<&str>, all: bool) -> Result<()> {
         write!(out, "{}", terrain_help()).map_err(crate::output::error)?;
         return Ok(());
     }
-    if matches!(topic, "rigid" | "sim/rigid") {
-        write!(out, "{}", help_text(include_str!("../../../libraries/sim/rigid/HELP.txt"))).map_err(crate::output::error)?;
-        return Ok(());
-    }
-    if matches!(topic, "soft" | "sim/soft") {
-        let document = include_str!("../../../libraries/sim/soft/HELP.txt");
-        let summary = document.split_once("<!-- all -->").map_or(document, |(summary, _)| summary);
-        write!(out, "{}", help_text(if all { document } else { summary })).map_err(crate::output::error)?;
-        return Ok(());
-    }
-    if matches!(topic, "smoke" | "sim/smoke") {
-        write!(out, "{}", help_text(include_str!("../../../libraries/sim/smoke/HELP.txt"))).map_err(crate::output::error)?;
+    if let Some(lib) = vork_std::sim::LIBRARIES.iter().find(|lib| topic == lib.name || topic == lib.library) {
+        let document = lib.help;
+        let text = if lib.help_has_all_marker && !all {
+            document.split_once("<!-- all -->").map_or(document, |(summary, _)| summary)
+        } else {
+            document
+        };
+        write!(out, "{}", help_text(text)).map_err(crate::output::error)?;
         return Ok(());
     }
     if let Some(library) = vork_scene::libraries::library(topic) {
@@ -280,7 +288,9 @@ fn serve(topic: Option<&str>, field: Option<&str>, all: bool) -> Result<()> {
             return Ok(());
         }
         let hint = match topic {
+            "3d" => Some("`vork help nodes`, `vork help init` or `vork help examples`"),
             "canvas" => Some("`vork help 2d`, `vork help composition` or `vork help nodes`"),
+            "cloth" => Some("`vork help sim/soft` (cloth is unified into sim/soft)"),
             "mask" => Some("`vork help field node.mask`"),
             "clip" => Some("`vork help field node.clip-path`"),
             "effect" => Some("`vork help field node.filter` or `vork help compositor`"),

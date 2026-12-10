@@ -7,3 +7,9 @@ static const uint MATERIAL_THIN=31u;static const uint MATERIAL_THIN_WORD=47u;sta
 static const uint MATERIAL_COAT_NORMAL=34u;static const uint MATERIAL_COAT_NORMAL_WORD=54u;static const uint MATERIAL_NORMAL=32u;static const uint MATERIAL_NORMAL_WORD=48u;static const uint MATERIAL_TANGENT=33u;static const uint MATERIAL_TANGENT_WORD=51u;static const uint MATERIAL_COAT_TANGENT=35u;static const uint MATERIAL_COAT_TANGENT_WORD=57u;static const uint MATERIAL_OCCLUSION=39u;
 static const uint MATERIAL_EMISSION_COLOR_WORD=40u;
 static const uint MATERIAL_EMISSION_LUMINANCE_WORD=39u;
+static const uint MATERIAL_SPECULAR_WEIGHT_WORD=5u;
+static const uint MATERIAL_SPECULAR_IOR_WORD=11u;
+static const uint MATERIAL_TRANSMISSION_COLOR_WORD=13u;
+static const uint MATERIAL_TRANSMISSION_DEPTH_WORD=16u;
+static const uint MATERIAL_TRANSMISSION_DISPERSION_SCALE_WORD=60u;
+static const uint MATERIAL_TRANSMISSION_DISPERSION_ABBE_NUMBER_WORD=61u;

@@ -1,13 +1,13 @@
-//! The backdrop filter kinds (live-nodes stage 7b): grain, vignette, glaze, displace and grade, the kinds the
-//! one backdrop effect gained beside background blur, glass, pixelate and dither; and the adjustment kinds
-//! (docs/design/adjustment-layers.md: levels, curves, brightness-contrast, hue-saturation, color-balance,
-//! vibrance, invert, desaturate, gradient-map, channel-mixer), Photoshop's adjustment layers as backdrops.
+//! Backdrop filter kinds (grain, vignette, glaze, displace and grade) beside
+//! background blur, glass, pixelate and dither, plus the adjustment kinds
+//! (levels, curves, brightness-contrast, hue-saturation, color-balance,
+//! vibrance, invert, desaturate, gradient-map, channel-mixer).
 //!
-//! Each kind's parameters are defined ONCE, in `backdrop_kinds.json` (read here and by the editor's
-//! `core/scene/backdropKinds.ts`): names, types, ranges, defaults, the markup order and the working colour
-//! space. This module only reads that schema: a stored value is taken when it is a finite number (or a known
-//! enum value), clamped to the schema's range, and the schema's default stands in otherwise, so a hand-edited
-//! document never draws out of range. MOVES TO the shared `moda-code` crate with the JSON (live-nodes §18 point 9).
+//! Each kind's parameters are defined once in `backdrop_kinds.json`: names,
+//! types, ranges, defaults, markup order and working colour space. This module
+//! reads that schema: a stored value is taken when it is a finite number (or a
+//! known enum value), clamped to the schema's range, and the schema's default
+//! stands in otherwise, so a hand-edited document never draws out of range.
 //!
 //! A kind is inert when its `amount` is 0 (grain, vignette, glaze, displace), or, for a kind without an amount
 //! (grade), when every number is at its default: an inert entry plans no split, as a zero-radius blur doesn't.
@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 /// The schema, embedded.
 pub const SCHEMA_JSON: &str = include_str!("backdrop_kinds.json");
 
-/// Where a kind computes (motion-model §12.7).
+/// Where a kind computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkingSpace {
     /// The stored 8-bit gamma sRGB values.
@@ -174,8 +174,7 @@ pub fn kind(name: &str) -> Option<&'static Kind> {
 /// The backdrop filter kinds' effect types, in the schema's order.
 pub const FILTER_KINDS: &[&str] = &["grain", "vignette", "glaze", "displace", "grade"];
 
-/// The adjustment kinds (adjustment-layers.md), in the schema's order after the filter kinds. Their parameters are
-/// `paint.adjust`'s, so a destructive adjustment and a live one read the same.
+/// The adjustment kinds, in the schema's order after the filter kinds.
 pub const ADJUSTMENT_KINDS: &[&str] = &[
     "levels",
     "curves",

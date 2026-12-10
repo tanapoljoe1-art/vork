@@ -322,8 +322,11 @@ impl Compiler {
         }
     }
 
-    fn optimize_words(&self, input: &[u32], source: &std::ffi::CStr, flags: &[&std::ffi::CStr]) -> Result<Vec<u8>> {
-        let _permit = crate::compile_memory::spirv_optimizer();
+    fn spirv_opt_path(&self) -> Result<PathBuf> {
+        static CACHE: std::sync::Mutex<BTreeMap<PathBuf, PathBuf>> = std::sync::Mutex::new(BTreeMap::new());
+        if let Some(path) = CACHE.lock().unwrap().get(&self.executable).cloned() {
+            return Ok(path);
+        }
         self.version()?;
         let output = compiler_output(Command::new(&self.executable).arg("-get-spirv-opt-path"))?;
         ensure!(output.status.success(), "locate pinned Slang optimizer");
@@ -333,6 +336,13 @@ impl Compiler {
             .find_map(|line| line.strip_prefix("spirv-opt path: "))
             .map(PathBuf::from)
             .context("pinned Slang did not report its optimizer library")?;
+        CACHE.lock().unwrap().insert(self.executable.clone(), path.clone());
+        Ok(path)
+    }
+
+    fn optimize_words(&self, input: &[u32], source: &std::ffi::CStr, flags: &[&std::ffi::CStr]) -> Result<Vec<u8>> {
+        let _permit = crate::compile_memory::spirv_optimizer();
+        let path = self.spirv_opt_path()?;
         let flags: Vec<_> = flags.iter().map(|f| f.as_ptr()).collect();
         let mut result = Vec::<u8>::new();
         let mut diagnostics = Vec::<u8>::new();

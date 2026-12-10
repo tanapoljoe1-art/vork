@@ -35,7 +35,7 @@ fn compare_index(path: &Path, incomplete: bool) -> Result<()> {
     let info = probe(path, false)?;
     let revision = MediaRevision::open(path)?;
     let streams = revision.streams()?;
-    assert_eq!(streams.video()?["width"], info["streams"][0]["width"]);
+    assert_eq!(streams.video()?.width.map(u64::from), info["streams"][0]["width"].as_u64());
     assert!(std::sync::Arc::ptr_eq(&streams, &revision.streams()?));
     let index = revision.picture_index()?;
     assert!(std::sync::Arc::ptr_eq(&index, &revision.picture_index()?));
@@ -346,6 +346,62 @@ fn padded_pictures_without_ffprobe_crop_fields_explain_the_software_fallback() -
         assert!(index.pts(ordinal)?.is_some(), "portable picture clock");
         let reason = index.native_matrix_at(ordinal).unwrap_err().to_string();
         assert!(reason.contains("software decoding") && reason.contains("crop offsets") && reason.contains("6.1"), "{reason}");
+    }
+    Ok(())
+}
+
+#[cfg(vork_avformat)]
+#[test]
+fn native_and_ffprobe_extract_identical_stream_facts() -> Result<()> {
+    if !native::available() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let base = dir.path().join("base.mov");
+    ffmpeg(
+        &[
+            "-f", "lavfi", "-i", "testsrc2=s=64x48:r=24:d=1",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", "1",
+            "-c:v", "libx264", "-threads", "1",
+            "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
+            "-c:a", "pcm_s16le",
+        ],
+        &base,
+    )?;
+    let rotated = dir.path().join("rotated-av.mov");
+    ffmpeg(&["-display_rotation", "90", "-i", base.to_str().unwrap(), "-c", "copy"], &rotated)?;
+    let unspecified = dir.path().join("unspecified.mkv");
+    ffmpeg(
+        &[
+            "-f", "lavfi", "-i", "color=s=32x16:r=10:d=1",
+            "-c:v", "libx264", "-threads", "1",
+            "-metadata:s:v:0", "alpha_mode=1",
+        ],
+        &unspecified,
+    )?;
+    for path in [&rotated, &unspecified] {
+        let revision = MediaRevision::open(path)?;
+        let native_streams = native::Inspection::open(&revision, None)?
+            .context("native inspection unavailable")?
+            .streams(&revision)?;
+        let external_streams = revision.external_streams()?;
+        assert_eq!(native_streams.video, external_streams.video, "video mismatch for {}", path.display());
+        assert_eq!(native_streams.audio, external_streams.audio, "audio mismatch for {}", path.display());
+        assert_eq!(native_streams.format_duration, external_streams.format_duration, "duration mismatch for {}", path.display());
+        if path == &rotated {
+            let video = native_streams.video()?;
+            assert_eq!(video.color_space.as_deref(), Some("bt709"));
+            assert_eq!(video.color_transfer.as_deref(), Some("bt709"));
+            assert_eq!(video.color_primaries.as_deref(), Some("bt709"));
+            assert!(video.rotation.is_some());
+            assert_eq!(native_streams.audio.as_ref().and_then(|a| a.channels), Some(2));
+        } else {
+            let video = native_streams.video()?;
+            assert_eq!(video.color_space, None);
+            assert!(video.alpha_mode);
+            assert!(native_streams.audio.is_none());
+        }
     }
     Ok(())
 }

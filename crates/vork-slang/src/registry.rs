@@ -1,37 +1,66 @@
 //! Numeric CPU/shader ABI registry. Values are evaluated by Rust for both shader languages.
 pub use std::f32::consts::{PI, TAU};
 
+#[derive(Clone, Copy)]
+enum RegistryValue {
+    F32(f32),
+    U32(u32),
+}
+
+macro_rules! registry_value {
+    (f32, $name:ident) => {
+        RegistryValue::F32($name as f32)
+    };
+    (u32, $name:ident) => {
+        RegistryValue::U32($name as u32)
+    };
+}
+
 macro_rules! registry {
     ($( $(#[$meta:meta])* $name:ident : $rust:ty => $shader:ident, $wgsl:literal = $value:expr; )*) => {
         $( $(#[$meta])* pub const $name: $rust = $value;)*
+        // Keep generated formatting in a loop over a static table rather than unrolling
+        // hundreds of format! temporaries onto one unoptimized stack frame.
+        const REGISTRY_ENTRIES: &[(&str, &str, RegistryValue)] = &[
+            $((stringify!($name), $wgsl, registry_value!($shader, $name)),)*
+        ];
         pub fn wgsl() -> String {
+            use std::fmt::Write;
             let mut output = String::from("// Generated from vork-slang/src/registry.rs.\n");
-            $(
-                let value = if stringify!($shader) == "f32" {
-                    format!("{:?}", $name as f32)
-                } else { format!("{}u", $name as u32) };
-                output.push_str(&format!("const {}:{}={};\n", $wgsl, stringify!($shader), value));
-            )*
+            for &(_, wgsl_name, value) in REGISTRY_ENTRIES {
+                match value {
+                    RegistryValue::F32(v) => writeln!(output, "const {wgsl_name}:f32={v:?};").unwrap(),
+                    RegistryValue::U32(v) => writeln!(output, "const {wgsl_name}:u32={v}u;").unwrap(),
+                }
+            }
             output
         }
         pub fn slang() -> String {
+            use std::fmt::Write;
             let mut output = String::from("// Generated from vork-slang/src/registry.rs.\n");
-            $(
-                let (ty, value) = if stringify!($shader) == "f32" {
-                    ("float", format!("{:?}", $name as f32))
-                } else { ("uint", format!("{}u", $name as u32)) };
-                output.push_str(&format!("public static const {ty} {}={value};\n", $wgsl));
-                if $wgsl != stringify!($name) {
-                    output.push_str(&format!("public static const {ty} {}={};\n", stringify!($name), $wgsl));
+            for &(rust_name, wgsl_name, value) in REGISTRY_ENTRIES {
+                let ty = match value {
+                    RegistryValue::F32(v) => {
+                        writeln!(output, "public static const float {wgsl_name}={v:?};").unwrap();
+                        "float"
+                    }
+                    RegistryValue::U32(v) => {
+                        writeln!(output, "public static const uint {wgsl_name}={v}u;").unwrap();
+                        "uint"
+                    }
+                };
+                if wgsl_name != rust_name {
+                    writeln!(output, "public static const {ty} {rust_name}={wgsl_name};").unwrap();
                 }
-            )*
+            }
             output.push_str(&optical_slang());
             let knots = COATED_FILM_IOR_KNOTS.iter()
                 .map(|&knot| format!("{:?}", knot as f32)).collect::<Vec<_>>().join(", ");
-            output.push_str(&format!(
-                "public static const float REG_COATED_FILM_IOR_KNOTS[{}] = {{{knots}}};\n",
+            writeln!(
+                output,
+                "public static const float REG_COATED_FILM_IOR_KNOTS[{}] = {{{knots}}};",
                 COATED_FILM_IOR_HALF,
-            ));
+            ).unwrap();
             output
         }
     };
@@ -190,6 +219,7 @@ registry! {
     // dependency proofs, independent of selected-lobe storage.
     // Surface emission alone defines sampled source support. Lit is authored response.
     // Nonzero scattering weights, independent of opacity and emission.
+    EFFECT_SURFACE_BASE_WEIGHT: u32 => u32, "REG_EFFECT_SURFACE_BASE_WEIGHT" = 36;
     EFFECT_SURFACE_TRANSMISSION_DEPTH: u32 => u32, "REG_EFFECT_SURFACE_TRANSMISSION_DEPTH" = 35;
     EFFECT_SURFACE_METAL: u32 => u32, "REG_EFFECT_SURFACE_METAL" = 34;
     EFFECT_SURFACE_OPACITY: u32 => u32, "REG_EFFECT_SURFACE_OPACITY" = 33;
@@ -314,9 +344,15 @@ registry! {
     TERMINATED_MEDIUM_PATHS_WORD: u32 => u32, "REG_TERMINATED_MEDIUM_PATHS_WORD" = 12;
     // Sum of absolute accumulated camera-path RGB radiance discarded by fog watchdogs.
     DISCARDED_MEDIUM_RADIANCE_WORD: u32 => u32, "REG_DISCARDED_MEDIUM_RADIANCE_WORD" = 14;
-    // Shared photon hash table and packed deposit layout (32-bit words).
-    PHOTON_IDS: u32 => u32, "REG_PHOTON_IDS" = 131072;
-    PHOTON_BUCKETS: u32 => u32, "REG_PHOTON_BUCKETS" = 131072;
+    // Shared photon hash table, caster AABB table, fast-skip metadata header, and packed deposit layout (32-bit words).
+    // Meta header layout: [0]=has_deposits, [1..4]=aabb_min_ordered, [4..7]=aabb_max_ordered, [7..39]=1024-bit object bloom filter.
+    PHOTON_IDS: u32 => u32, "REG_PHOTON_IDS" = 524288;
+    PHOTON_BUCKETS: u32 => u32, "REG_PHOTON_BUCKETS" = 262144;
+    PHOTON_MAX_CASTERS: u32 => u32, "REG_PHOTON_MAX_CASTERS" = 32;
+    PHOTON_CASTER_STRIDE: u32 => u32, "REG_PHOTON_CASTER_STRIDE" = 7;
+    // 1 header + 32 * 7 caster records (225) + 95 causal pass-to-pass feedback words.
+    PHOTON_CASTER_TABLE_WORDS: u32 => u32, "REG_PHOTON_CASTER_TABLE_WORDS" = 320;
+    PHOTON_META_WORDS: u32 => u32, "REG_PHOTON_META_WORDS" = 40;
     PHOTON_POSITION: u32 => u32, "REG_PHOTON_POSITION" = 0;
     PHOTON_FLUX: u32 => u32, "REG_PHOTON_FLUX" = 3;
     PHOTON_INCOMING: u32 => u32, "REG_PHOTON_INCOMING" = 6;
@@ -339,7 +375,20 @@ registry! {
     // Word offset of the frame-local object bitmap in the diagnostics binding (zero disables it).
     AUTHORED_NORMAL_BITMAP_WORD: u32 => u32, "REG_AUTHORED_NORMAL_BITMAP_WORD" = 50;
     MEDIUM_VIOLATION_WORD: u32 => u32, "REG_MEDIUM_VIOLATION_WORD" = 48;
-    LOOP_CENSUS_BASE: u32 => u32, "REG_LOOP_CENSUS_BASE" = 52;
+    /// Diagnostics word holding `object + 1` when secondary-hit reflection wavefront
+    /// null-connection continuation exhausts `REFLECTION_WAVEFRONT_CONTINUE_ROUNDS`;
+    /// 0 means no reflection ray had remaining straight-transmitting work past the limit.
+    REFLECTION_CONTINUATION_OBJECT_WORD: u32 => u32, "REG_REFLECTION_CONTINUATION_OBJECT_WORD" = 24;
+    TRANSPARENT_CROSSING_OBJECT_WORD: u32 => u32, "REG_TRANSPARENT_CROSSING_OBJECT_WORD" = 51;
+    SURFACE_CENSUS_ENABLED: u32 => u32, "REG_SURFACE_CENSUS_ENABLED" = match option_env!("VORK_BUILD_SURFACE_CENSUS") { None => 0, Some(value) => match value.as_bytes() { b"1" => 1, _ => panic!("VORK_BUILD_SURFACE_CENSUS must be unset or 1") } };
+    SURFACE_PREPARED_WORD: u32 => u32, "REG_SURFACE_PREPARED_WORD" = 52;
+    SURFACE_ACCEPTED_WORD: u32 => u32, "REG_SURFACE_ACCEPTED_WORD" = 54;
+    SURFACE_CUTOUT_WORD: u32 => u32, "REG_SURFACE_CUTOUT_WORD" = 56;
+    SURFACE_LIT_RESUME_WORD: u32 => u32, "REG_SURFACE_LIT_RESUME_WORD" = 58;
+    SURFACE_WALK_EXIT_WORD: u32 => u32, "REG_SURFACE_WALK_EXIT_WORD" = 60;
+    SURFACE_ENDPOINT_WORD: u32 => u32, "REG_SURFACE_ENDPOINT_WORD" = 62;
+    SURFACE_QUEUE_PEAK_WORD: u32 => u32, "REG_SURFACE_QUEUE_PEAK_WORD" = 64;
+    LOOP_CENSUS_BASE: u32 => u32, "REG_LOOP_CENSUS_BASE" = 52 + 14 * SURFACE_CENSUS_ENABLED;
     LOOP_CENSUS_ENABLED: u32 => u32, "REG_LOOP_CENSUS_ENABLED" = match option_env!("VORK_BUILD_LOOP_CENSUS") { None => 0, Some(value) => match value.as_bytes() { b"1" => 1, _ => panic!("VORK_BUILD_LOOP_CENSUS must be unset or 1") } };
     SHADER_DIAGNOSTICS_WORDS: u32 => u32, "REG_SHADER_DIAGNOSTICS_WORDS" = LOOP_CENSUS_BASE + LOOP_CENSUS_ENABLED * 2 * LOOP_CENSUS_SLOTS;
     // Requested output stores in the frame projection's reserved mask component.
@@ -352,9 +401,10 @@ registry! {
     CLUSTER_LIST_HEADER: u32 => u32, "REG_CLUSTER_LIST_HEADER" = 1;
     // Contribution and caster links, ray permissions, volume slot and alignment.
     LIGHT_SHADOW_OFFSET_WORDS: usize => u32, "REG_LIGHT_SHADOW_OFFSET_WORDS" = 8;
-    // Packed volume visibility slot and installed fibre map index.
+    // Packed volume visibility slot, installed fibre map index, and path light-group slot.
     LIGHT_VOLUME_SLOT_WORD: usize => u32, "REG_LIGHT_VOLUME_SLOT_WORD" = 4;
     LIGHT_FIBRE_SLOT_WORD: usize => u32, "REG_LIGHT_FIBRE_SLOT_WORD" = 5;
+    LIGHT_GROUP_WORD: usize => u32, "REG_LIGHT_GROUP_WORD" = 6;
     // Enable unquantized pre-exposure colour and geometric control stores.
     OUTPUT_FLOAT_COLOR: u32 => u32, "REG_OUTPUT_FLOAT_COLOR" = 32;
     OUTPUT_FLOAT_DEPTH: u32 => u32, "REG_OUTPUT_FLOAT_DEPTH" = 64;
@@ -369,6 +419,7 @@ registry! {
     COMPOSITOR_SURFACE: u32 => u32, "REG_COMPOSITOR_SURFACE" = 4096;
     OUTPUT_STUDIO_VISIBILITY_CONTROLS: u32 => u32, "REG_OUTPUT_STUDIO_VISIBILITY_CONTROLS" = 8192;
     OUTPUT_CLAMP_SPECTRAL_BEAUTY: u32 => u32, "REG_OUTPUT_CLAMP_SPECTRAL_BEAUTY" = 16384;
+    OUTPUT_FLOAT_NOISY: u32 => u32, "REG_OUTPUT_FLOAT_NOISY" = 32768;
     FLOAT_COLOR_PLANE: usize => u32, "REG_FLOAT_COLOR_PLANE" = 4;
     FLOAT_DEPTH_PLANE: usize => u32, "REG_FLOAT_DEPTH_PLANE" = 8;
     FLOAT_NORMAL_PLANE: usize => u32, "REG_FLOAT_NORMAL_PLANE" = 9;
@@ -505,9 +556,12 @@ registry! {
     CAMERA_INDIRECT_SAMPLED: u32 => u32, "REG_CAMERA_INDIRECT_SAMPLED" = 512;
     CAMERA_SPATIAL_INCIDENT: u32 => u32, "REG_CAMERA_SPATIAL_INCIDENT" = 1024;
     CAMERA_INDIRECT_PER_SLOT: u32 => u32, "REG_CAMERA_INDIRECT_PER_SLOT" = 2;
-    CAMERA_HEMISPHERE_WORDS: u32 => u32, "REG_CAMERA_HEMISPHERE_WORDS" = 8;
+    CAMERA_HEMISPHERE_WORDS: u32 => u32, "REG_CAMERA_HEMISPHERE_WORDS" = 11;
     CAMERA_SLOT_HEMISPHERE: u32 => u32, "REG_CAMERA_SLOT_HEMISPHERE" = 2048;
+    CAMERA_EMPTY_REFRACTION_RECEIVERS: u32 => u32, "REG_CAMERA_EMPTY_REFRACTION_RECEIVERS" = 4096;
     CAMERA_INCIDENT_WORDS: u32 => u32, "REG_CAMERA_INCIDENT_WORDS" = 8;
+    /// Per-spatial-light FP32 direct scale and shadowed radiance (2x float3).
+    CAMERA_INCIDENT_LIGHT_WORDS: u32 => u32, "REG_CAMERA_INCIDENT_LIGHT_WORDS" = 6;
     // Slot diffusion: FP32 light/view position/coverage, FP16 radius/albedo and RGB9E5 ambient.
     VISIBILITY_DIFFUSION_WORDS: u32 => u32, "REG_VISIBILITY_DIFFUSION_WORDS" = 12;
     // Slot reflection receiver: full-precision eye-relative plane, shading normal and raster payload.
@@ -520,9 +574,9 @@ registry! {
     // Evaluation storage uses spare FP32 components in the reflected/normal
     // headers and BSDF vectors 9/10 to retain the last logical vector losslessly.
     REFLECTION_EVALUATION_VECTORS: u32 => u32, "REG_REFLECTION_EVALUATION_VECTORS" = 11;
-    // The final vector occupies the two spare components in vectors 9/10
-    // and one final half2 word, preserving all 46 live half components.
-    VISIBILITY_REFLECTION_WORDS: u32 => u32, "REG_VISIBILITY_REFLECTION_WORDS" = 29;
+    // Words 6..28 pack the live BSDF half components; words 29..31 retain
+    // the slot's exact FP32 environment baseline so subtraction matches HDR colour.
+    VISIBILITY_REFLECTION_WORDS: u32 => u32, "REG_VISIBILITY_REFLECTION_WORDS" = 32;
     // Maximum row distance read by incident reconstruction and its blocker probe.
     INCIDENT_GATHER_RADIUS: u32 => u32, "REG_INCIDENT_GATHER_RADIUS" = 12;
     // World-specular receiving is a Boolean; each class reconstructs independently.
@@ -532,6 +586,11 @@ registry! {
     REFLECTION_DISPATCH_PIXELS: u32 => u32, "REG_REFLECTION_DISPATCH_PIXELS" = 16384;
     /// One u32 visibility mask word per pixel invocation.
     REFLECTION_BATCH_SAMPLES: u32 => u32, "REG_REFLECTION_BATCH_SAMPLES" = 32;
+    /// Maximum straight-transmitting null-connection continuation rounds for
+    /// secondary-hit reflection wavefronts (handles up to 8 straight-transmitting
+    /// crossings followed by a 9th surface or sky; further crossings record
+    /// `REFLECTION_CONTINUATION_OBJECT_WORD` and emit `reflection_continuation_limit`).
+    REFLECTION_WAVEFRONT_CONTINUE_ROUNDS: u32 => u32, "REG_REFLECTION_WAVEFRONT_CONTINUE_ROUNDS" = 8;
     /// Diffuse GI retains all samples across bounded invocations, with or without media.
     GI_RAY_BATCH: u32 => u32, "REG_GI_RAY_BATCH" = 16;
     /// Bound the reconstruction footprint as a fraction of the view extent.
@@ -553,10 +612,15 @@ registry! {
     // rank below every independent failure that must refuse the attempt.
     /// Grow the ranked coverage pool before judging its provisional output.
     COVERAGE_ID_POOL_EXHAUSTED: u32 => u32, "REG_COVERAGE_ID_POOL_EXHAUSTED" = u32::MAX - 16;
+    /// An inline ray query consumed its per-submission candidate budget;
+    /// RAY_QUERY_BUDGET_SITE_WORD names the site so the host can grow the budget
+    /// up to RAY_QUERY_MAX_CANDIDATE_ALLOWANCE and replay instead of refusing
+    /// valid deep or repeated procedural geometry.
+    RAY_QUERY_BUDGET_EXHAUSTED: u32 => u32, "REG_RAY_QUERY_BUDGET_EXHAUSTED" = u32::MAX - 17;
     /// Invalid scene-linear radiance refuses the exposure before publication.
-    RADIANCE_NONFINITE: u32 => u32, "REG_RADIANCE_NONFINITE" = u32::MAX - 17;
+    RADIANCE_NONFINITE: u32 => u32, "REG_RADIANCE_NONFINITE" = u32::MAX - 18;
     PATH_LAYOUT_INVALID: u32 => u32, "REG_PATH_LAYOUT_INVALID" = u32::MAX - 15;
-    DISPLAY_NONFINITE: u32 => u32, "REG_DISPLAY_NONFINITE" = u32::MAX - 18;
+    DISPLAY_NONFINITE: u32 => u32, "REG_DISPLAY_NONFINITE" = u32::MAX - 19;
     /// A view returned code values for a display other than the stage's destination: an independent failure.
     VIEW_DESTINATION: u32 => u32, "REG_VIEW_DESTINATION" = u32::MAX - 13;
     /// Invalid environment source radiance is independent of provisional output.
@@ -578,12 +642,23 @@ registry! {
     LOOP_EXHAUSTED: u32 => u32, "REG_LOOP_EXHAUSTED" = u32::MAX - 11;
     /// Diagnostics word holding the largest exhausted loop site; 0 is none.
     LOOP_SITE_WORD: u32 => u32, "REG_LOOP_SITE_WORD" = 20;
-    /// Floor of the candidates one inline ray query may hand its walk. A traversal
-    /// delivers each non-opaque primitive the ray crosses, possibly more than once,
-    /// so the host raises the limit to the installed scene's instanced primitives
-    /// with repeat headroom (rt::Rays::candidate_allowance, frame.integrator.y):
-    /// a finite scene never exhausts it.
+    /// Diagnostics word holding the largest ray-query site that consumed its
+    /// per-submission candidate budget; 0 is none.
+    RAY_QUERY_BUDGET_SITE_WORD: u32 => u32, "REG_RAY_QUERY_BUDGET_SITE_WORD" = 22;
+    /// Diagnostic-only word holding the largest exhausted ray-query site whose
+    /// final 64-candidate hash window observed low distinct candidate diversity;
+    /// 0 is none. Never gates bounded replay: low suffix diversity does not
+    /// prove non-termination, nor does high diversity prove termination.
+    RAY_QUERY_LOW_DIVERSITY_SITE_WORD: u32 => u32, "REG_RAY_QUERY_LOW_DIVERSITY_SITE_WORD" = 23;
+    /// Initial per-submission hang watchdog for inline ray-query candidate walks.
+    /// AS-phase queries that consume this budget report RAY_QUERY_BUDGET_EXHAUSTED
+    /// and grow Reservations::ray_query_candidates across submissions up to the
+    /// explicit ceiling RAY_QUERY_MAX_CANDIDATE_ALLOWANCE instead of relying on
+    /// an unprovable fixed primitive multiplier or suffix diversity heuristic.
     RAY_QUERY_CANDIDATE_ALLOWANCE: u32 => u32, "REG_RAY_QUERY_CANDIDATE_ALLOWANCE" = 65536;
+    /// Hard safety ceiling for adaptive per-submission ray-query candidate growth
+    /// (doubled crossing allowance stays well below u32::MAX with field headroom).
+    RAY_QUERY_MAX_CANDIDATE_ALLOWANCE: u32 => u32, "REG_RAY_QUERY_MAX_CANDIDATE_ALLOWANCE" = 1 << 26;
     /// Each AS candidate may leave one deferred far crossing of a round cone.
     RAY_QUERY_CROSSING_ALLOWANCE: u32 => u32, "REG_RAY_QUERY_CROSSING_ALLOWANCE" = RAY_QUERY_CANDIDATE_ALLOWANCE * 2;
     /// Halving a nonempty 32-bit index range takes at most one comparison per bit.
@@ -616,7 +691,6 @@ registry! {
     LOOP_SITE_CURVE_ORIGIN: u32 => u32, "REG_LOOP_SITE_CURVE_ORIGIN" = 10;
     LOOP_SITE_REFLECTION_CROSSING: u32 => u32, "REG_LOOP_SITE_REFLECTION_CROSSING" = 11;
     LOOP_SITE_REFLECTION_TRIANGLE: u32 => u32, "REG_LOOP_SITE_REFLECTION_TRIANGLE" = 12;
-    LOOP_SITE_HIT_SHADOW: u32 => u32, "REG_LOOP_SITE_HIT_SHADOW" = 13;
     LOOP_SITE_SURFACE_SHADOW: u32 => u32, "REG_LOOP_SITE_SURFACE_SHADOW" = 14;
     LOOP_SITE_FIBRE_CANDIDATE: u32 => u32, "REG_LOOP_SITE_FIBRE_CANDIDATE" = 15;
     LOOP_SITE_SHADOW_CHORD: u32 => u32, "REG_LOOP_SITE_SHADOW_CHORD" = 16;
@@ -636,7 +710,6 @@ registry! {
     LOOP_SITE_CELL_INTERVAL: u32 => u32, "REG_LOOP_SITE_CELL_INTERVAL" = 30;
     LOOP_SITE_FIELD_DESCRIPTOR: u32 => u32, "REG_LOOP_SITE_FIELD_DESCRIPTOR" = 31;
     LOOP_SITE_MERGE_FIELD: u32 => u32, "REG_LOOP_SITE_MERGE_FIELD" = 32;
-    LOOP_SITE_STRAIGHT_SHADOW: u32 => u32, "REG_LOOP_SITE_STRAIGHT_SHADOW" = 34;
     LOOP_SITE_STAGED_CLOSEST: u32 => u32, "REG_LOOP_SITE_STAGED_CLOSEST" = 35;
     LOOP_SITE_FLIGHT_TRIANGLE: u32 => u32, "REG_LOOP_SITE_FLIGHT_TRIANGLE" = 36;
     LOOP_SITE_PATH_BLOCKERS: u32 => u32, "REG_LOOP_SITE_PATH_BLOCKERS" = 37;
@@ -688,9 +761,8 @@ registry! {
     LOOP_SITE_REFLECTION_MASK_SCAN: u32 => u32, "REG_LOOP_SITE_REFLECTION_MASK_SCAN" = 84;
     LOOP_SITE_REFLECTION_TRACE_SAMPLES: u32 => u32, "REG_LOOP_SITE_REFLECTION_TRACE_SAMPLES" = 85;
     LOOP_SITE_REFLECTION_GATHER_SAMPLES: u32 => u32, "REG_LOOP_SITE_REFLECTION_GATHER_SAMPLES" = 86;
-    LOOP_SITE_SHADOW_FLIGHT: u32 => u32, "REG_LOOP_SITE_SHADOW_FLIGHT" = 87;
+    LOOP_SITE_REFLECTION_RESOLVE: u32 => u32, "REG_LOOP_SITE_REFLECTION_RESOLVE" = 114;
     LOOP_SITE_ANALYTIC_FLIGHT: u32 => u32, "REG_LOOP_SITE_ANALYTIC_FLIGHT" = 88;
-    LOOP_SITE_MEDIUM_FLIGHT: u32 => u32, "REG_LOOP_SITE_MEDIUM_FLIGHT" = 89;
     LOOP_SITE_PROPAGATED_SHADOW: u32 => u32, "REG_LOOP_SITE_PROPAGATED_SHADOW" = 90;
     LOOP_SITE_CLOSEST_FLIGHT: u32 => u32, "REG_LOOP_SITE_CLOSEST_FLIGHT" = 91;
     LOOP_SITE_EMISSION_FLIGHT: u32 => u32, "REG_LOOP_SITE_EMISSION_FLIGHT" = 92;
@@ -719,6 +791,9 @@ registry! {
     REFRACTION_WALK_STEPS: u32 => u32, "REG_REFRACTION_WALK_STEPS" = 4096;
     LOOP_SITE_REFRACTION_WALK: u32 => u32, "REG_LOOP_SITE_REFRACTION_WALK" = 3;
     LOOP_SITE_FIELD_MARCH: u32 => u32, "REG_LOOP_SITE_FIELD_MARCH" = 4;
+    /// Maximum dynamic instruction count permitted per surface material VM invocation.
+    VM_STEP_LIMIT: u32 => u32, "REG_VM_STEP_LIMIT" = 131072;
+    LOOP_SITE_MATERIAL_VM: u32 => u32, "REG_LOOP_SITE_MATERIAL_VM" = 115;
     // GPU ABI: words per texture tap in the material word buffer (table word, flags, a 2x2
     // UV matrix and offset). Matches REG_MATERIAL_TAP_WORDS.
     MATERIAL_TAP_WORDS: usize => u32, "REG_MATERIAL_TAP_WORDS" = 9;
@@ -748,6 +823,7 @@ registry! {
     // Installed caster topology: no draw needs a candidate opacity test.
     LIGHT_RAY_OPAQUE: u32 => u32, "REG_LIGHT_RAY_OPAQUE" = 8;
     LIGHT_RAY_PHOTON: u32 => u32, "REG_LIGHT_RAY_PHOTON" = 16;
+    LIGHT_RAY_PHOTON_CANDIDATE: u32 => u32, "REG_LIGHT_RAY_PHOTON_CANDIDATE" = 32;
     // Frame.integrator.w retains transport flags below its camera-budget ray sequence offset.
     EMITTER_WEIGHT_GROUP: u32 => u32, "REG_EMITTER_WEIGHT_GROUP" = 64;
     INTEGRATOR_SUBSURFACE_THICKNESS: u32 => u32, "REG_INTEGRATOR_SUBSURFACE_THICKNESS" = 1;
@@ -821,12 +897,25 @@ registry! {
     // solid whose relative IOR can be one): materials::PendingMaterial::null_connection.
     FLAG_NO_PROGRAM_EMISSION: u32 => u32, "REG_FLAG_NO_PROGRAM_EMISSION" = 2048;
     FLAG_CONSTANT_PROGRAM_EMISSION: u32 => u32, "REG_FLAG_CONSTANT_PROGRAM_EMISSION" = 1024;
+    FLAG_NO_FRONT_EMISSION: u32 => u32, "REG_FLAG_NO_FRONT_EMISSION" = 1 << 28;
+    FLAG_NO_BACK_EMISSION: u32 => u32, "REG_FLAG_NO_BACK_EMISSION" = 1 << 29;
     FLAG_OPAQUE_BLOCKER: u32 => u32, "REG_FLAG_OPAQUE_BLOCKER" = 512;
+    FLAG_RASTER_OPAQUE_BLOCKER: u32 => u32, "REG_FLAG_RASTER_OPAQUE_BLOCKER" = 1 << 30;
     FLAG_DARK_SOURCE: u32 => u32, "REG_FLAG_DARK_SOURCE" = 8192;
     FLAG_NO_SOLID_BOUNDARY: u32 => u32, "REG_FLAG_NO_SOLID_BOUNDARY" = 16384;
     FLAG_CONSTANT_BOUNDARY: u32 => u32, "REG_FLAG_CONSTANT_BOUNDARY" = 32768;
+    // Matched-interior surface eligibility proven from the material closure.
+    FLAG_BOUNDARY_MATCH_KNOWN: u32 => u32, "REG_FLAG_BOUNDARY_MATCH_KNOWN" = 16;
+    FLAG_BOUNDARY_MATCH_SURFACE: u32 => u32, "REG_FLAG_BOUNDARY_MATCH_SURFACE" = 1 << 31;
     FLAG_NULL_CONNECTION: u32 => u32, "REG_FLAG_NULL_CONNECTION" = 256;
     FLAG_GLTF_DIELECTRIC_SPECULAR: u32 => u32, "REG_FLAG_GLTF_DIELECTRIC_SPECULAR" = 1 << 24;
+    // Material coverage is provably unit opacity everywhere (no discard, cutout,
+    // vertex alpha, texture alpha or fractional program opacity).
+    FLAG_FULL_COVERAGE: u32 => u32, "REG_FLAG_FULL_COVERAGE" = 1 << 25;
+    // Material can cast refractive photon caustics (Materials::caustic_caster).
+    FLAG_CAUSTIC_CASTER: u32 => u32, "REG_FLAG_CAUSTIC_CASTER" = 1 << 26;
+    // Material can receive photon caustics (Materials::photon_receiver).
+    FLAG_PHOTON_RECEIVER: u32 => u32, "REG_FLAG_PHOTON_RECEIVER" = 1 << 27;
     FLAG_GLTF_UNLIT: u32 => u32, "REG_FLAG_GLTF_UNLIT" = 64;
     FLAG_VERTEX_COLOR: u32 => u32, "REG_FLAG_VERTEX_COLOR" = 8;
     // One fractional crossing per tap, plus the two endpoints.
@@ -913,53 +1002,52 @@ impl std::fmt::Display for LoopLimit {
 }
 
 pub struct LoopSite { pub site: u32, pub name: &'static str, pub limit: LoopLimit, pub fix: &'static str }
-/// The scene-sized candidate limit (GI and probe walks): every primitive the installed
-/// scene's ray instances hold, times four for repeated delivery (rt::Rays::candidate_allowance).
-const SCENE_CANDIDATE_ALLOWANCE: &str = "four times the instanced primitive count, at least 65536; headroom for unbounded procedural repeats";
-/// Every site a kernel reports through `loop_exhausted` (loop_bound.slang).
+/// Adaptive per-submission candidate budget for inline ray-query walks
+/// (frame.integrator.y, grown across submissions on advancing budget exhaustion).
+const ADAPTIVE_CANDIDATE_ALLOWANCE: &str = "the per-submission ray-query candidate budget (starts at 65,536 and grows for advancing traversals)";
+const ADAPTIVE_CROSSING_ALLOWANCE: &str = "twice the per-submission ray-query candidate budget (with saturation for deferred curve crossings)";
+/// Every site a kernel reports through `loop_exhausted` or `ray_query_exhausted` (loop_bound.slang).
 pub const LOOP_SITES: &[LoopSite] = &[
     LoopSite { site: LOOP_SITE_GI_CANDIDATES, name: "GI ray candidate walk (gi_ray.slang gi_pixel)",
-        limit: LoopLimit::Installed(SCENE_CANDIDATE_ALLOWANCE), fix: "reduce stacked cutout or blended geometry along diffuse rays" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce stacked cutout or blended geometry along diffuse rays" },
     LoopSite { site: LOOP_SITE_DIFFUSE_CANDIDATES, name: "diffuse visibility candidate walk (ray_coverage.slang diffuse_ray_occluded)",
-        limit: LoopLimit::Installed("the scene candidate allowance, doubled with saturation for native curves that can yield a deferred far crossing"), fix: "reduce stacked cutout or blended geometry along diffuse rays" },
+        limit: LoopLimit::Installed(ADAPTIVE_CROSSING_ALLOWANCE), fix: "reduce stacked cutout or blended geometry along diffuse rays" },
     LoopSite { site: LOOP_SITE_SUBSURFACE_NEAREST, name: "path subsurface nearest boundary candidates (path_subsurface.slang subsurface_boundary)",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along subsurface flights" },
     LoopSite { site: LOOP_SITE_SUBSURFACE_QUERY, name: "path subsurface identity-filtered boundary candidates (path_subsurface.slang subsurface_boundary)",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along subsurface flights" },
     LoopSite { site: LOOP_SITE_GEOMETRIC_TRACE, name: "geometric_trace.slang geometric_trace candidate walk",
-        limit: LoopLimit::Installed("four times the instanced primitive count with a 65,536 floor, saturated at u32::MAX; procedural candidates may repeat without a specified maximum"), fix: "reduce overlapping geometry along geometric query rays" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along geometric query rays" },
     LoopSite { site: LOOP_SITE_OPAQUE_SHADOW, name: "vork_ray_visibility.slang opaque_shadow_distance candidate walk",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce procedural geometry along opaque shadow rays" },
     LoopSite { site: LOOP_SITE_RASTER_SUBSURFACE, name: "subsurface_transport.slang subsurface_exit candidate walk",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along subsurface exit rays" },
     LoopSite { site: LOOP_SITE_PROBE_BOUNDARY, name: "probe_update.slang probe_surface_hit candidate walk",
-        limit: LoopLimit::Installed(SCENE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping surfaces along probe rays" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping surfaces along probe rays" },
     LoopSite { site: LOOP_SITE_CAMERA_GI, name: "decoupled.slang indirect_connection candidate walk",
-        limit: LoopLimit::Installed(SCENE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping surfaces along camera GI rays" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping surfaces along camera GI rays" },
     LoopSite { site: LOOP_SITE_CURVE_ORIGIN, name: "curve_geometry.slang curve_strand_origin candidate walk",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_REFLECTION_CROSSING, name: "reflections_hits.slang scan_reflection_candidates candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_REFLECTION_TRIANGLE, name: "reflections_hits.slang sample_screen_reflection candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
-    LoopSite { site: LOOP_SITE_HIT_SHADOW, name: "hit_lighting.slang hit_shadow_direction candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
-    LoopSite { site: LOOP_SITE_SURFACE_SHADOW, name: "vork_shadow_ray.slang ray_connection_transmittance candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+    LoopSite { site: LOOP_SITE_SURFACE_SHADOW, name: "vork_shadow_ray.slang shadow_connection_transmittance candidate walk",
+        limit: LoopLimit::Installed(ADAPTIVE_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_FIBRE_CANDIDATE, name: "vork_fibre_ray.slang fibre_ray_visibility candidate walk",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_SHADOW_CHORD, name: "shadow_coverage.slang shadow_candidate_transmittance candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_SHADOW_CONTAINMENT, name: "shadow_coverage.slang shadow_contained_transmittance candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_DIELECTRIC_CURVE, name: "dielectric_scene.slang merge_curve_hits candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CROSSING_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_DIELECTRIC_CONTACT, name: "dielectric_scene.slang boundary_event candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_DIELECTRIC_INTERIOR, name: "dielectric_scene.slang camera_occupancy candidate walk",
-        limit: LoopLimit::Installed(SCENE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the camera's +X containment ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the camera's +X containment ray" },
     LoopSite { site: LOOP_SITE_MEDIUM_CARRIER, name: "staged_medium.slang path_carrier_crossings candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping geometry along the ray" },
     LoopSite { site: LOOP_SITE_CAMERA_FIELD, name: "implicit_camera.slang accepted_camera_field field root walk",
         limit: LoopLimit::Installed("four roots per crossed grid cell plus both box boundaries"), fix: "check the implicit grid and its ray crossing progression" },
     LoopSite { site: LOOP_SITE_TRANSPARENT_FIELD, name: "decoupled_visibility.slang transparent_fragments_fs field root walk",
@@ -982,14 +1070,12 @@ pub const LOOP_SITES: &[LoopSite] = &[
         limit: LoopLimit::Installed("the installed field descriptor count"), fix: "check field descriptor traversal" },
     LoopSite { site: LOOP_SITE_MERGE_FIELD, name: "dielectric_scene.slang field merge",
         limit: LoopLimit::Installed("the sum of the installed field crossing allowances"), fix: "check implicit-field crossing progression" },
-    LoopSite { site: LOOP_SITE_STRAIGHT_SHADOW, name: "staged_hit.slang combined AS and field candidate walk",
-        limit: LoopLimit::Installed("the AS crossing allowance plus installed field visits and both phase transitions"), fix: "reduce overlapping geometry or check the field descriptors" },
     LoopSite { site: LOOP_SITE_STAGED_CLOSEST, name: "path_stages.slang combined AS and field candidate walk",
         limit: LoopLimit::Installed("the AS crossing allowance plus installed field visits and both phase transitions"), fix: "reduce overlapping geometry or check the field descriptors" },
     LoopSite { site: LOOP_SITE_FLIGHT_TRIANGLE, name: "path_stages.slang flight_triangle_hit candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "reduce overlapping flight geometry" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "reduce overlapping flight geometry" },
     LoopSite { site: LOOP_SITE_PATH_BLOCKERS, name: "path_stages.slang collect_blockers candidate walk",
-        limit: LoopLimit::Fixed(RAY_QUERY_CROSSING_ALLOWANCE), fix: "reduce overlapping shadow geometry" },
+        limit: LoopLimit::Installed(ADAPTIVE_CROSSING_ALLOWANCE), fix: "reduce overlapping shadow geometry" },
     LoopSite { site: LOOP_SITE_SCREEN_DDA, name: "transmission.slang transmission_hit pixel DDA",
         limit: LoopLimit::Installed("the sum of the screen width and height"), fix: "check the projected ray and receiver dimensions" },
     LoopSite { site: LOOP_SITE_MEDIUM_BVH, name: "vork_medium_domain.slang volume_interval_boundary BVH traversal",
@@ -1048,7 +1134,7 @@ pub const LOOP_SITES: &[LoopSite] = &[
         limit: LoopLimit::Installed("the occupied boundary entries rounded up to whole spill pages"), fix: "check the occupancy spill links and page counts" },
     LoopSite { site: LOOP_SITE_BLOCKER_INSERT, name: "path_stages.slang retain_blocker sorted insertion",
         limit: LoopLimit::Installed("the local blocker batch capacity"), fix: "check the blocker batch count" },
-    LoopSite { site: LOOP_SITE_FLIGHT_BLOCKER_BATCH, name: "path_stages.slang propagated shadow blocker batches",
+    LoopSite { site: LOOP_SITE_FLIGHT_BLOCKER_BATCH, name: "path_stages.slang trace_flight_blockers blocker batches",
         limit: LoopLimit::Installed("the AS crossing and installed field-root allowances in batches of four, plus the initial batch"), fix: "check the ordered blocker cursor and the field descriptors" },
     LoopSite { site: LOOP_SITE_SHADE_BLOCKER_BATCH, name: "path_stages.slang shade_blocker_chain blocker batches",
         limit: LoopLimit::Installed("the AS crossing and installed field-root allowances in batches of four, plus the initial batch"), fix: "check the ordered blocker cursor and the field descriptors" },
@@ -1086,11 +1172,9 @@ pub const LOOP_SITES: &[LoopSite] = &[
         limit: LoopLimit::Installed("one batch of up to 32 samples per dense or allocated overflow slot"), fix: "check the reflection sample range and receiver cursor" },
     LoopSite { site: LOOP_SITE_REFLECTION_GATHER_SAMPLES, name: "reflections_hits.slang gather_reflection_slots covered sample batches",
         limit: LoopLimit::Installed("one batch of up to 32 samples per dense or allocated overflow slot"), fix: "check the reflection sample range and receiver cursor" },
-    LoopSite { site: LOOP_SITE_SHADOW_FLIGHT, name: "staged_hit.slang path_shadow_transmittance propagation walk",
-        limit: LoopLimit::Fixed(FLIGHT_DISPATCH_STEPS), fix: "check authored propagation distances and progress along the ray" },
-    LoopSite { site: LOOP_SITE_ANALYTIC_FLIGHT, name: "staged_light.slang segment_analytic propagation walk",
-        limit: LoopLimit::Fixed(FLIGHT_DISPATCH_STEPS), fix: "check authored propagation distances and progress along the ray" },
-    LoopSite { site: LOOP_SITE_MEDIUM_FLIGHT, name: "staged_medium.slang participating_transmittance propagation walk",
+    LoopSite { site: LOOP_SITE_REFLECTION_RESOLVE, name: "hit_eval_refl_resolve.slang reflections_resolve pending list walk",
+        limit: LoopLimit::Installed("the installed secondary-hit wavefront capacity (hit_eval_config.y)"), fix: "check the secondary-hit reflection pending list links and capacity" },
+    LoopSite { site: LOOP_SITE_ANALYTIC_FLIGHT, name: "path_stages.slang segment_analytic propagation walk",
         limit: LoopLimit::Fixed(FLIGHT_DISPATCH_STEPS), fix: "check authored propagation distances and progress along the ray" },
     LoopSite { site: LOOP_SITE_PROPAGATED_SHADOW, name: "path_stages.slang propagated_shadow propagation walk",
         limit: LoopLimit::Fixed(FLIGHT_DISPATCH_STEPS), fix: "check authored propagation distances and progress along the ray" },
@@ -1119,7 +1203,7 @@ pub const LOOP_SITES: &[LoopSite] = &[
     LoopSite { site: LOOP_SITE_BOUNDARY_BITMAP, name: "path_boundary.slang boundary_allocate bitmap candidates",
         limit: LoopLimit::Installed("32 bits per word divided by the aligned allocation width"), fix: "check dielectric occupancy bitmap candidate selection" },
     LoopSite { site: LOOP_SITE_REFRACTION_QUERY, name: "refraction_transport.slang refraction_boundary AS candidates",
-        limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "inspect nearly coincident triangles, overlapping instances and ray visibility masks" },
+        limit: LoopLimit::Installed(ADAPTIVE_CANDIDATE_ALLOWANCE), fix: "inspect nearly coincident triangles, overlapping instances and ray visibility masks" },
     LoopSite { site: LOOP_SITE_PANE_QUERY, name: "pane_connection.slang pane_first_hit AS candidates",
         limit: LoopLimit::Fixed(RAY_QUERY_CANDIDATE_ALLOWANCE), fix: "inspect nearly coincident triangles, overlapping instances and ray visibility masks" },
     LoopSite { site: LOOP_SITE_MESH_TREE_DESCENT, name: "emitter_mesh_proposal.slang mesh_descend tree levels",
@@ -1136,12 +1220,36 @@ pub const LOOP_SITES: &[LoopSite] = &[
     // Each visit that does not return advances one axis one way through cells -1..dims-1.
     LoopSite { site: LOOP_SITE_FIELD_MARCH, name: "implicit field grid march (implicit_grid.slang)",
         limit: LoopLimit::Installed("the grid's cells along x, y and z plus 2 visits"), fix: "report it with the scene: a valid field march cannot reach this limit" },
+    LoopSite { site: LOOP_SITE_MATERIAL_VM, name: "surface material bytecode VM (material_vm.slang)",
+        limit: LoopLimit::Fixed(VM_STEP_LIMIT), fix: "evaluate the material natively or reduce dynamic loop iterations in the surface shader" },
 ];
 /// The refusal for an exhausted loop site read back from LOOP_SITE_WORD.
 pub fn loop_exhausted_message(site: u32) -> String {
     match LOOP_SITES.iter().find(|s| s.site == site) {
         Some(s) => format!("{} exceeded its limit of {}; frame refused; {}", s.name, s.limit, s.fix),
         None => format!("bounded kernel loop with unknown site {site} exceeded its limit; frame refused"),
+    }
+}
+
+/// The refusal for a ray-query traversal whose work budget reached its replay
+/// ceiling, read back from RAY_QUERY_BUDGET_SITE_WORD. `low_diversity` carries
+/// diagnostic-only evidence from the final 64-candidate hash window
+/// (RAY_QUERY_LOW_DIVERSITY_SITE_WORD) without claiming proof of a stall or of
+/// forward progress.
+pub fn ray_query_budget_exhausted_message(site: u32, allowance: u32, low_diversity: bool) -> String {
+    let evidence = if low_diversity {
+        " (low candidate diversity observed in the final 64-candidate window)"
+    } else {
+        ""
+    };
+    match LOOP_SITES.iter().find(|s| s.site == site) {
+        Some(s) => format!(
+            "{} exhausted the ray-query traversal work budget of {allowance} candidates{evidence}; frame refused; {}",
+            s.name, s.fix
+        ),
+        None => format!(
+            "ray-query traversal with unknown site {site} exhausted its work budget of {allowance} candidates{evidence}; frame refused"
+        ),
     }
 }
 
@@ -1160,16 +1268,36 @@ mod diagnostic_tests {
         assert!(loop_exhausted_message(u32::MAX).contains("unknown site"));
         // The site word sits inside the reserved diagnostics, clear of every other reserved word.
         assert!(LOOP_SITE_WORD < SHADER_DIAGNOSTICS_WORDS);
+        assert!(RAY_QUERY_BUDGET_SITE_WORD < SHADER_DIAGNOSTICS_WORDS);
+        assert!(RAY_QUERY_LOW_DIVERSITY_SITE_WORD < SHADER_DIAGNOSTICS_WORDS);
         // Words 0-3 carry the code, object and camera exhaustion; 16-19 the dielectric overflow detail.
-        assert!(!(0..4).contains(&LOOP_SITE_WORD) && !(16..20).contains(&LOOP_SITE_WORD));
+        for site_word in [LOOP_SITE_WORD, RAY_QUERY_BUDGET_SITE_WORD, RAY_QUERY_LOW_DIVERSITY_SITE_WORD, REFLECTION_CONTINUATION_OBJECT_WORD] {
+            assert!(!(0..4).contains(&site_word) && !(16..20).contains(&site_word));
+            assert!(site_word < SHADER_DIAGNOSTICS_WORDS);
+        }
+        assert!(REFLECTION_WAVEFRONT_CONTINUE_ROUNDS <= u8::MAX as u32,
+            "reflection wavefront crossing counter is packed into 8 bits");
+        assert_ne!(LOOP_SITE_WORD, RAY_QUERY_BUDGET_SITE_WORD);
+        assert_ne!(LOOP_SITE_WORD, RAY_QUERY_LOW_DIVERSITY_SITE_WORD);
+        assert_ne!(RAY_QUERY_BUDGET_SITE_WORD, RAY_QUERY_LOW_DIVERSITY_SITE_WORD);
+        assert_ne!(REFLECTION_CONTINUATION_OBJECT_WORD, LOOP_SITE_WORD);
+        assert_ne!(REFLECTION_CONTINUATION_OBJECT_WORD, RAY_QUERY_BUDGET_SITE_WORD);
+        assert_ne!(REFLECTION_CONTINUATION_OBJECT_WORD, RAY_QUERY_LOW_DIVERSITY_SITE_WORD);
         for word in [CAMERA_VISIBILITY_OVERFLOW_WORD, CAMERA_FRAGMENT_OVERFLOW_WORD, TRACE_RAYS_WORD, TRACE_RAYS_WORD + 1,
             DROPPED_LIGHT_SAMPLES_WORD, DROPPED_LIGHT_SAMPLES_WORD + 1, DROPPED_PATH_SAMPLES_WORD, DROPPED_PATH_SAMPLES_WORD + 1,
             TERMINATED_MEDIUM_PATHS_WORD, TERMINATED_MEDIUM_PATHS_WORD + 1, DISCARDED_MEDIUM_RADIANCE_WORD, DISCARDED_MEDIUM_RADIANCE_WORD + 1,
             SUBSURFACE_WALKS_WORD, SUBSURFACE_WALKS_WORD + 1, SUBSURFACE_CAPPED_WORD, SUBSURFACE_CAPPED_WORD + 1,
-            PATH_INTERIOR_ROW_FULL_WORD] {
+            PATH_INTERIOR_ROW_FULL_WORD, TRANSPARENT_CROSSING_OBJECT_WORD, AUTHORED_NORMAL_BITMAP_WORD, MEDIUM_VIOLATION_WORD, MEDIUM_VIOLATION_WORD + 1] {
             assert_ne!(word, LOOP_SITE_WORD);
+            assert_ne!(word, RAY_QUERY_BUDGET_SITE_WORD);
+            assert_ne!(word, RAY_QUERY_LOW_DIVERSITY_SITE_WORD);
+            assert_ne!(word, REFLECTION_CONTINUATION_OBJECT_WORD);
         }
         assert!(!(0..20).contains(&PATH_INTERIOR_ROW_FULL_WORD) && PATH_INTERIOR_ROW_FULL_WORD < SUBSURFACE_WALKS_WORD);
+        let budget = ray_query_budget_exhausted_message(LOOP_SITE_GI_CANDIDATES, 65536, false);
+        assert!(budget.contains("work budget") && !budget.contains("low candidate diversity") && !budget.contains("still advancing"), "{budget}");
+        let low = ray_query_budget_exhausted_message(LOOP_SITE_GI_CANDIDATES, 65536, true);
+        assert!(low.contains("work budget") && low.contains("low candidate diversity"), "{low}");
     }
 }
 
@@ -1180,6 +1308,7 @@ mod diagnostic_order_tests {
     fn coverage_growth_outranks_provisional_output() {
         for output in [RADIANCE_NONFINITE, DISPLAY_NONFINITE] {
             assert!(COVERAGE_ID_POOL_EXHAUSTED > output);
+            assert!(RAY_QUERY_BUDGET_EXHAUSTED > output);
         }
     }
 
@@ -1193,10 +1322,106 @@ mod diagnostic_order_tests {
         for code in independent {
             assert!(code > COVERAGE_ID_POOL_EXHAUSTED,
                 "independent diagnostic {code} must survive concurrent coverage overflow");
+            assert!(code > RAY_QUERY_BUDGET_EXHAUSTED,
+                "independent diagnostic {code} must survive concurrent ray-query budget exhaustion");
         }
     }
 }
 
-// Each of these flags selects a different material-table layout or evaluation path.
-const _: () = assert!((FLAG_CONSTANT_SURFACE | FLAG_NO_PROGRAM_EMISSION
-    | FLAG_NO_SURFACE_SCATTER | FLAG_LIT_HOOK | FLAG_LIT_IGNORES_RGB | FLAG_TERMINAL_LIT).count_ones() == 6);
+// Every MaterialRecord.tag[2] FLAG_* entry in REGISTRY_ENTRIES must be a single distinct power of two
+// so adding a flag to registry! can never silently alias another proof or transport bit.
+const _: () = {
+    const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    const fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+        if haystack.len() < prefix.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < prefix.len() {
+            if haystack[i] != prefix[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut seen: u32 = 0;
+    let mut count: u32 = 0;
+    let mut i = 0;
+    while i < REGISTRY_ENTRIES.len() {
+        let (name, _, value) = REGISTRY_ENTRIES[i];
+        let bytes = name.as_bytes();
+        // Texture-tap flags live in tap words rather than MaterialRecord.tag[2].
+        if starts_with(bytes, b"FLAG_")
+            && !bytes_eq(bytes, b"FLAG_UV_SECOND")
+            && !bytes_eq(bytes, b"FLAG_UV_BASIS")
+        {
+            match value {
+                RegistryValue::U32(bit) => {
+                    assert!(bit.is_power_of_two(), "MaterialRecord.tag[2] FLAG_* must be a single bit");
+                    assert!(seen & bit == 0, "MaterialRecord.tag[2] FLAG_* bit collision");
+                    seen |= bit;
+                    count += 1;
+                }
+                RegistryValue::F32(_) => panic!("MaterialRecord.tag[2] FLAG_* must be u32"),
+            }
+        }
+        i += 1;
+    }
+    assert!(seen.count_ones() == count && count > 0);
+    assert!((FLAG_UV_SECOND | FLAG_UV_BASIS).count_ones() == 2);
+};
+
+#[cfg(test)]
+mod material_flag_tests {
+    use super::*;
+
+    #[test]
+    fn material_tag_flags_are_disjoint_powers_of_two() {
+        let mut owners: std::collections::BTreeMap<u32, &str> = std::collections::BTreeMap::new();
+        for &(name, _, value) in REGISTRY_ENTRIES {
+            if !name.starts_with("FLAG_") || matches!(name, "FLAG_UV_SECOND" | "FLAG_UV_BASIS") {
+                continue;
+            }
+            let RegistryValue::U32(bit) = value else {
+                panic!("{name} must be a u32 bit flag");
+            };
+            assert!(bit.is_power_of_two(), "{name} = {bit:#x} must be a single power-of-two bit");
+            if let Some(prev) = owners.insert(bit, name) {
+                panic!("MaterialRecord.tag[2] flag collision on bit {} ({bit:#x}): {prev} and {name}", bit.trailing_zeros());
+            }
+        }
+        // Protect the emission and blocker flags whose collisions broke std/final and std/path.
+        let critical = [
+            FLAG_OPAQUE_BLOCKER,
+            FLAG_FULL_COVERAGE,
+            FLAG_NO_FRONT_EMISSION,
+            FLAG_NO_BACK_EMISSION,
+            FLAG_RASTER_OPAQUE_BLOCKER,
+        ];
+        let combined = critical.into_iter().fold(0u32, |acc, b| acc | b);
+        assert_eq!(combined.count_ones() as usize, critical.len());
+        let slang_text = slang();
+        let wgsl_text = wgsl();
+        for (name, bit) in [
+            ("REG_FLAG_NO_FRONT_EMISSION", FLAG_NO_FRONT_EMISSION),
+            ("REG_FLAG_NO_BACK_EMISSION", FLAG_NO_BACK_EMISSION),
+            ("REG_FLAG_RASTER_OPAQUE_BLOCKER", FLAG_RASTER_OPAQUE_BLOCKER),
+        ] {
+            assert!(slang_text.contains(&format!("public static const uint {name}={bit}u;")), "slang missing {name}");
+            assert!(wgsl_text.contains(&format!("const {name}:u32={bit}u;")), "wgsl missing {name}");
+        }
+    }
+}

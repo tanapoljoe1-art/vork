@@ -1,5 +1,8 @@
 geo builds geometry and fields from scene inputs.
+ocean(scene, name, size, resolution, wind_speed, wind_direction=0, choppiness=1, depth=200, seed=0, time_offset=0)
 terrain(scene, name, height, spacing, origin=(0, 0), noise=None, erode=None, strata=None, cliffs=None, height_mask=None, slope_mask=None)
 boolean(scene, name, operation, inputs)
 bevel(scene, name, input, width, segments=1, angle=π/6)
-scatter(scene, name, geometry, instance, density, distance_min=0, seed=0, density_mask=None, rotation=None, scale=None, scale_mask=None)
+fracture(scene, name, input, sites, seed=0, materials=None, interior_material=None, noise=None)
+scatter(scene, name, geometry, instance=None, density=None, volume_count=None, distance_min=0, seed=0, density_mask=None, rotation=None, scale=None, scale_mask=None)
+name prefixes every generated resource: ocean, terrain, boolean and bevel emit geometry <name>_mesh (boolean and bevel emit geometry only; terrain also adds node <name>_mesh); fracture emits <name>_piece_000, ...; scatter emits <name>_instances.

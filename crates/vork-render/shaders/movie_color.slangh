@@ -1,4 +1,5 @@
 // Convert the decoder's straight, unsigned RGBA16 intermediate before mip generation.
+import vork_constants;
 [[vk::binding(0, 0)]] StructuredBuffer<uint2> source : register(t0);
 [[vk::binding(1, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> target : register(u0);
 [[vk::binding(2, 0)]] StructuredBuffer<float2> transfer : register(t1);
@@ -15,12 +16,12 @@ struct Params
 
 float encode_srgb(float v)
 {
-    return v <= 0.0031308 ? 12.92 * v : 1.055 * pow(v, 1.0 / 2.4) - 0.055;
+    return v <= REG_SRGB_ENCODE_CUTOFF ? REG_SRGB_DECODE_CURVE[1] * v : REG_SRGB_DECODE_CURVE[3] * pow(max(v, 0.0), 1.0 / REG_SRGB_DECODE_CURVE[4]) - REG_SRGB_DECODE_CURVE[2];
 }
 
 float decode_srgb(float v)
 {
-    return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4);
+    return v <= REG_SRGB_DECODE_CURVE[0] ? v / REG_SRGB_DECODE_CURVE[1] : pow(max((v + REG_SRGB_DECODE_CURVE[2]) / REG_SRGB_DECODE_CURVE[3], 0.0), REG_SRGB_DECODE_CURVE[4]);
 }
 
 #include "movie_half.slangh"

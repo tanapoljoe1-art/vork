@@ -20,6 +20,9 @@ DirectionalRadianceSample directional_provider(float3 world,float3 normal,float3
 float3 directional_radiance(float3 world,float3 normal,float3 view,float3 direction,float roughness,bool escaped,Frame frame,Texture2D environment,SamplerState environment_sampler,bool world_permitted=true) {
     return directional_provider(world,normal,view,direction,roughness,escaped,frame,environment,environment_sampler,world_permitted).radiance;
 }
+#if defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))
+[noinline]
+#endif
 DirectionalRadianceSample receiver_provider(float3 world,float3 normal,float3 view,float3 direction,float roughness,Frame frame,Texture2D environment,SamplerState environment_sampler,bool capture_endpoint=false,bool world_permitted=true) {
 #ifdef VORK_PROBES
     if(capture_endpoint) {

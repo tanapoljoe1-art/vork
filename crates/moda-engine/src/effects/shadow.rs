@@ -1,47 +1,30 @@
-//! effects/shadow.rs — drop + inner (inset) shadow instance packing. M3d.
+//! effects/shadow.rs — drop + inner (inset) shadow instance packing.
 //!
 //! The shadows are the node's `drop-shadow` / `inner-shadow` entries of
 //! `effects` (`moda_scene::effect`). One quad per entry that draws
 //! (`effect::drop_shadows` / `effect::inner_shadows`), in list order (back to
 //! front: `effects[0]` is emitted first, so it draws furthest behind).
 //!
-//! Faithful port of:
-//! - `renderers/webgpu/utils/WebGPUShadowUtils.ts` (`hasShadow`,
-//!   `extractShadowParameters`, `hasInnerShadow` → `utils/shadowHelpers.ts
-//!   hasInnerShadowEffect/hasInnerShadowConfig`, `extractInnerShadowParameters`)
-//! - `renderers/webgpu/rendering/systems/shapes/WebGPUPathShadowRenderer.ts`
-//!   (`prepareShadowInstanceData`, lines 92-171)
-//! - `renderers/webgpu/rendering/systems/shapes/WebGPUPathRenderer.ts`
-//!   (`getPathDrawMeta` rectMetadata gate :586-600, `buildInnerShadowStub`
-//!   + `INNER_SHADOW_Z_OFFSET` :157-184, :727-744)
-//!
-//! This SDF lane covers rect/ellipse-derived silhouettes only
-//! (`convertEllipseToPathNode` only attaches metadata for full sweeps,
-//! `shapeToPathNodeUtils.ts:262-268`; distorted rects have none). Every other
+//! This SDF lane covers rect/ellipse-derived silhouettes only (full-sweep
+//! ellipses with no inner radius; distorted rects have none). Every other
 //! shape — paths (vector networks, booleans, outlined text), stars, polygons,
 //! lines, partial-sweep / inner-radius ellipses, distorted nodes, and rich
 //! text's inner shadows — draws its shadows from a coverage capture of its
 //! silhouette instead (`layer_blur::shadow`), as Figma does for every layer.
 //!
-//! COPY THE BUGS (quirk ledger Q-05 / Q-15):
-//! - The falloff and knockout live in `path-shadow.wgsl` — nothing to port
-//!   on the CPU side beyond instance packing. The falloff is no longer
-//!   production's: it is a Gaussian of σ = blur / 2 (CSS / Figma), see
-//!   docs/qa/effects-parity.md. `inner_params.y` also carries a DROP
-//!   shadow's spread: the silhouette grows (shrinks, negative) by it before
-//!   the blur, a rounded corner's radius with it and a square corner stays
-//!   square (CSS / Figma), all in the shader. Only this lane applies spread
+//! Details:
+//! - The falloff and knockout live in `path-shadow.wgsl` (Gaussian of
+//!   σ = blur / 2, CSS / Figma convention). `inner_params.y` carries a drop
+//!   shadow's spread: the silhouette grows (or shrinks when negative) by it
+//!   before the blur, a rounded corner's radius adjusts with it and a square
+//!   corner stays square, all in the shader. Only this lane applies spread
 //!   (rectangles, ellipses, filled frames), as Figma does.
-//! - `cornerRadii` are the RAW node values via `normalizeCornerRadii`
-//!   (array entries `|| 0`, scalar splat) — NO min(w,h)/2 clamp and NO CSS
-//!   pairwise scaling (those belong to other code paths).
-//! - Packed alpha = the parsed shadow color's own alpha × the effect's
-//!   `opacity × node.opacity`. (Production discarded the colour's alpha,
-//!   `WebGPUPathShadowRenderer.ts:162`, so `shadow="0 8px 24px
-//!   rgba(0,0,0,0.25)"` drew a solid black shadow; not copied.)
-//! - Color parse is `colorToNormalizedRgba` (hex / integer rgb()/rgba()
-//!   ONLY) falling back to DEFAULT_STROKE_COLOR black — so the common
-//!   `color: "black"` literally renders via the parse-failure default.
+//! - `corner_radii` are the raw node values via `normalize_corner_radii`
+//!   (array entries default to 0, scalar splat) — no `min(w, h) / 2` clamp and
+//!   no CSS pairwise scaling.
+//! - Packed alpha = parsed shadow color alpha × effect `opacity` × `node.opacity`.
+//! - Color parsing accepts hex and `rgb()`/`rgba()` syntax and falls back to
+//!   `DEFAULT_SHADOW_COLOR` (opaque black) on parse failure or `"transparent"`.
 
 use moda_scene::effect::{DropShadow, InnerShadow};
 use moda_scene::types::RawNode;
@@ -51,11 +34,10 @@ use moda_scene::value::Value;
 use crate::color;
 use crate::seams::ShadowInstance;
 
-/// `PATH_RENDERER_DEFAULTS.DEFAULT_STROKE_COLOR` (`WebGPUConstants.ts:150`).
+/// Default shadow fallback color (opaque black).
 const DEFAULT_SHADOW_COLOR: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
 
-/// Rect/ellipse silhouette metadata — the native equivalent of
-/// `RectanglePathMetadata` from `getPathRectangleMetadata`.
+/// Rect/ellipse silhouette metadata for SDF shadow rendering.
 #[derive(Debug, Clone)]
 struct Silhouette {
     width: f64,
@@ -65,8 +47,8 @@ struct Silhouette {
     is_ellipse: bool,
 }
 
-/// `WebGPUShapeUtils.normalizeCornerRadii` (`WebGPUShapeUtils.ts:` —
-/// array → `[a||0, b||0, c||0, d||0]`, scalar → splat, absent → zeros).
+/// Normalize a `cornerRadius` JSON value into `[tl, tr, br, bl]`
+/// (array entries default to `0.0`, scalar splats to all 4, absent yields zeros).
 fn normalize_corner_radii(corner_radius: Option<&Value>) -> [f64; 4] {
     match corner_radius {
         Some(Value::Array(arr)) => {
@@ -159,9 +141,9 @@ pub(crate) fn shadow_color_rgba(color: &Value) -> [f64; 4] {
     shadow_rgba(color_str(color))
 }
 
-/// The drop shadows the node's quads draw (`WebGPUShadowUtils.hasShadow`),
-/// back to front: every `drop-shadow` entry with a colour and a blur or an
-/// offset (`effect::drop_shadows`). Groups draw none.
+/// The drop shadows the node's quads draw, back to front: every `drop-shadow`
+/// entry with a colour and a blur or an offset (`effect::drop_shadows`).
+/// Groups draw none.
 fn drop_shadows_of(node: &RawNode) -> Vec<DropShadow> {
     if node.node_type() == "group" {
         return Vec::new();
@@ -169,10 +151,9 @@ fn drop_shadows_of(node: &RawNode) -> Vec<DropShadow> {
     moda_scene::effect::drop_shadows(node)
 }
 
-/// The inner shadows the node's quads draw (`hasInnerShadowEffect`,
-/// `utils/shadowHelpers.ts`), back to front: every `inner-shadow` entry with
-/// `opacity !== 0`, a colour, and a blur, a spread or an offset
-/// (`effect::inner_shadows`).
+/// The inner shadows the node's quads draw, back to front: every
+/// `inner-shadow` entry with `opacity !== 0`, a colour, and a blur, a spread,
+/// or an offset (`effect::inner_shadows`).
 fn inner_shadows_of(node: &RawNode) -> Vec<InnerShadow> {
     moda_scene::effect::inner_shadows(node)
 }
@@ -200,7 +181,7 @@ fn shadow_rgba(color: Option<&str>) -> [f64; 4] {
     }
 }
 
-/// `affineToMatrix4x4` (`core/scene/affineTransform.ts:123-125`).
+/// Convert a 2D affine transform into a column-major 4×4 f32 matrix.
 fn affine_to_matrix(a: &moda_scene::types::Affine) -> [f32; 16] {
     [
         a.a as f32, a.b as f32, 0.0, 0.0, //
@@ -210,9 +191,8 @@ fn affine_to_matrix(a: &moda_scene::types::Affine) -> [f32; 16] {
     ]
 }
 
-/// Post-multiply a local translation: `M × T(dx, dy)`
-/// (`WebGPUMath.multiply4x4(modelMatrix, affineToMatrix4x4(translateAffine))`;
-/// f32 operands, f64 products — only the translation column changes).
+/// Post-multiply a local translation `M × T(dx, dy)` using f32 operands and
+/// f64 products (only the translation column changes).
 fn translate_local(m: &mut [f32; 16], dx: f64, dy: f64) {
     let col =
         |r: usize| -> f32 { (m[r] as f64 * dx + m[4 + r] as f64 * dy + m[12 + r] as f64) as f32 };
@@ -226,8 +206,8 @@ fn translate_local(m: &mut [f32; 16], dx: f64, dy: f64) {
 /// Model matrix (canvas affine incl. page offset + group chain —
 /// `computeModelMatrixWithPreview` without selection preview) + node opacity.
 fn base_instance(scene: &Scene, node: &RawNode) -> Option<([f32; 16], f64)> {
-    // `WebGPUPathShadowRenderer.ts:98`: `node._transformSourceId || node.id` —
-    // synthetic proxies shadow at their SOURCE node's transform.
+    // Synthetic proxies shadow at their source node's transform
+    // (`_transformSourceId || id`).
     let affine = scene.node_canvas_affine(moda_scene::scene::paint_transform_id(node))?;
     Some((
         affine_to_matrix(&affine),
@@ -272,7 +252,7 @@ fn drop_shadow_instance(
     let depth = crate::depth::linear_depth(z) as f32;
     let (mut model, node_opacity) = base_instance(scene, node)?;
 
-    // extractShadowParameters (WebGPUShadowUtils.ts:96-111).
+    // Extract drop-shadow parameters.
     let blur = shadow.blur;
     let (ox, oy) = (shadow.offset.x, shadow.offset.y);
     let opacity = shadow.opacity();
@@ -323,9 +303,9 @@ fn drop_shadow_instance(
 }
 
 /// How many inner-shadow quads the node gets (0 without an eligible
-/// silhouette). Any makes the body transparent-phase (`getPathDrawMeta`,
-/// `WebGPUPathRenderer.ts:649-660`); more than one keeps the body off the
-/// SDF lane, which bakes exactly one inner shadow into its instance.
+/// silhouette). Any inner shadow makes the body transparent-phase; more than
+/// one keeps the body off the SDF lane, which bakes at most one inner shadow
+/// into its instance.
 pub fn inner_shadow_quad_count(node: &RawNode) -> usize {
     if silhouette_of(node).is_none() {
         return 0;
@@ -333,9 +313,8 @@ pub fn inner_shadow_quad_count(node: &RawNode) -> usize {
     inner_shadows_of(node).len()
 }
 
-/// Whether the node will get an inner-shadow quad (used by the transparency
-/// classification: a body with an inner shadow is ALWAYS transparent-phase —
-/// `getPathDrawMeta`, `WebGPUPathRenderer.ts:649-660`).
+/// Whether the node will get an inner-shadow quad (used by transparency
+/// classification: a body with an inner shadow is always transparent-phase).
 pub fn has_inner_shadow_quad(node: &RawNode) -> bool {
     inner_shadow_quad_count(node) > 0
 }
@@ -387,8 +366,8 @@ fn inner_shadow_instance(
     let depth = crate::depth::linear_depth(z) as f32;
     let (mut model, node_opacity) = base_instance(scene, node)?;
 
-    // extractInnerShadowParameters. `blur` and `offset` are always stored;
-    // a missing `opacity` is 1 and a missing `spread` 0 (effect.ts).
+    // `blur` and `offset` are always stored; missing `opacity` defaults to 1
+    // and missing `spread` defaults to 0.
     let blur = shadow.blur;
     let (ox, oy) = (shadow.offset.x, shadow.offset.y);
     let opacity = shadow.opacity();

@@ -1,34 +1,16 @@
-//! Phase 2 hybrid shaping (FIX r4, task #128, quirk Q-122): the
-//! `Canvas2dParity` lane's HarfBuzz-class shaper for `letterSpacing == 0`
-//! runs — rustybuzz behind the same `ShapedGlyph` seam the opentype path
-//! emits into.
+//! HarfBuzz-class shaping (rustybuzz) behind the same `ShapedGlyph` seam the
+//! opentype path emits into.
 //!
-//! WHY: the hybrid arm's comparison target is the default-config golden,
-//! where fallback-class nodes are Canvas2D rasters. Chromium's Canvas2D
-//! `fillText`/`measureText` shape with HarfBuzz — kerning through EVERY GPOS
-//! lookup shape (incl. the type-9 extension lookups opentype.js is blind to,
-//! `font.js:252-261` — the d31a991e p3 drift) plus the default GSUB feature
-//! set (`liga`, `calt`, `ccmp`, … — the 11cf37a6 `bracketleft.case` calt the
-//! otjs lane never applies), and they resolve UAX #9 bidi per drawn string
-//! with the canvas's LTR base direction. The golden's fallback raster draws
-//! ONE `fillText` per layout segment (`utils/canvas2dRichTextRenderer.ts`
-//! via `drawTextWithLetterSpacing`'s ls==0 branch), so the parity seam is
-//! PER-SEGMENT shaping. (The Canvas2D engine now also reorders segments at
-//! line assembly for RTL lines — `computeVisualLine` in
-//! `utils/richtext/bidiLayout.ts`, LTR base per its "base direction is
-//! always LTR" note — but no fixture golden carries RTL content (Q-118), and
-//! complex-script nodes decline to the Degraded lane before reaching this
-//! hybrid arm, so the arm stays per-segment.)
+//! Shapes with full GPOS (including type-9 extension lookups that `otjs` does
+//! not apply) plus the default GSUB feature set (`liga`, `calt`, `ccmp`, …),
+//! and resolves UAX #9 bidi per drawn string with an LTR base direction on the
+//! `Canvas2dParity` lane. Complex-script nodes route to the Degraded lane
+//! before reaching the per-segment hybrid arm.
 //!
-//! Letter-spaced runs stay on the Q-121 per-char lane (the Canvas2D pipeline
-//! draws those one `fillText` per character — unkerned, no cross-char GSUB);
-//! `--text-engine vector` (`VectorParity`) never reaches this module.
-//!
-//! Oracle mirror: `dump-linebox.mjs --engine hybrid` shapes the same
-//! segments through harfbuzzjs (the browser pipeline's own WASM shaper,
-//! `renderers/webgpu/text/vector/harfbuzzShaper.ts::shapeWithHarfBuzz`) —
-//! rustybuzz and HarfBuzz agree on these fonts to well below the gate's
-//! 1e-3 px tolerance (advances are integer font units).
+//! On the `Canvas2dParity` lane, letter-spaced runs stay on the per-char path
+//! (unkerned, no cross-char GSUB). `VectorParity` routes here only for fonts
+//! whose lookups `otjs` cannot handle, or when explicit OpenType features are
+//! requested.
 
 #[cfg(test)]
 use std::rc::Rc;
@@ -48,10 +30,9 @@ pub struct HbFace {
 }
 
 impl HbFace {
-    /// Build a shaping face over the SAME vendored bytes the otjs parse used
-    /// (mirror of `harfbuzzShaper.ts::getHbFont` over
-    /// `registerShapingFontData`'s binary). `None` mirrors the browser's
-    /// failed-face cache entry — callers fall back to the opentype path.
+    /// Build a shaping face over the same font bytes the otjs parse used.
+    /// Returns `None` if parsing fails, allowing callers to fall back to the
+    /// opentype path.
     pub fn from_bytes(bytes: std::sync::Arc<Vec<u8>>) -> Option<HbFace> {
         Self::from_bytes_with_variations(bytes, &[])
     }
@@ -136,18 +117,15 @@ fn byte_to_codepoint_clusters(text: &str) -> Vec<usize> {
 /// 2. UAX #9 resolution over the segment text with an LTR base level (the
 ///    canvas `direction` is 'inherit' → ltr on the export surface — one
 ///    `fillText` call is one bidi paragraph);
-/// 3. each level run shaped by rustybuzz in VISUAL order with the run's
-///    direction set explicitly (script/language guessed from content —
-///    `harfbuzzShaper.ts:170-172` semantics) and the font's DEFAULT feature
-///    set (empty feature list == HB defaults: kern/liga/calt/ccmp/…).
+/// 3. each level run shaped by rustybuzz in visual order with the run's
+///    direction set explicitly (script/language guessed from content) and the
+///    font's default feature set (empty feature list == HB defaults:
+///    kern/liga/calt/ccmp/…).
 ///
 /// Glyphs come back in visual order with font-unit advances and GPOS
-/// offsets; `place_glyphs` consumes them unchanged (ls is 0 on this lane, so
-/// cluster boundaries are inert). An out-of-range glyph id mirrors the
-/// browser shaper's "HB face and opentype font disagree" guard
-/// (`shapeWithHarfBuzz`, harfbuzzShaper.ts:178-181) — there the run falls
-/// back to the opentype path; here it unwinds as a `ShapeError` (the node
-/// declines to the Degraded tier, engine-truth conservative).
+/// offsets; `place_glyphs` consumes them unchanged (`ls` is 0 on this lane, so
+/// cluster boundaries are inert). An out-of-range glyph id unwinds as a
+/// `ShapeError` so the node declines conservatively to the Degraded tier.
 pub fn shape_canvas2d_hb(
     hb: &HbFace,
     font: &OtjsFont,
@@ -191,9 +169,8 @@ pub fn shape_features_hb(
         } else {
             rustybuzz::Direction::LeftToRight
         });
-        // Fills only the UNSET properties (script, language) — the
-        // direction above is the bidi pass's, not HB's guess, matching
-        // the browser shaper (harfbuzzShaper.ts:168-172).
+        // Fills only the unset properties (script, language); direction is
+        // taken from the bidi pass above, not guessed by HarfBuzz.
         buf.guess_segment_properties();
         let shaped = rustybuzz::shape(&hb.face, &hb_features, buf);
         let infos = shaped.glyph_infos();
@@ -209,8 +186,7 @@ pub fn shape_features_hb(
                 glyph: info.glyph_id,
                 x_advance: f64::from(pos.x_advance),
                 x_offset: f64::from(pos.x_offset),
-                // HB y_offset is y-up font units — same convention as
-                // `ShapedGlyph::y_offset` (glyphPlacement.ts:13-28).
+                // HB y_offset is y-up font units (same convention as `ShapedGlyph::y_offset`).
                 y_offset: f64::from(pos.y_offset),
                 // Per-run byte offset rebased to the segment, then mapped to a
                 // code-point index (KineticText). Inert for letter-spacing (ls==0).
@@ -223,17 +199,13 @@ pub fn shape_features_hb(
     Ok(out)
 }
 
-/// The VECTOR lane's HarfBuzz reroute for otjs-incompatible fonts
-/// (Lato's type-7 GSUB extension lookups — the exact `lookupType: 7` throw
-/// that used to decline these nodes whole to MSDF). Mirror of the browser
-/// dispatch (`VectorGlyphShaper.shape` → `shapeWithHarfBuzz`): normalize with
-/// the shared whitespace rules, shape the WHOLE run in ONE buffer with an
+/// HarfBuzz shaping for the vector lane on fonts with lookups otjs cannot
+/// handle (e.g. Lato's type-7 GSUB extension lookups): normalizes with the
+/// shared whitespace rules, shapes the whole run in one buffer with an
 /// explicit LTR direction (script/language guessed from content) and the
 /// font's default feature set. No bidi split — the vector lane is LTR-only
-/// here (complex/RTL chunks fail coverage upstream, Q-118), matching the
-/// browser where the run's direction is resolved BEFORE shaping and Latin
-/// runs arrive `ltr`. Out-of-range glyph ids unwind as `ShapeError`, same as
-/// `shape_canvas2d_hb`.
+/// here (complex/RTL chunks route to the Degraded tier upstream). Out-of-range
+/// glyph ids unwind as `ShapeError`, same as `shape_canvas2d_hb`.
 pub fn shape_vector_hb(
     hb: &HbFace,
     font: &OtjsFont,
@@ -246,8 +218,7 @@ pub fn shape_vector_hb(
     let mut buf = rustybuzz::UnicodeBuffer::new();
     buf.push_str(&norm);
     buf.set_direction(rustybuzz::Direction::LeftToRight);
-    // Fills only the UNSET properties (script, language) — the direction
-    // above is explicit, matching shapeWithHarfBuzz (harfbuzzShaper.ts).
+    // Fills only the unset properties (script, language); direction is explicit.
     buf.guess_segment_properties();
     let shaped = rustybuzz::shape(&hb.face, &[], buf);
     let infos = shaped.glyph_infos();
@@ -317,10 +288,9 @@ mod tests {
     }
 
     /// Q-122 pin 1 — extension-lookup kerning (the d31a991e p3 mechanism):
-    /// Lato routes ALL kern pairs through GPOS type-9 extension lookups,
-    /// invisible to the otjs lane (`get_kerning_value` direct-type-2 only).
-    /// HB must kern A/V; the otjs lane must (still) not — that blindness is
-    /// browser-vector truth, pinned by `vector_oracle_parity`.
+    /// Lato routes all kern pairs through GPOS type-9 extension lookups,
+    /// invisible to the otjs lane (`get_kerning_value` reads direct type-2 only).
+    /// HB must kern A/V while the otjs lane does not.
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn lato_extension_kerning_visible_to_hb_invisible_to_otjs() {

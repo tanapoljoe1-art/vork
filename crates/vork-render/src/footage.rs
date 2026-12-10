@@ -14,6 +14,11 @@ pub fn is_media(path: &Path) -> bool {
     is_sequence(path) || vork_scene::v2::is_movie_path(path)
 }
 
+/// Whether `path` names a frame sequence pattern with at least one matching frame on disk.
+pub fn has_sequence_frame(path: &Path) -> bool {
+    is_sequence(path) && sequence_matches(path).is_ok_and(|frames| !frames.is_empty())
+}
+
 pub(crate) fn is_sequence(path:&Path)->bool {
     path.file_name().and_then(|n|n.to_str()).is_some_and(|name| {
         name.match_indices('%').any(|(at,_)| {
@@ -53,12 +58,26 @@ pub struct Opened {
     soundtracks: PathMap<Option<Arc<vork_audio::Source>>>,
     revisions: PathMap<Arc<vork_media::MediaRevision>>,
     export_revisions: Arc<Mutex<std::collections::BTreeMap<(PathBuf, [u8; 32]), Arc<vork_media::MediaRevision>>>>,
-    /// Each pinned take revision's one parsed index, shared by admission and install.
+    /// Export-admitted takes pinned directly by open file handle (zero temp copy).
+    take_pins: PathMap<vork_take::Reader>,
+    export_takes: Arc<Mutex<std::collections::BTreeMap<(PathBuf, [u8; 32]), vork_take::Reader>>>,
+    /// Non-export takes keyed by MediaRevision pointer.
     takes: Arc<Mutex<Vec<(Arc<vork_media::MediaRevision>, vork_take::Reader)>>>,
 }
 impl Opened {
     pub(crate) fn pins(&self) -> Self {
-        Self { files: self.files.clone(), paint_sources: self.paint_sources.clone(), revisions: self.revisions.clone(), export_revisions: self.export_revisions.clone(), soundtracks: self.soundtracks.clone(), sequence_pins: self.sequence_pins.clone(), takes: self.takes.clone(), ..Default::default() }
+        Self {
+            files: self.files.clone(),
+            paint_sources: self.paint_sources.clone(),
+            revisions: self.revisions.clone(),
+            export_revisions: self.export_revisions.clone(),
+            soundtracks: self.soundtracks.clone(),
+            sequence_pins: self.sequence_pins.clone(),
+            take_pins: self.take_pins.clone(),
+            export_takes: self.export_takes.clone(),
+            takes: self.takes.clone(),
+            ..Default::default()
+        }
     }
     pub(crate) fn handles_current(&self) -> bool {
         self.revisions.lock().unwrap().iter().all(|(path, pin)| pin.signal().is_some_and(|s| s.current(path)))
@@ -128,6 +147,28 @@ impl Opened {
     /// The take archive pinned at `path`, its index parsed once per pinned
     /// revision. Every spelling that pins the same revision shares the reader.
     pub(crate) fn take(&self, path: &Path) -> Result<vork_take::Reader> {
+        if let Some(inputs) = &self.files.export {
+            let key = self.files.key(path)?;
+            if let Some(reader) = self.take_pins.lock().unwrap().get(&key) {
+                return Ok(reader.clone());
+            }
+            let file = self.files.source(path);
+            let target = file.media_name(key.clone())
+                .with_context(|| format!("open take {}", file.name.display()))?;
+            let pinned = inputs.pinned_file(path)?;
+            let identity = (target, *inputs.digest(path)?.as_bytes());
+            let mut export_takes = self.export_takes.lock().unwrap();
+            let reader = match export_takes.entry(identity) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let reader = vork_take::Reader::from_shared_file(pinned)?;
+                    entry.insert(reader.clone());
+                    reader
+                }
+            };
+            self.take_pins.lock().unwrap().insert(key, reader.clone());
+            return Ok(reader);
+        }
         let revision = self.revision(path)?;
         let mut takes = self.takes.lock().unwrap();
         if let Some((_, reader)) = takes.iter().find(|(pinned, _)| Arc::ptr_eq(pinned, &revision)) {
@@ -137,10 +178,17 @@ impl Opened {
         takes.push((revision, reader.clone()));
         Ok(reader)
     }
-    /// Take indexes parsed, and export revisions captured, by this admission.
+    pub(crate) fn has_take(&self, path: &Path) -> Result<bool> {
+        let key = self.files.key(path)?;
+        Ok(self.take_pins.lock().unwrap().contains_key(&key)
+            || self.revisions.lock().unwrap().contains_key(&key))
+    }
+    /// Take indexes parsed, and export revisions/takes pinned, by this admission.
     #[cfg(test)]
     pub(crate) fn take_counts(&self) -> (usize, usize) {
-        (self.takes.lock().unwrap().len(), self.export_revisions.lock().unwrap().len())
+        let parsed = self.takes.lock().unwrap().len() + self.export_takes.lock().unwrap().len();
+        let export_pins = self.export_revisions.lock().unwrap().len() + self.export_takes.lock().unwrap().len();
+        (parsed, export_pins)
     }
     pub(crate) fn optional_audio(&self, path: &Path) -> Result<Option<Arc<vork_audio::Source>>> {
         let revision = self.revision(path)?;
@@ -621,19 +669,16 @@ impl MovieHeader {
         })?;
         let stream = streams.video()?;
         let size = streams.video_size()?;
-        let codec = stream["codec_name"].as_str().unwrap_or("");
+        let codec = stream.codec_name.as_deref().unwrap_or("");
         // Matroska carries VPx alpha in BlockAdditional. The default software and hardware
         // decoders report only the colour plane's pixel format, even on an alpha track.
-        let alpha_mode = stream["tags"].as_object().is_some_and(|tags| tags.iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("alpha_mode") && v == "1"));
-        let alpha_decoder = match (codec, alpha_mode) {
+        let alpha_decoder = match (codec, stream.alpha_mode) {
             ("vp9", true) => Some("libvpx-vp9"),
             ("vp8", true) => Some("libvpx"),
             _ => None,
         };
-        let side_data = stream["side_data_list"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let rotation = side_data.iter().find_map(|side| side["rotation"].as_i64());
-        let signalled_crop = side_data.iter().any(|side| side["side_data_type"] == "Frame Cropping");
+        let rotation = stream.rotation;
+        let signalled_crop = stream.frame_cropping;
         let crop = if signalled_crop || streams.portable_crop_unknown {
             let probe_frame = || Video::cropped_frame(revision, alpha_decoder);
             match streams.clean_aperture(|| probe_frame().or_else(probe_frame)) {
@@ -670,10 +715,10 @@ impl MovieHeader {
     fn info(&self) -> Result<serde_json::Value> {
         let [width, height] = self.display_size(None);
         let stream = self.streams.video()?;
-        let duration: f64 = stream["duration"].as_str().filter(|v| *v != "N/A")
+        let duration: f64 = stream.duration.as_deref()
             .or_else(|| self.streams.format_duration.as_deref())
             .context("ask: movie has no duration")?.parse()?;
-        let fps: vork_time::Time = stream["avg_frame_rate"].as_str().context("ask: movie has no frame rate")?.parse()?;
+        let fps: vork_time::Time = stream.avg_frame_rate.as_deref().context("ask: movie has no frame rate")?.parse()?;
         ensure!(duration.is_finite() && duration >= 0. && fps > vork_time::Time::ZERO,
             "ask: movie timing is invalid; check it with ffprobe");
         Ok(serde_json::json!({"width":width,"height":height,"duration":duration,"fps":fps}))
@@ -739,22 +784,22 @@ impl Video {
     }
     fn from_header(revision: Arc<vork_media::MediaRevision>, header: &MovieHeader) -> Result<Self> {
         let stream = header.streams.video()?;
-        let (numerator,denominator)=stream["time_base"].as_str().context("video time base missing")?.split_once('/').context("invalid video time base")?;
+        let (numerator,denominator)=stream.time_base.as_deref().context("video time base missing")?.split_once('/').context("invalid video time base")?;
         let timebase=decimal(&format!("{numerator}/{denominator}"))?;
         ensure!(timebase > Rational::from_integer(0.into()), "video time base must be positive");
-        let duration=stream["duration"].as_str().and_then(|text|decimal(text).ok()).filter(|d|d>&Rational::from_integer(0.into()));
+        let duration=stream.duration.as_deref().and_then(|text|decimal(text).ok()).filter(|d|d>&Rational::from_integer(0.into()));
         ensure!(header.size.iter().all(|&n|n>0), "video has no displayed frames");
         let index = revision.picture_index()?;
         // Validate the first display interval during video admission. A soundtrack
         // only needs the origin and can open a movie with a single readable frame.
         index.pts(1)?;
-        let opaque = vork_media::opaque_stream(stream["codec_name"].as_str().unwrap_or(""), stream["pix_fmt"].as_str().unwrap_or(""));
+        let opaque = vork_media::opaque_stream(stream.codec_name.as_deref().unwrap_or(""), stream.pix_fmt.as_deref().unwrap_or(""));
         let size = header.display_size(index.first_rotation());
-        let matrix_unspecified = matches!(stream["color_space"].as_str(), None | Some("unknown"));
+        let matrix_unspecified = stream.color_space.is_none();
         Ok(Self {
             path: revision.original().into(), revision, opaque, alpha_decoder: header.alpha_decoder, map_hdr: false,
-            transfer: stream["color_transfer"].as_str().unwrap_or("").into(),
-            primaries: stream["color_primaries"].as_str().unwrap_or("").into(), matrix_unspecified,
+            transfer: stream.color_transfer.as_deref().unwrap_or("").into(),
+            primaries: stream.color_primaries.as_deref().unwrap_or("").into(), matrix_unspecified,
             index, timebase, duration, size, container_crop: header.crop.clone(), last_request: None, session: None, hardware: false,
             #[cfg(vork_nvdecode)] nvidia: None,
             #[cfg(vork_nvdecode)] loss: Default::default(),

@@ -15,13 +15,13 @@ mod path_queue_tail {
     include!(concat!(env!("OUT_DIR"), "/path_queue_tail.rs"));
 }
 use path_queue_tail as layout;
-pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, FLAT_LAMP_CAPACITY, MARKER_RECORD_LIT};
+pub(crate) use path_queue_tail::{BUILTIN_SURFACE_WIDTH, MARKER_RECORD_LIT};
 mod pool;
 pub(crate) mod stages;
 use stages::{Launch, PathStage};
 
 include!(concat!(env!("OUT_DIR"), "/path_uniform.rs"));
-const _: () = assert!(std::mem::size_of::<PathUniform>() == if cfg!(target_os="macos") {256} else {240});
+const _: () = assert!(std::mem::size_of::<PathUniform>() == if cfg!(target_os="macos") {304} else {288});
 
 /// Open-lighting record before the variable-length visibility contributions.
 /// The trailing direction exists only when an installed lit program reads it.
@@ -89,6 +89,68 @@ pub(crate) fn mesh_identities(draws: &[install::Draw], roots: &[install::MeshRoo
         }
     }
     Ok(objects)
+}
+
+/// Per-owner local-space AABB center and half-extents `[cx, cy, cz, hx, hy, hz]`
+/// for spatial RandomWalk subsurface walks. Unbounded owners (evaluated, point,
+/// curve, implicit, non-finite, or multi-placement) store `hx = -1.0` so the
+/// shader skips exterior bounding-sphere culling and Russian roulette for them.
+pub(crate) fn subsurface_owner_bounds(
+    draws: &[install::Draw],
+    roots: &[install::MeshRoot],
+    subsurface_ids: &[u32],
+) -> Vec<[f32; 6]> {
+    let count = subsurface_ids
+        .iter()
+        .copied()
+        .filter(|&id| id != u32::MAX)
+        .map(|id| id as usize + 1)
+        .max()
+        .unwrap_or(0);
+    if count == 0 {
+        return Vec::new();
+    }
+    const EMPTY: (Vec3, Vec3) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    let mut local = vec![EMPTY; count];
+    let mut first = vec![None::<usize>; count];
+    let mut bounded = vec![true; count];
+    for draw in draws {
+        let draw_bounded = !draw.evaluated()
+            && !draw.layout.points
+            && draw.procedural_points.is_none()
+            && draw.curves.is_none()
+            && draw.implicit.is_none()
+            && draw.bounds.0.is_finite()
+            && draw.bounds.1.is_finite();
+        for object in draw.instances.clone() {
+            let object = object as usize;
+            let Some(&owner) = subsurface_ids.get(object).filter(|&&id| id != u32::MAX) else {
+                continue;
+            };
+            let id = owner as usize;
+            if !draw_bounded
+                || first[id].is_some_and(|other| !roots[other].same_placement(&roots[object]))
+            {
+                bounded[id] = false;
+                continue;
+            }
+            first[id].get_or_insert(object);
+            local[id] = (local[id].0.min(draw.bounds.0), local[id].1.max(draw.bounds.1));
+        }
+    }
+    local
+        .into_iter()
+        .zip(bounded)
+        .map(|((lo, hi), ok)| {
+            if ok && lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z {
+                let center = 0.5 * (lo + hi);
+                let half = (0.5 * (hi - lo)).max(Vec3::ZERO);
+                [center.x, center.y, center.z, half.x, half.y, half.z]
+            } else {
+                [0., 0., 0., -1., -1., -1.]
+            }
+        })
+        .collect()
 }
 
 /// Dielectric solids: mesh instances with a solid-transmission material group.
@@ -285,6 +347,9 @@ pub(crate) struct PathSolid {
     pub(crate) lo: Vec3, pub(crate) hi: Vec3, pub(crate) row: u32,
     /// Conservative world-space surface bounds; moving/unknown geometry is infinite.
     pub(crate) contact_bounds: (Vec3,Vec3),
+    /// Conservative Chebyshev surface-to-surface clearance to every other solid
+    /// (tighter than AABB gap for nested/concentric static triangle solids).
+    pub(crate) surface_clearance: Option<f32>,
     /// Rest bounds of a closed, consistently placed domain. Shadow discovery
     /// refits deforming domains from the existing evaluated geometry bounds.
     pub(crate) shadow_bounds: Option<(Vec3,Vec3)>,
@@ -292,6 +357,9 @@ pub(crate) struct PathSolid {
     /// point the kernel lets it hold lies within them (placed_bounds). None for
     /// open, deforming, compute-placed or animated solids, which may hold any point.
     pub(crate) rest_bounds: Option<(Vec3,Vec3)>,
+    /// Conservative upper bound on the solid's own world-space surface position
+    /// error (constant term; moving solids add a world-proportional term on GPU).
+    pub(crate) error_bound: f32,
 }
 
 #[derive(Default)]
@@ -374,8 +442,14 @@ pub(crate) fn occupancy(solids: &Solids, draws: &[install::Draw], roots: &[insta
     let mut geometry_unbounded=vec![false;count];
     let mut moving_geometry = vec![false; count];
     let mut computed_placement = vec![false; count];
+    let mut triangle_only = vec![true; count];
+    let mut solid_draws: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
     for (index, draw) in draws.iter().enumerate() {
         let device_placed = compute.is_some_and(|c| c.computed_draw(index));
+        let has_static_tris = draw.implicit.is_none()
+            && draw.curves.is_none()
+            && draw.procedural_points.is_none()
+            && BoundaryRange::for_draw(draw, false).is_some();
         for object in draw.instances.clone() {
             let object = object as usize;
             let Some(&id) = solids.owners.get(object).filter(|&&id| id != u32::MAX) else {continue};
@@ -388,6 +462,11 @@ pub(crate) fn occupancy(solids: &Solids, draws: &[install::Draw], roots: &[insta
             unbounded[id] |= placement_unbounded;
             first[id].get_or_insert(object);
             unbounded[id] |= !roots[object].closed_solid;
+            if has_static_tris {
+                solid_draws[id].push((index, object));
+            } else {
+                triangle_only[id] = false;
+            }
         }
     }
     let placed = |id: usize, model: Mat4| placed_bounds(local[id], model);
@@ -395,6 +474,7 @@ pub(crate) fn occupancy(solids: &Solids, draws: &[install::Draw], roots: &[insta
         || (nodes[node].embedded.is_some() && nodes[node].dynamic);
     let mut fixed = Vec::new();
     let mut contact_bounds=vec![UNBOUNDED;count];
+    let mut surface_margins = vec![f32::INFINITY; count];
     let mut rest_bounds=vec![None;count];
     let mut groups = std::collections::HashMap::<(usize, u32), Vec<(Vec3, Vec3)>>::new();
     for id in 0..count {
@@ -409,8 +489,10 @@ pub(crate) fn occupancy(solids: &Solids, draws: &[install::Draw], roots: &[insta
             chain.push(n);
             node = nodes[n].parent;
         };
-        if count<=8 && !computed_placement[id] && !geometry_unbounded[id] && !moving_geometry[id] && mover.is_none() {
-            contact_bounds[id]=placed(id,objects[object].model);
+        if !computed_placement[id] && !geometry_unbounded[id] && !moving_geometry[id] && mover.is_none() {
+            let (bounds, error) = placed_bounds_with_error(local[id], objects[object].model);
+            contact_bounds[id] = bounds;
+            surface_margins[id] = error.length();
         }
         // Device placement precludes a world-space overlap proof. Its rigid
         // transform still places the local bounds through the canonical object row.
@@ -441,12 +523,26 @@ pub(crate) fn occupancy(solids: &Solids, draws: &[install::Draw], roots: &[insta
     let bounded_overlap = groups.values().fold(overlap_capacity(&fixed), |sum, group| sum.saturating_add(overlap_capacity(group)));
     let unbounded_solids = u32::try_from(unbounded_solids).unwrap_or(u32::MAX);
     let capacity = bounded_overlap.saturating_add(unbounded_solids);
+    let surface_clearances = compute_surface_clearances(
+        &contact_bounds,
+        &surface_margins,
+        &triangle_only,
+        &solid_draws,
+        draws,
+        objects,
+    );
     // A solid without a row is in no draw, so never hit or tracked; its row is unused.
-    let solids = local.into_iter().zip(unbounded).zip(moving_geometry).zip(first).zip(contact_bounds).zip(rest_bounds).map(|((((((lo, hi), unbounded), moving), first), contact_bounds), rest_bounds)| {
+    let solids: Vec<_> = local.into_iter().zip(unbounded).zip(moving_geometry).zip(first).zip(contact_bounds).zip(rest_bounds).zip(surface_clearances).map(|(((((((lo, hi), unbounded), moving), first), contact_bounds), rest_bounds), surface_clearance)| {
+        let row = first.unwrap_or_default() as u32;
+        let error_bound = first.map_or(0.0, |obj| solid_error_bound((lo, hi), objects[obj].model, contact_bounds));
         let shadow_bounds=(!unbounded).then_some((lo,hi));
         let (lo, hi) = if unbounded || moving {UNBOUNDED} else {(lo, hi)};
-        PathSolid { lo, hi, row: first.unwrap_or_default() as u32, shadow_bounds, contact_bounds, rest_bounds }
+        PathSolid { lo, hi, row, shadow_bounds, contact_bounds, surface_clearance: Some(surface_clearance), rest_bounds, error_bound }
     }).collect();
+    #[cfg(test)]
+    INSTALLED_SOLID_CLEARANCES.with_borrow_mut(|slot| if let Some(slot) = slot {
+        *slot = contact_clearances(&solids);
+    });
     Occupancy { solids, overlap: capacity, bounded_overlap, unbounded: unbounded_solids }
 }
 /// Whether a node's world position is fixed for the life of the install: no
@@ -475,21 +571,442 @@ pub(crate) fn camera_exterior(solids: &[PathSolid], origins: Option<&[(Vec3, f32
 pub(crate) const INLINE_BOUNDARIES: u32 = vork_slang::renderer_registry::REG_PATH_REGISTER_BOUNDARIES;
 pub(crate) const BOUNDED_BOUNDARIES: u32 = vork_slang::renderer_registry::REG_PATH_BOUNDED_BOUNDARIES;
 pub(crate) fn kernel_boundaries(capacity: u32) -> u32 {capacity.min(BOUNDED_BOUNDARIES + 1)}
-/// Equal priorities preserve ordinary last-entered ownership. Disjoint static
-/// surface bounds exclude simultaneous crossings even for open/unbounded media.
-/// Unknown or moving surfaces retain the general contact transaction.
-pub(crate) fn prove_plain_boundaries(solids: &[PathSolid], mut priorities: impl Iterator<Item=i32>) -> (bool, u64) {
-    if let Some(first) = priorities.next() && priorities.any(|priority| priority != first) {
-        return (false, 0);
+/// Conservative per-solid Chebyshev clearance to every other solid's static
+/// surface bounds. When a hit's contact interval has max component strictly
+/// below `clearance[solid]`, no other solid's bounds can intersect that
+/// interval, so `boundary_contact_possible` skips the contact ray query in O(1)
+/// regardless of the solid count.
+pub(crate) fn contact_clearances(solids: &[PathSolid]) -> Vec<f32> {
+    let count = solids.len();
+    if count == 0 { return Vec::new(); }
+    if count == 1 { return vec![f32::INFINITY]; }
+    if solids.iter().all(|s| s.surface_clearance.is_some()) {
+        return solids.iter().map(|s| s.surface_clearance.unwrap()).collect();
     }
-    if solids.iter().any(|solid| !solid.contact_bounds.0.is_finite() || !solid.contact_bounds.1.is_finite()) {
-        return (false, 0);
+    if count > 2048 || solids.iter().any(|s| !s.contact_bounds.0.is_finite() || !s.contact_bounds.1.is_finite()) {
+        return vec![0.0; count];
     }
-    // The bounded sweep can decline to prove disjointness. In that case keep
-    // contact transactions, just as for overlapping or unknown surfaces.
-    let (bound, pairs) = overlap_bound(solids.iter().map(|solid| solid.contact_bounds), true);
-    (bound <= 1, pairs)
+    let shrink = 1.0_f32 - 4.0 * f32::EPSILON;
+    (0..count).map(|i| {
+        let (lo_i, hi_i) = solids[i].contact_bounds;
+        let mut min_gap = f32::INFINITY;
+        for (j, other) in solids.iter().enumerate() {
+            if i == j { continue; }
+            let (lo_j, hi_j) = other.contact_bounds;
+            let gap = (lo_j - hi_i).max(lo_i - hi_j).max(Vec3::ZERO).max_element();
+            if gap <= 0.0 { return 0.0; }
+            min_gap = min_gap.min(gap);
+        }
+        (min_gap * shrink).max(0.0)
+    }).collect()
 }
+
+fn solid_error_bound(local: (Vec3, Vec3), model: Mat4, contact_bounds: (Vec3, Vec3)) -> f32 {
+    if !local.0.is_finite() || !local.1.is_finite() || crate::collapsed(model) {
+        return 0.0;
+    }
+    let gamma = vork_slang::registry::FP32_GAMMA7;
+    let mag = local.0.abs().max(local.1.abs());
+    let span = (local.1 - local.0).abs();
+    let ext = Vec3::splat(span.max_element());
+    let abs_mat = |m: Mat4| Mat4::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs(), m.w_axis.abs());
+    let am = abs_mat(model);
+    if contact_bounds.0.is_finite() && contact_bounds.1.is_finite() {
+        let inv = model.inverse();
+        let ai = abs_mat(inv);
+        let world_max = contact_bounds.0.abs().max(contact_bounds.1.abs());
+        let local_err = gamma * (mag + ext + (ai * world_max.extend(1.0)).truncate());
+        let world_err = (am * local_err.extend(0.0)).truncate() + gamma * (am * mag.extend(1.0)).truncate();
+        if world_err.is_finite() {
+            return world_err.max_element();
+        }
+    }
+    let linear = glam::Mat3::from_mat4(model).abs();
+    let lin_norm = (0..3).map(|i| linear.row(i).element_sum()).fold(0.0_f32, f32::max);
+    let e = gamma * (6.0 * (mag.max_element() + span.max_element()) * lin_norm.max(1.0));
+    if e.is_finite() { e } else { 0.0 }
+}
+
+/// Conservative per-solid upper bound on the constant position-error term of
+/// any other solid whose static bounds can meet this solid (or any moving
+/// solid). Disjoint solids get 0.0 so `boundary_contact_possible` skips them
+/// in O(1) without enlarging their search interval.
+pub(crate) fn contact_neighbor_errors(solids: &[PathSolid]) -> Vec<f32> {
+    let count = solids.len();
+    if count <= 1 { return vec![0.0; count]; }
+    if count > 2048 {
+        let global = solids.iter().map(|s| s.error_bound).fold(0.0_f32, f32::max);
+        return vec![global; count];
+    }
+    (0..count).map(|i| {
+        let (lo_i, hi_i) = solids[i].contact_bounds;
+        let finite_i = lo_i.is_finite() && hi_i.is_finite();
+        let e_i = solids[i].error_bound;
+        let mut best = 0.0_f32;
+        for (j, other) in solids.iter().enumerate() {
+            if i == j { continue; }
+            let e_j = other.error_bound;
+            if e_j <= best { continue; }
+            let (lo_j, hi_j) = other.contact_bounds;
+            let touches = if finite_i && lo_j.is_finite() && hi_j.is_finite() {
+                let gap = (lo_j - hi_i).max(lo_i - hi_j).max(Vec3::ZERO).max_element();
+                gap <= e_i + e_j
+            } else {
+                true
+            };
+            if touches { best = e_j; }
+        }
+        best
+    }).collect()
+}
+
+struct SurfaceBvhNode {
+    lo: Vec3,
+    hi: Vec3,
+    left: u32,
+    right_or_count: u32,
+    is_leaf: bool,
+}
+
+struct SolidSurfaceBvh {
+    nodes: Vec<SurfaceBvhNode>,
+    tris: Vec<[Vec3; 3]>,
+    max_abs: f32,
+}
+
+impl SolidSurfaceBvh {
+    fn build(mut tris: Vec<[Vec3; 3]>) -> Option<Self> {
+        if tris.is_empty() { return None; }
+        let mut max_abs = 1.0_f32;
+        for tri in &tris {
+            for &v in tri {
+                if !v.is_finite() { return None; }
+                max_abs = max_abs.max(v.abs().max_element());
+            }
+        }
+        let mut nodes = Vec::with_capacity(tris.len());
+        fn build_node(nodes: &mut Vec<SurfaceBvhNode>, tris: &mut [[Vec3; 3]], start: usize, end: usize) -> u32 {
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            let mut clo = Vec3::splat(f32::INFINITY);
+            let mut chi = Vec3::splat(f32::NEG_INFINITY);
+            for tri in &tris[start..end] {
+                let tlo = tri[0].min(tri[1]).min(tri[2]);
+                let thi = tri[0].max(tri[1]).max(tri[2]);
+                lo = lo.min(tlo);
+                hi = hi.max(thi);
+                let c = (tlo + thi) * 0.5;
+                clo = clo.min(c);
+                chi = chi.max(c);
+            }
+            let count = end - start;
+            let idx = nodes.len() as u32;
+            if count <= 4 {
+                nodes.push(SurfaceBvhNode { lo, hi, left: start as u32, right_or_count: count as u32, is_leaf: true });
+                return idx;
+            }
+            let ext = chi - clo;
+            let axis = if ext.x >= ext.y && ext.x >= ext.z { 0 } else if ext.y >= ext.z { 1 } else { 2 };
+            let mid = start + count / 2;
+            tris[start..end].select_nth_unstable_by(mid - start, |a, b| {
+                let ca = (a[0][axis] + a[1][axis] + a[2][axis]) * (1.0 / 3.0);
+                let cb = (b[0][axis] + b[1][axis] + b[2][axis]) * (1.0 / 3.0);
+                ca.total_cmp(&cb)
+            });
+            nodes.push(SurfaceBvhNode { lo, hi, left: 0, right_or_count: 0, is_leaf: false });
+            let left = build_node(nodes, tris, start, mid);
+            let right = build_node(nodes, tris, mid, end);
+            nodes[idx as usize].left = left;
+            nodes[idx as usize].right_or_count = right;
+            idx
+        }
+        let len = tris.len();
+        build_node(&mut nodes, &mut tris, 0, len);
+        Some(Self { nodes, tris, max_abs })
+    }
+}
+
+fn aabb_dist_sq(lo_a: Vec3, hi_a: Vec3, lo_b: Vec3, hi_b: Vec3) -> f32 {
+    (lo_b - hi_a).max(lo_a - hi_b).max(Vec3::ZERO).length_squared()
+}
+
+fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 { return ap.length_squared(); }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 { return bp.length_squared(); }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3;
+        let v = if denom > 0.0 { d1 / denom } else { 0.0 };
+        return (ap - ab * v).length_squared();
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 { return cp.length_squared(); }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6;
+        let w = if denom > 0.0 { d2 / denom } else { 0.0 };
+        return (ap - ac * w).length_squared();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6);
+        let w = if denom > 0.0 { (d4 - d3) / denom } else { 0.0 };
+        return (bp - (c - b) * w).length_squared();
+    }
+    let denom = va + vb + vc;
+    if denom <= 0.0 {
+        return ap.length_squared().min(bp.length_squared()).min(cp.length_squared());
+    }
+    let inv = 1.0 / denom;
+    let v = vb * inv;
+    let w = vc * inv;
+    (ap - ab * v - ac * w).length_squared()
+}
+
+fn segment_segment_dist_sq(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> f32 {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.length_squared();
+    let e = d2.length_squared();
+    let f = d2.dot(r);
+    let eps = 1e-24_f32;
+    let (s, t) = if a <= eps && e <= eps {
+        (0.0, 0.0)
+    } else if a <= eps {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= eps {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > eps { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    ((p1 + d1 * s) - (p2 + d2 * t)).length_squared()
+}
+
+fn segment_triangle_intersects(p0: Vec3, p1: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> bool {
+    let dir = p1 - p0;
+    let e1 = v1 - v0;
+    let e2 = v2 - v0;
+    let h = dir.cross(e2);
+    let a = e1.dot(h);
+    if a.abs() <= 1e-12 { return false; }
+    let f = 1.0 / a;
+    let s = p0 - v0;
+    let u = f * s.dot(h);
+    if !(-1e-6..=1.0 + 1e-6).contains(&u) { return false; }
+    let q = s.cross(e1);
+    let v = f * dir.dot(q);
+    if v < -1e-6 || u + v > 1.0 + 1e-6 { return false; }
+    let t = f * e2.dot(q);
+    (-1e-6..=1.0 + 1e-6).contains(&t)
+}
+
+fn tri_tri_dist_sq(a: [Vec3; 3], b: [Vec3; 3]) -> f32 {
+    for k in 0..3 {
+        if segment_triangle_intersects(a[k], a[(k + 1) % 3], b[0], b[1], b[2])
+            || segment_triangle_intersects(b[k], b[(k + 1) % 3], a[0], a[1], a[2])
+        {
+            return 0.0;
+        }
+    }
+    let mut best = f32::INFINITY;
+    for k in 0..3 {
+        best = best.min(point_triangle_dist_sq(a[k], b[0], b[1], b[2]));
+        best = best.min(point_triangle_dist_sq(b[k], a[0], a[1], a[2]));
+    }
+    for k in 0..3 {
+        let a0 = a[k];
+        let a1 = a[(k + 1) % 3];
+        for m in 0..3 {
+            best = best.min(segment_segment_dist_sq(a0, a1, b[m], b[(m + 1) % 3]));
+        }
+    }
+    best
+}
+
+fn bvh_min_dist_sq(a: &SolidSurfaceBvh, b: &SolidSurfaceBvh, max_checks: usize) -> f32 {
+    let mut best = tri_tri_dist_sq(a.tris[0], b.tris[0]);
+    if best == 0.0 { return 0.0; }
+    let mut checks = 0usize;
+    let mut stack = Vec::with_capacity(64);
+    stack.push((0u32, 0u32, aabb_dist_sq(a.nodes[0].lo, a.nodes[0].hi, b.nodes[0].lo, b.nodes[0].hi)));
+    while let Some((ia, ib, lb)) = stack.pop() {
+        if lb >= best { continue; }
+        checks += 1;
+        if checks > max_checks { return 0.0; }
+        let na = &a.nodes[ia as usize];
+        let nb = &b.nodes[ib as usize];
+        if na.is_leaf && nb.is_leaf {
+            let sa = na.left as usize;
+            let ea = sa + na.right_or_count as usize;
+            let sb = nb.left as usize;
+            let eb = sb + nb.right_or_count as usize;
+            for &ta in &a.tris[sa..ea] {
+                for &tb in &b.tris[sb..eb] {
+                    checks += 1;
+                    if checks > max_checks { return 0.0; }
+                    let d = tri_tri_dist_sq(ta, tb);
+                    if d < best {
+                        best = d;
+                        if best == 0.0 { return 0.0; }
+                    }
+                }
+            }
+            continue;
+        }
+        let split_a = if na.is_leaf {
+            false
+        } else if nb.is_leaf {
+            true
+        } else {
+            (na.hi - na.lo).length_squared() >= (nb.hi - nb.lo).length_squared()
+        };
+        if split_a {
+            let c0 = na.left;
+            let c1 = na.right_or_count;
+            let d0 = aabb_dist_sq(a.nodes[c0 as usize].lo, a.nodes[c0 as usize].hi, nb.lo, nb.hi);
+            let d1 = aabb_dist_sq(a.nodes[c1 as usize].lo, a.nodes[c1 as usize].hi, nb.lo, nb.hi);
+            // Push farther child first so the closer child pops first and tightens `best`.
+            if d0 <= d1 {
+                if d1 < best { stack.push((c1, ib, d1)); }
+                if d0 < best { stack.push((c0, ib, d0)); }
+            } else {
+                if d0 < best { stack.push((c0, ib, d0)); }
+                if d1 < best { stack.push((c1, ib, d1)); }
+            }
+        } else {
+            let c0 = nb.left;
+            let c1 = nb.right_or_count;
+            let d0 = aabb_dist_sq(na.lo, na.hi, b.nodes[c0 as usize].lo, b.nodes[c0 as usize].hi);
+            let d1 = aabb_dist_sq(na.lo, na.hi, b.nodes[c1 as usize].lo, b.nodes[c1 as usize].hi);
+            if d0 <= d1 {
+                if d1 < best { stack.push((ia, c1, d1)); }
+                if d0 < best { stack.push((ia, c0, d0)); }
+            } else {
+                if d0 < best { stack.push((ia, c0, d0)); }
+                if d1 < best { stack.push((ia, c1, d1)); }
+            }
+        }
+    }
+    best
+}
+
+/// Conservative per-solid Chebyshev clearance to every other solid's surface.
+/// Uses O(1) AABB gap when disjoint and falls back to exact triangle-BVH
+/// surface distance when static triangle solids have overlapping AABBs (such as
+/// concentric dielectric shells or nested glass vessels).
+fn compute_surface_clearances(
+    contact_bounds: &[(Vec3, Vec3)],
+    surface_margins: &[f32],
+    triangle_only: &[bool],
+    solid_draws: &[Vec<(usize, usize)>],
+    draws: &[install::Draw],
+    objects: &[Object],
+) -> Vec<f32> {
+    const MAX_SOLID_TRIS: usize = 65_536;
+    const MAX_PAIR_CHECKS: usize = 65_536;
+    let count = contact_bounds.len();
+    if count == 0 { return Vec::new(); }
+    if count == 1 { return vec![f32::INFINITY]; }
+    if count > 2048 || contact_bounds.iter().any(|b| !b.0.is_finite() || !b.1.is_finite()) {
+        return vec![0.0; count];
+    }
+    let mut clearances = vec![f32::INFINITY; count];
+    let mut bvhs: Vec<Option<Option<SolidSurfaceBvh>>> = (0..count).map(|_| None).collect();
+    let get_bvh = |id: usize, bvhs: &mut [Option<Option<SolidSurfaceBvh>>]| -> bool {
+        if bvhs[id].is_none() {
+            let built = if triangle_only[id] && surface_margins[id].is_finite() {
+                let mut total = 0usize;
+                for &(di, _) in &solid_draws[id] {
+                    total = total.saturating_add((draws[di].count as usize) / 3);
+                }
+                if total > 0 && total <= MAX_SOLID_TRIS {
+                    let mut tris = Vec::with_capacity(total);
+                    for &(di, obj) in &solid_draws[id] {
+                        let model = objects[obj].model;
+                        if let Some(range) = BoundaryRange::for_draw(&draws[di], false) {
+                            let verts = &range.geometry.vertices;
+                            for [a, b, c] in range.triangles() {
+                                tris.push([
+                                    model.transform_point3(Vec3::from(verts[a as usize].POSITION)),
+                                    model.transform_point3(Vec3::from(verts[b as usize].POSITION)),
+                                    model.transform_point3(Vec3::from(verts[c as usize].POSITION)),
+                                ]);
+                            }
+                        }
+                    }
+                    SolidSurfaceBvh::build(tris)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            bvhs[id] = Some(built);
+        }
+        bvhs[id].as_ref().unwrap().is_some()
+    };
+    let inv_sqrt3 = 1.0_f32 / 3.0_f32.sqrt();
+    for i in 0..count {
+        let (lo_i, hi_i) = contact_bounds[i];
+        for j in (i + 1)..count {
+            let (lo_j, hi_j) = contact_bounds[j];
+            let gap = (lo_j - hi_i).max(lo_i - hi_j).max(Vec3::ZERO).max_element();
+            let pair = if gap > 0.0 {
+                gap
+            } else if clearances[i] == 0.0 && clearances[j] == 0.0 {
+                0.0
+            } else if get_bvh(i, &mut bvhs) && get_bvh(j, &mut bvhs) {
+                let a = bvhs[i].as_ref().unwrap().as_ref().unwrap();
+                let b = bvhs[j].as_ref().unwrap().as_ref().unwrap();
+                let d_sq = bvh_min_dist_sq(a, b, MAX_PAIR_CHECKS);
+                if d_sq > 0.0 {
+                    let max_coord = a.max_abs.max(b.max_abs);
+                    let margin = surface_margins[i] + surface_margins[j] + 16.0 * f32::EPSILON * max_coord;
+                    ((d_sq.sqrt() - margin).max(0.0)) * inv_sqrt3
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            clearances[i] = clearances[i].min(pair);
+            clearances[j] = clearances[j].min(pair);
+        }
+    }
+    let shrink = 1.0_f32 - 4.0 * f32::EPSILON;
+    for c in &mut clearances {
+        if c.is_finite() {
+            *c = (*c * shrink).max(0.0);
+        }
+    }
+    clearances
+}
+
 /// Object-space bounds under `model`, padded twice:
 /// - by the f32 error of transforming them (cancellation included),
 ///   γ7·(|L|·r+|t|), with L, t the model's linear part and translation and r
@@ -504,10 +1021,10 @@ pub(crate) fn prove_plain_boundaries(solids: &[PathSolid], mut priorities: impl 
 /// result. Placements too ill-conditioned for that bound (‖A‖∞ ≥ 1/2, which
 /// leaves room for e's own rounding), and singular ones (the kernel's test
 /// holds every point there), are UNBOUNDED.
-fn placed_bounds(bounds: (Vec3, Vec3), model: Mat4) -> (Vec3, Vec3) {
+fn placed_bounds_with_error(bounds: (Vec3, Vec3), model: Mat4) -> ((Vec3, Vec3), Vec3) {
     let gamma = vork_slang::registry::FP32_GAMMA7;
     let (lo, hi) = crate::shadow_envelope::transformed(model, bounds);
-    if crate::collapsed(model) {return UNBOUNDED;}
+    if crate::collapsed(model) {return (UNBOUNDED, Vec3::splat(f32::INFINITY));}
     let linear = glam::Mat3::from_mat4(model);
     let (l_abs, l_inv_abs) = (linear.abs(), linear.inverse().abs());
     let translation = model.w_axis.truncate().abs();
@@ -515,12 +1032,15 @@ fn placed_bounds(bounds: (Vec3, Vec3), model: Mat4) -> (Vec3, Vec3) {
     let a = l_inv_abs * l_abs * gamma;
     let c = l_inv_abs * (l_abs * reach + 2. * translation) * gamma;
     let a_norm = (0..3).map(|i| a.row(i).element_sum()).fold(0_f32, f32::max);
-    if !(a_norm < 0.5) {return UNBOUNDED;}
+    if !(a_norm < 0.5) {return (UNBOUNDED, Vec3::splat(f32::INFINITY));}
     let e = Vec3::splat(c.max_element() / (1. - a_norm));
     let error = (l_abs * reach + translation) * gamma + l_abs * e;
     let (lo, hi) = (lo - error, hi + error);
-    if !lo.is_finite() || !hi.is_finite() {return UNBOUNDED;}
-    (lo, hi)
+    if !lo.is_finite() || !hi.is_finite() {return (UNBOUNDED, Vec3::splat(f32::INFINITY));}
+    ((lo, hi), error)
+}
+fn placed_bounds(bounds: (Vec3, Vec3), model: Mat4) -> (Vec3, Vec3) {
+    placed_bounds_with_error(bounds, model).0
 }
 /// Bounds that hold every point.
 const UNBOUNDED: (Vec3, Vec3) = (Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
@@ -671,7 +1191,7 @@ pub(crate) fn layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
         buffer_entry(26, Stages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }),
     ]);
     entries.push(buffer_entry(28, Stages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }));
-    for (binding,format) in [(21,wgpu::TextureFormat::Rg32Float),(22,wgpu::TextureFormat::Rgba16Float),(23,wgpu::TextureFormat::R32Uint)] {
+    for (binding,format) in [(21,wgpu::TextureFormat::Rg32Float),(22,wgpu::TextureFormat::Rgba16Float),(23,wgpu::TextureFormat::R32Uint),(32,wgpu::TextureFormat::Rgba16Float)] {
         entries.push(wgpu::BindGroupLayoutEntry {binding,visibility:Stages::COMPUTE,ty:wgpu::BindingType::StorageTexture {access:wgpu::StorageTextureAccess::WriteOnly,format,view_dimension:wgpu::TextureViewDimension::D2},count:None});
     }
     for e in &mut entries {
@@ -700,7 +1220,7 @@ impl MediumFirstOutputs {
     }
 
     fn in_common_setup(self, backend: wgpu::Backend) -> bool {
-        backend == wgpu::Backend::Metal || self != Self::Opaque
+        backend == wgpu::Backend::Metal
     }
 }
 
@@ -710,18 +1230,37 @@ fn metal_coverage_required(scene: &crate::slang_forward::SlangScene, mode: u32) 
 }
 
 #[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
 struct MetalCallerPlan {
+    callable_table: bool,
     table: bool,
     warm_alternate: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn metal_caller_plan(mode: u32, has_material_units: bool) -> MetalCallerPlan {
-    // Medium coverage always uses the linkable caller, including with an
-    // empty table. The opaque variant only has a standalone caller.
+impl MetalCallerPlan {
+    fn warm_tables(self, filtered: bool) -> [Option<bool>; 2] {
+        let alternate = (self.warm_alternate && !filtered && self.callable_table)
+            .then_some(!self.table);
+        [Some(self.table), alternate]
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn metal_caller_plan(mode: u32, callable_table: bool, has_material_units: bool) -> MetalCallerPlan {
+    // Stages without Metal callable sites never link a function table.
+    // The thin authored caller always links scene material units. Medium
+    // coverage always uses the linkable caller, including with an empty table.
+    // The opaque variant only has a standalone caller.
+    if !callable_table || matches!(mode, crate::slang_forward::SURFACE_STAGE | crate::slang_forward::PHOTON_SURFACE_STAGE | crate::slang_forward::PHOTON_GATHER_STAGE) {
+        return MetalCallerPlan { callable_table, table: false, warm_alternate: false };
+    }
+    if mode == crate::slang_forward::AUTHORED_SURFACE_STAGE {
+        return MetalCallerPlan { callable_table, table: true, warm_alternate: false };
+    }
     match MediumFirstOutputs::from_stage(mode) {
-        Some(_) => MetalCallerPlan { table: PathStage::of(mode).material_table, warm_alternate: false },
-        None => MetalCallerPlan { table: has_material_units, warm_alternate: true },
+        Some(_) => MetalCallerPlan { callable_table, table: PathStage::of(mode).material_table, warm_alternate: false },
+        None => MetalCallerPlan { callable_table, table: has_material_units, warm_alternate: true },
     }
 }
 
@@ -759,21 +1298,27 @@ impl StageVariant {
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 fn visit_engine_batches(
     backend: wgpu::Backend,
-    supports_builtin_compute: bool,
     exhaustive: bool,
     selected: &[u32],
     mut visit: impl FnMut(&crate::slang_forward::SlangScene, &mut [(u32, bool)]) -> Result<()>,
 ) -> Result<()> {
     let mut scene = crate::slang_forward::SlangScene::queued_mesh();
     scene.setup_catalogue = true;
-    scene.native_curves = false;
-    // A Vulkan Surface with glTF dielectric-only specular factors has a distinct
-    // Fresnel response. Keep both engines available for every Surface layout.
+    let vulkan_plain = !exhaustive && selected.is_empty() && backend == wgpu::Backend::Vulkan;
+    // The general Surface reads the material record and handles both Fresnel responses.
+    // Desktop setup warms it once. Offline preparation also ships the specialized
+    // ordinary shader for layouts that still require native compilation.
     let mut visit = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
-        visit(scene, jobs)?;
+        if backend != wgpu::Backend::Vulkan || exhaustive {
+            visit(scene, jobs)?;
+        } else {
+            let mut other: Vec<_> = jobs.iter().copied()
+                .filter(|&(mode, _)| !matches!(mode, crate::slang_forward::SURFACE_STAGE | crate::slang_forward::PHOTON_SURFACE_STAGE | crate::slang_forward::PHOTON_GATHER_STAGE)).collect();
+            if !other.is_empty() { visit(scene, &mut other)?; }
+        }
         if backend == wgpu::Backend::Vulkan {
             let mut surface: Vec<_> = jobs.iter().copied()
-                .filter(|&(mode, _)| mode == crate::slang_forward::SURFACE_STAGE).collect();
+                .filter(|&(mode, _)| matches!(mode, crate::slang_forward::SURFACE_STAGE | crate::slang_forward::PHOTON_SURFACE_STAGE | crate::slang_forward::PHOTON_GATHER_STAGE)).collect();
             if !surface.is_empty() {
                 let mut gltf = scene.clone();
                 gltf.gltf_dielectric_specular = true;
@@ -786,75 +1331,105 @@ fn visit_engine_batches(
         visit(scene, jobs)?;
         let mut receivers: Vec<_> = jobs.iter().copied()
             .filter(|&(mode, _)| PathStage::of(mode).lit_direction).collect();
-        if !receivers.is_empty() {
+        if !vulkan_plain && !receivers.is_empty() {
             let mut direction = scene.clone();
             direction.setup_lit_direction = true;
             visit(&direction, &mut receivers)?;
         }
-        if backend == wgpu::Backend::Vulkan && supports_builtin_compute && jobs.contains(&(0, false)) {
-            let mut callable = scene.clone();
-            callable.surface_calls = Some(true);
-            visit(&callable, &mut [(0, false)])?;
+        if backend == wgpu::Backend::Metal {
+            for mode in [crate::slang_forward::SURFACE_STAGE, crate::slang_forward::PHOTON_SURFACE_STAGE, crate::slang_forward::PHOTON_GATHER_STAGE] {
+                if jobs.contains(&(mode, false)) {
+                    let mut prepared = scene.clone();
+                    prepared.surface_calls = Some(true);
+                    visit(&prepared, &mut [(mode, false)])?;
+                }
+            }
         }
         Ok(())
     };
     let mut visit_lamps = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
         visit(scene, jobs)?;
-        let mut lamp_jobs: Vec<_> = jobs.iter().copied()
-            .filter(|&(mode, flight)| PathStage::of(mode).lamp_hits && !flight).collect();
-        if !lamp_jobs.is_empty() {
-            let mut lamps = scene.clone();
-            lamps.shared_lamp_hits = true;
-            visit(&lamps, &mut lamp_jobs)?;
-        }
-        // An environment-only scene drops the local proposals from Surface.
-        // Lamp counts share one recipe and choose flat or tree at run time.
-        if !scene.path_field_sources && jobs.contains(&(crate::slang_forward::SURFACE_STAGE, false)) {
-            let mut environment = scene.clone();
-            environment.no_local_surface_sources = true;
-            visit(&environment, &mut [(crate::slang_forward::SURFACE_STAGE, false)])?;
+        // Plain Vulkan setup warms only the general lamp class and reuses it on
+        // demand for multi-lamp and environment-only first pictures; exhaustive
+        // setup warms the specialized lamp-hit and environment-only variants.
+        if !vulkan_plain {
+            let mut lamp_jobs: Vec<_> = jobs.iter().copied()
+                .filter(|&(mode, flight)| PathStage::of(mode).lamp_hits && !flight).collect();
+            if !lamp_jobs.is_empty() {
+                let mut lamps = scene.clone();
+                lamps.shared_lamp_hits = true;
+                visit(&lamps, &mut lamp_jobs)?;
+            }
+            // An environment-only scene drops the local proposals from Surface.
+            // Lamp counts share one recipe and choose flat or tree at run time.
+            if !scene.path_field_sources && jobs.contains(&(crate::slang_forward::SURFACE_STAGE, false)) {
+                let mut environment = scene.clone();
+                environment.no_local_surface_sources = true;
+                visit(&environment, &mut [(crate::slang_forward::SURFACE_STAGE, false)])?;
+            }
         }
         Ok(())
     };
     let mut visit_surface = |scene: &crate::slang_forward::SlangScene, jobs: &mut [(u32, bool)]| -> Result<()> {
-        visit_lamps(scene, jobs)?;
+        // Photon stages are fixed engines warmed once alongside the core set
+        // (skipped only in medium / sensor batches where photons never run).
+        let include_photons = scene.medium.is_none() && !scene.camera.as_ref().is_some_and(|c| c.sensor);
+        let mut active: Vec<_> = jobs.iter().copied()
+            .filter(|&(mode, _)| include_photons || !PathStage::of(mode).photon_only).collect();
+        if !active.is_empty() {
+            visit_lamps(scene, &mut active)?;
+        }
         if exhaustive {
             for prune in &crate::slang_forward::STAGE_PRUNES {
-                let mut pruned: Vec<_> = jobs.iter().copied().filter(|&(mode, flight)| prune.applies(scene, mode, flight)).collect();
+                let mut pruned: Vec<_> = active.iter().copied().filter(|&(mode, flight)| prune.applies(scene, mode, flight)).collect();
                 if pruned.is_empty() { continue; }
                 let mut kept = scene.clone();
                 (prune.keep)(&mut kept);
                 visit_lamps(&kept, &mut pruned)?;
             }
         }
-        let mut surface: Vec<_> = jobs.iter().copied().filter(|&(mode, _)| mode == crate::slang_forward::SURFACE_STAGE).collect();
-        if exhaustive && !surface.is_empty() {
-            let mut curves = scene.clone();
-            curves.native_curves = true;
-            visit_lamps(&curves, &mut surface)?;
-            if surface.contains(&(0, false)) {
-                curves.path_field_sources = true;
-                visit_lamps(&curves, &mut [(0, false)])?;
-            }
+        let mut vm_jobs: Vec<_> = active.iter().copied()
+            .filter(|&(mode, _)| {
+                if exhaustive {
+                    crate::slang_forward::is_vm_surface_stage(mode) && !is_boundary_compute_stage(scene, mode)
+                } else {
+                    mode == crate::slang_forward::AUTHORED_SURFACE_STAGE
+                }
+            })
+            .collect();
+        if !vm_jobs.is_empty() {
+            let mut vm = scene.clone();
+            vm.vm_material_stage = true;
+            vm.vm_aux_stages = !0u64;
+            visit_lamps(&vm, &mut vm_jobs)?;
         }
-        if surface.contains(&(0, false)) {
+        if active.contains(&(0, false)) {
             if scene.surface_response.no_film() {
                 let mut base = scene.clone();
                 base.surface_response = crate::slang_forward::SurfaceResponse::Base;
                 visit_lamps(&base, &mut [(0, false)])?;
             }
         }
-        // The pane Surface and visibility variants exceed the plain donor's warmup budget.
+        // The pane Surface and visibility variants stay in exhaustive setup so
+        // plain desktop setup stays under its budget.
         if exhaustive {
-            let mut pane_jobs: Vec<_> = jobs.iter().copied()
+            let mut pane_jobs: Vec<_> = active.iter().copied()
                 .filter(|&(mode, flight)| !flight && matches!(mode, 0 | 9)).collect();
             if !pane_jobs.is_empty() {
                 let mut pane = scene.clone();
                 pane.pane_connection = true;
                 pane.triangle_flight = true;
                 pane.procedural_hits = false;
-                pane.native_curves = false;
                 visit_lamps(&pane, &mut pane_jobs)?;
+            }
+            if scene.medium.is_none() {
+                let mut thin_jobs: Vec<_> = active.iter().copied()
+                    .filter(|&(mode, flight)| !flight && matches!(mode, 0 | 9)).collect();
+                if !thin_jobs.is_empty() {
+                    let mut thin = scene.clone();
+                    thin.thin_sheet_connection = true;
+                    visit_lamps(&thin, &mut thin_jobs)?;
+                }
             }
         }
         Ok(())
@@ -867,7 +1442,23 @@ fn visit_engine_batches(
         jobs.retain(|(mode, _)| selected.contains(mode));
     } else if !exhaustive {
         scene.surface_response = crate::slang_forward::SurfaceResponse::NoFilm;
-        jobs.retain(|&(mode, flight)| !flight || mode == 46);
+        if vulkan_plain {
+            // Plain desktop Vulkan setup warms core straight-ray stages needed
+            // for ordinary first pictures (including glass, subsurface walk,
+            // and authored closures). Optional media, fields, hair, curved
+            // flight, and authored lit-receiver stages stay in exhaustive setup
+            // and compile on demand.
+            let core = StageQueues {
+                sort_surfaces: true, authored_surface: true, photons: true, camera_boundary: true, solid: true,
+                walk: true, shadow_shade: true, deferred_mesh_sources: true,
+                ..Default::default()
+            };
+            jobs.retain(|&(mode, flight)| !flight && core.stages(false).any(|(_, shader, _)| shader == mode));
+        } else {
+            jobs.retain(|&(mode, flight)| (!flight || mode == 46) && mode != crate::slang_forward::BOUNDARY_CONTACT_STAGE);
+        }
+    } else {
+        jobs.retain(|&(mode, _)| mode != crate::slang_forward::BOUNDARY_CONTACT_STAGE);
     }
     visit_surface(&scene, &mut jobs)?;
     for (repeated, sensor) in [(true, false), (false, true), (true, true)] {
@@ -920,19 +1511,78 @@ fn visit_engine_batches(
         visit_surface(&local, &mut source_jobs)?;
     }
     if !selected.is_empty() { return Ok(()); }
+    {
+        let mut shadow = scene.clone();
+        shadow.native_triangle_shadow = true;
+        visit_surface(&shadow, &mut [(crate::slang_forward::SHADOW_STAGE, false)])?;
+        let mut closest = scene.clone();
+        closest.native_triangle_closest = true;
+        visit_surface(&closest, &mut [(crate::slang_forward::CLOSEST_STAGE, false)])?;
+        let mut empty = scene.clone();
+        empty.closest_active_slots = Some(Default::default());
+        empty.shadow_active_slots = Some(Default::default());
+        visit_surface(&empty, &mut [(crate::slang_forward::CLOSEST_STAGE, false), (crate::slang_forward::SHADOW_STAGE, false)])?;
+        if backend != wgpu::Backend::Metal {
+            let mut split = scene.clone();
+            split.split_shadow = true;
+            visit_surface(&split, &mut [
+                (crate::slang_forward::SHADOW_STAGE, false),
+                (crate::slang_forward::SHADOW_SHADING_STAGE, false),
+            ])?;
+        }
+        let mut boundary = scene.clone();
+        boundary.boundary_compute = true;
+        visit_surface(&boundary, &mut [(14, false), (crate::slang_forward::BOUNDARY_CONTACT_STAGE, false)])?;
+        boundary.boundary_constant_only = true;
+        visit_surface(&boundary, &mut [(14, false), (crate::slang_forward::BOUNDARY_CONTACT_STAGE, false)])?;
+        boundary.boundary_no_contacts = true;
+        visit_surface(&boundary, &mut [(14, false)])?;
+    }
+    if backend != wgpu::Backend::Metal {
+        let mut empty_proc = scene.clone();
+        empty_proc.closest_active_slots = Some(Default::default());
+        empty_proc.shadow_active_slots = Some(Default::default());
+        empty_proc.opaque_procedural_closest = true;
+        empty_proc.opaque_procedural_shadow = true;
+        visit_surface(&empty_proc, &mut [(crate::slang_forward::CLOSEST_STAGE, false), (crate::slang_forward::SHADOW_STAGE, false)])?;
+        let mut split_proc = scene.clone();
+        split_proc.split_shadow = true;
+        split_proc.opaque_procedural_shadow = true;
+        visit_surface(&split_proc, &mut [(crate::slang_forward::SHADOW_STAGE, false)])?;
+        let mut proc = scene.clone();
+        proc.opaque_procedural_closest = true;
+        proc.opaque_procedural_shadow = true;
+        visit_surface(&proc, &mut [(crate::slang_forward::CLOSEST_STAGE, false), (crate::slang_forward::SHADOW_STAGE, false)])?;
+    }
     if backend == wgpu::Backend::Metal {
         let mut triangle = scene.clone();
         triangle.native_triangle_closest = true;
-        visit_surface(&triangle, &mut [(2, false)])?;
         triangle.closest_filter_programs.insert(0);
         visit_surface(&triangle, &mut [(2, false)])?;
+        let mut curve_closest = scene.clone();
+        curve_closest.native_triangle_closest = true;
+        curve_closest.native_curve_closest = true;
+        visit_surface(&curve_closest, &mut [(2, false)])?;
+        let mut curve_shadow = scene.clone();
+        curve_shadow.native_triangle_shadow = true;
+        curve_shadow.native_curve_shadow = true;
+        visit_surface(&curve_shadow, &mut [(crate::slang_forward::SHADOW_STAGE, false)])?;
     }
-    // Both film configurations occur in ordinary scenes. Only the two
-    // film-sensitive stages have a second raygen to install.
+    // Plain desktop Vulkan setup skips thin-film (SurfaceResponse::Full) so
+    // non-film scenes and setup stay fast; thin-film portable units still ship
+    // via exhaustive preparation and compile on demand when a scene uses film.
     use crate::slang_forward::SurfaceResponse;
+    if !exhaustive && backend == wgpu::Backend::Vulkan {
+        return Ok(());
+    }
     scene.surface_response = if scene.surface_response.no_film() { SurfaceResponse::Full } else { SurfaceResponse::NoFilm };
     jobs.retain(|&(mode, _)| PathStage::of(mode).film);
     visit_surface(&scene, &mut jobs)?;
+    if backend != wgpu::Backend::Metal {
+        let mut split_film = scene.clone();
+        split_film.split_shadow = true;
+        visit_surface(&split_film, &mut [(crate::slang_forward::SHADOW_SHADING_STAGE, false)])?;
+    }
     Ok(())
 }
 
@@ -945,21 +1595,18 @@ fn warm_priority(mode: u32) -> u8 {
     PathStage::of(mode).warm
 }
 
-// The film-enabled stages belong behind the opaque stages. Workers can
-// start the next group while
-// the last driver job of the previous group is still in progress.
+// Start straight Surface builds in group 0 ahead of shorter stages. Plain
+// Vulkan setup defers thin-film (SurfaceResponse::Full) to demand / exhaustive.
 fn common_group(scene: &crate::slang_forward::SlangScene, mode: u32) -> usize {
-    let stage = PathStage::of(mode);
-    if stage.film && !scene.surface_response.no_film() { return 5; }
     if mode == crate::slang_forward::SURFACE_STAGE && !scene.triangle_flight { return 0; }
-    stage.group.into()
+    PathStage::of(mode).group.into()
 }
 
 /// Path setup jobs in order: longest first.
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
-fn setup_jobs(backend: wgpu::Backend, supports_builtin_compute: bool, selected: &[u32], exhaustive: bool) -> Result<Vec<WarmJob>> {
+fn setup_jobs(backend: wgpu::Backend, selected: &[u32], exhaustive: bool) -> Result<Vec<WarmJob>> {
     let mut jobs = Vec::new();
-    visit_engine_batches(backend, supports_builtin_compute, exhaustive, selected, |scene, batch| {
+    visit_engine_batches(backend, exhaustive, selected, |scene, batch| {
         let scene = std::sync::Arc::new(scene.clone());
         jobs.extend(batch.iter().copied()
             .map(|(mode, flight)| (scene.clone(), mode, flight)));
@@ -983,7 +1630,7 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
     // The offline engine batches describe independent compiler inputs. Queue
     // them together so a slow surface stage cannot hold back sensor and film.
     let mut batches = Vec::new();
-    visit_engine_batches(r.adapter_info.backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), true, &[], |scene, jobs| {
+    visit_engine_batches(r.adapter_info.backend, true, &[], |scene, jobs| {
         batches.push((scene.clone(), jobs.to_vec()));
         Ok(())
     })?;
@@ -993,13 +1640,16 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
     #[cfg(target_os = "macos")]
     let metal_sources = crate::metal_libraries::source_dir();
     crate::programs::parallel_map_with_limit(&jobs, crate::programs::preparation_workers(), |&(scene, mode, flight)| {
-        let mut target = crate::slang_forward::PathTarget::new(r);
-        if r.adapter_info.backend == wgpu::Backend::Vulkan && PathStage::of(mode).medium_leg_unit {
-            target.split_medium_leg = true;
-            scene.path_stage_units(&target, &empty, mode, flight, None, false)?;
-            target.split_medium_leg = false;
-        }
+        let target = crate::slang_forward::PathTarget::new(r);
         let units = scene.path_stage_units(&target, &empty, mode, flight, None, false)?;
+        #[cfg(not(target_os = "macos"))]
+        if r.adapter_info.backend == wgpu::Backend::Vulkan
+            && matches!(mode, crate::slang_forward::SURFACE_STAGE | crate::slang_forward::PHOTON_GATHER_STAGE)
+        {
+            let alternate = crate::slang_forward::PathTarget::new(r)
+                .with_blackwell_vulkan(!crate::slang_forward::nvidia_blackwell_vulkan(&r.adapter_info));
+            let _ = scene.path_stage_units(&alternate, &empty, mode, flight, None, false)?;
+        }
         #[cfg(target_os = "macos")]
         if let Some(directory) = &metal_sources {
             let source = std::str::from_utf8(&units[0].bytes)?;
@@ -1008,9 +1658,10 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
             if metal_coverage_required(scene, mode) {
                 return Ok(());
             }
-            let plan = metal_caller_plan(mode, false);
-            for table in [Some(plan.table), plan.warm_alternate.then_some(!plan.table)].into_iter().flatten() {
-                let source = metal::caller(source, table)?;
+            let callable_table = units[0].callable_table;
+            let plan = metal_caller_plan(mode, callable_table, false);
+            for table in plan.warm_tables(false).into_iter().flatten() {
+                let source = metal::caller(source, callable_table, table)?;
                 // These are the fixed Path layout's texture, sampler, and hit
                 // buffer argument tables. Larger scene layouts have other keys.
                 use vork_slang::registry::{MATERIAL_SAMPLER_CAPACITY, MATERIAL_TEXTURE_CAPACITY, RAY_HIT_BUFFERS};
@@ -1018,7 +1669,7 @@ pub(crate) fn prepare_engine(r: &Renderer) -> Result<()> {
                 let counts = [(PATH_MATERIAL_TEXTURES, MATERIAL_TEXTURE_CAPACITY), (PATH_MATERIAL_SAMPLERS, MATERIAL_SAMPLER_CAPACITY), (PATH_RAY_HITS, RAY_HIT_BUFFERS)];
                 let source = wgpu::hal::metal::specialize_argument_arrays(&source, &counts)
                     .map_err(anyhow::Error::msg)?;
-                crate::metal_libraries::capture(directory, &source)?;
+                crate::metal_libraries::capture(directory, &source, units[0].math_mode)?;
             }
         }
         drop(units);
@@ -1046,7 +1697,7 @@ pub(crate) struct PathCapabilities {
 }
 
 impl PathCapabilities {
-    pub(crate) fn capture(device: &wgpu::Device, prepare: bool) -> Result<(Self, Vec<blake3::Hash>)> {
+    pub(crate) fn capture(device: &wgpu::Device, adapter: &wgpu::AdapterInfo, prepare: bool) -> Result<(Self, Vec<blake3::Hash>)> {
         let mut receipt = Self {
             limits: TraceLimits::query(device).map_err(anyhow::Error::msg)?,
             compute_width: crate::slang_forward::PathTarget::compute_width(device),
@@ -1061,7 +1712,7 @@ impl PathCapabilities {
             #[cfg(target_os="macos")]
             metal_functions: Default::default(),
         };
-        let recipes = receipt.recipes(Some(device), prepare)?;
+        let recipes = receipt.recipes(Some(device), adapter, prepare)?;
         Ok((receipt, recipes))
     }
 
@@ -1086,15 +1737,16 @@ impl PathCapabilities {
         Ok(layout)
     }
 
-    pub(crate) fn recipes(&mut self, capture: Option<&wgpu::Device>, prepare: bool) -> Result<Vec<blake3::Hash>> {
+    pub(crate) fn recipes(&mut self, capture: Option<&wgpu::Device>, adapter: &wgpu::AdapterInfo, prepare: bool) -> Result<Vec<blake3::Hash>> {
         let metal = cfg!(target_os = "macos");
         let backend = if metal { wgpu::Backend::Metal } else { wgpu::Backend::Vulkan };
         let compute = self.compute_width >= BUILTIN_SURFACE_WIDTH;
-        let mut target = crate::slang_forward::PathTarget::for_keys(metal, compute, crate::disk_cache::Store::host_paths());
+        let mut target = crate::slang_forward::PathTarget::for_keys(metal, compute, crate::disk_cache::Store::host_paths())
+            .with_blackwell_vulkan(crate::slang_forward::nvidia_blackwell_vulkan(adapter));
         target.limit_group_row(self.limits.max_compute_workgroups_per_dimension);
         let programs = crate::programs::Programs::default();
         let mut recipes = Vec::new();
-        let jobs = setup_jobs(backend, compute, &[], false)?;
+        let jobs = setup_jobs(backend, &[], false)?;
         if let Some((first, _, _)) = jobs.first() {
             let layout = self.layout(first.textures, first.samplers, capture)?;
             let layout_id = layout.identity();
@@ -1138,7 +1790,7 @@ pub(crate) fn prepare_exhaustive_until(r: &Renderer, finished: &std::sync::atomi
     #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     if let Some(backend) = r.setup_path_backend() {
         let programs = crate::programs::Programs::default();
-        for (scene, mode, flight) in setup_jobs(backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), &[], true)? {
+        for (scene, mode, flight) in setup_jobs(backend, &[], true)? {
             if finished.load(std::sync::atomic::Ordering::Relaxed) { break; }
             scene.path_stage_code(r, &programs, mode, flight, None)?;
         }
@@ -1155,11 +1807,12 @@ pub(crate) type WarmJob = (std::sync::Arc<crate::slang_forward::SlangScene>, u32
 /// long driver call can delay publication of ordinary stages at the setup cap.
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 fn first_picture_job((scene, mode, flight): &WarmJob) -> bool {
-    // Ordinary straight camera paths, including glass, film and authored
-    // closures; every lamp plan shares these recipes. Medium bindings have
-    // their own recipes and follow the first-picture checkpoint.
+    // Ordinary straight camera paths, including glass and authored closures
+    // (thin-film compiles on demand or in exhaustive setup); every lamp plan
+    // shares these recipes. Medium bindings have their own recipes and follow
+    // the first-picture checkpoint.
     let queues = StageQueues {
-        camera_boundary: true, solid: true, shadow_shade: true, deferred_mesh_sources: true,
+        sort_surfaces: true, authored_surface: true, photons: true, camera_boundary: true, solid: true, boundary_contact: true, walk: true, shadow_shade: true, deferred_mesh_sources: true,
         lit_receivers: true, lit_visibility: true, opaque_endpoints: true,
         ..Default::default()
     };
@@ -1168,9 +1821,8 @@ fn first_picture_job((scene, mode, flight): &WarmJob) -> bool {
 }
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
-pub(crate) fn common_vulkan_jobs(r: &Renderer) -> Result<(Vec<WarmJob>, Vec<WarmJob>)> {
-    let batches = setup_jobs(wgpu::Backend::Vulkan,
-        crate::slang_forward::PathTarget::supports_builtin_compute(r), &[], false)?;
+pub(crate) fn common_vulkan_jobs(_r: &Renderer) -> Result<(Vec<WarmJob>, Vec<WarmJob>)> {
+    let batches = setup_jobs(wgpu::Backend::Vulkan, &[], false)?;
     Ok(batches.into_iter().partition(first_picture_job))
 }
 
@@ -1185,11 +1837,40 @@ pub(crate) fn warm_engines(r: &Renderer, exhaustive: bool, selected: &[u32]) -> 
 pub(crate) fn warm_engine_catalogue(r: &Renderer, exhaustive: bool, selected: &[u32], medium_prepared: bool) -> Result<()> {
     #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     if let Some(backend) = r.setup_path_backend() {
-        let mut jobs = setup_jobs(backend, crate::slang_forward::PathTarget::supports_builtin_compute(r), selected, exhaustive)?;
+        let mut jobs = setup_jobs(backend, selected, exhaustive)?;
         if medium_prepared { jobs.retain(|(_, mode, _)| *mode != MEDIUM_FIRST_OUTPUTS); }
         warm_engine_jobs(r, &jobs, false)?;
     }
     r.errors.check()
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn environment_unit_scene(mut primary: crate::environment_program::Primary) -> crate::slang_forward::SlangScene {
+    // Setup warms std/environment_image with a tiny uniform test image whose
+    // bake sets constant_camera = Some(...). Clear it so path_environment_prepass
+    // actually compiles the path_environment_unit callable used by real HDRIs.
+    primary.constant_camera = None;
+    let mut slang = crate::slang_forward::SlangScene::queued_mesh();
+    slang.environment = Some(primary);
+    slang
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn ensure_environment_unit_warmed(units: &[StageCode]) -> Result<()> {
+    anyhow::ensure!(
+        units.iter().any(|u| u.unit == crate::slang_forward::PATH_ENVIRONMENT_UNIT && !u.is_unused()),
+        "warm_environment_unit did not compile {}",
+        crate::slang_forward::PATH_ENVIRONMENT_UNIT,
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+pub(crate) fn warm_environment_unit(r: &Renderer, primary: crate::environment_program::Primary) -> Result<()> {
+    if r.setup_path_backend().is_none() { return Ok(()); }
+    let slang = environment_unit_scene(primary);
+    let units = slang.path_stage_code(r, &crate::programs::Programs::default(), layout::MARKER_ADMIT_CAMERA, false, None)?;
+    ensure_environment_unit_warmed(&units)
 }
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
@@ -1201,7 +1882,7 @@ pub(crate) fn warm_engine_jobs(r: &Renderer, jobs: &[WarmJob], checkpoint: bool)
         "setup path configurations need one material table capacity");
     trace(r, first, Some((jobs, checkpoint)), &crate::programs::Programs::default(),
         TraceLayout::for_device(&r.device).map_err(anyhow::Error::msg)?, None,
-        StageQueues { propagation:false, medium:false, first_outputs:None, mesh_sources:true, deferred_mesh_sources:true, fields:true, field_emitters:true, volume_emitters:true, camera_boundary: true, solid: true, weight_arrivals:true, measure_optics:true, thickness: true, walk: true, shadow_shade: true, physical_hair:true, lit_receivers:true, lit_visibility:true, opaque_endpoints:true, authored_queries:true })?;
+        StageQueues { sort_surfaces:true, authored_surface:true, photons:true, propagation:false, medium:false, first_outputs:None, mesh_sources:true, deferred_mesh_sources:true, fields:true, field_emitters:true, volume_emitters:true, camera_boundary: true, solid: true, boundary_contact: true, weight_arrivals:true, measure_optics:true, thickness: true, walk: true, shadow_shade: true, physical_hair:true, lit_receivers:true, lit_visibility:true, opaque_endpoints:true, authored_queries:true })?;
     r.errors.check()
 }
 #[cfg(any(target_os="macos", test))]
@@ -1210,16 +1891,58 @@ pub(crate) mod metal;
 
 #[derive(Clone)]
 pub(crate) struct StageCode {
+    pub(crate) unit: &'static str,
     pub(crate) fixed: bool,
     pub(crate) sensor_stage_53: bool,
     pub(crate) builtin_compute: bool,
+    pub(crate) callable_table: bool,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) math_mode: wgpu::ShaderMathMode,
     pub(crate) bytes: std::sync::Arc<[u8]>,
     pub(crate) digest: blake3::Hash,
 }
 
 impl StageCode {
+    fn digest_for(bytes: &[u8], math_mode: wgpu::ShaderMathMode) -> blake3::Hash {
+        match math_mode {
+            wgpu::ShaderMathMode::Fast => blake3::hash(bytes),
+            wgpu::ShaderMathMode::Safe => {
+                let mut hash = blake3::Hasher::new();
+                hash.update(b"stage-code-safe-math-v1\0");
+                hash.update(bytes);
+                hash.finalize()
+            }
+        }
+    }
+
     pub(crate) fn new(bytes: Vec<u8>, fixed: bool) -> Self {
-        Self { fixed, sensor_stage_53: false, builtin_compute: false, digest: blake3::hash(&bytes), bytes: bytes.into() }
+        Self::new_with_math_mode(bytes, fixed, wgpu::ShaderMathMode::Fast)
+    }
+
+    pub(crate) fn new_with_math_mode(
+        bytes: Vec<u8>,
+        fixed: bool,
+        math_mode: wgpu::ShaderMathMode,
+    ) -> Self {
+        let digest = Self::digest_for(&bytes, math_mode);
+        Self {
+            unit: "",
+            fixed,
+            sensor_stage_53: false,
+            builtin_compute: false,
+            callable_table: false,
+            math_mode,
+            digest,
+            bytes: bytes.into(),
+        }
+    }
+
+    pub(crate) fn unused() -> Self {
+        Self::new(Vec::new(), false)
+    }
+
+    pub(crate) fn is_unused(&self) -> bool {
+        self.bytes.is_empty()
     }
 }
 
@@ -1238,30 +1961,19 @@ struct CallableBank {
     key: crate::path_trace::LayoutKey,
     #[cfg(target_os="macos")]
     material_capacity: (u32,u32),
-    code: Vec<(u32, Vec<StageCode>)>,
+    /// Unmasked compiled surface callable bank (index 0 is a placeholder).
+    surface_bank: Vec<StageCode>,
+    code: Vec<(u32, u32, Vec<StageCode>)>,
 }
 
 pub(crate) struct SourceUpdate {
     executables: Vec<(u32, crate::graph::TraceVariant)>,
     programs: crate::programs::Programs,
-    code: Vec<(u32, Vec<StageCode>)>,
+    surface_bank: Vec<StageCode>,
+    code: Vec<(u32, u32, Vec<StageCode>)>,
 }
 
 pub(crate) const GROUP_WIDTH: u32 = 32;
-
-/// Ordinary, propagated and propagated-with-medium traversal all start a round
-/// by reading the closest queue. Later field and medium stages may reuse it.
-pub(crate) fn starts_closest_queue(mode: u32) -> bool {
-    PathStage::of(mode).starts_closest_queue
-}
-
-fn finish_tiled_group(stages: usize, end_of_round: bool, next_round: usize, rounds: usize) -> bool {
-    // Each indirect stage launches both its argument conversion and its consumer.
-    // Charge two launches per stage so the serial encoder stays within the same
-    // pass-count budget even when many rounds share a timestamp interval.
-    stages >= crate::command_finish::METAL_SEGMENT_PASSES as usize / 2
-        || end_of_round && (next_round == rounds || next_round.is_power_of_two())
-}
 
 /// Tiles per path settings page. A tile's records (one per stage) stay on one
 /// page: the graph records each tile's stages as one native sequence bound to
@@ -1295,6 +2007,9 @@ fn recording_fits(tiles: u64, stages: usize, stride: usize, budget: u64) -> Resu
 /// that queue can do work for any frame covered by this install.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct StageQueues {
+    pub(crate) sort_surfaces: bool,
+    pub(crate) authored_surface: bool,
+    pub(crate) photons: bool,
     pub(crate) propagation: bool,
     pub(crate) medium: bool,
     pub(crate) first_outputs: Option<MediumFirstOutputs>,
@@ -1305,6 +2020,7 @@ pub(crate) struct StageQueues {
     pub(crate) deferred_mesh_sources: bool,
     pub(crate) camera_boundary: bool,
     pub(crate) solid: bool,
+    pub(crate) boundary_contact: bool,
     pub(crate) walk: bool,
     pub(crate) weight_arrivals: bool,
     pub(crate) measure_optics: bool,
@@ -1357,6 +2073,11 @@ impl StageQueues {
 
     fn reachable(self, mode: u32) -> bool {
         match mode {
+            crate::slang_forward::AUTHORED_SURFACE_STAGE => self.authored_surface,
+            crate::slang_forward::PHOTON_SURFACE_STAGE | crate::slang_forward::PHOTON_GATHER_STAGE => self.photons,
+            layout::MARKER_WALK_EXIT_PHOTON_GATHER => self.photons && self.walk,
+            layout::MARKER_WALK_EXIT_AUTHORED => self.authored_surface && self.walk,
+            10 | 11 => self.sort_surfaces,
             2 | 3 => !self.propagation,
             46 | 47 | 51 | 52 => self.propagation && !self.medium,
             49 | 50 | 53 | 54 => self.propagation && self.medium,
@@ -1372,6 +2093,7 @@ impl StageQueues {
             12 => self.shadow_shade,
             13 => self.camera_boundary,
             14..=16 => self.solid,
+            crate::slang_forward::BOUNDARY_CONTACT_STAGE => self.boundary_contact,
             17 => self.walk && !self.propagation,
             48 => self.walk && self.propagation,
             19 => self.walk,
@@ -1387,7 +2109,20 @@ pub(crate) struct Trace {
     /// Live paths can hold dielectric interiors in the spill arena (the install has solids that can overlap).
     pub(crate) interiors: bool,
     builtin_compute: bool,
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    blackwell_vulkan: bool,
+    boundary_compute: bool,
+    /// Bitmask of path stage programs (`0..64`) whose initial fallback runs as a
+    /// Vulkan compute VM stage and swaps to native RT once background compilation
+    /// finishes (drives `Dispatch::fallback_dispatch` vs `native_dispatch`).
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    vm_compute_stages: u64,
+    /// Bitmask of auxiliary path stage programs (`12, 13, 14, 22, 27`) that
+    /// run permanently on 64-wide Vulkan compute via the material bytecode VM.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    vm_aux_compute: u64,
     pane_connection: bool,
+    thin_sheet_connection: bool,
     shared_lamp_hits: bool,
     opaque_triangle_paths: bool,
     segment_light_terms: bool,
@@ -1427,6 +2162,11 @@ impl Pool {
     pub(crate) fn clear(&self) {
         self.buffers.lock().unwrap().clear();
     }
+    /// Allocated byte size of a pooled buffer by label, if present.
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self, label: &'static str) -> u64 {
+        self.buffers.lock().unwrap().get(label).map_or(0, wgpu::Buffer::size)
+    }
     fn buffer(&self, device: &wgpu::Device, label: &'static str, bytes: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
         self.initialized_buffer(device, label, bytes, usage, |_| {})
     }
@@ -1452,11 +2192,18 @@ impl Pool {
 /// The most path slots one staged recording keeps live.
 const MAX_LIVE_SLOTS: u32 = 1 << 20;
 
+/// The most live path slots multi-sample batching may occupy at once.
+/// Small frames batch several samples to keep the GPU full and amortize
+/// per-launch overhead, while frames that already saturate this bound stay
+/// single-sample instead of doubling live path state, shadow blockers, the
+/// interior arena and deferred film outputs.
+const MAX_BATCHED_LIVE_SLOTS: u32 = (MAX_LIVE_SLOTS / 4) * 3;
+
 /// What bounds a staged recording's live path slots before its frame slot
 /// exists: the dispatch limit, and the most samples one launch can batch per
 /// pixel. `record` admits its slots within this bound, then narrows it by the
 /// facts only the recording has (per-slot state against device memory, its
-/// outputs and guides, the measured tile budget). The interior arena is sized
+/// outputs and guides). The interior arena is sized
 /// from the same bound, so admission cannot outgrow its reservation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlotBound {
@@ -1464,24 +2211,42 @@ pub(crate) struct SlotBound {
     pub(crate) batch: u32,
 }
 impl SlotBound {
-    /// Slots for an image of `pixels`: no more than one batch of the whole image.
+    /// Maximum simultaneous samples for an image of `pixels`.
+    pub(crate) fn batch_for(self, pixels: u64) -> u32 {
+        if self.batch <= 1 || pixels == 0 {
+            return 1;
+        }
+        let batched_slots = u64::from(self.dispatch.min(MAX_BATCHED_LIVE_SLOTS));
+        (batched_slots / pixels).min(u64::from(self.batch)).max(1) as u32
+    }
+    /// Slots for an image of `pixels`: no more than one admitted batch of the whole image.
     pub(crate) fn live(self, pixels: u64) -> u64 {
-        u64::from(self.dispatch).min(pixels.saturating_mul(u64::from(self.batch)))
+        u64::from(self.dispatch).min(pixels.saturating_mul(u64::from(self.batch_for(pixels))))
     }
 }
 
+pub(crate) fn batch_limit(s: &InstalledScene, r: &Renderer, view: &crate::views::ViewDesc) -> u32 {
+    let render = match &view.kind {crate::views::ViewKind::Image {render,..} => &render.settings, _ => &s.render};
+    let batches = s.render.motion_blur.as_ref().is_none_or(|shutter| shutter.shutter == 0.)
+        && !s.animation.has_shutter_animation() && s.graph.views.image_renders().next().is_none()
+        && !s.has_catchers;
+    let photon_caustics = s.photon_caustics && s.path.as_ref().is_none_or(|p| p.trace.queues.photons);
+    let max_batch = if photon_caustics {
+        (render.settings.samples / 4).clamp(1, 4)
+    } else {
+        render.settings.samples
+    };
+    if batches { max_batch.min(r.device.limits().max_compute_workgroups_per_dimension).max(1) } else { 1 }
+}
+
 /// The admission bound of `view`'s staged recording in this installation.
-/// Samples batch only without photons, shutter time, image producers, media
-/// or catchers (all fixed by the install), and never beyond the view's samples
-/// or one launch dimension.
+/// Samples batch without shutter time, image producers, media or catchers
+/// (all fixed by the install), and never beyond the view's samples or one
+/// launch dimension. With progressive photon caustics, batches stay bounded so
+/// multi-sample renders still advance across multiple progressive photon maps.
 pub(crate) fn slot_bound(s: &InstalledScene, r: &Renderer, view: &crate::views::ViewDesc) -> Option<SlotBound> {
     let path = s.path.as_ref()?;
-    let render = match &view.kind {crate::views::ViewKind::Image {render,..} => &render.settings, _ => &s.render};
-    let batches = s.photon_bounds.is_none()
-        && s.render.motion_blur.as_ref().is_none_or(|shutter| shutter.shutter == 0.)
-        && !s.animation.has_shutter_animation() && s.graph.views.image_renders().next().is_none()
-        && path.media.is_none() && !s.has_catchers;
-    let batch = if batches { render.settings.samples.min(r.device.limits().max_compute_workgroups_per_dimension).max(1) } else { 1 };
+    let batch = batch_limit(s, r, view);
     Some(SlotBound { dispatch: MAX_LIVE_SLOTS.min(path.trace.max_invocations), batch })
 }
 
@@ -1520,13 +2285,22 @@ thread_local! {
     /// Each installation's path stage inputs, when a test asks for them.
     static INSTALLED_STAGES: std::cell::RefCell<Option<Vec<(crate::slang_forward::SlangScene, crate::programs::Programs, StageQueues)>>>
         = const { std::cell::RefCell::new(None) };
+    static INSTALLED_SOLID_CLEARANCES: std::cell::RefCell<Option<Vec<f32>>>
+        = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) type ProvisionalTraceSlot = std::sync::Arc<std::sync::Mutex<Option<Trace>>>;
+
+pub(crate) struct InstalledTrace {
+    pub(crate) trace: Trace,
+    pub(crate) provisional_real: Option<crate::pipelines::Drawn<ProvisionalTraceSlot>>,
 }
 
 pub(crate) fn install_trace(
     r: &Renderer, scene: &crate::slang_forward::SlangScene,
     programs: &crate::programs::Programs,
     options: &crate::InstallOptions, queues: StageQueues,
-) -> Result<Option<Trace>> {
+) -> Result<Option<InstalledTrace>> {
     #[cfg(test)]
     INSTALLED_STAGES.with_borrow_mut(|installed| if let Some(installed) = installed {
         installed.push((scene.clone(), programs.clone(), queues));
@@ -1554,16 +2328,18 @@ pub(crate) fn install_trace(
                 if metal_coverage_required(scene, shader) {
                     let source = metal::filtered_caller(std::str::from_utf8(&units[0].bytes)?,std::str::from_utf8(&units[1].bytes)?,capacity)?;
                     let name = blake3::hash(source.as_bytes()).to_hex();
-                    std::fs::write(std::path::Path::new(&directory).join(format!("{name}.metal")), source)?;
+                    crate::output_run::write_atomic_once(&std::path::Path::new(&directory).join(format!("{name}.metal")), source.as_bytes())?;
                     continue;
                 }
                 for (slot, unit) in units.iter().enumerate() {
                     let source = std::str::from_utf8(&unit.bytes)?;
-                    let source = if slot == 0 { metal::caller(source, metal_caller_plan(shader, units.len() > 1).table)? } else {
+                    let source = if slot == 0 {
+                        metal::caller(source, unit.callable_table, metal_caller_plan(shader, unit.callable_table, units.len() > 1).table)?
+                    } else {
                         metal::material(source, &format!("material_{}", unit.digest.to_hex()))?
                     };
                     let name = blake3::hash(source.as_bytes()).to_hex();
-                    std::fs::write(std::path::Path::new(&directory).join(format!("{name}.metal")), source)?;
+                    crate::output_run::write_atomic_once(&std::path::Path::new(&directory).join(format!("{name}.metal")), source.as_bytes())?;
                 }
             }
             drop(units);
@@ -1579,10 +2355,78 @@ pub(crate) fn install_trace(
     {
         let layout = TraceLayout::for_device(&r.device).map_err(anyhow::Error::msg)?;
         layout.room.check(scene.textures, scene.samplers).map_err(anyhow::Error::msg)?;
+        let custom_env = scene.environment.as_ref().is_some_and(|env| env.constant_camera.is_none() && !env.builtin_image);
+        let has_deferrable = programs.callable_count() > 0
+            || custom_env
+            || queues.photons
+            || queues.lit_receivers
+            || queues.walk
+            || queues.physical_hair;
+        if options.provisional_shaders
+            && !r.check_only()
+            && !r.noop()
+            && has_deferrable
+            && let Some(bg_renderer) = options.renderer_arc.clone()
+            && !path_stages_warm(r, scene, programs, &layout, options, queues)?
+        {
+            let mut provisional_scene = scene.clone();
+            provisional_scene.programs = None;
+            provisional_scene.mesh_surface_calls = false;
+            provisional_scene.surface_calls = Some(false);
+            provisional_scene.closest_active_slots = None;
+            provisional_scene.shadow_active_slots = None;
+            provisional_scene.shadow_shade_active_slots = None;
+            provisional_scene.shadow_surface_programs.clear();
+            provisional_scene.closest_filter_programs.clear();
+            provisional_scene.shadow_filter_programs.clear();
+            provisional_scene.solid_surface_programs.clear();
+            provisional_scene.endpoint_surface_programs.clear();
+            provisional_scene.direct_surface_slots.clear();
+            if custom_env {
+                provisional_scene.environment = None;
+            }
+            let mut provisional_queues = queues;
+            provisional_queues.sort_surfaces = false;
+            provisional_queues.authored_surface = false;
+            provisional_queues.photons = false;
+            provisional_queues.lit_receivers = false;
+            provisional_queues.lit_visibility = false;
+            provisional_queues.authored_queries = false;
+            provisional_queues.physical_hair = false;
+            provisional_queues.opaque_endpoints = false;
+            provisional_queues.walk = false;
+            let empty_programs = crate::programs::Programs::default();
+            let provisional = trace(r, &provisional_scene, None, &empty_programs, layout.clone(), Some(options), provisional_queues)?;
+            if let Some(provisional_trace) = provisional {
+                let mut bg_scene = scene.clone();
+                bg_scene.installed_inputs = crate::programs::session_inputs::current();
+                bg_scene.revision_files = vork_slang::RevisionFiles::current();
+                let bg_programs = programs.clone();
+                let keep_bank = options.previous_resources.is_some();
+                let bg_variants = options.variants.clone();
+                let pending = r.compiler.install_provisional(
+                    &options.variants,
+                    std::sync::Arc::new(std::sync::OnceLock::new()),
+                    None,
+                    move |_compiler| {
+                        let bg_layout = TraceLayout::for_device(&bg_renderer.device).map_err(anyhow::Error::msg)?;
+                        let bg_options = crate::InstallOptions {
+                            variants: bg_variants,
+                            previous_resources: keep_bank.then(Default::default),
+                            ..Default::default()
+                        };
+                        let real = trace(&bg_renderer, &bg_scene, None, &bg_programs, bg_layout, Some(&bg_options), queues)?
+                            .context("provisional path background build produced no trace")?;
+                        Ok(std::sync::Arc::new(std::sync::Mutex::new(Some(real))))
+                    },
+                )?;
+                return Ok(Some(InstalledTrace { trace: provisional_trace, provisional_real: Some(pending) }));
+            }
+        }
         let stages = trace(r, scene, None, programs, layout, Some(options), queues)?;
         // Capture installs and records the Metal stages on the no-op device.
         // The rest of the scene still uses the release-preparation path.
-        Ok(stages.filter(|_| !r.noop()))
+        Ok(stages.filter(|_| !r.noop()).map(|trace| InstalledTrace { trace, provisional_real: None }))
     }
     #[cfg(not(any(target_os="linux",target_os="windows",target_os="macos")))]
     anyhow::bail!("no path engine for this platform")
@@ -1601,16 +2445,9 @@ struct MaterialRoom {
 impl MaterialRoom {
     const BASE: (u32, u32) = (vork_slang::registry::MATERIAL_TEXTURE_CAPACITY, vork_slang::registry::MATERIAL_SAMPLER_CAPACITY);
 
-    /// Type-specific capacities, clamped for diagnostics in test builds.
+    /// Type-specific capacities.
     fn limits(self) -> (u32, u32) {
-        let limits = (Self::BASE.0 + self.textures.min(self.shared), Self::BASE.1 + self.samplers.min(self.shared));
-        #[cfg(feature = "test-support")]
-        let limits = {
-            let clamp = |key, limit: u32| std::env::var(key).ok()
-                .and_then(|value| value.parse::<u32>().ok()).map_or(limit, |v| limit.min(v));
-            (clamp("VORK_DIAG_STAGED_TEXTURE_LIMIT", limits.0), clamp("VORK_DIAG_STAGED_SAMPLER_LIMIT", limits.1))
-        };
-        limits
+        (Self::BASE.0 + self.textures.min(self.shared), Self::BASE.1 + self.samplers.min(self.shared))
     }
 
     /// Refuse only a texture/sampler pair the device cannot bind together.
@@ -1670,6 +2507,7 @@ impl TraceLimits {
 }
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+#[derive(Clone)]
 pub(crate) struct TraceLayout {
     room: MaterialRoom,
     globals: Vec<wgpu::BindGroupLayoutEntry>,
@@ -1745,28 +2583,34 @@ pub(crate) fn missing_layout_requirement(device: &wgpu::Device) -> Option<String
     TraceLayout::for_device(device).err()
 }
 
-fn stage_specialization_opted_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value == Some(std::ffi::OsStr::new("1"))
-}
-
 #[derive(Clone)]
 struct PathSpecialization {
     variants: crate::pipelines::VariantCompile,
     retained: bool,
-    setting: Option<bool>,
 }
 
 impl PathSpecialization {
-    fn specialize_in_background(&self, scene: &crate::slang_forward::SlangScene, mode: u32) -> bool {
-        let surface = cfg!(not(target_os="macos")) && mode == 0 && !scene.direct_surface_slots.is_empty();
+    /// Whether this install may launch background native/specialized path stage
+    /// builds after the first frame submits on a general fallback.
+    pub(super) fn allow_background_native(&self) -> bool {
         self.variants.specialize_path_calls(self.retained)
-            && self.setting.unwrap_or(surface || scene.single_density_stage(mode))
+    }
+
+    fn specialize_in_background(&self, scene: &crate::slang_forward::SlangScene, mode: u32) -> bool {
+        let surface = cfg!(not(target_os="macos")) && mode == crate::slang_forward::AUTHORED_SURFACE_STAGE && !scene.direct_surface_slots.is_empty();
+        let traversal = cfg!(not(target_os="macos"))
+            && matches!(mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE)
+            && scene.stage_active_callables(mode).is_some_and(|s| (1..=8).contains(&s.len()));
+        self.allow_background_native()
+            && (surface || traversal || scene.single_density_stage(mode))
     }
 }
 
 #[cfg(target_os="macos")]
 fn specializes_stage(mode: u32, callables: usize, limit: usize) -> bool {
-    if !PathStage::of(mode).direct { return false; }
+    if !PathStage::of(mode).direct || matches!(mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE) {
+        return false;
+    }
     // Direct dispatch embeds every callable arm in the stage. Bound that fan-out
     // before starting a worker: large material banks cost both compile and hit time.
     if std::env::var_os("VORK_TRACE_OPEN").is_some() {
@@ -1790,6 +2634,102 @@ fn direct_working_set(caller: usize, arms: usize) -> u64 {
         .max(PATH_DRIVER_WORKING_SET)
 }
 
+#[cfg(any(target_os="macos", test))]
+fn metal_active_code<'a>(scene: &crate::slang_forward::SlangScene, shader_mode: u32, code: &'a [StageCode]) -> &'a [StageCode] {
+    if metal_coverage_required(scene, shader_mode) {
+        return code;
+    }
+    let active_callables = scene.stage_active_callables(shader_mode);
+    let has_active = code[1..].iter().enumerate().any(|(slot, unit)| {
+        !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
+    });
+    if has_active { code } else { &code[..1] }
+}
+
+/// Compile a specialized or native Vulkan path stage on the background worker
+/// after the first frame submits on `fallback`, cancelling cooperatively if the
+/// foreground render drops before completion. For callable-bank stages
+/// (`!direct && material_table`), pipelines Slang codegen with Vulkan library
+/// creation so driver compiles overlap remaining Slang units.
+#[cfg(any(target_os="linux",target_os="windows"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn background_vulkan_stage(
+    r: &Renderer,
+    fallback: std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>,
+    scene: crate::slang_forward::SlangScene,
+    programs: crate::programs::Programs,
+    layout: wgpu::PipelineLayout,
+    key: crate::path_trace::LayoutKey,
+    mode: u32,
+    shader_mode: u32,
+    flight: bool,
+    retained: Option<(Vec<StageCode>, Vec<usize>)>,
+    direct: bool,
+    working_set: u64,
+    mask_callables: Option<Vec<bool>>,
+) -> crate::graph::TraceVariant {
+    let target = crate::slang_forward::PathTarget::new(r);
+    let device = r.device.clone();
+    let libraries = r.path_libraries.clone();
+    crate::pipelines::Drawn::after_first_submit(
+        fallback,
+        &r.compiler,
+        mode,
+        working_set,
+        move |compiler, mut permit, cancel| {
+            cancel.check()?;
+            permit.use_per_call_admission();
+            let retain = retained.as_ref().map(|(code, changed)| (code.as_slice(), changed.as_slice()));
+            let active_callables = (!direct).then(|| scene.stage_active_callables(shader_mode)).flatten();
+            let warmed = std::sync::Mutex::new(Vec::<crate::path_trace::WarmedLibrary>::new());
+            let pipeline_callables = !direct && PathStage::of(shader_mode).material_table;
+            let on_callable = |slot: usize, unit: &StageCode| -> Result<()> {
+                cancel.check()?;
+                let masked_out = mask_callables.as_ref()
+                    .and_then(|mask| mask.get(slot.saturating_sub(1)))
+                    .is_some_and(|&keep| !keep);
+                if !unit.is_unused()
+                    && !masked_out
+                    && active_callables.is_none_or(|active| active.contains(&(slot as u32)))
+                {
+                    let lib = crate::path_trace::Executable::warm_callable_library(
+                        &device, compiler, &layout, unit, shader_mode, (&libraries, key),
+                    )?;
+                    warmed.lock().unwrap().push(lib);
+                }
+                Ok(())
+            };
+            let mut code = scene.path_stage_units_cancellable(
+                &target,
+                &programs,
+                shader_mode,
+                flight,
+                retain,
+                direct,
+                pipeline_callables.then_some(&on_callable as &(dyn Fn(usize, &StageCode) -> Result<()> + Sync)),
+                &cancel,
+            )?;
+            cancel.check()?;
+            if let Some(mask) = &mask_callables {
+                for (i, &keep) in mask.iter().enumerate() {
+                    if !keep && let Some(slot) = code.get_mut(i + 1) {
+                        *slot = StageCode::unused();
+                    }
+                }
+            }
+            let has_active = code[1..].iter().enumerate().any(|(slot, unit)| {
+                !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
+            });
+            let linked = if code[0].builtin_compute || !has_active { &code[..1] } else { &code[..] };
+            let executable = crate::path_trace::Executable::new_cancellable(
+                &device, compiler, layout, linked, shader_mode, (&libraries, key), active_callables, &cancel,
+            )?;
+            drop(warmed);
+            Ok(executable as std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>)
+        },
+    )
+}
+
 #[cfg(any(target_os="linux",target_os="windows"))]
 fn vulkan_stage(
     r: &Renderer, scene: &crate::slang_forward::SlangScene, programs: &crate::programs::Programs,
@@ -1797,16 +2737,26 @@ fn vulkan_stage(
     code: &[StageCode], flight: bool, specialize: bool,
 ) -> Result<(crate::graph::TraceVariant, u32)> {
     // Other stages and retained edits still need the full material bank. Only
-    // this executable uses the single-unit Vulkan compute layout.
-    let code = if code[0].builtin_compute { &code[..1] } else { code };
-    let slot = r.path_libraries.link_slot(mode, key, code);
+    // this executable uses the single-unit Vulkan compute layout. Stages whose
+    // callable slots are all unreachable use the warmed 0-callable link.
+    let active_callables = scene.stage_active_callables(shader_mode);
+    let has_active = code[1..].iter().enumerate().any(|(slot, unit)| {
+        !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
+    });
+    let code = if code[0].builtin_compute || !has_active { &code[..1] } else { code };
+    let slot = r.path_libraries.link_slot(mode, key, code, active_callables);
     if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
-        vork_slang::progress::line(format!("path trace: {} raygen bytes, {} callable groups{}", code[0].bytes.len(), code.len()-1,
+        let active_count = if code.len() <= 1 { 0 } else {
+            code[1..].iter().enumerate().filter(|(slot, unit)| {
+                !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
+            }).count()
+        };
+        vork_slang::progress::line(format!("path trace: {} raygen bytes, {} callable groups ({} total){}", code[0].bytes.len(), active_count, code.len()-1,
             if slot.get().is_some() {", linked executable reused"} else {""}));
     }
     let (generic, limit) = crate::pipelines::try_init(&slot, || {
         let executable = crate::path_trace::Executable::new(&r.device, &r.compiler, layout.clone(),
-            code, shader_mode, (&r.path_libraries, key))?;
+            code, shader_mode, (&r.path_libraries, key), active_callables)?;
         let limit = executable.max_invocations;
         let handle: std::sync::Arc<dyn wgpu::hal::PathTraceExecutable> = executable;
         Ok((crate::pipelines::Drawn::inline(handle), limit))
@@ -1815,7 +2765,9 @@ fn vulkan_stage(
         return Ok((generic.clone(), *limit));
     }
     let direct_bytes = match shader_mode {
-        slang_forward::SURFACE_STAGE => callable_bytes(code, scene.direct_surface_slots.iter().copied()),
+        slang_forward::AUTHORED_SURFACE_STAGE => callable_bytes(code, scene.direct_surface_slots.iter().copied()),
+        slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE => scene.stage_active_callables(shader_mode)
+            .map_or(0, |active| callable_bytes(code, active.iter().map(|&s| s as usize).filter(|&s| s < code.len()))),
         _ => {
             let count = scene.medium.as_ref().map_or(0, |medium| medium.point_entries.len());
             let first = programs.callable_count() as usize + 1;
@@ -1828,61 +2780,279 @@ fn vulkan_stage(
     if direct_bytes == 0 {
         return Ok((generic.clone(), *limit));
     }
-    let target = crate::slang_forward::PathTarget::new(r);
-    let device = r.device.clone();
-    let libraries = r.path_libraries.clone();
-    let layout = layout.clone();
-    let installed = code.to_vec();
-    let programs = programs.callable_bank();
-    let scene = scene.clone();
-    let specialized = crate::pipelines::Drawn::after_first_submit(generic.current(true).clone(), &r.compiler, mode,
+    let retain = (!matches!(shader_mode, slang_forward::CLOSEST_STAGE | slang_forward::SHADOW_STAGE | slang_forward::SHADOW_SHADING_STAGE))
+        .then(|| (code.to_vec(), vec![0usize]));
+    let specialized = background_vulkan_stage(
+        r,
+        generic.current(true).clone(),
+        scene.clone(),
+        programs.callable_bank(),
+        layout.clone(),
+        key,
+        mode,
+        shader_mode,
+        flight,
+        retain,
+        true,
         direct_working_set(code[0].bytes.len(), direct_bytes),
-        move |compiler, mut permit| {
-            permit.use_per_call_admission();
-            let code = scene.path_stage_units(&target, &programs, shader_mode, flight,
-                Some((&installed, &[0])), true)?;
-            let executable = crate::path_trace::Executable::new(&device, compiler, layout,
-                &code, shader_mode, (&libraries, key))?;
-            Ok(executable as std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>)
-        });
+        None,
+    );
     Ok((specialized, *limit))
 }
 
-// Each link takes its own stage code and returns its own pipeline and invocation
-// limit. The shared surface code is prepared before either link. Building the
-// integrator first and returning it at its original index therefore preserves
-// every mode-to-pipeline mapping on any Vulkan adapter. It does the same links,
-// but removes the integrator from the parallel batch during installation.
-// L4 595.91.07 and 620.70.06: linking n-heist's density integrator after
-// surface links slowed warm frames (19% and 7% in paired launches). Retire
-// this dependency when alternating link orders on supported drivers and the
-// shipping integrator no longer separates the warm-frame distributions.
-fn link_scene_stages<T, S>(
-    mut stages: Vec<(u32, u32, bool)>,
-    density_integrator_first: bool,
-    link: impl Fn(&(u32, u32, bool)) -> Result<T>,
-    link_surface: impl FnOnce() -> Result<S>,
-    link_batch: impl FnOnce(&[(u32, u32, bool)]) -> Result<Vec<T>>,
-) -> Result<(S, Vec<T>)> {
-    let prerequisite = if density_integrator_first
-        && let Some(index) = stages.iter().position(|stage| stage.0 == slang_forward::MEDIUM_INTEGRATION_STAGE)
+// NVIDIA proprietary Vulkan 595.x–620.x places stage 32 (`MEDIUM_INTEGRATION_STAGE`)
+// in a ~20–24% slower execution regime on L4 (`n-heist` 1322 vs 1645 ms on 595.91.07
+// and 1854 vs 2078 ms on 620.70.06; `spotlight-fog` 198 vs 225 ms on 595.91.07 and
+// 206 vs 229 ms on 620.70.06) when other ray-tracing pipelines link before it on
+// the device. Compute Surface linking does not trigger it. Scope the prerequisite
+// link strictly to affected NVIDIA proprietary Vulkan driver branches so all other
+// adapters and drivers run with full parallel stage installation.
+fn nvidia_density_integrator_first(info: &wgpu::AdapterInfo) -> bool {
+    if info.backend != wgpu::Backend::Vulkan
+        || info.vendor != crate::constants::NVIDIA_VENDOR_ID
+        || !info.driver.eq_ignore_ascii_case("NVIDIA")
     {
-        Some((index, link(&stages.remove(index))?))
-    } else {
-        None
-    };
-    let surface = link_surface()?;
-    let mut linked = link_batch(&stages)?;
-    if let Some((index, integrator)) = prerequisite {
-        linked.insert(index, integrator);
+        return false;
     }
-    Ok((surface, linked))
+    matches!(
+        info.driver_info.trim().split('.').next()
+            .and_then(|major| major.parse::<u32>().ok()),
+        Some(595..=620)
+    )
+}
+
+fn take_prerequisite_density_stage(
+    stages: &mut Vec<(u32, u32, bool)>,
+    density_integrator_first: bool,
+) -> Option<(u32, u32, bool)> {
+    if !density_integrator_first {
+        return None;
+    }
+    let index = stages.iter().position(|stage| stage.0 == slang_forward::MEDIUM_INTEGRATION_STAGE)?;
+    Some(stages.remove(index))
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn is_boundary_compute_stage(scene: &crate::slang_forward::SlangScene, mode: u32) -> bool {
+    mode == 14 && scene.boundary_compute
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn stage_callable_mask_for_scene(
+    scene: &crate::slang_forward::SlangScene,
+    programs: &crate::programs::Programs,
+    queues: StageQueues,
+    inline_first_guides: bool,
+    shader_mode: u32,
+) -> Vec<bool> {
+    programs.stage_callable_mask(
+        shader_mode,
+        queues,
+        scene.procedural_hits,
+        scene.aov_count > 0 && programs.writes_aovs(),
+        inline_first_guides,
+        &scene.shadow_surface_programs,
+        &scene.solid_surface_programs,
+        &scene.endpoint_surface_programs,
+    )
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn filter_active_stage_slots(
+    scene: &crate::slang_forward::SlangScene,
+    shader_mode: u32,
+    mask: &[bool],
+) -> Vec<usize> {
+    let stage_active = scene.stage_active_callables(shader_mode);
+    mask.iter()
+        .enumerate()
+        .filter_map(|(i, &keep)| {
+            let slot = (i + 1) as u32;
+            (keep && stage_active.is_none_or(|s| s.contains(&slot))).then_some(slot as usize)
+        })
+        .collect()
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn active_stage_slots(
+    scene: &crate::slang_forward::SlangScene,
+    programs: &crate::programs::Programs,
+    queues: StageQueues,
+    inline_first_guides: bool,
+    shader_mode: u32,
+) -> Vec<usize> {
+    let mask = stage_callable_mask_for_scene(scene, programs, queues, inline_first_guides, shader_mode);
+    filter_active_stage_slots(scene, shader_mode, &mask)
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn mask_stage_units(
+    scene: &crate::slang_forward::SlangScene,
+    programs: &crate::programs::Programs,
+    queues: StageQueues,
+    inline_first_guides: bool,
+    mode: u32,
+    shader_mode: u32,
+    code: &mut [StageCode],
+) {
+    if !PathStage::of(shader_mode).material_table || code.len() <= 1 {
+        return;
+    }
+    let native_closest = cfg!(target_os="macos") && mode == CLOSEST_STAGE && scene.native_triangle_closest;
+    if native_closest {
+        return;
+    }
+    let mask = stage_callable_mask_for_scene(scene, programs, queues, inline_first_guides, shader_mode);
+    for (i, &keep) in mask.iter().enumerate() {
+        if !keep && let Some(slot) = code.get_mut(i + 1) {
+            *slot = StageCode::unused();
+        }
+    }
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn can_generalize_surface(scene: &crate::slang_forward::SlangScene, shader_mode: u32) -> bool {
+    matches!(
+        shader_mode,
+        slang_forward::SURFACE_STAGE | slang_forward::PHOTON_SURFACE_STAGE | slang_forward::PHOTON_GATHER_STAGE
+    ) && (!scene.gltf_dielectric_specular
+        || (shader_mode == slang_forward::SURFACE_STAGE && scene.no_local_surface_sources))
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn general_surface_scene(
+    scene: &crate::slang_forward::SlangScene,
+    shader_mode: u32,
+    clear_no_local_sources: bool,
+) -> crate::slang_forward::SlangScene {
+    let mut general = scene.clone();
+    general.gltf_dielectric_specular = true;
+    if clear_no_local_sources && shader_mode == slang_forward::SURFACE_STAGE {
+        general.no_local_surface_sources = false;
+    }
+    general
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn general_surface_candidates(
+    scene: &crate::slang_forward::SlangScene,
+    shader_mode: u32,
+) -> Vec<crate::slang_forward::SlangScene> {
+    let mut candidates = Vec::with_capacity(2);
+    if shader_mode == slang_forward::SURFACE_STAGE
+        && !scene.gltf_dielectric_specular
+        && scene.no_local_surface_sources
+    {
+        candidates.push(general_surface_scene(scene, shader_mode, false));
+    }
+    candidates.push(general_surface_scene(scene, shader_mode, true));
+    candidates
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn single_installed_stage_unit(
+    scene: &crate::slang_forward::SlangScene,
+    target: &slang_forward::PathTarget,
+    programs: &crate::programs::Programs,
+    shader_mode: u32,
+    flight: bool,
+) -> Option<StageCode> {
+    scene
+        .installed_stage_units(target, programs, shader_mode, flight)
+        .ok()
+        .and_then(|mut units| (units.len() == 1).then(|| units.swap_remove(0)))
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn warmed_surface_candidate(
+    target: &slang_forward::PathTarget,
+    cache: &crate::pipelines::Compiler,
+    scene: &crate::slang_forward::SlangScene,
+    programs: &crate::programs::Programs,
+    key: crate::path_trace::LayoutKey,
+    shader_mode: u32,
+    flight: bool,
+    single_unit_only: bool,
+) -> Option<StageCode> {
+    for candidate in general_surface_candidates(scene, shader_mode) {
+        let unit = if single_unit_only {
+            single_installed_stage_unit(&candidate, target, programs, shader_mode, flight)
+                .filter(|unit| unit.fixed)
+        } else {
+            candidate
+                .installed_stage_units(target, programs, shader_mode, flight)
+                .ok()
+                .and_then(|units| units.into_iter().next())
+        };
+        if let Some(unit) = unit.filter(|unit| cache.is_known(&key.surface_recipe(unit))) {
+            return Some(unit);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn reuse_warmed_surface(
+    installed_ordinary: impl FnOnce() -> Option<StageCode>,
+    installed_general: impl FnOnce() -> Option<StageCode>,
+    is_known: impl Fn(&StageCode) -> bool,
+) -> Option<StageCode> {
+    if let Some(ordinary) = installed_ordinary().filter(|unit| unit.fixed && is_known(unit)) {
+        return Some(ordinary);
+    }
+    installed_general().filter(|unit| unit.fixed && is_known(unit))
+}
+
+// On Vulkan, if a scene requests lamp-hit replay (`shared_lamp_hits`) whose
+// Surface is not in the driver cache while the non-replay Surface is warmed
+// (the plain-setup case), keep both Closest and Surface on the warmed
+// non-replay path so first picture compiles nothing.
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn downgrade_unwarmed_lamp_replay(
+    r: &Renderer,
+    scene: &crate::slang_forward::SlangScene,
+    programs: &crate::programs::Programs,
+    key: crate::path_trace::LayoutKey,
+) -> Option<crate::slang_forward::SlangScene> {
+    if !scene.shared_lamp_hits {
+        return None;
+    }
+    let cache = r.path_libraries.compiler(&r.device)?;
+    let target = slang_forward::PathTarget::new(r);
+    let is_warm = |candidate: &crate::slang_forward::SlangScene| {
+        single_installed_stage_unit(candidate, &target, programs, slang_forward::SURFACE_STAGE, false)
+            .filter(|unit| unit.fixed && cache.is_known(&key.surface_recipe(unit)))
+            .is_some()
+    };
+    let replay_warm = is_warm(scene)
+        || (!scene.gltf_dielectric_specular
+            && is_warm(&general_surface_scene(scene, slang_forward::SURFACE_STAGE, false)));
+    if replay_warm {
+        return None;
+    }
+    let mut no_replay = scene.clone();
+    no_replay.shared_lamp_hits = false;
+    let no_replay_warm = is_warm(&no_replay)
+        || (can_generalize_surface(&no_replay, slang_forward::SURFACE_STAGE)
+            && warmed_surface_candidate(
+                &target,
+                cache,
+                &no_replay,
+                programs,
+                key,
+                slang_forward::SURFACE_STAGE,
+                false,
+                true,
+            )
+            .is_some());
+    no_replay_warm.then_some(no_replay)
 }
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
 struct ResolvedTraceLayout {
     groups: [Option<(Vec<wgpu::BindGroupLayoutEntry>, bool)>; 4],
     immediate_size: u32,
+    #[cfg(target_os="macos")]
     installed_capacity: (u32, u32),
     #[cfg(not(target_os="macos"))]
     native_groups: Vec<Vec<u32>>,
@@ -1892,11 +3062,24 @@ struct ResolvedTraceLayout {
 impl ResolvedTraceLayout {
     fn identity(&self) -> blake3::Hash {
         let mut hash = blake3::Hasher::new();
-        hash.update(format!("{:?}/{}", self.groups, self.immediate_size).as_bytes());
+        {
+            let mut enc = crate::disk_cache::setup_recipes::DescriptorEncoder::new(&mut hash);
+            enc.tag(b"vork-trace-layout-v1\0");
+            enc.slice(&self.groups, |enc, group| {
+                enc.option(group.as_ref(), |enc, (entries, variable)| {
+                    enc.bool(*variable);
+                    enc.slice(entries, crate::disk_cache::setup_recipes::DescriptorEncoder::bind_group_layout_entry);
+                });
+            });
+            enc.u32(self.immediate_size);
+        }
         #[cfg(not(target_os="macos"))]
-        for group in &self.native_groups {
-            hash.update(&(group.len() as u64).to_le_bytes());
-            for word in group { hash.update(&word.to_le_bytes()); }
+        {
+            hash.update(&(self.native_groups.len() as u64).to_le_bytes());
+            for group in &self.native_groups {
+                hash.update(&(group.len() as u64).to_le_bytes());
+                for word in group { hash.update(&word.to_le_bytes()); }
+            }
         }
         hash.finalize()
     }
@@ -1945,7 +3128,8 @@ fn resolve_trace_layout(entries: TraceLayout, textures: u32, samplers: u32,
         let supported = *variable && capabilities.1 && supports(&desc)?;
         Ok(wgpu::hal::vulkan::Device::resolved_descriptor_inputs(capabilities.1, &desc, supported))
     }).collect::<Result<Vec<_>>>()?;
-    Ok(ResolvedTraceLayout { groups, immediate_size: 0, installed_capacity,
+    Ok(ResolvedTraceLayout { groups, immediate_size: 0,
+        #[cfg(target_os="macos")] installed_capacity,
         #[cfg(not(target_os="macos"))] native_groups })
 }
 
@@ -1953,6 +3137,62 @@ fn resolve_trace_layout(entries: TraceLayout, textures: u32, samplers: u32,
 fn variable_descriptor_support(device: &wgpu::Device, desc: &wgpu::hal::BindGroupLayoutDescriptor) -> bool {
     device.features().contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY) &&
         unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some_and(|hal| hal.supports_variable_descriptor_count(desc))
+}
+
+#[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
+fn path_stages_warm(
+    r: &Renderer,
+    scene: &crate::slang_forward::SlangScene,
+    programs: &crate::programs::Programs,
+    entries: &TraceLayout,
+    #[cfg_attr(not(test), allow(unused_variables))]
+    options: &crate::InstallOptions,
+    queues: StageQueues,
+) -> Result<bool> {
+    #[cfg(test)]
+    if matches!(options.variants, crate::pipelines::VariantCompile::Gated(_)) {
+        return Ok(false);
+    }
+    let target = crate::slang_forward::PathTarget::new(r);
+    #[cfg(not(target_os="macos"))]
+    let key = {
+        let resolved = resolve_trace_layout(
+            entries.clone(),
+            scene.textures,
+            scene.samplers,
+            (r.device.features(), unsafe { r.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                .is_some_and(|hal| hal.variable_descriptor_count_enabled())),
+            |desc| Ok(variable_descriptor_support(&r.device, desc)),
+        )?;
+        crate::path_trace::LayoutKey(resolved.identity())
+    };
+    #[cfg(target_os="macos")]
+    let _ = entries;
+    #[cfg(not(target_os="macos"))]
+    // Spectral hits fall through to FIRST_OUTPUTS_STAGE so guides stay RGB.
+    let inline_first_guides = target.inline_first_guides() && !scene.spectral;
+    for (mode, shader_mode, flight) in queues.stages(scene.medium.is_some()) {
+        let Ok(mut code) = scene.installed_stage_units(&target, programs, shader_mode, flight) else {
+            return Ok(false);
+        };
+        #[cfg(not(target_os="macos"))]
+        {
+            mask_stage_units(scene, programs, queues, inline_first_guides, mode, shader_mode, &mut code);
+            let active_callables = scene.stage_active_callables(shader_mode);
+            let has_active = code[1..].iter().enumerate().any(|(slot, unit)| {
+                !unit.is_unused() && active_callables.is_none_or(|active| active.contains(&((slot + 1) as u32)))
+            });
+            let linked = if code[0].builtin_compute || !has_active { &code[..1] } else { &code[..] };
+            if r.path_libraries.link_slot(mode, key, linked, active_callables).get().is_none() {
+                return Ok(false);
+            }
+        }
+        #[cfg(target_os="macos")]
+        {
+            let _ = (&mut code, mode);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
@@ -1968,7 +3208,7 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     )?;
     #[cfg(not(target_os="macos"))]
     let key = crate::path_trace::LayoutKey(resolved.identity());
-    let ResolvedTraceLayout { groups, immediate_size, installed_capacity: material_capacity, .. } = resolved;
+    let ResolvedTraceLayout { groups, immediate_size, #[cfg(target_os = "macos")] installed_capacity: material_capacity, .. } = resolved;
     let layouts = groups.map(|group| group.map(|(entries, variable_textures)| {
         let desc = wgpu::BindGroupLayoutDescriptor { label: Some("path trace group"), entries: &entries };
         if variable_textures { r.device.create_variable_texture_bind_group_layout(&desc) }
@@ -2005,9 +3245,9 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
                 .with_context(|| format!("warm path stage {mode}"))?;
             #[cfg(not(target_os="macos"))]
             {
-                // The ordinary camera and stages without a material table have a
-                // complete executable before any scene supplies its callables.
-                let link = !PathStage::of(mode).material_table;
+                // Stages that can execute with zero callables warm their linked
+                // 1-library executable at setup so first picture needs no link.
+                let link = mode != slang_forward::AUTHORED_SURFACE_STAGE || scene.vm_material_stage;
                 crate::path_trace::Executable::warm_stage(&r.device,&r.compiler,layout.clone(),&code,&r.path_libraries,key,mode,link)
                     .with_context(|| format!("warm path stage {mode}"))?;
             }
@@ -2035,84 +3275,344 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
         return Ok(None);
     }
     // Warmup returns above. All rendering installs carry the delivery intent.
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    let adjusted_scene = downgrade_unwarmed_lamp_replay(r, scene, programs, key);
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    let scene = adjusted_scene.as_ref().unwrap_or(scene);
     let policy = PathSpecialization {
         variants: options.expect("render install options").variants.clone(),
         retained: keep_bank,
-        setting: std::env::var_os("VORK_PATH_STAGE_SPECIALIZATION")
-            .map(|value| stage_specialization_opted_in(Some(&value))),
     };
-    // Stage zero prepares the material table shared by the other surface stages.
-    let stage_code = |(mode, shader_mode, flight), surface: Option<&[StageCode]>| {
-        if trace_open { diagnostic!("queued stage {mode}"); }
-        // A volume source stage appends its own density callables to the surface bank.
-        let stage = PathStage::of(mode);
-        let reuse = surface.filter(|_| stage.surface_bank
-            && !(stage.volume_sources && scene.medium.as_ref().is_some_and(|m| m.volume_emitters)))
-            .map(|code| (code, &[0usize][..]));
-        // Keep authored medium source in its callable so edits reuse the installed stage.
-        scene.path_stage_code(r,programs,shader_mode,
-            flight,reuse)
-    };
-    let install_stage = |mode, shader_mode, code: &[StageCode]| -> Result<_> {
-        let specialize = policy.specialize_in_background(scene, shader_mode);
-        #[cfg(target_os="macos")]
-        {
-            Ok((metal::pipeline(r,&layout,scene,shader_mode,code,material_capacity, specialize)?, u32::MAX))
-        }
-        #[cfg(not(target_os="macos"))]
-        {
-            vulkan_stage(r, scene, programs, &layout, key, mode, shader_mode, code,
-                PathStage::of(mode).flight.uses(queues.propagation), specialize)
-        }
-    };
-    let propagation_slot = programs.callable_count()+if queues.medium {scene.medium.as_ref().map_or(0,|m|m.point_entries.len() as u32)} else {0};
-    let medium_leg_slot = propagation_slot + 1 + scene.camera.as_ref().filter(|camera| camera.sensor).map_or(0, |camera| camera.units.len() as u32);
+    // Spectral hits skip inline first guides so FIRST_OUTPUTS_STAGE keeps its callables.
+    let inline_first_guides = slang_forward::PathTarget::new(r).inline_first_guides() && !scene.spectral;
+    let has_aovs = scene.aov_count > 0 && programs.writes_aovs();
     let mut remaining: Vec<_> = queues.stages(scene.medium.is_some()).collect();
     let surface_index = remaining.iter().position(|stage| stage.0 == slang_forward::SURFACE_STAGE).expect("surface engine");
     let surface = remaining.remove(surface_index);
     let surface_mode = surface.0;
-    let surface_code = stage_code(surface, None)?;
-    let build = |&stage: &(u32, u32, bool)| -> Result<_> {
-        let mode = stage.0;
-        let code = if mode == surface_mode { surface_code.clone() } else { stage_code(stage, Some(&surface_code))? };
-        #[cfg(not(target_os="macos"))]
-        anyhow::ensure!(!r.radv_aco_scratch_wrap || !PathStage::of(stage.1).medium_leg_unit || code.len() == medium_leg_slot as usize + 2,
-            "path stage {mode}: the medium leg is callable {} of {}, not {medium_leg_slot}", code.len().saturating_sub(2), code.len() - 1);
-        let (pipeline, limit) = install_stage(mode, stage.1, &code)?;
-        let saved = (keep_bank && mode != surface_mode && PathStage::of(mode).material_table
-            && code.len() > 1).then_some((mode, code));
-        Ok(((mode, pipeline), limit, saved))
+    // When `vm_material_stage` is active, `AUTHORED_SURFACE_STAGE` (58) and any
+    // auxiliary stage (`12, 13, 14, 22, 27`) that actually reaches at least one
+    // authored callable run on the pre-built bytecode VM with zero callables.
+    // Auxiliary stages with zero active callables keep the tiny 0-callable path,
+    // and any remaining RT stage (e.g. alpha-cutout `CLOSEST_STAGE`) compiles
+    // only the callable subset it actually reaches.
+    let vm_scene_owned;
+    let scene = if scene.vm_material_stage {
+        // When every native callable and raygen unit for AUTHORED_SURFACE_STAGE
+        // is already warm in the persistent disk cache (e.g. warm CLI re-render
+        // or kept session re-opening a previously compiled scene), install the
+        // cached native pipelines directly instead of paying VM render cost on
+        // frame 0. Any unseen scene or edited material misses the cache in <1ms
+        // and starts immediately on the pre-built VM with zero GPU compiles.
+        let native_cached = remaining.iter().find(|&&(mode, _, _)| mode == slang_forward::AUTHORED_SURFACE_STAGE)
+            .is_some_and(|&(_, shader_mode, flight)| {
+                let active_slots = active_stage_slots(scene, programs, queues, inline_first_guides, shader_mode);
+                let mut native = scene.clone();
+                native.vm_material_stage = false;
+                native.vm_aux_stages = 0;
+                native.vm_native_slots = Some(active_slots);
+                let target = slang_forward::PathTarget::new(r);
+                native.installed_stage_units(&target, programs, shader_mode, flight).is_ok()
+            });
+        if native_cached {
+            let mut owned = scene.clone();
+            owned.vm_material_stage = false;
+            owned.vm_aux_stages = 0;
+            owned.vm_native_slots = None;
+            vm_scene_owned = owned;
+            &vm_scene_owned
+        } else {
+            let mut aux_slots = std::collections::BTreeSet::<usize>::new();
+            let mut vm_aux_stages = 0u64;
+            for &(mode, shader_mode, _) in &remaining {
+                if !PathStage::of(shader_mode).material_table
+                    || is_boundary_compute_stage(scene, mode)
+                    || (slang_forward::is_vm_surface_stage(shader_mode) && mode == slang_forward::AUTHORED_SURFACE_STAGE)
+                {
+                    continue;
+                }
+                let active = active_stage_slots(scene, programs, queues, inline_first_guides, shader_mode);
+                if slang_forward::is_vm_surface_stage(shader_mode) {
+                    if active.is_empty() {
+                        continue;
+                    }
+                    // Only route an auxiliary stage to the VM when it reaches enough
+                    // authored callables to amortize the VM compute stage; 1-4 small
+                    // shadow/glass/emitter callables compile faster and run native.
+                    if active.len() > 4 {
+                        vm_aux_stages |= 1u64 << shader_mode;
+                        continue;
+                    }
+                }
+                aux_slots.extend(active);
+            }
+            let mut owned = scene.clone();
+            owned.vm_aux_stages = vm_aux_stages;
+            owned.vm_native_slots = Some(aux_slots.into_iter().collect());
+            vm_scene_owned = owned;
+            &vm_scene_owned
+        }
+    } else {
+        scene
     };
-    let density_integrator_first = r.adapter_info.backend == wgpu::Backend::Vulkan
+    let stage_code = |(mode, shader_mode, flight), surface: Option<&[StageCode]>| {
+        if trace_open { diagnostic!("queued stage {mode}"); }
+        // A volume source stage appends its own density callables to the surface bank.
+        let stage = PathStage::of(mode);
+        let reuse = surface.filter(|_| (stage.surface_bank || mode == slang_forward::AUTHORED_SURFACE_STAGE)
+            && !scene.vm_uses_stage(shader_mode)
+            && !is_boundary_compute_stage(scene, mode)
+            && !(stage.volume_sources && scene.medium.as_ref().is_some_and(|m| m.volume_emitters)))
+            .map(|code| (code, &[0usize][..]));
+        // Keep authored medium source in its callable so edits reuse the installed stage.
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if can_generalize_surface(scene, shader_mode)
+            && let Some(cache) = r.path_libraries.compiler(&r.device)
+        {
+            let target = slang_forward::PathTarget::new(r);
+            if let Some(surface) = reuse_warmed_surface(
+                || single_installed_stage_unit(scene, &target, programs, shader_mode, flight),
+                || warmed_surface_candidate(&target, cache, scene, programs, key, shader_mode, flight, true),
+                |unit| cache.is_known(&key.surface_recipe(unit)),
+            ) {
+                return Ok::<_, anyhow::Error>(vec![surface]);
+            }
+        }
+        let mut code = scene.path_stage_code(r,programs,shader_mode,flight,reuse)?;
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        if can_generalize_surface(scene, shader_mode)
+            && code[0].fixed
+            && let Some(cache) = r.path_libraries.compiler(&r.device)
+            && !cache.is_known(&key.surface_recipe(&code[0]))
+        {
+            // A cold layout compiles the cheaper specialized shader. Only substitute
+            // the general Surface when the driver already has that exact recipe.
+            let target = slang_forward::PathTarget::new(r);
+            if let Some(surface) = warmed_surface_candidate(&target, cache, scene, programs, key, shader_mode, flight, false) {
+                code[0] = surface;
+            }
+        }
+        Ok::<_, anyhow::Error>(code)
+    };
+    let install_stage = |mode, shader_mode, code: &[StageCode]| -> Result<_> {
+        let vm_stage = scene.vm_uses_stage(shader_mode)
+            && !is_boundary_compute_stage(scene, mode);
+        let specialize = !vm_stage && policy.specialize_in_background(scene, shader_mode);
+        let bg_swap = if vm_stage && programs.callable_count() > 0 && policy.allow_background_native() {
+            let mask = stage_callable_mask_for_scene(scene, programs, queues, inline_first_guides, shader_mode);
+            let active_slots = filter_active_stage_slots(scene, shader_mode, &mask);
+            (!active_slots.is_empty()).then(|| {
+                let mut native_scene = scene.clone();
+                native_scene.vm_material_stage = false;
+                native_scene.vm_aux_stages = 0;
+                native_scene.vm_native_slots = Some(active_slots);
+                (native_scene, mask)
+            })
+        } else {
+            None
+        };
+        #[cfg(target_os="macos")]
+        {
+            let active = metal_active_code(scene, shader_mode, code);
+            let fallback = metal::pipeline(r,&layout,scene,shader_mode,active,material_capacity, specialize)?;
+            if let Some((native_scene, mask)) = bg_swap {
+                let swapped = metal::background_metal_stage(
+                    r, fallback.current(true).clone(), native_scene, programs.callable_bank(),
+                    layout.clone(), mode, shader_mode, PathStage::of(mode).flight.uses(queues.propagation),
+                    material_capacity, false, Some(mask),
+                );
+                return Ok((swapped, u32::MAX));
+            }
+            Ok((fallback, u32::MAX))
+        }
+        #[cfg(not(target_os="macos"))]
+        {
+            let flight = PathStage::of(mode).flight.uses(queues.propagation);
+            let (fallback, limit) = vulkan_stage(r, scene, programs, &layout, key, mode, shader_mode, code, flight, specialize)?;
+            if let Some((native_scene, mask)) = bg_swap {
+                let swapped = background_vulkan_stage(
+                    r, fallback.current(true).clone(), native_scene, programs.callable_bank(),
+                    layout.clone(), key, mode, shader_mode, flight, None, false,
+                    vork_limits::compiler::PATH_DRIVER_WORKING_SET, Some(mask),
+                );
+                return Ok((swapped, limit));
+            }
+            Ok((fallback, limit))
+        }
+    };
+    let propagation_slot = programs.callable_count()+if queues.medium {scene.medium.as_ref().map_or(0,|m|m.point_entries.len() as u32)} else {0};
+    let medium_leg_slot = propagation_slot + 1 + scene.camera.as_ref().filter(|camera| camera.sensor).map_or(0, |camera| camera.units.len() as u32);
+    // Compile the shared surface callable bank once before building the
+    // material-table stages in parallel so each stage reuses its callable units.
+    let uses_surface_bank = |mode: u32, shader_mode: u32| -> bool {
+        let stage = PathStage::of(mode);
+        let vm_aux_empty = scene.vm_material_stage && scene.vm_native_slots.as_ref().is_some_and(|s| s.is_empty());
+        let is_vm = scene.vm_uses_stage(shader_mode);
+        programs.callable_count() > 0
+            && !vm_aux_empty
+            && !is_vm
+            && (mode == slang_forward::AUTHORED_SURFACE_STAGE
+                || (PathStage::of(shader_mode).material_table && stage.surface_bank
+                    && !(stage.volume_sources && scene.medium.as_ref().is_some_and(|m| m.volume_emitters))
+                    && !is_boundary_compute_stage(scene, mode)
+                    && !(mode == stages::FIRST_OUTPUTS_STAGE && shader_mode == stages::FIRST_OUTPUTS_STAGE && inline_first_guides && !has_aovs)
+                    && !(mode == CLOSEST_STAGE && (scene.native_triangle_closest || scene.stage_active_callables(mode).is_some_and(|s| s.is_empty())))
+                    && !(mode == slang_forward::SHADOW_STAGE && (scene.native_triangle_shadow || scene.split_shadow || scene.stage_active_callables(mode).is_some_and(|s| s.is_empty())))))
+    };
+    let bank_seed = remaining.iter().copied()
+        .find(|&(mode, shader_mode, _)| uses_surface_bank(mode, shader_mode));
+    let density_integrator_first = nvidia_density_integrator_first(&r.adapter_info)
         && scene.medium.as_ref().is_some_and(|medium| !medium.point_entries.is_empty());
     let workers = crate::programs::preparation_workers();
-    let link_surface = || install_stage(surface_mode, surface.1, &surface_code);
-    let ((executable, mut max_invocations), built) = if density_integrator_first || r.native_catalogue_cache().is_none() {
-        link_scene_stages(remaining, density_integrator_first, build, link_surface,
-            |batch| if queues.medium || queues.propagation {
-                crate::programs::parallel_map_with_limit(batch, workers, build)
+
+    let (builtin_compute, (executable, mut max_invocations), built, bank_source) = {
+        // Overlap SURFACE_STAGE, PHOTON_SURFACE_STAGE, and other non-bank stages
+        // with authored callable bank Slang + Vulkan material library creation so
+        // no independent stage waits behind a global barrier.
+        #[cfg(not(target_os="macos"))]
+        let active_bank_callables: std::collections::BTreeSet<u32> = {
+            let mut active = std::collections::BTreeSet::new();
+            for &(mode, shader_mode, _) in &remaining {
+                if !PathStage::of(shader_mode).material_table
+                    || scene.vm_uses_stage(shader_mode)
+                    || is_boundary_compute_stage(scene, mode)
+                {
+                    continue;
+                }
+                active.extend(
+                    active_stage_slots(scene, programs, queues, inline_first_guides, shader_mode)
+                        .into_iter()
+                        .map(|slot| slot as u32),
+                );
+            }
+            active
+        };
+        let (mut bank_stages, mut independent_stages): (Vec<_>, Vec<_>) = remaining
+            .into_iter()
+            .partition(|&(mode, shader_mode, _)| uses_surface_bank(mode, shader_mode));
+        independent_stages.sort_by_key(|&(mode, _, _)| (
+            mode != slang_forward::PHOTON_SURFACE_STAGE,
+            warm_priority(mode),
+        ));
+        let prerequisite_density = take_prerequisite_density_stage(&mut independent_stages, density_integrator_first);
+        bank_stages.sort_by_key(|&(mode, _, _)| warm_priority(mode));
+        let revision = vork_slang::RevisionFiles::current();
+        let capture = crate::programs::session_inputs::current();
+        let program_cache = crate::programs::install_cache::current();
+        let warning_collector = crate::warnings::Collector::current();
+        let build_with_bank = |stage: &(u32, u32, bool), bank_source: Option<&(u32, Vec<StageCode>)>| -> Result<_> {
+            let mode = stage.0;
+            let mut code = if let Some((seed_mode, seed_code)) = bank_source && mode == *seed_mode {
+                seed_code.clone()
             } else {
-                batch.iter().map(build).collect()
-            })?
-    } else {
-        // Only stage code depends on the shared surface bank. Its driver link
-        // can run alongside the scene's other links in the same bounded pool.
-        remaining.sort_by_key(|&(mode, _, _)| warm_priority(mode));
-        remaining.insert(0, surface);
-        let mut linked = crate::programs::parallel_map_with_limit(&remaining, workers, build)?.into_iter();
-        let ((_, executable), limit, _) = linked.next().expect("surface stage");
-        ((executable, limit), linked.collect())
+                stage_code(*stage, bank_source.map(|(_, code)| code.as_slice()))?
+            };
+            mask_stage_units(scene, programs, queues, inline_first_guides, mode, stage.1, &mut code);
+            #[cfg(not(target_os="macos"))]
+            anyhow::ensure!(r.adapter_info.backend != wgpu::Backend::Vulkan || !PathStage::of(stage.1).medium_leg_unit || code.len() == medium_leg_slot as usize + 2,
+                "path stage {mode}: the medium leg is callable {} of {}, not {medium_leg_slot}", code.len().saturating_sub(2), code.len() - 1);
+            let (pipeline, limit) = install_stage(mode, stage.1, &code)?;
+            let saved = (keep_bank && PathStage::of(stage.1).material_table
+                && code.len() > 1).then_some((mode, stage.1, code));
+            Ok(((mode, pipeline), limit, saved))
+        };
+        std::thread::scope(|scope| -> Result<_> {
+            let surface_job = scope.spawn(|| {
+                let _revision = revision.enter();
+                let _inputs = crate::programs::session_inputs::enter(capture.clone());
+                let _cache = crate::programs::install_cache::enter(program_cache.clone());
+                let _warning_scope = warning_collector.as_ref().map(|c| c.enter());
+                crate::warnings::Notices::defer(|| -> Result<_> {
+                    let surface_code = stage_code(surface, None)?;
+                    // Keep Vulkan compute dispatch enabled for the remaining compute/VM
+                    // stages even when SURFACE_STAGE itself routes through raygen (e.g.
+                    // NVIDIA Blackwell Vulkan).
+                    let builtin_compute = slang_forward::PathTarget::supports_builtin_compute(r)
+                        && r.adapter_info.backend != wgpu::Backend::Metal;
+                    let (executable, limit) = install_stage(surface_mode, surface.1, &surface_code)?;
+                    Ok((builtin_compute, executable, limit))
+                })
+            });
+            let first_density = prerequisite_density
+                .as_ref()
+                .map(|stage| build_with_bank(stage, None))
+                .transpose()?;
+            let independent_job = (!independent_stages.is_empty()).then(|| {
+                let stages_ref = &independent_stages;
+                scope.spawn(|| {
+                    let _revision = revision.enter();
+                    let _inputs = crate::programs::session_inputs::enter(capture.clone());
+                    let _cache = crate::programs::install_cache::enter(program_cache.clone());
+                    let _warning_scope = warning_collector.as_ref().map(|c| c.enter());
+                    crate::warnings::Notices::defer(|| {
+                        crate::programs::parallel_map_with_limit(stages_ref, workers, |stage| {
+                            build_with_bank(stage, None)
+                        })
+                    })
+                })
+            });
+            #[cfg(not(target_os="macos"))]
+            let warmed_libraries = std::sync::Mutex::new(Vec::<crate::path_trace::WarmedLibrary>::new());
+            let bank_source = if programs.callable_count() > 0 && let Some(seed) = bank_seed {
+                #[cfg(not(target_os="macos"))]
+                let seed_code = if !active_bank_callables.is_empty() && r.adapter_info.backend == wgpu::Backend::Vulkan {
+                    let on_callable = |slot: usize, code: &StageCode| -> Result<()> {
+                        if !code.is_unused() && active_bank_callables.contains(&(slot as u32)) {
+                            let lib = crate::path_trace::Executable::warm_callable_library(
+                                &r.device,
+                                &r.compiler,
+                                &layout,
+                                code,
+                                seed.1,
+                                (&r.path_libraries, key),
+                            )?;
+                            warmed_libraries.lock().unwrap().push(lib);
+                        }
+                        Ok(())
+                    };
+                    scene.path_stage_code_pipelined(r, programs, seed.1, seed.2, &on_callable)?
+                } else {
+                    stage_code(seed, None)?
+                };
+                #[cfg(target_os="macos")]
+                let seed_code = stage_code(seed, None)?;
+                (seed_code.len() > programs.callable_count() as usize).then_some((seed.0, seed_code))
+            } else { None };
+            let bank_res = if bank_stages.is_empty() {
+                Ok(Vec::new())
+            } else {
+                crate::programs::parallel_map_with_limit(&bank_stages, workers, |stage| {
+                    build_with_bank(stage, bank_source.as_ref())
+                })
+            };
+            #[cfg(not(target_os="macos"))]
+            drop(warmed_libraries);
+            let independent_res = match independent_job {
+                Some(job) => {
+                    let (res, notices) = job.join().expect("independent path stage worker panicked");
+                    notices.replay();
+                    res
+                }
+                None => Ok(Vec::new()),
+            };
+            let (surface_res, surface_notices) = surface_job.join().expect("surface path stage worker panicked");
+            surface_notices.replay();
+            let (builtin_compute, executable, limit) = surface_res?;
+            let mut built = bank_res?;
+            built.extend(first_density);
+            built.extend(independent_res?);
+            Ok((builtin_compute, (executable, limit), built, bank_source))
+        })?
     };
     let mut stages = Vec::with_capacity(built.len());
     let mut saved_code = Vec::new();
-    let builtin_compute = surface_code[0].builtin_compute;
-    if keep_bank && surface_code.len() > 1 { saved_code.push((surface_mode, surface_code)); }
     for (stage, limit, saved) in built {
         stages.push(stage);
         max_invocations = max_invocations.min(limit);
         saved_code.extend(saved);
     }
-    let bank=keep_bank.then(|| CallableBank { policy, scene:scene.clone(), programs:programs.callable_bank(), layout, #[cfg(not(target_os="macos"))] key, #[cfg(target_os="macos")] material_capacity, code:saved_code });
+    let retained_bank = bank_source.map(|(_, code)| code).unwrap_or_default();
+    let bank=keep_bank.then(|| CallableBank { policy, scene:scene.clone(), programs:programs.callable_bank(), layout, #[cfg(not(target_os="macos"))] key, #[cfg(target_os="macos")] material_capacity, surface_bank: retained_bank, code:saved_code });
     #[cfg(target_os="macos")]
     let metal_launch = metal::Indirect::new(r);
     let camera_environment_slot=scene.environment.as_ref().is_some_and(|env|env.constant_camera.is_none()).then(||scene.camera.as_ref().map_or(0,|camera|camera.units.len() as u32));
@@ -2124,10 +3624,92 @@ fn trace(r:&Renderer, scene:&crate::slang_forward::SlangScene,
     // consumes a scatter bounce. Other transport routes keep the full budget.
     let opaque_triangle_paths = scene.opaque_transport_surfaces && !queues.solid
         && !queues.propagation && !queues.walk && !queues.lit_receivers;
-    Ok(Some(Trace {interiors: false, builtin_compute, pane_connection: scene.pane_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.max_lit_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+    let mut vm_compute_stages = 0u64;
+    let mut vm_aux_compute = 0u64;
+    if scene.vm_material_stage && (builtin_compute || cfg!(target_os = "macos")) {
+        for &(mode, ref stage) in &stages {
+            let shader_mode = if mode == stages::FIRST_OUTPUTS_STAGE {
+                queues.first_outputs.map_or(mode, |v| v as u32)
+            } else {
+                mode
+            };
+            if scene.vm_uses_stage(shader_mode)
+                && !is_boundary_compute_stage(scene, mode)
+            {
+                let bit = 1u64 << PathStage::of(mode).program();
+                if stage.uses_fallback(false) {
+                    vm_compute_stages |= bit;
+                } else if builtin_compute {
+                    vm_aux_compute |= bit;
+                }
+            }
+        }
+    }
+    Ok(Some(Trace {interiors: false, builtin_compute, #[cfg(any(target_os="linux",target_os="windows"))] blackwell_vulkan: slang_forward::nvidia_blackwell_vulkan(&r.adapter_info), boundary_compute: builtin_compute && scene.boundary_compute, vm_compute_stages, vm_aux_compute, pane_connection: scene.pane_connection, thin_sheet_connection: scene.thin_sheet_connection, shared_lamp_hits: scene.shared_lamp_hits, opaque_triangle_paths,#[cfg(target_os="macos")] metal_launch,segment_light_terms,writes_aovs: programs.writes_aovs(),camera_environment_slot,propagation_slot,medium_leg_slot,procedural_hits:scene.procedural_hits,queues,lit_lobes:programs.max_lit_lobes(),lit_receiver_words:LitReceiver::words(programs.has_lit_direction()),reflecting_lit:programs.has_reflecting_lit(),bank,max_invocations,executable,stages,globals,material,hits}))
+}
+
+#[cfg(any(target_os="linux",target_os="windows"))]
+fn vulkan_compute_dispatch_back(builtin_compute: bool, boundary_compute: bool, blackwell_vulkan: bool, mode: u32, flight: bool) -> Option<u32> {
+    if !builtin_compute {
+        return None;
+    }
+    if slang_forward::vulkan_compute_stage(mode, flight, blackwell_vulkan) || (mode == 14 && boundary_compute) {
+        let back = match mode {
+            slang_forward::SURFACE_STAGE | slang_forward::PHOTON_SURFACE_STAGE | slang_forward::PHOTON_GATHER_STAGE | 9 | 11 => layout::COMPUTE_SURFACE_BACK,
+            19 | layout::MARKER_WALK_EXIT_PHOTON_GATHER => layout::COMPUTE_WALK_EXIT_BACK,
+            10 => layout::COMPUTE_REGION_PREFIX_BACK,
+            14 => layout::COMPUTE_BOUNDARY_BACK,
+            // Stage 28 reuses QUEUE_OPAQUE_ENDPOINT (mutually exclusive with stage 27: solids > 1 vs 0).
+            slang_forward::BOUNDARY_CONTACT_STAGE => layout::COMPUTE_OPAQUE_ENDPOINT_BACK,
+            15 => layout::COMPUTE_COMMIT_BACK,
+            16 => layout::COMPUTE_ATTENUATE_BACK,
+            4 => layout::COMPUTE_MISS_BACK,
+            5 => layout::COMPUTE_FINISH_BACK,
+            _ => unreachable!("missing compute grid slot for Vulkan compute path stage {mode}"),
+        };
+        return Some(back);
+    }
+    None
 }
 
 impl Trace {
+    /// Indirect compute dispatch back-offset (from `round_words`) for Vulkan
+    /// compute path stages, and whether the compute dispatch applies only to
+    /// the fallback variant (for VM-compute -> native-RT background swaps).
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    fn compute_dispatch_back(&self, mode: u32, flight: bool) -> Option<(u32, bool)> {
+        if let Some(back) = vulkan_compute_dispatch_back(
+            self.builtin_compute,
+            self.boundary_compute,
+            self.blackwell_vulkan,
+            mode,
+            flight,
+        ) {
+            return Some((back, false));
+        }
+        if !self.builtin_compute {
+            return None;
+        }
+        let program = PathStage::of(mode).program();
+        let vm_back = |mode| match mode {
+            slang_forward::AUTHORED_SURFACE_STAGE => layout::COMPUTE_AUTHORED_BACK,
+            layout::MARKER_WALK_EXIT_AUTHORED => layout::COMPUTE_WALK_EXIT_AUTHORED_BACK,
+            slang_forward::SHADOW_SHADING_STAGE => layout::COMPUTE_SHADOW_SHADE_BACK,
+            layout::MARKER_CAMERA_BOUNDARY => layout::COMPUTE_CAMERA_BOUNDARY_BACK,
+            14 => layout::COMPUTE_BOUNDARY_BACK,
+            22 => layout::COMPUTE_SAMPLED_SOURCE_BACK,
+            27 => layout::COMPUTE_OPAQUE_ENDPOINT_BACK,
+            _ => unreachable!("missing compute grid slot for VM path stage {mode}"),
+        };
+        if (self.vm_aux_compute & (1u64 << program)) != 0 {
+            return Some((vm_back(mode), false));
+        }
+        if (self.vm_compute_stages & (1u64 << program)) != 0 {
+            return Some((vm_back(mode), true));
+        }
+        None
+    }
+
     fn validate_interface_record(&self) -> Result<()> {
         // The interface record has two exclusive owners: boundary queues keep a
         // segment pair there, and installs without them lend its first planes to
@@ -2139,10 +3721,27 @@ impl Trace {
     }
 }
 
+/// Keep every VM-backed stage bit clear until the entire VM generation is ready,
+/// so VM -> native swaps install atomically across all stages.
+pub(crate) fn atomic_vm_ready_mask(raw_ready: u64, vm_mask: u64) -> u64 {
+    if vm_mask != 0 && (raw_ready & vm_mask) != vm_mask {
+        raw_ready & !vm_mask
+    } else {
+        raw_ready
+    }
+}
+
+/// Update non-VM semantically interchangeable path stage readiness between
+/// sample batches of a single request while pinning VM/native bits to the
+/// generation the request started with.
+pub(crate) fn pin_vm_generation(pinned: u64, next: u64, vm_mask: u64) -> u64 {
+    (next & !vm_mask) | (pinned & vm_mask)
+}
+
 pub(crate) struct Pipeline {
-    request_ready: Option<bool>,
     volume_bounces: u32,
     trace: Trace,
+    provisional_real: Option<crate::pipelines::Drawn<ProvisionalTraceSlot>>,
     adaptive: bool,
     random_walk: bool,
     media: Option<u32>,
@@ -2152,52 +3751,105 @@ impl Pipeline {
         self.trace.bank.is_some()
     }
 
-    /// Publication is asynchronous. All slots and re-recordings in one shot
-    /// must see the same choice, including slots created after publication.
-    pub(crate) fn begin_request(&mut self, allow_specialized: bool) {
-        let ready = self.variants().all(|stage| stage.ready() && (allow_specialized || !stage.deferred()));
-        self.request_ready = Some(ready);
+    pub(crate) fn vm_stage_mask(&self) -> u64 {
+        self.trace.vm_compute_stages
+    }
+
+    /// Snapshot which path stage programs (`0..64`) have their specialized
+    /// executable ready. Stages whose bit is clear keep their fallback for the
+    /// whole frame or sample batch so swaps never split a tile or wavefront.
+    /// VM-backed stages (`vm_compute_stages`) swap atomically as one complete
+    /// generation rather than per-stage.
+    pub(crate) fn ready_stage_mask(&self) -> u64 {
+        let mut mask = !0u64;
+        if !self.trace.executable.ready() {
+            mask &= !1u64;
+        }
+        for &(mode, ref stage) in &self.trace.stages {
+            if !stage.ready() {
+                mask &= !(1u64 << (mode % 64));
+            }
+        }
+        atomic_vm_ready_mask(mask, self.trace.vm_compute_stages)
     }
 
     #[cfg(any(target_os="linux",target_os="windows",target_os="macos"))]
     pub(crate) fn replace_surface(&self, r: &Renderer, old: &std::sync::Arc<vork_slang::Program>,
         new: std::sync::Arc<vork_slang::Program>) -> Result<Option<SourceUpdate>> {
         let trace = &self.trace;
+        if trace.vm_compute_stages != 0 { return Ok(None); }
         let Some(bank) = &trace.bank else { return Ok(None) };
         let mut programs = bank.programs.clone();
         let Some(slots) = programs.replace_surface(old, new) else { return Ok(None) };
         let mut scene = bank.scene.clone();
         scene.installed_inputs = crate::programs::session_inputs::current();
         scene.revision_files = vork_slang::RevisionFiles::current();
-        let mut codes: Vec<(u32, Vec<StageCode>)> = Vec::new();
-        let mut executables=Vec::new();
-        for (mode, prior) in &bank.code {
-        let native_closest = cfg!(target_os="macos") && *mode == CLOSEST_STAGE && scene.native_triangle_closest;
-        let code = if native_closest {
-            if scene.closest_filter_programs.contains(&(slots[0] as u32)) {
-                scene.path_stage_code(r, &programs, *mode, false, None)?
-            } else { prior.clone() }
-        } else if let Some((_, updated)) = codes.first() {
-            // Only these entries came from the edited material. Keep the
-            // installed raygen and the stage's own density or other units.
+        // Recompile only the changed callable unit(s) once from the retained surface bank.
+        let mut surface_bank = bank.surface_bank.clone();
+        if !surface_bank.is_empty() {
+            let updated = scene.path_stage_code(r, &programs, slang_forward::AUTHORED_SURFACE_STAGE,
+                false, Some((&surface_bank, &slots)))?;
+            for &slot in &slots {
+                if let Some(dst) = surface_bank.get_mut(slot) && let Some(src) = updated.get(slot) {
+                    *dst = src.clone();
+                }
+            }
+        }
+        let mut codes: Vec<(u32, u32, Vec<StageCode>)> = Vec::with_capacity(bank.code.len());
+        let mut executables = Vec::new();
+        for (mode, shader_mode, prior) in &bank.code {
+            let native_closest = cfg!(target_os="macos") && *mode == CLOSEST_STAGE && scene.native_triangle_closest;
+            let native_shadow = *mode == crate::slang_forward::SHADOW_STAGE && (scene.native_triangle_shadow || scene.split_shadow);
+            let callable_free_traversal = native_shadow
+                || (matches!(*mode, CLOSEST_STAGE | crate::slang_forward::SHADOW_STAGE) && !native_closest && prior.len() == 1);
+            if callable_free_traversal {
+                codes.push((*mode, *shader_mode, prior.clone()));
+                continue;
+            }
+            if native_closest {
+                if scene.closest_filter_programs.contains(&(slots[0] as u32)) {
+                    let code = scene.path_stage_code(r, &programs, *shader_mode, false, None)?;
+                    let specialize = bank.policy.specialize_in_background(&scene, *shader_mode);
+                    #[cfg(target_os="macos")]
+                    let executable = metal::pipeline(r, &bank.layout, &scene, *shader_mode, &code, bank.material_capacity, specialize)?;
+                    #[cfg(not(target_os="macos"))]
+                    let executable = vulkan_stage(r, &scene, &programs, &bank.layout, bank.key, *mode, *shader_mode, &code, false, specialize)?.0;
+                    executables.push((*mode, executable));
+                    codes.push((*mode, *shader_mode, code));
+                } else {
+                    codes.push((*mode, *shader_mode, prior.clone()));
+                }
+                continue;
+            }
+            // Skip stages that do not link any of the edited callable slots.
+            let active_callables = scene.stage_active_callables(*shader_mode);
+            let touched = slots.iter().any(|&slot| {
+                prior.get(slot).is_some_and(|unit| !unit.is_unused())
+                    && active_callables.is_none_or(|active| active.contains(&(slot as u32)))
+            });
+            if !touched {
+                codes.push((*mode, *shader_mode, prior.clone()));
+                continue;
+            }
             let mut code = prior.clone();
             for &slot in &slots {
-                code[slot] = updated[slot].clone();
+                if let Some(dst) = code.get_mut(slot) && !dst.is_unused() {
+                    *dst = surface_bank[slot].clone();
+                }
             }
-            code
-        } else {
-            scene.path_stage_code(r, &programs, *mode, PathStage::of(*mode).flight.uses(trace.queues.propagation), Some((prior, &slots)))?
-        };
-        let specialize = bank.policy.specialize_in_background(&scene, *mode);
-        #[cfg(target_os="macos")]
-        let executable=metal::pipeline(r,&bank.layout,&scene,*mode,&code,bank.material_capacity,specialize)?;
-        #[cfg(not(target_os="macos"))]
-        let executable = vulkan_stage(r, &scene, &programs, &bank.layout, bank.key, *mode, *mode, &code,
-            PathStage::of(*mode).flight.uses(trace.queues.propagation), specialize)?.0;
-        executables.push((*mode,executable));
-        codes.push((*mode,code));
+            let specialize = bank.policy.specialize_in_background(&scene, *shader_mode);
+            #[cfg(target_os="macos")]
+            let executable = {
+                let active = metal_active_code(&scene, *shader_mode, &code);
+                metal::pipeline(r, &bank.layout, &scene, *shader_mode, active, bank.material_capacity, specialize)?
+            };
+            #[cfg(not(target_os="macos"))]
+            let executable = vulkan_stage(r, &scene, &programs, &bank.layout, bank.key, *mode, *shader_mode, &code,
+                PathStage::of(*mode).flight.uses(trace.queues.propagation), specialize)?.0;
+            executables.push((*mode, executable));
+            codes.push((*mode, *shader_mode, code));
         }
-        Ok(Some(SourceUpdate { executables, programs, code:codes }))
+        Ok(Some(SourceUpdate { executables, programs, surface_bank, code: codes }))
     }
 
     pub(crate) fn replace_medium(&self, r: &Renderer, mut medium: crate::medium::Native) -> Result<Option<Trace>> {
@@ -2220,6 +3872,7 @@ impl Pipeline {
         scene.revision_files = vork_slang::RevisionFiles::current();
         let options = crate::InstallOptions { variants: bank.policy.variants.clone(), previous_resources: Some(Default::default()), ..Default::default() };
         install_trace(r, &scene, &bank.programs, &options, self.trace.queues)
+            .map(|installed| installed.map(|installed| installed.trace))
     }
 
     pub(crate) fn publish_medium(&mut self, trace: Trace) {
@@ -2232,6 +3885,7 @@ impl Pipeline {
         trace.writes_aovs = update.programs.writes_aovs();
         trace.lit_lobes = update.programs.max_lit_lobes();
         bank.programs = update.programs;
+        bank.surface_bank = update.surface_bank;
         bank.code = update.code;
         for (mode, executable) in update.executables {
             if mode == 0 {trace.executable = executable;} else {trace.stages.iter_mut().find(|(id,_)| *id == mode).unwrap().1 = executable;}
@@ -2244,26 +3898,90 @@ impl Pipeline {
     }
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn published_distinct_surface(&self) -> bool {
-        let surface = &self.trace.executable;
+        let surface = self.trace.stages.iter()
+            .find(|(mode, _)| *mode == crate::slang_forward::AUTHORED_SURFACE_STAGE)
+            .map_or(&self.trace.executable, |(_, stage)| stage);
         !std::sync::Arc::ptr_eq(surface.current(false), surface.current(true))
     }
     pub(crate) fn submitted(&self) {
+        if let Some((_, stage)) = self.trace.stages.iter()
+            .find(|(mode, _)| *mode == crate::slang_forward::AUTHORED_SURFACE_STAGE)
+        {
+            stage.submitted();
+        }
         for stage in self.variants() { stage.submitted(); }
     }
+    /// One-shot trigger that starts any still-pending `after_first_submit` path
+    /// stage workers as soon as the first GPU command buffer hits the queue.
+    /// Returns `None` without allocating once every stage has been submitted.
+    pub(crate) fn submit_trigger(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut pending = Vec::new();
+        if let Some((_, stage)) = self.trace.stages.iter()
+            .find(|(mode, _)| *mode == crate::slang_forward::AUTHORED_SURFACE_STAGE)
+            && stage.pending_after_submit()
+        {
+            pending.push(stage.clone());
+        }
+        for stage in self.variants() {
+            if stage.pending_after_submit() {
+                pending.push(stage.clone());
+            }
+        }
+        (!pending.is_empty()).then(|| {
+            Box::new(move || {
+                for stage in pending {
+                    stage.submitted();
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+    }
+    pub(crate) fn pending_shaders(&self) -> usize {
+        usize::from(self.provisional_real.as_ref().is_some_and(|d| d.pending()))
+    }
+    pub(crate) fn check_deferred_shaders(&self) -> Result<()> {
+        if let Some(pending) = &self.provisional_real {
+            pending.check()?;
+        }
+        for stage in self.variants() {
+            stage.check()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn promote_provisional(&mut self) -> bool {
+        let Some(pending) = &self.provisional_real else { return false; };
+        let Some(slot) = pending.try_current(true) else { return false; };
+        let Some(mut real) = slot.lock().unwrap().take() else {
+            self.provisional_real = None;
+            return false;
+        };
+        real.interiors = self.trace.interiors;
+        self.trace = real;
+        self.provisional_real = None;
+        true
+    }
     pub(crate) fn variants_ready(&self) -> bool {
-        self.request_ready.unwrap_or_else(|| self.variants().all(|stage| stage.ready()))
+        self.provisional_real.is_none()
+            && self.variants().all(|stage| stage.ready())
     }
     pub(crate) fn deferred_variants(&self) -> usize {
-        self.variants().filter(|stage| stage.deferred()).count()
+        usize::from(self.provisional_real.is_some())
+            + self.variants().filter(|stage| stage.deferred()).count()
     }
-    pub(crate) fn new(r: &Renderer, trace: Trace, adaptive: bool, random_walk: bool,
+    pub(crate) fn new(r: &Renderer, installed: InstalledTrace, adaptive: bool, random_walk: bool,
         media: Option<u32>, volume_bounces: u32, options: &crate::InstallOptions) -> Self {
         #[cfg(any(test, feature = "test-support"))]
         let adaptive = adaptive && r.reference_transport_bounces.is_none();
         #[cfg(any(test, feature = "test-support"))]
         let volume_bounces = if options.test_participating_media {options.test_volume_bounces} else {volume_bounces};
         let _ = (r, options);
-        Self { request_ready: None, volume_bounces, trace, adaptive, random_walk, media }
+        Self {
+            volume_bounces,
+            trace: installed.trace,
+            provisional_real: installed.provisional_real,
+            adaptive,
+            random_walk,
+            media,
+        }
     }
 }
 
@@ -2312,208 +4030,123 @@ fn variance_dispatch(r: &Renderer, moments: &wgpu::Buffer, width: u32, height: u
     crate::graph::AdaptiveCheckpoints { support: dispatch(0), reductions }
 }
 
-/// One transport launch: columns `x..end_x` of every `stride`-th row from
-/// `row`, `rows` rows in all, over a range of sample planes. With `skip`, the
-/// launch passes over every `skip`-th of those rows, starting with the first.
-/// `leaves` is the range of leaf tiles it covers, in recording order.
-#[derive(Clone)]
-pub(crate) struct Chunk {
-    columns: [u32; 2],
-    row: u32,
-    stride: u32,
-    skip: u32,
-    rows: u32,
-    first_plane: u32,
-    planes: u32,
-    leaves: std::ops::Range<u32>,
+pub(crate) fn catcher_scratch_stride(
+    has_catchers: bool,
+    light_group_count: u32,
+    lighting: bool,
+    variance: bool,
+    extra_guides: bool,
+) -> u32 {
+    (if has_catchers { 3 } else { 0 })
+        + light_group_count
+        + (if lighting { 12 } else { 0 })
+        + (if variance { 2 } else { 0 })
+        + (if extra_guides { 4 } else { 0 })
 }
 
-impl Chunk {
-    /// Pixels of one sample plane.
-    fn pixels(&self) -> u32 { (self.columns[1] - self.columns[0]) * self.rows }
-    pub fn rays(&self, remaining_planes: u32) -> u32 {
-        self.pixels() * self.planes.min(remaining_planes.saturating_sub(self.first_plane))
+/// Resolution-, sample-, and spectrum-aware photon emission target: 128K at
+/// non-spectral previews or low-sample (< 32 spp) looks, 256K for dispersive
+/// spectral looks below the HD quality tier so 4-wavelength bundles retain
+/// dense spatial coverage, and `PHOTON_IDS` (512K) at >= 2M pixels and
+/// >= 32 samples (e.g. 1080p+ quality renders). Never depends on cold vs
+/// warm refill capacity, keeping progressive maps invariant.
+fn photon_target_count(pixel_count: u64, samples: u32, spectral: bool) -> u32 {
+    use vork_slang::registry::PHOTON_IDS;
+    if pixel_count >= 2_000_000 && samples >= 32 {
+        PHOTON_IDS
+    } else if spectral {
+        262_144u32.min(PHOTON_IDS)
+    } else {
+        131_072u32.min(PHOTON_IDS)
     }
-    /// The shader's tile: first column, first row, skipped period, row stride.
-    fn tile(&self) -> [u32; 4] { [self.columns[0], self.row, self.skip, self.stride] }
-    /// The image row of the launch's `k`-th row.
-    #[cfg(test)]
-    fn image_row(&self, k: u32) -> u32 {
-        let step = if self.skip > 1 { k + k / (self.skip - 1) + 1 } else { k };
-        self.row + step * self.stride
-    }
-    /// Leaves always run in order. A larger block runs only when it starts
-    /// at the next uncovered leaf and the measured cost fits it in the budget.
-    pub fn is_leaf(&self) -> bool { self.leaves.len() == 1 }
-    pub fn starts_at(&self, leaf: u32) -> bool { self.leaves.start == leaf }
-    pub fn end(&self) -> u32 { self.leaves.end }
 }
 
-/// One view's measured cost is shared by all slots. The leaf capacity belongs
-/// to this recording; its chunks are the launches it may choose between.
-pub(crate) struct TileBudget {
-    pub cost: crate::raster_budget::Budget,
-    pub host_timed: bool,
-    limit: u32,
-    recorded: u32,
-    leaf: u32,
-    pub chunks: Vec<Chunk>,
-    /// Leaves per plane group: one whole image.
-    pub leaves: u32,
-    /// A cold recording also holds blocks of leaves and of plane groups.
-    pub grows: bool,
-    /// Every leaf interleaves rows across the whole image, so each timed
-    /// launch samples the image's mix of pixels and may size the next block.
-    /// Otherwise a block waits until the frame has timed one whole image.
-    pub interleaved: bool,
-}
-
-pub(crate) const COLD_RAY_MS: f64 = 0.025;
-
-impl TileBudget {
-    #[cfg(test)]
-    pub(crate) fn cold_interleaved_for_tests() -> Self {
-        Self { cost: Default::default(), host_timed: false, limit: u32::MAX, recorded: u32::MAX, leaf: 1, chunks: Vec::new(),
-               leaves: 1, grows: true, interleaved: true }
-    }
-
-    /// Contiguous 32-pixel leaves over two rows of `columns` leaves, whose
-    /// whole image may run as one block.
-    #[cfg(test)]
-    pub(crate) fn cold_narrow_for_tests(columns: u32) -> Self {
-        let (chunks, leaves, interleaved) = tile_chunks([32 * columns, 2], [32, 1], 1, 1, 2, true, 64 * u64::from(columns));
-        Self { chunks, leaves, interleaved, ..Self::cold_interleaved_for_tests() }
-    }
-
-    /// The last narrow leaf of the first plane group closes the image whose
-    /// timings will admit a subsequent whole-image block.
-    pub(crate) fn closes_contiguous_image(&self, index: usize) -> bool {
-        self.grows && !self.interleaved && self.chunks[index].is_leaf()
-            && self.chunks[index].end() == self.leaves
-    }
-
-    fn capacity(cost: &crate::raster_budget::Budget, limit: u32) -> u32 {
-        // A cold ray is charged 25 microseconds, including its continuations.
-        cost.groups(COLD_RAY_MS).min(limit)
-    }
-
-    pub fn needs_resize(&self) -> bool {
-        let next = Self::capacity(&self.cost, self.limit);
-        next < self.leaf || (next > self.recorded &&
-            (next == self.limit || next >= self.recorded.saturating_mul(2)))
-    }
-
-    /// The worst cost per ray of any interval timed so far: this frame's live
-    /// readbacks, and the accepted history when there is one.
-    pub fn ray_ms(&self, live_ms: f64) -> f64 {
-        if self.cost.measured() { self.cost.unit_ms(COLD_RAY_MS).max(live_ms) }
-        else if live_ms > 0. { live_ms } else { COLD_RAY_MS }
-    }
-
-}
-
-/// Reverse the low `bits` bits of `value`.
-fn reverse_bits(value: u32, bits: u32) -> u32 {
-    if bits == 0 { 0 } else { value.reverse_bits() >> (32 - bits) }
-}
-
-/// A lower bound on `tile_chunks`: it emits at least one chunk per
-/// contiguous leaf tile in each plane group.
-fn leaf_tiles(extent: [u32; 2], tile: [u32; 2], planes_per_tile: u32, sample_batch: u32) -> u64 {
-    u64::from(extent[0].div_ceil(tile[0])) * u64::from(extent[1].div_ceil(tile[1]))
-        * u64::from(sample_batch.div_ceil(planes_per_tile))
-}
-
-/// Leaf tiles cover the image, then the next plane group. A measured
-/// recording holds only contiguous leaves of the measured size.
-///
-/// A cold recording of whole-row leaves rounds the leaf count up to a power
-/// of two and interleaves rows: leaf `j` holds the rows congruent to the
-/// bit-reversed `j` modulo the leaf count. An aligned block of `2^k` leaves is
-/// then one row residue modulo `leaves / 2^k`, again a strided launch over the
-/// whole image. The recording offers every aligned block, largest first,
-/// ahead of each leaf, and ahead of those at each power-of-two leaf the rest
-/// of every aligned block holding it (the block's rows the leaves before it do
-/// not hold), so a few timed launches can be followed by one as large as the
-/// pool allows. Before each plane group come the blocks of whole-image
-/// plane groups: the rest of the batch, then aligned powers of two. The first
-/// group gets group blocks only when a frame transports more than one batch.
-/// No block exceeds the pool limit, and none repeats a leaf.
-fn tile_chunks(extent: [u32; 2], tile: [u32; 2], planes_per_tile: u32, sample_batch: u32,
-               samples: u32, cold: bool, limit: u64) -> (Vec<Chunk>, u32, bool) {
-    let [width, height] = extent;
-    let [tile_width, rows] = tile;
-    let columns = width.div_ceil(tile_width);
-    let interleaved = cold && columns == 1;
-    let contiguous = columns * height.div_ceil(rows);
-    let leaves = if interleaved { contiguous.next_power_of_two() } else { contiguous };
-    let bits = leaves.trailing_zeros();
-    let groups = sample_batch.div_ceil(planes_per_tile);
-    let pixels = u64::from(width) * u64::from(height);
-    let fits = |chunk: &Chunk| u64::from(chunk.rays(sample_batch)) <= limit;
-    // Rows of the aligned block of `size` leaves starting at leaf `first`.
-    let strided = |first: u32, size: u32| {
-        let stride = leaves / size;
-        let row = reverse_bits(first, bits);
-        (row, stride, height.saturating_sub(row).div_ceil(stride))
+/// Photon map suffix words in the shared blocker binding for `slots` admitted
+/// paths, capped at `target_photons` (at most `PHOTON_IDS`). Shared identically
+/// by both admission capacity searches and buffer allocation.
+fn photon_map_words(light_capacity: usize, target_photons: u32, slots: u32) -> u64 {
+    use vork_slang::registry::{
+        PHOTON_BUCKETS, PHOTON_CASTER_TABLE_WORDS, PHOTON_IDS, PHOTON_META_WORDS,
+        PHOTON_RECORD_WORDS,
     };
-    let mut chunks = Vec::new();
-    for group in 0..groups {
-        let first_plane = group * planes_per_tile;
-        let planes = planes_per_tile.min(sample_batch - first_plane);
-        if cold && (group > 0 || samples > sample_batch) {
-            let rest = groups - group;
-            let largest = if group == 0 { groups.next_power_of_two() } else { 1u32 << group.trailing_zeros() };
-            let mut sizes = vec![rest];
-            sizes.extend((0..=largest.ilog2()).rev().map(|k| 1u32 << k).filter(|&size| size < rest));
-            for size in sizes.into_iter().filter(|&size| size > 1 || leaves > 1) {
-                let end = group + size;
-                let chunk = Chunk { columns: [0, width], row: 0, stride: 1, skip: 0, rows: height, first_plane,
-                    planes: sample_batch.min(end * planes_per_tile) - first_plane,
-                    leaves: group * leaves..end * leaves };
-                if u64::from(chunk.planes) * pixels <= limit { chunks.push(chunk); }
-            }
-        }
-        for leaf in 0..leaves {
-            let base = group * leaves + leaf;
-            if interleaved {
-                if leaf.is_power_of_two() {
-                    // The leaves before this one hold the rows congruent to 0
-                    // modulo leaves / leaf. The rest of the aligned block of
-                    // 2^m leaves is every (leaves / 2^m)-th row but those.
-                    for m in (leaf.ilog2() + 2..=bits).rev() {
-                        let stride = leaves >> m;
-                        let skip = 1 << (m - leaf.ilog2());
-                        let chunk = Chunk { columns: [0, width], row: 0, stride, skip,
-                            rows: height.div_ceil(stride) - height.div_ceil(leaves / leaf), first_plane, planes,
-                            leaves: base..group * leaves + (1 << m) };
-                        if fits(&chunk) { chunks.push(chunk); }
-                    }
-                }
-                // Every aligned block that starts here, largest first. A
-                // whole-image block is already offered with the group blocks.
-                let largest = if leaf == 0 { leaves } else { 1 << leaf.trailing_zeros() };
-                for k in (0..=largest.ilog2()).rev() {
-                    let size = 1u32 << k;
-                    let (row, stride, count) = strided(leaf, size);
-                    let chunk = Chunk { columns: [0, width], row, stride, skip: 0, rows: count, first_plane, planes,
-                        leaves: base..base + size };
-                    let offered = chunks.last().is_some_and(|c: &Chunk| c.leaves == chunk.leaves);
-                    if !offered && (size == 1 || fits(&chunk)) { chunks.push(chunk); }
-                }
-            } else {
-                let x = leaf % columns * tile_width;
-                let y = leaf / columns * rows;
-                chunks.push(Chunk {
-                    columns: [x, x.saturating_add(tile_width).min(width)], row: y, stride: 1, skip: 0,
-                    rows: rows.min(height - y), first_plane, planes, leaves: base..base + 1,
-                });
-            }
-        }
-    }
-    (chunks, leaves, interleaved)
+    let records = slots.min(target_photons).min(PHOTON_IDS);
+    light_capacity as u64
+        + 1
+        + u64::from(
+            PHOTON_CASTER_TABLE_WORDS
+                + PHOTON_META_WORDS
+                + PHOTON_BUCKETS / 32
+                + 2 * PHOTON_BUCKETS,
+        )
+        + u64::from(records) * u64::from(PHOTON_RECORD_WORDS)
 }
 
+/// Largest live slot count `<= limit` whose working set, blocker+photon suffix,
+/// and optional surface-transfer buffer fit within the planning and storage budgets.
+fn admit_path_slots(
+    limit: u32,
+    working_set: &pool::StateLayout,
+    plan_budget: u64,
+    blocker_words: u64,
+    storage: u64,
+    transfer_words: u64,
+    needs_transfer: bool,
+    photon_words: impl Fn(u32) -> u64,
+) -> u32 {
+    pool::capacity_while(limit, |slots| {
+        let photons = photon_words(slots);
+        working_set.output_start(slots) + photons <= plan_budget
+            && 1 + blocker_words * u64::from(slots) + photons <= storage / 4
+            && (!needs_transfer || u64::from(slots) <= storage / (transfer_words * 4))
+    })
+}
+
+fn needs_first_outputs_stage(
+    first_outputs: bool,
+    inline_first_guides: bool,
+    spectral_active: bool,
+    aovs: u32,
+    has_authored_materials: bool,
+    medium: bool,
+    catcher_film: bool,
+    crypto_sample: u32,
+    output_flags: u32,
+) -> bool {
+    first_outputs
+        && (!inline_first_guides
+            || spectral_active
+            || (aovs != 0 && (has_authored_materials || medium))
+            || catcher_film
+            || crypto_sample != 0
+            || (output_flags & layout::OUTPUT_INLINE_CONTROLS) != 0)
+}
+
+fn photon_stage_first_outputs(
+    first_outputs: bool,
+    light_pass: bool,
+    direct_packed_guides: bool,
+) -> bool {
+    first_outputs && !(light_pass && direct_packed_guides)
+}
+
+fn stream_batch_limit(
+    pixel_count: u64,
+    output_words: u64,
+    output_cap: u64,
+    direct_pixel_words: u64,
+) -> u32 {
+    if direct_pixel_words > 0 {
+        if direct_pixel_words * pixel_count <= output_cap {
+            (u64::from(u32::MAX) / pixel_count).min(64) as u32
+        } else {
+            1
+        }
+    } else if output_words > 0 {
+        (output_cap / pixel_count / output_words).min(u64::from(u32::MAX) / pixel_count) as u32
+    } else {
+        1
+    }
+}
 pub(crate) fn record(
     s: &InstalledScene,
     r: &Renderer,
@@ -2530,7 +4163,7 @@ pub(crate) fn record(
     controls: &crate::view::Targets,
     catcher: &wgpu::Buffer,
     pixels: &wgpu::Buffer,
-    catcher_base: u32,
+    plane_layout: crate::ring::OutputPlaneLayout,
     invalid_bitmap_word: u32,
     recorder: &mut crate::graph::Recorder,
     view: &crate::views::ViewDesc,
@@ -2557,31 +4190,71 @@ pub(crate) fn record(
         _ => crate::plan::sampling_counts(render, true).0,
     };
     let adaptive = retained.adaptive && adaptive_pilot(samples as usize).is_some();
-    let random_walk = retained.random_walk;
+    let random_walk = retained.random_walk && retained.trace.queues.walk;
     let flags = (u32::from(quality.animated_seed) * layout::ANIMATED_SEED) | (u32::from(quality.specular_antialiasing) * layout::SPECULAR_AA);
     let rays_table = s.rays.as_ref().context("path ray table")?;
+    let capture = view.passes == crate::views::PassSet::Image;
+    let light_group_count = if outputs.light_groups { view.light_groups.names.len() as u32 } else { 0 };
+    let light_group_table_base = if light_group_count > 0 { view.light_groups.table_base } else { 0 };
+    let catcher_base = plane_layout.catcher_base;
+    let light_group_base = plane_layout.light_group_base.unwrap_or(0);
+    let crypto_sample = if !capture && outputs.crypto { plane_layout.crypto_sample_base.unwrap_or(0) } else { 0 };
+    let pass_lighting = !capture && outputs.lighting_layers && plane_layout.lighting_base.is_some();
+    let pass_variance = !capture && outputs.variance && plane_layout.variance_base.is_some();
+    let pass_denoise_guides = !capture && outputs.denoise_guides && plane_layout.denoise_guides_base.is_some();
+    let pass_extra_guides = !capture && outputs.extra_guides && plane_layout.extra_guides_base.is_some();
+    let pass_flags = u32::from(pass_lighting) * layout::PASS_LIGHTING
+        | u32::from(pass_variance) * layout::PASS_VARIANCE
+        | u32::from(pass_denoise_guides) * layout::PASS_DENOISE_GUIDES
+        | u32::from(pass_extra_guides) * layout::PASS_EXTRA_GUIDES;
+    let scratch_stride = catcher_scratch_stride(
+        s.has_catchers,
+        light_group_count,
+        pass_lighting,
+        pass_variance,
+        pass_extra_guides,
+    );
+    let lighting_base = plane_layout.lighting_base.unwrap_or(0);
+    let variance_base = plane_layout.variance_base.unwrap_or(0);
+    let denoise_guides_base = plane_layout.denoise_guides_base.unwrap_or(0);
+    let extra_guides_base = plane_layout.extra_guides_base.unwrap_or(0);
+    ensure!(
+        variance_base <= u32::from(u16::MAX)
+            && denoise_guides_base <= u32::from(u16::MAX)
+            && extra_guides_base <= u32::from(u16::MAX)
+            && scratch_stride <= u32::from(u16::MAX),
+        "path pass plane layout exceeds 16-bit uniform packing"
+    );
     let mut params = PathUniform {
         // Propagation table offset and the camera-exterior proof.
         propagation: [s.propagation_base,0,0,0],
         pool: [1,1,0,1],
         tile: [0;4],
         queue_layout: [0;4],
+        light_groups: [light_group_count, light_group_base, light_group_table_base, crypto_sample],
+        path_passes: [
+            pass_flags,
+            lighting_base,
+            variance_base | (denoise_guides_base << 16),
+            extra_guides_base | (scratch_stride << 16),
+        ],
         authored_flight: [s.propagation_base,retained.trace.propagation_slot,0,retained.trace.medium_leg_slot],
+        vm_materials: [s.vm_table_base, u32::from(!retained.trace.writes_aovs), 0, 0],
         #[cfg(target_os="macos")]
         metal_dispatch: [0;4],
         interiors: [s.staged_interior_row(), 0, 0, 0],
         implicit: rays_table.implicit,
         bounces: [quality.bounces.total, quality.bounces.diffuse, quality.bounces.glossy, quality.bounces.transmission],
         limits: [retained.volume_bounces, rays_table.film_filter, quality.bounces.transparent,
-            u32::from(quality.caustics.reflective) * layout::REFLECTIVE_CAUSTICS
-                | u32::from(quality.caustics.refractive) * layout::REFRACTIVE_CAUSTICS],
+            u32::from(quality.caustics.reflective && quality.bounces.glossy > 0) * layout::REFLECTIVE_CAUSTICS
+                | u32::from(quality.caustics.refractive && quality.bounces.transmission > 0) * layout::REFRACTIVE_CAUSTICS],
         clamp: [quality.sample_clamp.direct.to_bits(), quality.sample_clamp.indirect.to_bits(), 0, 0],
         sampling: [1, s.render.settings.seed, flags | (u32::from(s.camera_exterior) * layout::CAMERA_EXTERIOR), 0],
         adaptive: [quality.adaptive.noise_threshold.to_bits(), s.rays.as_ref().context("path emitter topology")?.emitters,
             quality.light_sampling_threshold.to_bits(), u32::from(adaptive) * layout::ADAPTIVE | u32::from(random_walk) * layout::RANDOM_WALK],
         boundaries: [rays_table.boundaries, rays_table.subsurface, 0, rays_table.occupancy_solids],
         environment: [s.environment.distribution_size[0], s.environment.distribution_size[1], s.render.aovs.len() as u32,
-            u32::from(guides.is_some())],
+            layout::GUIDE_PLANES * u32::from(guides.is_some())],
         matte: [if s.has_catchers {catcher_base} else {0},invalid_bitmap_word,
             if s.environment.primary.as_ref().is_some_and(|p|p.constant_camera.is_some()) {
                 layout::CAMERA_ENVIRONMENT_CONSTANT
@@ -2600,12 +4273,15 @@ pub(crate) fn record(
     if let Some(limit)=r.reference_transport_bounces {
         ensure!(limit <= u32::from(u16::MAX), "reference transport depth exceeds 65535");
         params.bounces=[limit;4];
-        params.limits[2]=r.reference_transparent_bounces.unwrap_or(limit);
+        params.limits[2]=limit;
         params.clamp[0]=0f32.to_bits();
         params.clamp[1]=0f32.to_bits();
     }
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(limit)=r.reference_transparent_bounces {params.limits[2]=limit;}
+    if let Some(limit)=r.reference_transparent_bounces {
+        ensure!(limit <= u32::from(u16::MAX), "reference transparent depth exceeds 65535");
+        params.limits[2]=limit;
+    }
     let [width,height] = [target.texture().width(),target.texture().height()];
     let moments = if adaptive {
         let bytes = u64::from(width) * u64::from(height) * constants::PATH_MOMENT_BYTES;
@@ -2638,7 +4314,7 @@ pub(crate) fn record(
         params.matte[2]=layout::CAMERA_ENVIRONMENT_PROPAGATED;
     }
     let medium=retained.media.is_some();
-    let rare_planes = s.camera_programs.iter().map(|camera| {
+    let base_rare_planes = s.camera_programs.iter().map(|camera| {
         let spectral=u32::from(s.spectral || camera.spectral);
         let optics=if camera.sensor { layout::SENSOR_CAMERA_PLANES }
             else if !camera.standard_camera { layout::AUTHORED_CAMERA_PLANES } else { spectral };
@@ -2647,13 +4323,17 @@ pub(crate) fn record(
     let physical_hair = trace.queues.physical_hair;
     {
         if !outputs.aovs { params.environment[2]=0; }
-        // Only ray-owned controls use the sampled hit.
-        let ray_controls = s.plan.effects.implicit || s.scene.propagation.is_some();
+        // Path owns geometric controls directly (depth, IDs, normals, motion).
         // Resolve uses depth and object identity to distinguish a surface normal
-        // from background, even when only the normal channel is exported.
-        let ids = outputs.ids || outputs.normals;
-        params.sampling[3]=u32::from(ray_controls && (outputs.depth || ids)) * layout::OUTPUT_DEPTH | u32::from(ray_controls && ids) * layout::OUTPUT_IDS
-            | u32::from(ray_controls && outputs.normals) * layout::OUTPUT_NORMALS | u32::from(crate::catcher::has_mattes(&s.scene)) * layout::OUTPUT_HOLDOUT
+        // or motion vector from background, even when only one channel is exported.
+        let ids = outputs.ids || outputs.normals || outputs.motion;
+        let inline_controls = capture && (outputs.depth || ids);
+        params.sampling[3] = u32::from(outputs.depth || ids) * layout::OUTPUT_DEPTH
+            | u32::from(ids) * layout::OUTPUT_IDS
+            | u32::from(outputs.normals) * layout::OUTPUT_NORMALS
+            | u32::from(outputs.motion) * layout::OUTPUT_MOTION
+            | u32::from(inline_controls) * layout::OUTPUT_INLINE_CONTROLS
+            | u32::from(crate::catcher::has_mattes(&s.scene)) * layout::OUTPUT_HOLDOUT
             | u32::from(s.spectral) * layout::OUTPUT_SPECTRAL;
     }
     let catcher_film=s.has_catchers;
@@ -2689,16 +4369,42 @@ pub(crate) fn record(
     params.propagation[3]=receiver_capacity;
     let output_flags=params.sampling[3];
     let authored_outputs = params.environment[2] != 0 && (trace.writes_aovs);
-    let first_outputs = authored_outputs || params.environment[3] != 0 || params.sampling[3] & layout::OUTPUT_CONTROLS_AND_HOLDOUT != 0;
+    let first_outputs = authored_outputs || params.environment[3] != 0 || params.sampling[3] & (layout::OUTPUT_HOLDOUT | layout::OUTPUT_INLINE_CONTROLS) != 0 || params.light_groups[3] != 0 || (params.path_passes[0] & layout::PASS_EXTRA_GUIDES) != 0;
+    let inline_first_guides = crate::slang_forward::PathTarget::new(r).inline_first_guides();
+    let spectral_active = s.spectral || s.camera_programs.iter().any(|c| c.spectral);
+    let needs_first_outputs_stage = needs_first_outputs_stage(
+        first_outputs,
+        inline_first_guides,
+        spectral_active,
+        params.environment[2],
+        s.first_program_material.is_some(),
+        medium,
+        catcher_film,
+        crypto_sample,
+        output_flags,
+    );
     params.sampling[2] |= u32::from(first_outputs) * layout::FIRST_OUTPUTS;
     // No boundary producer can create optical state in an install without solids.
-    params.sampling[2] |= u32::from(trace.queues.solid || trace.queues.camera_boundary) * layout::TRACK_OPTICS;
-    let ray_planes=if trace.pane_connection { u64::from(layout::PANE_WORDS) } else if s.scene.propagation.is_some() {
+    let tracks_optics = trace.queues.solid || trace.queues.camera_boundary;
+    let walk_records = trace.queues.walk || trace.queues.thickness;
+    let sampled_sources = trace.queues.deferred_mesh_sources;
+    params.sampling[2] |= u32::from(tracks_optics) * layout::TRACK_OPTICS
+        | u32::from(tracks_optics && s.shadow_skip_solids) * layout::SHADOW_SKIP_SOLIDS
+        | u32::from(walk_records) * layout::WALK_RECORDS
+        | u32::from(sampled_sources) * layout::SAMPLED_SOURCES
+        | u32::from(trace.shared_lamp_hits) * layout::LAMP_REPLAY
+        | u32::from(trace.pane_connection) * layout::PANE_RECORDS
+        | u32::from(trace.thin_sheet_connection) * layout::THIN_SHEET_RECORDS;
+    let ray_planes = if s.scene.propagation.is_some() {
         u64::from(if medium { layout::MEDIUM_FLIGHT_PLANES } else { layout::FLIGHT_PLANES })
-    } else { 0 };
+    } else {
+        u64::from(trace.pane_connection) * u64::from(layout::PANE_WORDS)
+            + u64::from(trace.thin_sheet_connection) * u64::from(layout::THIN_SHEET_WORDS)
+    };
     // Event visibility is an install fact. In the staged route matte.w holds the round.
     let shared_events = s.shared_connection_visibility && s.scene.propagation.is_none() && !procedural_hits && !medium
-        && (!trace.queues.fields && !trace.queues.authored_queries);
+        && (!trace.queues.fields && !trace.queues.authored_queries)
+        && (params.path_passes[0] & layout::PASS_LIGHTING) == 0;
     params.sampling[2] |= u32::from(shared_events) * layout::SHARED_EVENTS;
     params.sampling[2] |= u32::from(trace.queues.shadow_shade) * layout::SHADE_BLOCKERS;
     // Each simultaneous connection owns its overflow membership words. Small
@@ -2710,32 +4416,37 @@ pub(crate) fn record(
     let phase_planes = 4 * u64::from(bounded_media.saturating_sub(1));
     let overflow_planes = u64::from(membership_words.saturating_sub(1)) * u64::from(receiver_capacity)
         + 3 * u64::from(membership_words) + phase_planes;
-    let optional_tail_planes = path_queue_tail::FIRST_OUTPUT_PLANES * u32::from(first_outputs)
-        + path_queue_tail::CATCHER_PLANES * u32::from(catcher_film)
+    let base_optional_tail_planes = path_queue_tail::CATCHER_PLANES * u32::from(catcher_film)
         + path_queue_tail::MEDIUM_PLANES * u32::from(medium)
         + u32::from(s.has_interior_media);
-    let tail_planes = open_lighting_planes.checked_add(optional_tail_planes)
-        .context("path queue tail exceeds address space")?;
     trace.validate_interface_record()?;
-    let interface_record = u64::from(REG_PATH_INTERFACE_WORDS) + 2 * u64::from(s.has_interior_media);
-    let planes = {
+    let interface_record = if tracks_optics {
+        u64::from(REG_PATH_INTERFACE_WORDS) + 2 * u64::from(s.has_interior_media)
+    } else if trace.shared_lamp_hits {
+        u64::from(REG_PATH_LAMP_REPLAY_PLANES)
+    } else {
+        0
+    };
+    let base_planes = {
         // Through FinishSlots, then each term's RGB result, connection record
         // and a queue index. Regional counters are sized in StateLayout.
         let path_and_terms = u64::from(layout::FIXED_PATH_PLANES)
             + u64::from(layout::RESULT_WORDS + layout::CONNECTION_WORDS + 1) * u64::from(receiver_capacity);
-        // Interface record, walk record and sampled source.
-        let side_records = interface_record + u64::from(layout::WALK_WORDS + layout::SAMPLED_SOURCE_WORDS);
+        // Interface/lamp-replay record, subsurface walk/slab record, and deferred sampled source.
+        let side_records = interface_record
+            + u64::from(layout::WALK_WORDS) * u64::from(walk_records)
+            + u64::from(layout::SAMPLED_SOURCE_WORDS) * u64::from(sampled_sources);
         1 + ray_planes + path_and_terms + side_records + u64::from(layout::FIELD_HIT_WORDS) * u64::from(params.implicit[1] != 0)
             + u64::from(layout::FIELD_SOURCE_WORDS) * u64::from(params.implicit[3] != 0 || trace.queues.volume_emitters) + u64::from(layout::PROCEDURAL_PLANES) * u64::from(procedural_hits)
             + u64::from(layout::FIBRE_WORDS) * u64::from(physical_hair)
-            + u64::from(layout::GUIDE_PLANES) * u64::from(params.environment[3] != 0) + u64::from(rare_planes)
-            + overflow_planes + u64::from(tail_planes)
+            + overflow_planes
     };
 
     // Each round owns its indirect arguments and regional scatter counter.
-    let bucket_count = s.surface_bucket_count;
+    let photon_caustics = s.photon_caustics && trace.queues.photons;
+    let bucket_count = if trace.queues.sort_surfaces { s.surface_bucket_count } else { 0 };
     let rounds=(params.bounces[0]+params.limits[2]+2) as usize;
-    let scheduled_rounds = if trace.opaque_triangle_paths && s.photon_bounds.is_none() {
+    let scheduled_rounds = if trace.opaque_triangle_paths && !photon_caustics {
         // Without media or authored closures, a covered non-transmitting
         // triangle can continue only with a diffuse or glossy event. Allow
         // the final hit after the last permitted scatter.
@@ -2749,8 +4460,8 @@ pub(crate) fn record(
     let phases=if reflecting_lit {2u64} else {1};
     let round_words=u64::from(if medium { layout::MEDIUM_ROUND_WORDS } else { layout::BASE_ROUND_WORDS })
         + u64::from(layout::COMPUTE_ROUND_WORDS) * u64::from(trace.builtin_compute);
-    let header_words = (rounds as u64 * phases + 1) * round_words;
-    let layout = pool::StateLayout { planes, buckets: bucket_count, header_words };
+    let header_rounds = 2usize;
+    let header_words = (2 * phases + 1) * round_words;
     let storage=d.limits().max_storage_buffer_binding_size.min(d.limits().max_buffer_size);
     // queue_connection and the shadow stages use blocker nodes for ordered
     // shadow hits, field hits, propagation and segments with a solid owner.
@@ -2761,25 +4472,39 @@ pub(crate) fn record(
     // reuse their blocker prefix. The photon map still has its own suffix.
     let initial_boundary = !s.camera_exterior;
     let camera_words = layout::CAMERA_CROSSING_WORDS * rays_table.occupancy_solid_count.min(REG_CAMERA_SOLID_BATCH)
-        * u32::from(initial_boundary || s.photon_bounds.is_some());
+        * u32::from(initial_boundary || photon_caustics);
     let blocker_words = shadow_blocker_words.max(u64::from(camera_words));
-    // Bucket heads and one linked record per emitted path share the blocker binding.
+    let pixel_count = u64::from(width) * u64::from(height);
+    let target_photons = photon_target_count(pixel_count, samples, s.dispersion_only || s.spectral);
+    // Source prefix, fast-skip metadata header + L1 bucket occupancy bitmap, bucket heads,
+    // per-bucket deposit counts and one linked record per emitted path share the blocker binding.
     let photon_words = |slots: u32| {
-        use vork_slang::registry::{PHOTON_BUCKETS, PHOTON_IDS, PHOTON_RECORD_WORDS};
-        if s.photon_bounds.is_some() {
-            s.light_plan.capacity() as u64 + 1 + u64::from(PHOTON_BUCKETS + slots.min(PHOTON_IDS) * PHOTON_RECORD_WORDS)
+        if photon_caustics {
+            photon_map_words(s.light_plan.capacity(), target_photons, slots)
         } else { 0 }
     };
-    let output_words = 4 * (1 + u64::from(params.environment[2])) + u64::from(adaptive);
-    // Budget all simultaneously live bindings, including a deferred film row
-    // per slot when samples can batch. Each binding also has its device limit.
-    let working_set = pool::StateLayout {
-        planes: planes + blocker_words + 128 * u64::from(reflecting_lit) + output_words,
-        header_words: header_words + 1 + 128 * u64::from(!reflecting_lit),
-        buckets: bucket_count,
-    };
+    let direct_guides_eligible = guides.is_some() && !adaptive && !medium && params.light_groups[0] == 0;
+    let direct_accumulate_eligible = !adaptive
+        && !authored_outputs
+        && !catcher_film
+        && !medium
+        && output_flags & layout::OUTPUT_CONTROLS_AND_HOLDOUT == 0
+        && params.light_groups[0] == 0
+        && params.light_groups[3] == 0
+        && params.path_passes[0] == 0
+        && !reflecting_lit
+        && s.scene.propagation.is_none()
+        && s.render.motion_blur.as_ref().is_none_or(|shutter| shutter.shutter == 0.)
+        && !s.animation.has_shutter_animation()
+        && s.graph.views.image_renders().next().is_none()
+        && !s.graph.runs(crate::graph::Pass::Controls)
+        && !s.graph.runs(crate::graph::Pass::Depth)
+        && std::env::var_os("VORK_STAGE_PROFILE").is_none();
+    #[cfg(test)]
+    let direct_accumulate_eligible = direct_accumulate_eligible && r.test_path_launches.is_none();
+    let transfer_words = (crate::programs::abi().closure_vec4s() as u64 + 2) * 4;
+    let needs_transfer = trace.queues.authored_surface || reflecting_lit;
     let state_budget = (storage / 4).min(u64::from(u32::MAX));
-    let pixel_count = u64::from(width) * u64::from(height);
     let bound = slot_bound(s, r, view).context("path pipeline installed")?;
     // The interior arena is sized from the view extent (interior_reservation).
     debug_assert!(view.extent == [width, height], "path target differs from its view extent");
@@ -2804,93 +4529,230 @@ pub(crate) fn record(
             "reduce overlapping glass geometry"));
         limit.min(slots.min(u64::from(u32::MAX)) as u32)
     } else { limit };
-    let slot_limit = pool::capacity_while(limit, |slots| {
-        let photons = photon_words(slots);
-        working_set.output_start(slots) + photons <= r.planning_memory(r.device_memory) / 16 / 4
-            && 1 + blocker_words * u64::from(slots) + photons <= storage / 4
-            && (!reflecting_lit || u64::from(slots) <= storage / 512)
-    });
-    // Nested worlds use installation-local transients under their own submission lock.
-    // Reserve only slots their picture can occupy, including all batched samples.
-    let slot_limit = if s.nested_world { u64::from(slot_limit).min(bound.live(pixel_count)) as u32 } else { slot_limit };
-    let capacity = layout.capacity(slot_limit,state_budget);
-    anyhow::ensure!(capacity > 0, "lit receiver connections exceed the GPU pool or dispatch limit");
-    let sample_batch = if bound.batch > 1 && pixel_count <= u64::from(capacity)
-        && output_flags & layout::OUTPUT_CONTROLS_AND_HOLDOUT == 0 && guides.is_none() {
-        layout.batch_size(capacity, pixel_count, output_words, state_budget, bound.batch)
-    } else { 1 };
-    // Keep the original sample planes and their frame uniforms. Only the
-    // spatial extent of each transport launch follows the measured time.
-    let capacity_limit = capacity.min(pixel_count.saturating_mul(u64::from(sample_batch)).min(u64::from(u32::MAX)) as u32);
-    debug_assert!(u64::from(capacity_limit) <= bound.live(pixel_count), "admission exceeds its slot bound");
-    let recorded_limit = TileBudget::capacity(&view.path_budget, capacity_limit);
-    // Cover the image before adding another plane. Each full-image tile then
-    // measures the same mix of pixels, even for a locally expensive camera.
-    let plane_limit = (u64::from(recorded_limit) / pixel_count).max(1) as u32;
-    let planes_per_tile = sample_batch.div_ceil(sample_batch.div_ceil(plane_limit));
-    let pixels_per_tile = recorded_limit / planes_per_tile;
-    let tile_width = width.div_ceil(width.div_ceil(pixels_per_tile));
-    let rows = height.div_ceil(height.div_ceil(pixels_per_tile / tile_width));
-    let mut stages=Vec::new();
-    {
-        let queues = trace.queues;
-        for reference in 0..=usize::from(catcher_film) {
-            let start=reference*rounds;
-            stages.push((start,6));
-            if adaptive && sample_batch == 1 && reference==0 { stages.push((start,23)); }
-            stages.push((start,if reference==0 {1} else {31}));
-            if initial_boundary { stages.push((start,13)); }
-            for round in 0..scheduled_rounds {
-                let step=start+round;
-                for mode in stages::ROUND {
-                    if mode==stages::FIRST_OUTPUTS_STAGE && (!first_outputs || reference!=0) { continue; }
-                    if queues.installs(mode, medium) { stages.push((step,mode)); }
-                }
-                if catcher_film { stages.push((step,18)); }
-                if catcher_film && adaptive && sample_batch == 1 && reference==0 { stages.push((step,24)); }
-                if reflecting_lit {
-                    for mode in stages::ROUND {
-                        if PathStage::of(mode).lit_marker.is_some() && queues.installs(mode, medium) { stages.push((step,64+mode)); }
-                    }
-                    if catcher_film { stages.push((step,64+18)); }
-                    if catcher_film && adaptive && sample_batch == 1 && reference==0 { stages.push((step,64+24)); }
-                }
+    let per_sample_outputs = output_flags & layout::OUTPUT_INLINE_CONTROLS != 0
+        || params.light_groups[3] != 0
+        || params.path_passes[0] & (layout::PASS_LIGHTING | layout::PASS_EXTRA_GUIDES) != 0;
+    let plan_budget = r.planning_memory(r.device_memory) / 16 / 4;
+    let output_cap = (plan_budget / 4).min(state_budget / 4).min(64 << 20);
+    let batch_limit = bound.batch_for(pixel_count);
+    let live_bound = bound.live(pixel_count).max(if photon_caustics { u64::from(target_photons) } else { 0 });
+    struct BatchPlan {
+        env_guides: u32,
+        rare_planes: u32,
+        tail_planes: u32,
+        batch_output_words: u64,
+        direct_pixel_words: u64,
+        layout: pool::StateLayout,
+        capacity: u32,
+        needs_refill: bool,
+        sample_batch: u32,
+    }
+    let plan_batch = |allow_direct: bool, packed_guides: bool, direct_env: bool| -> Result<BatchPlan> {
+        let env_guides = layout::GUIDE_PLANES * u32::from(guides.is_some() && !packed_guides);
+        let rare_planes = base_rare_planes + 3 * u32::from(direct_env);
+        let optional_tail_planes = path_queue_tail::FIRST_OUTPUT_PLANES * u32::from(first_outputs && !packed_guides)
+            + base_optional_tail_planes
+            + 2;
+        let tail_planes = open_lighting_planes.checked_add(optional_tail_planes)
+            .context("path queue tail exceeds address space")?;
+        let planes = base_planes + u64::from(env_guides) + u64::from(rare_planes) + u64::from(tail_planes);
+        let direct_pixel_words = if !allow_direct { 0 } else if packed_guides { 8 } else { 4 };
+        let output_words = if allow_direct {
+            0
+        } else {
+            4 * (1 + u64::from(params.environment[2])) + u64::from(adaptive)
+                + u64::from(env_guides) * u64::from(!direct_guides_eligible)
+                + 3 * u64::from(params.light_groups[0])
+                + u64::from(medium)
+        };
+        let layout = pool::StateLayout { planes, buckets: bucket_count, header_words };
+        // Budget all simultaneously live bindings, including a deferred film row
+        // per slot when samples can batch. Each binding also has its device limit.
+        let working_set = pool::StateLayout {
+            planes: planes + blocker_words + transfer_words * u64::from(needs_transfer) + output_words,
+            header_words: header_words + 1 + transfer_words * u64::from(!needs_transfer),
+            buckets: bucket_count,
+        };
+        let sample_batch = if pixel_count > 0 {
+            if per_sample_outputs {
+                1
+            } else {
+                let aligned_cap = if adaptive {
+                    adaptive_pilot(samples as usize).unwrap_or(1) as u32
+                } else {
+                    samples.min(64)
+                };
+                let mem_samples = stream_batch_limit(pixel_count, output_words, output_cap, direct_pixel_words);
+                let photon_batch_cap = if photon_caustics && samples >= 32 { batch_limit } else { bound.batch };
+                mem_samples.min(aligned_cap).min(photon_batch_cap).max(1)
             }
+        } else { 1 };
+        let batch_output_words = if sample_batch > 1 {
+            if allow_direct {
+                direct_pixel_words * pixel_count
+            } else {
+                u64::from(sample_batch) * pixel_count * output_words
+            }
+        } else { 0 };
+        let total_batch_work = pixel_count.saturating_mul(u64::from(sample_batch));
+        let work_bound = total_batch_work.max(if photon_caustics { u64::from(target_photons) } else { 0 });
+        // Never allocate more live slots than the batch (or photon pass) can occupy.
+        let cap_bound = limit
+            .min(live_bound.min(u64::from(u32::MAX)) as u32)
+            .min(work_bound.min(u64::from(u32::MAX)) as u32);
+        #[cfg(test)]
+        let cap_bound = r.test_path_launches.as_ref().map_or(cap_bound, |test| {
+            cap_bound.min(test.lock().unwrap().max_rays.max(1))
+        });
+        // Participating media carry large per-slot tracking and light-point
+        // state scattered across every bounce; keeping the active streaming
+        // pool within a 96 MiB working set avoids L2 thrashing while still
+        // saturating the GPU across all streamed samples.
+        let avail_plan = plan_budget
+            .saturating_sub(batch_output_words)
+            .min(if medium { 24u64 << 20 } else { u64::MAX });
+        let avail_state = state_budget.saturating_sub(batch_output_words);
+        let slot_limit = admit_path_slots(
+            cap_bound, &working_set, avail_plan, blocker_words, storage,
+            transfer_words, needs_transfer, &photon_words,
+        );
+        let capacity = layout.capacity(slot_limit, avail_state);
+        anyhow::ensure!(capacity > 0, "lit receiver connections exceed the GPU pool or dispatch limit");
+        debug_assert!(u64::from(capacity) <= live_bound, "admission exceeds its slot bound");
+        let needs_refill = total_batch_work > u64::from(capacity);
+        Ok(BatchPlan {
+            env_guides,
+            rare_planes,
+            tail_planes,
+            batch_output_words,
+            direct_pixel_words,
+            layout,
+            capacity,
+            needs_refill,
+            sample_batch,
+        })
+    };
+    let packed_eligible = direct_accumulate_eligible
+        && direct_guides_eligible
+        && !needs_first_outputs_stage
+        && 8 * pixel_count <= output_cap;
+    let direct_env_eligible = direct_accumulate_eligible && camera_environment_slot.is_some();
+    let mut plan = plan_batch(direct_accumulate_eligible, packed_eligible, direct_env_eligible)?;
+    let mut direct_accumulate = direct_accumulate_eligible && plan.sample_batch > 1;
+    let mut direct_packed_guides = packed_eligible && direct_accumulate;
+    if !direct_accumulate && (packed_eligible || direct_env_eligible) {
+        plan = plan_batch(false, false, false)?;
+        direct_accumulate = false;
+        direct_packed_guides = false;
+    }
+    let direct_guides = if direct_accumulate {
+        direct_packed_guides
+    } else {
+        direct_guides_eligible && plan.sample_batch > 1
+    };
+    params.environment[3] = plan.env_guides;
+    let BatchPlan {
+        rare_planes,
+        tail_planes,
+        batch_output_words,
+        direct_pixel_words,
+        layout,
+        capacity,
+        needs_refill,
+        sample_batch,
+        ..
+    } = plan;
+    // Zero-refill batches without adaptive skipping, containment, or media
+    // launch a dense contiguous camera queue on round 0 (matte.w == 0).
+    let dense_camera = !needs_refill && !adaptive && !initial_boundary && !medium && !trace.queues.volume_emitters;
+    let mut stages = Vec::new();
+    let queues = trace.queues;
+    let eye_round: Vec<u32> = stages::ROUND.into_iter()
+        .filter(|&mode| !(mode == stages::FIRST_OUTPUTS_STAGE && !needs_first_outputs_stage) && queues.installs(mode, medium))
+        .collect();
+    stages.push((0, 6));
+    stages.push((0, 1));
+    let push_eye_round = |stages: &mut Vec<(usize, u32)>, round: usize| {
+        if initial_boundary { stages.push((round, 13)); }
+        for &mode in &eye_round { stages.push((round, mode)); }
+        if catcher_film { stages.push((round, 18)); }
+        if reflecting_lit {
+            for &mode in &eye_round {
+                if PathStage::of(mode).lit_marker.is_some() { stages.push((round, 64 + mode)); }
+            }
+            if catcher_film { stages.push((round, 64 + 18)); }
+        }
+        stages.push((round, layout::MARKER_RESET_ROUND));
+        if needs_refill { stages.push((round, layout::MARKER_REFILL_CAMERA)); }
+    };
+    let mut first_even_split = if dense_camera {
+        let start = stages.len();
+        push_eye_round(&mut stages, 0);
+        Some((start, stages.len()))
+    } else { None };
+    let even_start = stages.len();
+    push_eye_round(&mut stages, 0);
+    let odd_start = stages.len();
+    push_eye_round(&mut stages, 1);
+    let mut stream_split = (even_start, odd_start, stages.len());
+    let mut catcher_split = None;
+    if catcher_film {
+        let c_init = stages.len();
+        stages.push((rounds, 6));
+        stages.push((rounds, 31));
+        let c_even = stages.len();
+        let mut c_odd = c_even;
+        for round in 0..2 {
+            let step = rounds + round;
+            if initial_boundary { stages.push((step, 13)); }
+            for &mode in &eye_round {
+                if mode == stages::FIRST_OUTPUTS_STAGE { continue; }
+                stages.push((step, mode));
+            }
+            stages.push((step, 18));
+            if reflecting_lit {
+                for &mode in &eye_round {
+                    if PathStage::of(mode).lit_marker.is_some() { stages.push((step, 64 + mode)); }
+                }
+                stages.push((step, 64 + 18));
+            }
+            stages.push((step, layout::MARKER_RESET_ROUND));
+            if round == 0 { c_odd = stages.len(); }
+        }
+        let c_resume = stages.len();
+        if needs_refill {
+            stages.push((1, layout::MARKER_RESET_ROUND));
+            stages.push((1, layout::MARKER_REFILL_CAMERA));
+        }
+        catcher_split = Some((c_init, c_even, c_odd, c_resume, stages.len()));
+    }
+    let mut photon_split = None;
+    if photon_caustics {
+        let (light, split) = stages::stream_light_pass(&eye_round);
+        let count = light.len();
+        stages.splice(..0, light);
+        photon_split = Some(split);
+        if let Some((a, b)) = first_even_split {
+            first_even_split = Some((a + count, b + count));
+        }
+        stream_split = (stream_split.0 + count, stream_split.1 + count, stream_split.2 + count);
+        if let Some((a, b, c, d, e)) = catcher_split {
+            catcher_split = Some((a + count, b + count, c + count, d + count, e + count));
         }
     }
-    let photon_stages=if s.photon_bounds.is_some() {
-        let light=stages::light_pass(&stages, s.camera_exterior);
-        let count=light.len();
-        stages.splice(..0,light);
-        count
-    } else {0};
+    let photon_stages = photon_split.map_or(0, |(_, _, end)| end);
+    let publish_start = stages.len();
     if sample_batch > 1 { stages.push((0,7)); }
     let alignment = d.limits().min_uniform_buffer_offset_alignment as usize;
-    let settings_bytes = std::mem::size_of::<PathUniform>()
-        + s.photon_bounds.as_ref().map_or(0, std::mem::size_of_val);
+    let settings_bytes = std::mem::size_of::<PathUniform>();
     let stride = settings_bytes.next_multiple_of(alignment);
-    // tile_chunks emits at least one chunk per leaf tile and plane group.
-    // Refuse before materializing them when even that many records overflow.
     let recording_budget = r.planning_memory(r.device_memory) / 16;
-    recording_fits(leaf_tiles([width, height], [tile_width, rows], planes_per_tile, sample_batch),
-        stages.len(), stride, recording_budget)?;
-    // Before any measurement, the first plane group runs in cold leaves and
-    // times the whole image. Later groups may then run as larger blocks.
-    let (tile_chunks, leaves, interleaved) = tile_chunks([width, height], [tile_width, rows], planes_per_tile,
-        sample_batch, render.settings.samples, !view.path_budget.measured(), u64::from(capacity_limit));
-    let grows = tile_chunks.iter().any(|chunk| !chunk.is_leaf());
-    // Admission chooses the tiles and sample batch. Only their live slots
-    // need backing, without padding the tile to the device limit. A growing
-    // recording reserves the whole admitted batch instead: a fast device's
-    // measured recording then reuses this pool rather than allocating a second
-    // one while the other frame slots still hold their cold recordings.
-    let capacity = if grows { capacity_limit }
-        else { tile_chunks.iter().map(|chunk| chunk.rays(sample_batch)).max().unwrap_or(1) };
+    let photon_slots = target_photons.min(capacity);
     let header_offset = layout.header_offset(capacity);
     let output_start = header_offset + header_words;
     // Reset covers the region counters and round headers with a strided loop.
     let reset_width = layout.region_count(capacity).saturating_mul(bucket_count)
-        .max(rounds as u32 * phases as u32 + 1)
+        .max(header_rounds as u32 * phases as u32 + 1)
         .min(trace.max_invocations);
     #[cfg(target_os="macos")]
     let reset_width = {
@@ -2898,91 +4760,105 @@ pub(crate) fn record(
         params.metal_dispatch[1] = width;
         width
     };
-    params.pool = [tile_width*rows, sample_batch, 0, (rounds as u64 * phases) as u32];
+    params.pool = [width * height, sample_batch, 0, (header_rounds as u64 * phases) as u32];
     let stage_buffer = |label, bytes, usage| {
         if s.nested_world { s.transients.buffer(d, label, bytes, usage) }
         else { r.path_pool.buffer(d, label, bytes, usage) }
     };
-    let state_words = output_start + if sample_batch > 1 {
-        u64::from(sample_batch) * pixel_count * output_words
-    } else { 0 };
+    let state_words = output_start + batch_output_words;
+    let map_words = photon_words(photon_slots);
+    let blocker_total_words = 1 + blocker_words * u64::from(capacity) + map_words;
     {
         let header = header_offset as u32 - capacity * ray_planes as u32;
-        if s.scene.propagation.is_some() { params.authored_flight[2]=header; }
+        if s.scene.propagation.is_some() {
+            params.authored_flight[2] = header;
+        } else if photon_caustics {
+            // Native Metal does not expose StructuredBuffer.GetDimensions.
+            params.authored_flight[2] = u32::try_from(blocker_total_words)?;
+        }
         let overflow_start = header - u32::try_from(u64::from(capacity) * overflow_planes)?;
         params.queue_layout = [capacity * receiver_capacity, 0, overflow_start - capacity * tail_planes, overflow_start];
     }
 
-    let chunks = tile_chunks.len();
-    let first_plane = |index: usize| tile_chunks[index].first_plane;
-    let tile = |index: usize| tile_chunks[index].tile();
-    // Every tile has one record per stage, stored tile-major. Pages of whole
-    // tiles keep each buffer and dynamic offset bounded, so a smaller
-    // admission only adds pages: no single allocation grows with the tiles.
-    let page_bytes = SETTINGS_PAGE_BYTES;
-    #[cfg(test)]
-    let page_bytes = r.path_settings_page_bytes.unwrap_or(page_bytes);
-    recording_fits(chunks as u64, stages.len(), stride, recording_budget)?;
-    let page_tiles = uniform_page_tiles(stride as u64, stages.len() as u64, d.limits().max_buffer_size, page_bytes)?;
-    let record_of = |chunk: usize| (chunk % chunks / page_tiles, (chunk % chunks % page_tiles) * stages.len() + chunk / chunks);
-    let mut pages = Vec::with_capacity(chunks.div_ceil(page_tiles));
-    for first in (0..chunks).step_by(page_tiles) {
-        let tiles = first..chunks.min(first + page_tiles);
-        let mut uniforms = vec![0u8; tiles.len() * stages.len() * stride];
-        for chunk in tiles.flat_map(|tile| (0..stages.len()).map(move |stage| stage * chunks + tile)) {
-            let record = record_of(chunk).1;
-            let (round,mode)=stages[chunk/chunks];
-            let light_pass=chunk/chunks<photon_stages;
-            params.sampling[3]=output_flags | (camera_environment_slot.unwrap_or(0) << layout::CAMERA_ENVIRONMENT_SLOT_SHIFT)
-                | u32::from(round>=rounds) * layout::CATCHER_PASS;
-            let round=round%rounds;
-            params.matte[3]=round as u32; params.queue_layout[1]=round as u32 * receiver_capacity;
-            if mode == 6 {
-                // Reset does not consume the per-round RNG offset. Supply the exact
-                // requested extent even when the retained binding is larger.
-                params.queue_layout[1] = u32::try_from(state_words)?;
-                params.sampling[2] |= (rare_planes << layout::CAMERA_PLANES_SHIFT) | u32::from(physical_hair) * layout::PHYSICAL_HAIR
-                    | u32::from(trace.pane_connection) * layout::PANE_RECORDS
-                    | u32::from(open_lighting_planes != 0) * layout::OPEN_LIGHTING
-                    | u32::from(trace.queues.lit_visibility) * layout::LIT_TERMS;
-            }
-            params.propagation[1]=capacity;
-            let stage = PathStage::of(mode%64);
-            params.propagation[2]=if mode>=64 {stage.lit_marker.expect("scheduled in the reflecting-lit phase")} else {stage.marker};
-            params.adaptive[3]=u32::from(adaptive && !light_pass) * layout::ADAPTIVE | u32::from(random_walk) * layout::RANDOM_WALK
-                | u32::from(reflecting_lit) * layout::REFLECTING_LIT | u32::from(mode>=64) * layout::LIT_PHASE
-                | u32::from(trace.builtin_compute) * layout::BUILTIN_GRID;
-            params.propagation[0]=u32::from(light_pass || initial_boundary) * layout::CAMERA_CONTAINMENT
-                | u32::from(medium) * layout::HAS_MEDIA | u32::from(trace.queues.volume_emitters) * layout::VOLUME_SOURCES;
-            params.clamp[2]=(bucket_count as f32).to_bits();
-            params.pool[2]=output_start as u32; params.clamp[3]=(header_offset+round_words*(round as u64*phases+u64::from(mode>=64))) as u32;
-            #[cfg(target_os="macos")]
-            if let Some(word) = stage.queue_word() {
-                params.metal_dispatch[0] = params.clamp[3] + word;
-            }
-            #[cfg(target_os="macos")]
-            {
-                let [first, end] = tile_chunks[chunk % chunks].columns;
-                params.metal_dispatch[2] = end - first;
-            }
-            params.tile = tile(chunk % chunks);
-            params.pool[0] = tile_chunks[chunk % chunks].pixels();
-            params.propagation[0] |= u32::from(stage.walk && rays.walk_tlas.is_some()) * layout::LOCAL_WALK_QUERY;
-            params.boundaries[2] = first_plane(chunk % chunks);
-            // The camera launch initializes only these planes' slots. The pool
-            // may be larger: a cold growing recording reserves the whole batch.
-            params.sampling[0] = tile_chunks[chunk % chunks].planes;
-            if let Some(aperture) = s.photon_bounds.as_ref() {
-                let start = record * stride + std::mem::size_of::<PathUniform>();
-                uniforms[start..record * stride + settings_bytes].copy_from_slice(bytemuck::bytes_of(aperture));
-                params.sampling[2]=(params.sampling[2] & !layout::CAMERA_EXTERIOR) | u32::from(!light_pass && s.camera_exterior) * layout::CAMERA_EXTERIOR;
-                params.sampling[2]=(params.sampling[2] & !layout::PHOTON_PASS) | u32::from(light_pass) * layout::PHOTON_PASS;
-            }
-            uniforms[record * stride..record * stride + std::mem::size_of::<PathUniform>()]
-                .copy_from_slice(bytemuck::bytes_of(&params));
+    recording_fits(1, stages.len(), stride, recording_budget)?;
+    let _ = uniform_page_tiles(stride as u64, stages.len() as u64, d.limits().max_buffer_size, SETTINGS_PAGE_BYTES)?;
+    let mut uniforms = vec![0u8; stages.len() * stride];
+    for (stage_index, &(raw_round, mode)) in stages.iter().enumerate() {
+        let light_pass = stage_index < photon_stages;
+        params.sampling[3] = output_flags | (camera_environment_slot.unwrap_or(0) << layout::CAMERA_ENVIRONMENT_SLOT_SHIFT)
+            | u32::from(raw_round >= rounds) * layout::CATCHER_PASS;
+        let round = (raw_round % rounds) % header_rounds;
+        // matte.w == 0 marks the initial dense camera round (iter 0 of zero-refill);
+        // subsequent ping-pong rounds set matte.w = 1 so closest_slot reads ClosestSlots.
+        let is_first_dense_round = first_even_split.is_some_and(|(a, b)| stage_index >= a && stage_index < b);
+        params.matte[3] = u32::from(!is_first_dense_round);
+        let next_round = 1 - round;
+        params.queue_layout[1] = (header_offset + round_words * (next_round as u64 * phases)) as u32;
+        if mode == 6 {
+            // Reset does not consume the next-round header offset. Supply the exact
+            // requested extent even when the retained binding is larger.
+            params.queue_layout[1] = u32::try_from(state_words)?;
+            params.sampling[2] |= (rare_planes << layout::CAMERA_PLANES_SHIFT) | u32::from(physical_hair) * layout::PHYSICAL_HAIR
+                | u32::from(trace.pane_connection) * layout::PANE_RECORDS
+                | u32::from(trace.thin_sheet_connection) * layout::THIN_SHEET_RECORDS
+                | u32::from(open_lighting_planes != 0) * layout::OPEN_LIGHTING
+                | u32::from(trace.queues.lit_visibility) * layout::LIT_TERMS;
         }
-        pages.push(init(d, "path settings", &uniforms, wgpu::BufferUsages::UNIFORM));
+        params.propagation[1] = capacity;
+        let stage = PathStage::of(mode % 64);
+        params.propagation[2] = if mode >= 64 { stage.lit_marker.expect("scheduled in the reflecting-lit phase") } else { stage.marker };
+        params.adaptive[3] = u32::from(adaptive && !light_pass) * layout::ADAPTIVE | u32::from(random_walk) * layout::RANDOM_WALK
+            | u32::from(reflecting_lit) * layout::REFLECTING_LIT | u32::from(mode >= 64) * layout::LIT_PHASE
+            | u32::from(trace.builtin_compute) * layout::BUILTIN_GRID
+            | u32::from(needs_refill) * layout::STREAM_REFILL
+            | u32::from(direct_accumulate && !light_pass) * layout::DIRECT_ACCUMULATE
+            | u32::from(direct_guides && !light_pass) * layout::DIRECT_GUIDES;
+        params.propagation[0] = u32::from(light_pass || initial_boundary) * layout::CAMERA_CONTAINMENT
+            | u32::from(medium) * layout::HAS_MEDIA | u32::from(trace.queues.volume_emitters) * layout::VOLUME_SOURCES;
+        params.clamp[2] = (bucket_count as f32).to_bits();
+        params.interiors[1] = if trace.queues.sort_surfaces { s.authored_surface_bucket_count } else { 0 };
+        params.interiors[2] = photon_slots;
+        params.interiors[3] = s.objects.len() as u32;
+        params.pool[2] = output_start as u32;
+        params.clamp[3] = (header_offset + round_words * (round as u64 * phases + u64::from(mode >= 64))) as u32;
+        #[cfg(target_os="macos")]
+        if let Some(word) = stage.queue_word() {
+            params.metal_dispatch[0] = params.clamp[3] + word;
+        } else if stage.launch == Launch::StreamRefill {
+            params.metal_dispatch[0] = layout::STREAM_REFILL_DISPATCH;
+        }
+        #[cfg(target_os="macos")]
+        {
+            params.metal_dispatch[1] = if mode == layout::MARKER_RESET_ROUND { (phases * round_words) as u32 } else { reset_width };
+            params.metal_dispatch[2] = if light_pass {
+                width.max(64)
+            } else if needs_refill && mode == layout::MARKER_ADMIT_CAMERA {
+                1024u32.min(capacity)
+            } else {
+                width
+            };
+        }
+        params.tile = [0, 0, 0, 1];
+        params.pool[0] = if light_pass { photon_slots } else { width * height };
+        params.propagation[0] |= u32::from(stage.walk && rays.walk_tlas.is_some()) * layout::LOCAL_WALK_QUERY;
+        params.boundaries[2] = 0;
+        params.sampling[0] = if light_pass { 1 } else { sample_batch };
+        params.sampling[2] = (params.sampling[2] & !layout::PHOTON_CAUSTICS)
+            | u32::from(photon_caustics) * layout::PHOTON_CAUSTICS;
+        if photon_caustics {
+            params.sampling[2] = (params.sampling[2] & !layout::CAMERA_EXTERIOR) | u32::from(!light_pass && s.camera_exterior) * layout::CAMERA_EXTERIOR;
+            params.sampling[2] = (params.sampling[2] & !layout::PHOTON_PASS) | u32::from(light_pass) * layout::PHOTON_PASS;
+            // Photon light passes clear DIRECT_ACCUMULATE and DIRECT_GUIDES. When
+            // direct_packed_guides omitted FIRST_OUTPUT_PLANES from tail_planes,
+            // also clear FIRST_OUTPUTS on light_pass so reset_all's tail_start
+            // check matches host queue_layout.z instead of assuming FirstAccepted.
+            params.sampling[2] = (params.sampling[2] & !layout::FIRST_OUTPUTS)
+                | u32::from(photon_stage_first_outputs(first_outputs, light_pass, direct_packed_guides)) * layout::FIRST_OUTPUTS;
+        }
+        uniforms[stage_index * stride..stage_index * stride + std::mem::size_of::<PathUniform>()]
+            .copy_from_slice(bytemuck::bytes_of(&params));
     }
+    let pages = [init(d, "path settings", &uniforms, wgpu::BufferUsages::UNIFORM)];
     let mut entries = vec![
         entry(10, light_tree.as_entire_binding()),
         entry(0, uniform.as_entire_binding()),
@@ -3018,7 +4894,7 @@ pub(crate) fn record(
     entries.push(entry(19, aovs.as_entire_binding()));
     let unused_guides = guides.is_none().then(|| s.transients.buffer(d,"unused path guides",32,wgpu::BufferUsages::STORAGE));
     entries.push(entry(20,guides.or(unused_guides.as_ref()).unwrap().as_entire_binding()));
-    entries.extend([entry(21,wgpu::BindingResource::TextureView(&controls.post_depth)),entry(22,wgpu::BindingResource::TextureView(&controls.post_normals)),entry(23,wgpu::BindingResource::TextureView(&controls.post_ids))]);
+    entries.extend([entry(21,wgpu::BindingResource::TextureView(&controls.post_depth)),entry(22,wgpu::BindingResource::TextureView(&controls.post_normals)),entry(23,wgpu::BindingResource::TextureView(&controls.post_ids)),entry(32,wgpu::BindingResource::TextureView(&controls.post_motion))]);
     entries.push(entry(24, catcher.as_entire_binding()));
     entries.push(entry(25, pixels.as_entire_binding()));
     entries.push(entry(26, environment_constant.as_entire_binding()));
@@ -3033,15 +4909,11 @@ pub(crate) fn record(
     };
     let unused_moments=(!adaptive).then(||s.transients.buffer(d,"unused path moments",constants::PATH_MOMENT_BYTES,wgpu::BufferUsages::STORAGE));
     let (groups,address,state,header) = {
-        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC;
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         let state=stage_buffer("queued path fields", 4 * state_words, usage);
-        // A cold recording can reserve more pool slots than its largest tile.
-        let map_words = if s.photon_bounds.is_some() {
-            photon_words(tile_chunks.iter().map(Chunk::pixels).max().unwrap_or(0))
-        } else { 0 };
-        let blockers=stage_buffer("queued shadow blocker nodes",(1 + blocker_words * u64::from(capacity) + map_words) * 4,wgpu::BufferUsages::STORAGE);
-        let slots=if reflecting_lit {capacity} else {1};
-        let lit_results=stage_buffer("returned lit closures",u64::from(slots)*512,wgpu::BufferUsages::STORAGE);
+        let blockers=stage_buffer("queued shadow blocker nodes",blocker_total_words * 4,wgpu::BufferUsages::STORAGE);
+        let slots=if needs_transfer {capacity} else {1};
+        let lit_results=stage_buffer("path surface transfer",u64::from(slots)*transfer_words*4,wgpu::BufferUsages::STORAGE);
         entries.push(entry(TraceLayout::LIT_CLOSURES,lit_results.as_entire_binding()));
         entries.push(entry(TraceLayout::BLOCKERS,blockers.as_entire_binding()));
         entries.push(entry(TraceLayout::FILM,pixels.as_entire_binding()));
@@ -3089,13 +4961,10 @@ pub(crate) fn record(
             });
         }
     }
-    let dispatches: Vec<_> = (0..chunks*stages.len()).map(|chunk| {
-        let [x, end_x] = tile_chunks[chunk % chunks].columns;
-        let (rows, planes) = (tile_chunks[chunk % chunks].rows, tile_chunks[chunk % chunks].planes);
-        let (round,mode)=stages[chunk/chunks];
-        let round=round%rounds;
-        let phase=u64::from(mode>=64);
-        let mode=mode%64;
+    let dispatches: Vec<_> = stages.iter().enumerate().map(|(stage_index, &(raw_round, mode))| {
+        let round = (raw_round % rounds) % header_rounds;
+        let phase = u64::from(mode >= 64);
+        let mode = mode % 64;
         let argument_address = |offset: u64| {
             let size = state.size();
             assert!(offset + 12 <= size, "path launch dimensions exceed state binding");
@@ -3103,128 +4972,133 @@ pub(crate) fn record(
         };
         let exe = executables[mode as usize].expect("validated path stage");
         let stage = PathStage::of(mode);
-        let dims={
+        let dims = {
             assert!(state_words <= state_budget && 4 * state_words <= state.size(),
                 "path state columns, headers or sample outputs exceed binding");
             match stage.launch {
-                Launch::Reset => [reset_width,1,1],
-                Launch::CatcherCamera if cfg!(target_os="macos") => [end_x-x,rows,1],
-                Launch::Camera if cfg!(target_os="macos") => [end_x-x,rows,planes],
-                Launch::CatcherCamera => { let args=argument_address(u64::from(layout::CATCHER_DISPATCH)*4); [args as u32,(args>>32) as u32,0] },
-                Launch::Admission => [end_x-x,rows,1],
-                Launch::Camera if chunk/chunks>=photon_stages && adaptive && sample_batch == 1 => {
-                    let args = argument_address(header + (rounds as u64 * phases * round_words + u64::from(layout::QUEUE_SURFACE)) * 4);
-                    [args as u32,(args>>32) as u32,0]
+                Launch::Reset if mode == layout::MARKER_RESET_ROUND => [(phases * round_words) as u32, 1, 1],
+                Launch::Reset => [reset_width, 1, 1],
+                Launch::CatcherCamera if cfg!(target_os="macos") => [width, height, 1],
+                Launch::Camera if stage_index < photon_stages => {
+                    let pw = width.max(64);
+                    [pw, photon_slots.div_ceil(pw).max(1), 1]
                 }
-                Launch::Camera => [end_x-x,rows,planes],
-                Launch::Image => [width,height,1],
+                Launch::Camera if needs_refill => {
+                    let init_x = 1024u32.min(capacity);
+                    [init_x, capacity.div_ceil(init_x), 1]
+                }
+                Launch::Camera => [width, height, sample_batch],
+                Launch::CatcherCamera => {
+                    let args = argument_address(u64::from(layout::CATCHER_DISPATCH) * 4);
+                    [args as u32, (args >> 32) as u32, 0]
+                }
+                Launch::Image => [width, height, 1],
                 Launch::Queue(word) => {
                     let word = u64::from(word);
                     assert!(word + u64::from(layout::DISPATCH_WORDS) <= round_words);
-                    let args = argument_address(header + ((round as u64*phases+phase)*round_words + word)*4);
-                    [args as u32,(args>>32) as u32,0]
+                    let args = argument_address(header + ((round as u64 * phases + phase) * round_words + word) * 4);
+                    [args as u32, (args >> 32) as u32, 0]
+                }
+                Launch::StreamRefill => {
+                    let args = argument_address(u64::from(layout::STREAM_REFILL_DISPATCH) * 4);
+                    [args as u32, (args >> 32) as u32, 0]
                 }
             }
         };
-        let (page, record) = record_of(chunk);
         #[allow(unused_mut)]
-        let mut dispatch = crate::graph::Dispatch::path_trace(exe.clone(), groups[page].clone(),
-            material.clone(), hits.clone(), u32::try_from(record * stride).expect("paged uniform offset"), dims);
+        let mut dispatch = crate::graph::Dispatch::path_trace(exe.clone(), groups[0].clone(),
+            material.clone(), hits.clone(), u32::try_from(stage_index * stride).expect("uniform offset"), dims);
         #[cfg(any(target_os="linux",target_os="windows"))]
-        if trace.builtin_compute && matches!(mode, 0 | 19) {
+        if let Some((back, fallback_only)) = trace.compute_dispatch_back(mode, stage.flight.uses(trace.queues.propagation)) {
             use ash::vk::Handle;
             let buffer = unsafe { state.as_hal::<wgpu::hal::api::Vulkan>() }.unwrap();
             let handle = buffer.raw_buffer().as_raw();
-            let word = round_words - u64::from(if mode == 0 { layout::COMPUTE_SURFACE_BACK } else { layout::COMPUTE_WALK_EXIT_BACK });
+            let word = round_words - u64::from(back);
             let offset = header + ((round as u64 * phases + phase) * round_words + word) * 4;
-            dispatch.native_dispatch = Some([handle as u32, (handle >> 32) as u32,
-                u32::try_from(offset).expect("path state binding limit")]);
+            let packed = [handle as u32, (handle >> 32) as u32,
+                u32::try_from(offset).expect("path state binding limit")];
+            if fallback_only && exe.deferred() {
+                dispatch.fallback_dispatch = Some(packed);
+            } else {
+                dispatch.native_dispatch = Some(packed);
+            }
         }
         #[cfg(target_os="macos")]
-        if stage.queue_word().is_some() {
-            dispatch.metal_args = Some(metal_args[page].clone());
+        if stage.queue_word().is_some() || stage.launch == Launch::StreamRefill {
+            dispatch.metal_args = Some(metal_args[0].clone());
         }
-        // The initial reset admits the tile. The eye pass after photons and
-        // the catcher reference reset queues within that same admitted tile.
-        let starts_tile = chunk < chunks;
-        let dispatch=dispatch.at_path_stage(round,mode,chunk%chunks,starts_tile);
-        if stage.controls {targets(dispatch)} else {dispatch}
+        let dispatch = dispatch.at_path_stage(round, mode, 0, stage_index == 0);
+        if stage.controls { targets(dispatch) } else { dispatch }
     }).collect();
     let pilot_dispatch = |moments: &wgpu::Buffer| {
         variance_dispatch(r, moments, width, height, samples, quality.adaptive.noise_threshold)
     };
     {
-        // Timings have one timestamp pair per name per sample. A profile run
-        // isolates one stage in every round. The ordinary frame uses one pair
-        // per round, including all of its upkeep.
-        let bands = vec![(state, header)];
-        // Before Apple9, software curve traversal can run outside the reported
-        // dispatch timestamp interval. Queue completion includes that work.
-        #[cfg(target_os = "macos")]
-        let host_timed = s.draws.iter().any(|draw| draw.curves.is_some()) && {
-            use objc2_metal::{MTLDevice, MTLGPUFamily};
-            unsafe { d.as_hal::<wgpu::hal::api::Metal>() }
-                .is_some_and(|metal| !metal.raw_device().supportsFamily(MTLGPUFamily::Apple9))
-        };
-        #[cfg(not(target_os = "macos"))]
-        let host_timed = false;
-        let tiles = TileBudget {
-            cost: view.path_budget.clone(), host_timed, limit: capacity_limit, recorded: recorded_limit,
-            leaf: tile_width * rows * planes_per_tile, chunks: tile_chunks, leaves, grows, interleaved,
-        };
+        let clear_guides = guides.is_some() && !direct_packed_guides && (direct_accumulate || direct_guides);
+        let direct_clear = (direct_accumulate || direct_guides).then(|| crate::graph::DirectClear {
+            beauty: direct_accumulate.then(|| (state.clone(), 4 * output_start, 4 * direct_pixel_words * pixel_count)),
+            guides: clear_guides.then(|| guides.expect("direct guides require guide buffer").clone()),
+            aovs: (direct_accumulate && params.environment[2] > 0).then(|| aovs.clone()),
+        });
         let feedback = std::sync::Arc::new(crate::graph::PathFeedback::new(
-            d, bands, address, sample_batch as usize, tiles,
-        ));
-        let selected = std::env::var("VORK_STAGE_PROFILE").ok().and_then(|s| s.parse::<u32>().ok());
-        // Reference renders can schedule more rounds than the per-round query
-        // budget. Their tail shares a timing interval while keeping feedback
-        // and command recording at round boundaries.
-        const TIMED_ROUNDS: usize = 22;
-        let group_tiled = cfg!(target_os="macos") && chunks > 1 && selected.is_none();
-        // A round ends at its step's last stage in the light pass or the eye pass.
-        let ends_round = |index: usize| stages.get(index + 1)
-            .is_none_or(|&(step, mode)| step != stages[index].0 || index + 1 == photon_stages || mode == 7);
-        let mut pending=Vec::new();
-        for tile in 0..chunks {
-            for (index,stage) in dispatches.chunks(chunks).enumerate() {
-                let band=&stage[tile..tile+1];
-                let (round,mode)=stages[index];
-
-                let reference = round >= rounds;
-                let round = round % rounds;
-                if mode == 7 {
-                    if tile + 1 != chunks { continue; }
-                    let name = crate::constants::GPU_SPANS[75];
-                    recorder.compute(crate::graph::Pass::Path,name,name,false,band.to_vec());
-                    recorder.feedback_last(r,Some(feedback.clone()));
-                    continue;
-                }
-                if round < TIMED_ROUNDS && !reference && selected==Some(mode) {
-                    if !pending.is_empty() {
-                        let name=crate::constants::GPU_SPANS[32+round];
-                        recorder.compute(crate::graph::Pass::Path,name,name,false,std::mem::take(&mut pending));
-                        recorder.feedback_last(r,Some(feedback.clone()));
-                    }
-                    let name=crate::constants::GPU_SPANS[76+round];
-                    recorder.compute(crate::graph::Pass::Path,name,name,false,band.to_vec());
-                    recorder.feedback_last(r,Some(feedback.clone()));
-                } else { pending.extend_from_slice(band); }
-                let end_of_round = ends_round(index);
-                let flush = if group_tiled {
-                    finish_tiled_group(pending.len(), end_of_round, round + 1, scheduled_rounds)
-                } else { end_of_round };
-                if flush && !pending.is_empty() {
-                    let name=if chunks>1 {crate::constants::GPU_SPANS[32]} else if round>=TIMED_ROUNDS {"queue tail"} else {crate::constants::GPU_SPANS[if reference {54+round} else if selected.is_some(){98+round}else{32+round}]};
-                    recorder.compute(crate::graph::Pass::Path,name,name,false,std::mem::take(&mut pending));
-                    recorder.feedback_last(r,Some(feedback.clone()));
-                }
-            }
-            if host_timed || feedback.tiles.closes_contiguous_image(tile) { recorder.time_completed_path_tile(); }
+            d, Some(state), address, sample_batch as usize, view.path_probe.clone(),
+        ).with_direct(direct_accumulate, direct_clear));
+        let profile = std::env::var("VORK_STAGE_PROFILE").ok().and_then(|s| {
+            if s == "queues" { Some(crate::graph::StreamStageProfile::Queues) }
+            else { s.parse::<u32>().ok().map(crate::graph::StreamStageProfile::Mode) }
+        });
+        let (even_start, odd_start, odd_end) = stream_split;
+        let init_end = first_even_split.map_or(even_start, |(start, _)| start);
+        let photon = photon_split.map(|(p_even, p_odd, p_end)| crate::graph::PhotonWavefront {
+            init: dispatches[..p_even].to_vec(),
+            even: dispatches[p_even..p_odd].to_vec(),
+            odd: dispatches[p_odd..p_end].to_vec(),
+        });
+        let catcher = catcher_split.map(|(c_init, c_even, c_odd, c_resume, c_end)| crate::graph::CatcherWavefront {
+            init: dispatches[c_init..c_even].to_vec(),
+            even: dispatches[c_even..c_odd].to_vec(),
+            odd: dispatches[c_odd..c_resume].to_vec(),
+            resume: dispatches[c_resume..c_end].to_vec(),
+            dispatch_offset: u64::from(layout::CATCHER_DISPATCH) * 4,
+        });
+        let init = dispatches[photon_stages..init_end].to_vec();
+        let first_even = first_even_split.map(|(a, b)| dispatches[a..b].to_vec());
+        let even = dispatches[even_start..odd_start].to_vec();
+        let odd = dispatches[odd_start..odd_end].to_vec();
+        let stream = crate::graph::StreamWavefront {
+            photon,
+            catcher,
+            first_even,
+            even,
+            odd,
+            needs_refill,
+            capacity,
+            pixel_count,
+            scheduled_rounds,
+            adaptive_pilot: adaptive.then(|| adaptive_pilot(samples as usize).unwrap()),
+            cursor_offset: u64::from(layout::STREAM_CURSOR) * 4,
+            header_offsets: [
+                header + u64::from(layout::QUEUE_CLOSEST) * 4,
+                header + (phases * round_words + u64::from(layout::QUEUE_CLOSEST)) * 4,
+            ],
+            boundary_offsets: initial_boundary.then_some([
+                header + u64::from(layout::QUEUE_CAMERA_BOUNDARY) * 4,
+                header + (phases * round_words + u64::from(layout::QUEUE_CAMERA_BOUNDARY)) * 4,
+            ]),
+            profile,
+        };
+        let name = crate::constants::GPU_SPANS[32];
+        recorder.compute(crate::graph::Pass::Path, name, name, false, init);
+        recorder.feedback_last(r, Some(feedback.clone()));
+        recorder.stream_last(stream);
+        if sample_batch > 1 {
+            let publish = dispatches[publish_start..].to_vec();
+            let name = crate::constants::GPU_SPANS[75];
+            recorder.compute(crate::graph::Pass::Path, name, name, false, publish);
+            recorder.feedback_last(r, Some(feedback.clone()));
         }
         if adaptive {
-            let pilot = pilot_dispatch(moments.as_ref().unwrap());
-            if sample_batch > 1 { recorder.path_pilot(pilot); }
-            else { recorder.staged_path_pilot(pilot); }
+            recorder.path_pilot(pilot_dispatch(moments.as_ref().unwrap()));
         }
     }
     Ok(())
@@ -3235,7 +5109,7 @@ mod tests {
     #[cfg(any(target_os="linux",target_os="windows"))]
     #[test]
     fn builtin_surface_with_an_installed_bank_keeps_other_stages_callables() -> anyhow::Result<()> {
-        use crate::slang_forward::{PathTarget, SURFACE_STAGE};
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, PathTarget, SURFACE_STAGE};
         use serde_json::json;
         let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
             crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
@@ -3243,10 +5117,12 @@ mod tests {
         let store = tempfile::tempdir()?;
         let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
         let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
-        let mut keys = Vec::new();
+        let mut surface_keys = Vec::new();
         // The triangle uses slot zero. Both bindings install a bank containing
         // the same authored program, including when only slot one names it.
-        for (slots, compute) in [(["white", "red"], true), (["red", "white"], false)] {
+        // Surface shading stays on the single fixed compute stage with zero
+        // callables; authored evaluation lives in AUTHORED_SURFACE_STAGE.
+        for (slots, authored_queue) in [(["white", "red"], false), (["red", "white"], true)] {
             let mut doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
                 "version": 2,
                 "geometry": {"tri": {"topology": "triangles", "attributes": {"POSITION": {
@@ -3262,22 +5138,28 @@ mod tests {
             let installed = super::INSTALLED_STAGES.take().unwrap();
             result?;
             assert!(!installed.is_empty());
-            for (scene, programs, _) in installed {
+            for (scene, programs, queues) in installed {
                 assert!(programs.callable_count() > 0);
                 // Even the reachable authored record is cached at ordinary
                 // positions. Its callable handles hits outside the proof domain.
                 assert!(scene.direct_surface_slots.is_empty());
-                let bank = scene.path_stage_key_units(&target, &programs, SURFACE_STAGE, false)?;
-                let caller = bank[0].as_ref().expect("fixed Surface stage");
-                assert_eq!(caller.builtin_compute, compute);
-                assert_eq!(bank.len() - 1, programs.callable_count() as usize);
-                assert!(bank[1..].iter().all(Option::is_none));
-                keys.push((compute, caller.bytes.clone()));
+                assert_eq!(queues.authored_surface, authored_queue);
+                let surface = scene.path_stage_key_units(&target, &programs, SURFACE_STAGE, false)?;
+                let caller = surface[0].as_ref().expect("fixed Surface stage");
+                assert!(caller.builtin_compute, "SURFACE_STAGE stays on fixed compute");
+                assert_eq!(surface.len(), 1, "SURFACE_STAGE has zero callables");
+                surface_keys.push(caller.bytes.clone());
+                assert!(!scene.vm_material_stage, "authored materials install native callables");
+                let native_authored = scene.path_stage_key_units(&target, &programs, AUTHORED_SURFACE_STAGE, false)?;
+                let native_caller = native_authored[0].as_ref().expect("native AuthoredSurface stage");
+                assert!(!native_caller.builtin_compute);
+                assert_eq!(native_authored.len() - 1, programs.callable_count() as usize);
+                assert!(native_authored[1..].iter().all(Option::is_none));
             }
         }
-        let compute_key = keys.iter().find(|(c, _)| *c).map(|(_, k)| k);
-        let raygen_key = keys.iter().find(|(c, _)| !*c).map(|(_, k)| k);
-        assert_ne!(compute_key, raygen_key);
+        assert_eq!(surface_keys.len(), 2);
+        assert_eq!(surface_keys[0], surface_keys[1],
+            "Vulkan SURFACE_STAGE shares one fixed compute engine across built-in and authored scenes");
         assert!(std::fs::read_dir(store.path())?.next().is_none(),
             "key inspection must not compile into the test cache");
         Ok(())
@@ -3285,29 +5167,150 @@ mod tests {
 
     #[cfg(any(target_os="linux",target_os="windows"))]
     #[test]
-    fn vulkan_setup_covers_both_surface_specular_responses() -> anyhow::Result<()> {
-        use crate::slang_forward::{PathTarget, SURFACE_STAGE};
+    fn vulkan_setup_warms_one_surface_and_ships_both_specular_responses() -> anyhow::Result<()> {
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, PathTarget, SURFACE_STAGE};
         let store = tempfile::tempdir()?;
         let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
         let programs = crate::programs::Programs::default();
-        let jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], false)?;
-        for callable in [false, true] {
-            let surface = jobs.iter().filter(|(scene, mode, flight)|
-                *mode == SURFACE_STAGE && !flight && scene.surface_calls.unwrap_or(false) == callable);
-            let ordinary = surface.clone().find(|(scene, _, _)| !scene.gltf_dielectric_specular)
-                .expect("setup covers ordinary surface shading");
-            let key = |scene: &crate::slang_forward::SlangScene| scene.path_stage_engine_key(&target, &programs, SURFACE_STAGE, false);
-            let mut tagged = ordinary.0.as_ref().clone();
-            tagged.gltf_dielectric_specular = true;
-            let tagged_key = key(&tagged)?.expect("fixed glTF Surface");
-            assert_ne!(key(&ordinary.0)?, Some(tagged_key.clone()));
-            let mut prepared = false;
-            for (scene, _, _) in surface.filter(|(scene, _, _)| scene.gltf_dielectric_specular) {
-                if key(scene)?.as_ref() == Some(&tagged_key) { prepared = true; break; }
-            }
-            assert!(prepared, "glTF specular Surface was missing at setup, callable={callable}");
+        let common = super::setup_jobs(wgpu::Backend::Vulkan, &[], false)?;
+        let all = super::setup_jobs(wgpu::Backend::Vulkan, &[], true)?;
+        let key = |scene: &crate::slang_forward::SlangScene, flight|
+            scene.path_stage_engine_key(&target, &programs, SURFACE_STAGE, flight)?
+                .ok_or_else(|| anyhow::anyhow!("expected a fixed Surface"));
+        let mut shipped = std::collections::HashSet::new();
+        for (scene, mode, flight) in &all {
+            if *mode == SURFACE_STAGE { shipped.insert(key(scene, *flight)?); }
         }
+        let mut layouts = std::collections::BTreeSet::new();
+        for (general, mode, flight) in &common {
+            if *mode != SURFACE_STAGE { continue; }
+            layouts.insert(general.surface_calls.unwrap_or(false));
+            assert!(general.gltf_dielectric_specular);
+            let mut ordinary = general.as_ref().clone();
+            ordinary.gltf_dielectric_specular = false;
+            let specialized = key(&ordinary, *flight)?;
+            assert_ne!(key(general, *flight)?, specialized);
+            assert!(shipped.contains(&specialized), "missing portable specialization: {specialized}");
+        }
+        assert_eq!(layouts, [false].into());
+        assert!(common.iter().any(|(_, mode, flight)| *mode == AUTHORED_SURFACE_STAGE && !flight),
+            "setup covers fixed AuthoredSurface callable caller");
         Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn reuse_warmed_surface_prefers_warmed_general_without_compiling_ordinary() {
+        use super::{StageCode, reuse_warmed_surface};
+        let ordinary = StageCode::new(vec![1], true);
+        let general = StageCode::new(vec![2], true);
+
+        // Ordinary missing from disk or driver cache, general warmed -> reuse general.
+        let picked = reuse_warmed_surface(
+            || None,
+            || Some(general.clone()),
+            |unit| unit.digest == general.digest,
+        ).expect("warmed general surface");
+        assert_eq!(picked.digest, general.digest);
+
+        // Ordinary itself warmed -> keep ordinary without falling back to general.
+        let picked = reuse_warmed_surface(
+            || Some(ordinary.clone()),
+            || Some(general.clone()),
+            |unit| unit.digest == ordinary.digest || unit.digest == general.digest,
+        ).expect("warmed ordinary surface");
+        assert_eq!(picked.digest, ordinary.digest);
+
+        // Neither known in driver cache -> return None so caller compiles ordinary.
+        assert!(reuse_warmed_surface(
+            || None,
+            || Some(general.clone()),
+            |_| false,
+        ).is_none());
+    }
+
+    #[test]
+    fn general_surface_candidates_and_boundary_compute_predicate() {
+        use crate::slang_forward::{CLOSEST_STAGE, PHOTON_GATHER_STAGE, PHOTON_SURFACE_STAGE, SURFACE_STAGE, SlangScene};
+
+        let mut boundary = SlangScene::queued_mesh();
+        assert!(!super::is_boundary_compute_stage(&boundary, 14));
+        boundary.boundary_compute = true;
+        assert!(super::is_boundary_compute_stage(&boundary, 14));
+        assert!(!super::is_boundary_compute_stage(&boundary, SURFACE_STAGE));
+        assert!(!super::is_boundary_compute_stage(&boundary, CLOSEST_STAGE));
+
+        #[cfg(any(target_os="linux",target_os="windows"))]
+        {
+            let mut env_only = SlangScene::queued_mesh();
+            env_only.gltf_dielectric_specular = false;
+            env_only.no_local_surface_sources = true;
+            assert!(super::can_generalize_surface(&env_only, SURFACE_STAGE));
+            let candidates = super::general_surface_candidates(&env_only, SURFACE_STAGE);
+            assert_eq!(candidates.len(), 2);
+            assert!(candidates[0].gltf_dielectric_specular && candidates[0].no_local_surface_sources);
+            assert!(candidates[1].gltf_dielectric_specular && !candidates[1].no_local_surface_sources);
+
+            let mut local_only = SlangScene::queued_mesh();
+            local_only.gltf_dielectric_specular = false;
+            local_only.no_local_surface_sources = false;
+            assert!(super::can_generalize_surface(&local_only, SURFACE_STAGE));
+            let candidates = super::general_surface_candidates(&local_only, SURFACE_STAGE);
+            assert_eq!(candidates.len(), 1);
+            assert!(candidates[0].gltf_dielectric_specular && !candidates[0].no_local_surface_sources);
+
+            let mut gltf_env = SlangScene::queued_mesh();
+            gltf_env.gltf_dielectric_specular = true;
+            gltf_env.no_local_surface_sources = true;
+            assert!(super::can_generalize_surface(&gltf_env, SURFACE_STAGE));
+            let candidates = super::general_surface_candidates(&gltf_env, SURFACE_STAGE);
+            assert_eq!(candidates.len(), 1);
+            assert!(candidates[0].gltf_dielectric_specular && !candidates[0].no_local_surface_sources);
+
+            let mut already_general = SlangScene::queued_mesh();
+            already_general.gltf_dielectric_specular = true;
+            already_general.no_local_surface_sources = false;
+            assert!(!super::can_generalize_surface(&already_general, SURFACE_STAGE));
+            assert!(!super::can_generalize_surface(&env_only, CLOSEST_STAGE));
+
+            for photon_stage in [PHOTON_SURFACE_STAGE, PHOTON_GATHER_STAGE] {
+                assert!(super::can_generalize_surface(&env_only, photon_stage));
+                let candidates = super::general_surface_candidates(&env_only, photon_stage);
+                assert_eq!(candidates.len(), 1);
+                assert!(candidates[0].gltf_dielectric_specular);
+                assert!(candidates[0].no_local_surface_sources);
+                assert!(!super::can_generalize_surface(&gltf_env, photon_stage));
+            }
+        }
+    }
+
+    #[test]
+    fn metal_filtered_closest_keeps_intersection_filter_unit() {
+        use super::{StageCode, metal_active_code};
+        use crate::slang_forward::{CLOSEST_STAGE, SlangScene};
+        let code = [StageCode::new(vec![1], true), StageCode::new(vec![2], true)];
+
+        // Built-in cutout: closest_filter_programs = {0}, closest_active_slots = Some({})
+        let mut builtin_cutout = SlangScene::queued_mesh();
+        builtin_cutout.native_triangle_closest = true;
+        builtin_cutout.closest_filter_programs.insert(0);
+        builtin_cutout.closest_active_slots = Some(Default::default());
+        assert_eq!(metal_active_code(&builtin_cutout, CLOSEST_STAGE, &code).len(), 2,
+            "filtered Metal closest must retain code[1] intersection filter even with empty callable slots");
+
+        // Authored cutout: closest_filter_programs = {1}, coverage callable is at slot 2
+        let mut authored_cutout = SlangScene::queued_mesh();
+        authored_cutout.native_triangle_closest = true;
+        authored_cutout.closest_filter_programs.insert(1);
+        authored_cutout.closest_active_slots = Some([2].into());
+        assert_eq!(metal_active_code(&authored_cutout, CLOSEST_STAGE, &code).len(), 2,
+            "filtered Metal closest must retain code[1] intersection filter regardless of callable slot index");
+
+        // Unfiltered Metal closest with empty active slots drops unused callable bank
+        let mut unfiltered = SlangScene::queued_mesh();
+        unfiltered.native_triangle_closest = false;
+        unfiltered.closest_active_slots = Some(Default::default());
+        assert_eq!(metal_active_code(&unfiltered, CLOSEST_STAGE, &code).len(), 1);
     }
 
     #[cfg(any(target_os="linux",target_os="windows"))]
@@ -3340,11 +5343,56 @@ mod tests {
                 {"type":"mesh","geometry":"triangle","materials":["mirror"]}, lamp(-1.), lamp(1.)],
             "render":{"resolution":[8,8],"settings":{"integrator":"path","samples":1}}
         }))?;
-        let mut installed = renderer.install(scene, std::path::Path::new("."))?;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let installed_result = renderer.install(scene, std::path::Path::new("."));
+        let stages = super::INSTALLED_STAGES.take().unwrap_or_default();
+        let mut installed = installed_result?;
+        let (admitted_scene, admitted_programs, admitted_queues) = stages
+            .into_iter()
+            .next()
+            .expect("path install must record admitted stages");
+        assert!(admitted_scene.shared_lamp_hits && !admitted_queues.solid && !admitted_queues.camera_boundary,
+            "two-lamp specular scene without boundary queues must admit shared_lamp_hits");
         let trace = &mut installed.path.as_mut().expect("path pipeline").trace;
-        assert!(trace.bank.is_none() && trace.shared_lamp_hits);
+        assert!(trace.bank.is_none());
+        let expected_replay = {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            {
+                let entries = super::TraceLayout::for_device(&renderer.device).map_err(anyhow::Error::msg)?;
+                let resolved = super::resolve_trace_layout(
+                    entries,
+                    admitted_scene.textures,
+                    admitted_scene.samplers,
+                    (renderer.device.features(), unsafe { renderer.device.as_hal::<wgpu::hal::api::Vulkan>() }
+                        .is_some_and(|hal| hal.variable_descriptor_count_enabled())),
+                    |desc| Ok(super::variable_descriptor_support(&renderer.device, desc)),
+                )?;
+                let key = crate::path_trace::LayoutKey(resolved.identity());
+                super::downgrade_unwarmed_lamp_replay(&renderer, &admitted_scene, &admitted_programs, key).is_none()
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            {
+                let _ = &admitted_programs;
+                true
+            }
+        };
+        assert_eq!(trace.shared_lamp_hits, expected_replay,
+            "installed Trace::shared_lamp_hits must match the selected replay mode");
         trace.validate_interface_record()?;
-        // Inject each conflicting boundary owner after ordinary scene admission.
+        if !trace.shared_lamp_hits {
+            // Plain-setup Vulkan reuses the warmed non-replay Surface, so lamp replay
+            // does not claim the interface record and boundary queues do not conflict.
+            for (solid, camera_boundary) in [(true, false), (false, true)] {
+                trace.queues.solid = solid;
+                trace.queues.camera_boundary = camera_boundary;
+                trace.validate_interface_record()?;
+            }
+            trace.queues.solid = false;
+            trace.queues.camera_boundary = false;
+            trace.shared_lamp_hits = true;
+            trace.validate_interface_record()?;
+        }
+        // Inject each conflicting boundary owner on a one-shot Trace claiming lamp replay.
         for (solid, camera_boundary) in [(true, false), (false, true)] {
             trace.queues.solid = solid;
             trace.queues.camera_boundary = camera_boundary;
@@ -3448,25 +5496,47 @@ mod tests {
     }
 
     #[test]
-    fn density_integrator_links_before_surface_and_parallel_batch() -> anyhow::Result<()> {
+    fn density_integrator_prerequisite_is_scoped_to_affected_nvidia_vulkan_drivers() {
+        let adapter = |backend, vendor, driver: &str, driver_info: &str| wgpu::AdapterInfo {
+            name: "test adapter".into(),
+            vendor,
+            device: 0,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            device_pci_bus_id: String::new(),
+            driver: driver.into(),
+            driver_info: driver_info.into(),
+            backend,
+            subgroup_min_size: 32,
+            subgroup_max_size: 32,
+            transient_saves_memory: false,
+        };
+        let nv = crate::constants::NVIDIA_VENDOR_ID;
+        assert!(super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVIDIA", "595.91.07")));
+        assert!(super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVIDIA", "620.70.06")));
+        assert!(super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVIDIA", "620.0.0")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVIDIA", "570.124.06")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVIDIA", "625.10.00")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVIDIA", "")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, nv, "NVK", "620.70.06")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, 0x1002, "radv", "Mesa 25.3.4")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Vulkan, 0x8086, "Intel open-source Mesa driver", "Mesa 25.2.0")));
+        assert!(!super::nvidia_density_integrator_first(&adapter(wgpu::Backend::Metal, 0x106b, "", "")));
+    }
+
+    #[test]
+    fn take_prerequisite_density_stage_extracts_stage_32_only_when_enabled() {
         for order in [[32, 34, 2], [2, 32, 34], [34, 2, 32]] {
-            for first in [true, false] {
-                let visited = std::cell::RefCell::new(Vec::new());
-                let stages = order.map(|mode| (mode, mode, false)).to_vec();
-                let record = |stage: &(u32, u32, bool)| {
-                    visited.borrow_mut().push(stage.0);
-                    Ok(stage.0)
-                };
-                let (_, linked) = super::link_scene_stages(stages, first, record,
-                    || { visited.borrow_mut().push(0); Ok(()) },
-                    |batch| batch.iter().map(record).collect())?;
-                assert_eq!(linked, order);
-                let mut expected = if first { vec![32, 0] } else { vec![0] };
-                expected.extend(order.into_iter().filter(|&mode| !first || mode != 32));
-                assert_eq!(visited.into_inner(), expected);
-            }
+            let mut stages = order.map(|mode| (mode, mode, false)).to_vec();
+            assert_eq!(super::take_prerequisite_density_stage(&mut stages, false), None);
+            assert_eq!(stages, order.map(|mode| (mode, mode, false)).to_vec());
+
+            assert_eq!(super::take_prerequisite_density_stage(&mut stages, true), Some((32, 32, false)));
+            let expected: Vec<_> = order.into_iter().filter(|&m| m != 32).map(|m| (m, m, false)).collect();
+            assert_eq!(stages, expected);
         }
-        Ok(())
+        let mut without = vec![(2, 2, false), (34, 34, false)];
+        assert_eq!(super::take_prerequisite_density_stage(&mut without, true), None);
+        assert_eq!(without, vec![(2, 2, false), (34, 34, false)]);
     }
 
     // The embedded registry in native.rs does not include these generated engines.
@@ -3478,19 +5548,12 @@ mod tests {
         // The induction proof also covers stages above release admission's callable limit.
         let target = crate::slang_forward::PathTarget::for_loop_proof(&renderer);
         let programs = crate::programs::Programs::default();
-        let mut jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], true)?;
-        // Reset builds the source prefix, camera admission searches it, and Surface gathers photons.
-        let mut photons = crate::slang_forward::SlangScene::queued_mesh();
-        photons.photon_bounds = Some([0., 0., 0., 1.]);
-        let photons = std::sync::Arc::new(photons);
-        for mode in [6, super::layout::MARKER_ADMIT_CAMERA, crate::slang_forward::SURFACE_STAGE] {
-            jobs.push((photons.clone(), mode, false));
-        }
+        let jobs = super::setup_jobs(wgpu::Backend::Vulkan, &[], true)?;
         let results = crate::programs::parallel_map_with_limit(
             &jobs,
             crate::programs::preparation_workers(),
             |(scene, mode, flight)| {
-                let label = format!("path stage {mode}, flight={flight}, photons={}", scene.photon_bounds.is_some());
+                let label = format!("path stage {mode}, flight={flight}");
                 let mut count = 0;
                 let mut failures = Vec::new();
                 match scene.path_stage_units(&target, &programs, *mode, *flight, None, false) {
@@ -3520,9 +5583,32 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
+    fn photon_stages_compile_and_have_bounded_loops() -> anyhow::Result<()> {
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let target = crate::slang_forward::PathTarget::for_loop_proof(&renderer);
+        let programs = crate::programs::Programs::default();
+        let base = crate::slang_forward::SlangScene::queued_mesh();
+        let mut total_loops = 0;
+        for mode in [6, super::layout::MARKER_ADMIT_CAMERA, 5, crate::slang_forward::SURFACE_STAGE, crate::slang_forward::PHOTON_SURFACE_STAGE, crate::slang_forward::PHOTON_GATHER_STAGE] {
+            let units = base.path_stage_units(&target, &programs, mode, false, None, false)?;
+            for unit in units {
+                total_loops += vork_slang::spirv::check_engine_loop_bounds(&unit.bytes)
+                    .map_err(|e| anyhow::anyhow!("photon stage {mode} module {}: {e}", unit.digest))?;
+            }
+        }
+        assert!(total_loops > 0, "photon stages must contain proved loops");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
     fn exhaustive_setup_prioritizes_long_stages_across_film_variants() -> anyhow::Result<()> {
         for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
-            let jobs = super::setup_jobs(backend, true, &[], true)?;
+            let jobs = super::setup_jobs(backend, &[], true)?;
             for no_film in [true, false] {
                 assert!(jobs.iter().any(|(scene, mode, _)| {
                     *mode == crate::slang_forward::SURFACE_STAGE && scene.surface_response.no_film() == no_film
@@ -3537,7 +5623,7 @@ mod tests {
     #[test]
     fn pane_stages_are_reserved_for_exhaustive_warmup() -> anyhow::Result<()> {
         for exhaustive in [false, true] {
-            let jobs = super::setup_jobs(wgpu::Backend::Vulkan, true, &[], exhaustive)?;
+            let jobs = super::setup_jobs(wgpu::Backend::Vulkan, &[], exhaustive)?;
             let modes: std::collections::BTreeSet<_> = jobs.iter()
                 .filter(|(scene, _, _)| scene.pane_connection)
                 .map(|(_, mode, flight)| (*mode, *flight))
@@ -3550,35 +5636,119 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
+    fn vulkan_plain_setup_defers_thin_film_to_demand_and_exhaustive() -> anyhow::Result<()> {
+        use crate::slang_forward::SurfaceResponse;
+        let has_full = |backend, exhaustive| -> anyhow::Result<bool> {
+            Ok(super::setup_jobs(backend, &[], exhaustive)?
+                .iter()
+                .any(|(scene, _, _)| scene.surface_response == SurfaceResponse::Full))
+        };
+        assert!(!has_full(wgpu::Backend::Vulkan, false)?);
+        assert!(has_full(wgpu::Backend::Vulkan, true)?);
+        assert!(has_full(wgpu::Backend::Metal, false)?);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn setup_film_recipes_are_limited_to_film_evaluating_stages() -> anyhow::Result<()> {
+        use crate::passes::path::stages::STAGES;
+        use crate::slang_forward::{
+            AUTHORED_SURFACE_STAGE, PHOTON_GATHER_STAGE, PHOTON_SURFACE_STAGE, PathTarget,
+            SHADOW_SHADING_STAGE, SURFACE_STAGE, SurfaceResponse,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let film_stages: BTreeSet<u32> = STAGES.iter().filter(|s| s.film).map(|s| s.mode).collect();
+        assert_eq!(
+            film_stages,
+            BTreeSet::from([SURFACE_STAGE, SHADOW_SHADING_STAGE, PHOTON_SURFACE_STAGE, PHOTON_GATHER_STAGE]),
+            "only inline BSDF / blocker stages should carry film variants"
+        );
+        assert!(!film_stages.contains(&AUTHORED_SURFACE_STAGE));
+
+        let store = tempfile::tempdir()?;
+        let empty = crate::programs::Programs::default();
+        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
+            let target = PathTarget::for_keys(
+                backend == wgpu::Backend::Metal,
+                true,
+                crate::disk_cache::Store::for_test(store.path().into()),
+            );
+            for exhaustive in [false, true] {
+                let jobs = super::setup_jobs(backend, &[], exhaustive)?;
+                let mut seen_keys = BTreeSet::new();
+                let mut responses_by_stage: BTreeMap<u32, BTreeSet<bool>> = BTreeMap::new();
+                for (scene, mode, flight) in &jobs {
+                    if !exhaustive && backend == wgpu::Backend::Vulkan {
+                        assert!(scene.surface_response != SurfaceResponse::Full);
+                        assert_ne!(super::common_group(scene, *mode), 5);
+                    }
+                    let key = scene
+                        .path_stage_engine_key(&target, &empty, *mode, *flight)?
+                        .ok_or_else(|| anyhow::anyhow!("setup stage {mode} is not a fixed engine"))?;
+                    assert!(
+                        seen_keys.insert(key),
+                        "{backend:?} exhaustive={exhaustive}: duplicate setup key for stage {mode} flight={flight}"
+                    );
+                    let has_no_film = scene.surface_response.no_film() && super::PathStage::of(*mode).film;
+                    responses_by_stage.entry(*mode).or_default().insert(has_no_film);
+                }
+                for (mode, responses) in &responses_by_stage {
+                    if responses.len() > 1 {
+                        assert!(
+                            film_stages.contains(mode),
+                            "{backend:?} exhaustive={exhaustive}: non-film stage {mode} emitted both Full and NoFilm recipes"
+                        );
+                    }
+                }
+                assert_eq!(
+                    responses_by_stage.get(&AUTHORED_SURFACE_STAGE).map(BTreeSet::len),
+                    Some(1),
+                    "{backend:?} exhaustive={exhaustive}: AUTHORED_SURFACE_STAGE must not duplicate film variants"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
     fn setup_catalogues_cover_straight_base_lamp_variants() -> anyhow::Result<()> {
         use crate::slang_forward::SurfaceResponse;
 
-        for (backend, compute) in [(wgpu::Backend::Vulkan, true), (wgpu::Backend::Vulkan, false), (wgpu::Backend::Metal, false)] {
+        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
             for exhaustive in [false, true] {
-                let jobs = super::setup_jobs(backend, compute, &[], exhaustive)?;
-                let base: Vec<_> = jobs.iter()
-                    .filter(|(scene, _, _)| scene.surface_response == SurfaceResponse::Base)
-                    .collect();
-                let mut lamp_variants = Vec::new();
-                for (scene, mode, flight) in base {
-                    assert_eq!(*mode, 0);
-                    assert!(!flight && !scene.native_curves && !scene.pane_connection && !scene.dispersion_only);
-                    lamp_variants.push((scene.surface_calls.unwrap_or(false), scene.no_local_surface_sources, scene.shared_lamp_hits));
-                }
-                lamp_variants.sort_unstable();
-                // Flat or tree is a runtime choice. Lamp-hit replay and the
-                // environment-only class separate the Surface recipes.
-                let mut expected = Vec::new();
-                for &callable in if compute { &[false, true][..] } else { &[false][..] } {
-                    expected.extend([(callable, false, false), (callable, false, true), (callable, true, false)]);
-                }
-                assert_eq!(lamp_variants, expected, "{backend:?}, exhaustive={exhaustive}");
-                for response in [SurfaceResponse::Full, SurfaceResponse::NoFilm] {
-                    for curves in [false, true] {
-                        let count = jobs.iter().filter(|(s, mode, flight)| *mode == 0
+                let jobs = super::setup_jobs(backend, &[], exhaustive)?;
+                for &gltf in if backend != wgpu::Backend::Vulkan { &[false][..] } else if exhaustive { &[false,true][..] } else { &[true][..] } {
+                    let base: Vec<_> = jobs.iter().filter(|(s, _, _)| s.gltf_dielectric_specular == gltf)
+                        .filter(|(scene, _, _)| scene.surface_response == SurfaceResponse::Base)
+                        .collect();
+                    let mut lamp_variants = Vec::new();
+                    for (scene, mode, flight) in base {
+                        assert_eq!(*mode, 0);
+                        assert!(!flight && !scene.pane_connection && !scene.dispersion_only);
+                        lamp_variants.push((scene.surface_calls.unwrap_or(false), scene.no_local_surface_sources, scene.shared_lamp_hits));
+                    }
+                    lamp_variants.sort_unstable();
+                    // Flat or tree is a runtime choice. Exhaustive setup (and Metal)
+                    // also warms lamp-hit replay and environment-only Surface recipes;
+                    // plain Vulkan setup warms only the general lamp class and reuses it.
+                    let mut expected = if backend == wgpu::Backend::Vulkan && !exhaustive {
+                        vec![(false, false, false)]
+                    } else {
+                        vec![(false, false, false), (false, false, true), (false, true, false)]
+                    };
+                    if backend == wgpu::Backend::Metal {
+                        expected.extend([(true, false, false), (true, false, true), (true, true, false)]);
+                    }
+                    assert_eq!(lamp_variants, expected, "{backend:?}, exhaustive={exhaustive}");
+                    let surface_copies = if backend == wgpu::Backend::Metal { 2 } else { 1 };
+                    for response in [SurfaceResponse::Full, SurfaceResponse::NoFilm] {
+                        let count = jobs.iter().filter(|(s, _, _)| s.gltf_dielectric_specular == gltf).filter(|(s, mode, flight)| *mode == 0
                             && !flight && s.surface_response == response && s.path_field_sources
-                            && s.native_curves == curves && !s.shared_lamp_hits).count();
-                        assert_eq!(count, usize::from(exhaustive) * (1 + usize::from(compute)));
+                            && !s.shared_lamp_hits).count();
+                        assert_eq!(count, usize::from(exhaustive) * surface_copies);
                     }
                 }
             }
@@ -3588,24 +5758,22 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
-    fn common_setup_keeps_optional_medium_recipes_after_first_pictures() -> anyhow::Result<()> {
+    fn common_vulkan_setup_defers_optional_medium_and_lit_recipes_to_exhaustive() -> anyhow::Result<()> {
         use crate::slang_forward::SURFACE_STAGE;
-        for compute in [false, true] {
-            let jobs = super::setup_jobs(wgpu::Backend::Vulkan, compute, &[], false)?;
-            for callable in [false, true].into_iter().take(1 + usize::from(compute)) {
-                // Every lamp class shares the first picture's Surface recipes.
-                assert!(jobs.iter().filter(|(scene, mode, _)| *mode == SURFACE_STAGE
-                    && scene.surface_calls.unwrap_or(false) == callable && scene.medium.is_none())
-                    .all(super::first_picture_job));
-            }
-            let spatial = jobs.iter().find(|(scene, _, _)|
-                scene.medium.as_ref().is_some_and(|medium| medium.spatial_majorants)).unwrap();
-            assert!(!super::first_picture_job(spatial));
-            let medium_outputs: Vec<_> = jobs.iter().filter(|(_, mode, _)|
-                super::MediumFirstOutputs::from_stage(*mode).is_some()).collect();
-            assert!(!medium_outputs.is_empty());
-            assert!(medium_outputs.into_iter().all(|job| !super::first_picture_job(job)));
-        }
+        let plain = super::setup_jobs(wgpu::Backend::Vulkan, &[], false)?;
+        assert!(plain.iter().all(super::first_picture_job));
+        assert!(plain.iter().filter(|(scene, mode, _)| *mode == SURFACE_STAGE && scene.medium.is_none()).count() == 2);
+        assert!(plain.iter().any(|(scene, mode, _)| *mode == crate::slang_forward::PHOTON_SURFACE_STAGE && !scene.dispersion_only));
+        assert!(plain.iter().any(|(scene, mode, _)| *mode == crate::slang_forward::PHOTON_GATHER_STAGE && !scene.dispersion_only));
+        assert!(!plain.iter().any(|(scene, _, _)| scene.medium.is_some()));
+        assert!(!plain.iter().any(|(_, mode, _)| super::MediumFirstOutputs::from_stage(*mode).is_some()));
+        assert!(plain.iter().any(|(_, mode, _)| *mode == 17));
+        assert!(plain.iter().any(|(scene, mode, _)| *mode == crate::slang_forward::SHADOW_STAGE && scene.split_shadow && scene.opaque_procedural_shadow));
+        assert!(!plain.iter().any(|(_, mode, _)| matches!(*mode, 8 | 25 | 26 | 27 | 32 | 34 | 35 | 36 | 37 | 38 | 39 | 41 | 42 | 43 | 44 | 46)));
+        // Exhaustive setup retains all medium, first-output, and optional stages.
+        let all = super::setup_jobs(wgpu::Backend::Vulkan, &[], true)?;
+        assert!(all.iter().any(|(scene, _, _)| scene.medium.as_ref().is_some_and(|m| m.spatial_majorants)));
+        assert!(all.iter().any(|(_, mode, _)| super::MediumFirstOutputs::from_stage(*mode).is_some()));
         Ok(())
     }
 
@@ -3718,7 +5886,7 @@ mod tests {
             let mut first_picture_keys = BTreeSet::new();
             for exhaustive in [false, true] {
                 let mut keys = BTreeSet::new();
-                let jobs = super::setup_jobs(backend, true, &[], exhaustive)?;
+                let jobs = super::setup_jobs(backend, &[], exhaustive)?;
                 for job @ (scene, mode, flight) in &jobs {
                     let key = scene.path_stage_engine_key(&target, &empty, *mode, *flight)?
                         .ok_or_else(|| anyhow::anyhow!("setup stage {mode} is not a fixed engine"))?;
@@ -3759,13 +5927,18 @@ mod tests {
                 for (scene, programs, queues) in installs {
                     for (_, mode, flight) in queues.stages(scene.medium.is_some()) {
                         let Some(key) = scene.path_stage_engine_key(&target, &programs, mode, flight)? else { continue };
+                        let plain_key = if backend == wgpu::Backend::Vulkan && mode == SURFACE_STAGE {
+                            let mut general = scene.clone();
+                            general.gltf_dielectric_specular = true;
+                            general.path_stage_engine_key(&target, &programs, mode, flight)?.expect("fixed general Surface")
+                        } else { key.clone() };
                         fixed += 1;
-                        lines.push(format!("{backend:?} scene={name:?} stage={mode} flight={flight} plain={} {key}", plain.contains(&key)));
-                        if backend == wgpu::Backend::Vulkan && matches!(name, "plain triangles" | "multiple lamps" | "film") && plain.contains(&key) {
-                            anyhow::ensure!(first_picture_keys.contains(&key),
+                        lines.push(format!("{backend:?} scene={name:?} stage={mode} flight={flight} plain={} {key}", plain.contains(&plain_key)));
+                        if backend == wgpu::Backend::Vulkan && matches!(name, "plain triangles" | "multiple lamps" | "film") && plain.contains(&plain_key) {
+                            anyhow::ensure!(first_picture_keys.contains(&plain_key),
                                 "{name}: plain setup defers first-picture stage {mode}");
                         }
-                        if !all.contains(&key) || name == "plain triangles" && !plain.contains(&key) {
+                        if !all.contains(&key) || name == "plain triangles" && !plain.contains(&plain_key) {
                             misses.push(format!("{backend:?} {name}: stage {mode} (flight {flight}) installs an engine \
                                 {} setup does not prepare: {key}", if all.contains(&key) { "plain" } else { "exhaustive" }));
                         }
@@ -3870,7 +6043,7 @@ mod tests {
     fn medium_first_outputs_warm_the_callers_used_by_installation() -> anyhow::Result<()> {
         for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
             for exhaustive in [false, true] {
-                let jobs = super::setup_jobs(backend, true, &[], exhaustive)?;
+                let jobs = super::setup_jobs(backend, &[], exhaustive)?;
                 let mut modes: Vec<_> = jobs.iter()
                     .filter_map(|(_, mode, flight)| matches!(*mode, 55..=57).then_some((*mode, *flight)))
                     .collect();
@@ -3878,22 +6051,107 @@ mod tests {
                 let expected: &[(u32, bool)] = if exhaustive || backend == wgpu::Backend::Metal {
                     &[(55, false), (56, false), (57, false)]
                 } else {
-                    &[(55, false), (57, false)]
+                    // Plain Vulkan setup defers optional medium first-output stages to SetupTier::All.
+                    &[]
                 };
                 assert_eq!(modes, expected, "{backend:?}, exhaustive={exhaustive}");
             }
         }
         for mode in [55, 56, 57] {
-            let diagnostic = super::setup_jobs(wgpu::Backend::Vulkan, true, &[mode], false)?;
+            let diagnostic = super::setup_jobs(wgpu::Backend::Vulkan, &[mode], false)?;
             assert_eq!(diagnostic.iter().map(|(_, mode, _)| *mode).collect::<Vec<_>>(), [mode]);
         }
 
-        let coverage = super::metal_caller_plan(55, false);
+        let coverage = super::metal_caller_plan(55, true, false);
         assert!(coverage.table);
         assert!(!coverage.warm_alternate);
-        let opaque = super::metal_caller_plan(56, false);
+        let opaque = super::metal_caller_plan(56, true, false);
         assert!(!opaque.table);
         assert!(!opaque.warm_alternate);
+        let closest_plain = super::metal_caller_plan(crate::slang_forward::CLOSEST_STAGE, false, false);
+        let closest_callable = super::metal_caller_plan(crate::slang_forward::CLOSEST_STAGE, true, false);
+        assert_eq!(closest_plain.warm_tables(false), [Some(false), None]);
+        assert_eq!(closest_callable.warm_tables(false), [Some(false), Some(true)]);
+        assert_eq!(closest_callable.warm_tables(true), [Some(false), None]);
+        assert_eq!(coverage.warm_tables(false), [Some(true), None]);
+        assert_eq!(opaque.warm_tables(false), [Some(false), None]);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn metal_callable_table_matches_compiled_stage_msl() -> anyhow::Result<()> {
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        renderer.adapter_info.backend = wgpu::Backend::Metal;
+        let target = crate::slang_forward::PathTarget::new(&renderer);
+        let empty = crate::programs::Programs::default();
+
+        // Cover every distinct (mode, flight, traversal-pruning) Metal stage
+        // across the full setup catalogue plus empty-traversal overrides.
+        let mut seen = std::collections::HashSet::new();
+        let mut cases = Vec::new();
+        for (scene, mode, flight) in super::setup_jobs(wgpu::Backend::Metal, &[], true)? {
+            let key = (
+                mode,
+                flight,
+                scene.native_triangle_closest,
+                scene.native_triangle_shadow,
+                scene.split_shadow,
+                scene.surface_calls,
+                scene.vm_material_stage,
+                super::metal_coverage_required(&scene, mode),
+            );
+            if seen.insert(key) {
+                cases.push((scene, mode, flight));
+            }
+        }
+        // Also verify empty_traversal pruning for CLOSEST_STAGE and SHADOW_STAGE.
+        for (mode, native_closest, native_shadow, split_shadow) in [
+            (crate::slang_forward::CLOSEST_STAGE, true, false, false),
+            (crate::slang_forward::SHADOW_STAGE, false, true, false),
+            (crate::slang_forward::SHADOW_STAGE, false, false, true),
+        ] {
+            let mut scene = crate::slang_forward::SlangScene::queued_mesh();
+            scene.native_triangle_closest = native_closest;
+            scene.native_triangle_shadow = native_shadow;
+            scene.split_shadow = split_shadow;
+            cases.push((std::sync::Arc::new(scene), mode, false));
+        }
+
+        crate::programs::parallel_map_with_limit(
+            &cases,
+            crate::programs::preparation_workers(),
+            |(scene, mode, flight)| {
+                let (scene, mode, flight) = (&**scene, *mode, *flight);
+                let units = scene.path_stage_units(&target, &empty, mode, flight, None, false)?;
+                let stage = &units[0];
+                let source = std::str::from_utf8(&stage.bytes)?;
+                let has_call = source.contains("vork_metal_call(");
+                let has_table_arg = source.contains("[[buffer(30)]]");
+                assert_eq!(
+                    stage.callable_table, has_call,
+                    "mode={mode} flight={flight} native_closest={} native_shadow={} split_shadow={}: callable_table={} != has_call={has_call}",
+                    scene.native_triangle_closest, scene.native_triangle_shadow, scene.split_shadow, stage.callable_table
+                );
+                assert_eq!(
+                    stage.callable_table, has_table_arg,
+                    "mode={mode} flight={flight}: callable_table={} != has_table_arg={has_table_arg}",
+                    stage.callable_table
+                );
+                let filtered = super::metal_coverage_required(scene, mode);
+                if !filtered {
+                    let plan = super::metal_caller_plan(mode, stage.callable_table, false);
+                    for table in plan.warm_tables(false).into_iter().flatten() {
+                        super::metal::caller(source, stage.callable_table, table)
+                            .with_context(|| format!("metal::caller failed for mode={mode} flight={flight} table={table}"))?;
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            },
+        )?;
         Ok(())
     }
 
@@ -3913,18 +6171,18 @@ mod tests {
         }
     }
 
-    /// Only the affected RADV target needs a separate medium-leg callable.
+    /// Vulkan splits stage 49's medium leg into a callable built with the
+    /// raygen's arguments; Metal keeps it inline in its compute stage.
     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     #[test]
     fn medium_leg_callable_is_built_with_the_raygen_arguments() -> anyhow::Result<()> {
         let store = tempfile::tempdir()?;
         let empty = crate::programs::Programs::default();
         assert_eq!(super::stages::STAGES.iter().filter(|stage| stage.medium_leg_unit).map(|stage| stage.mode).collect::<Vec<_>>(), [49]);
-        for (backend, split) in [(wgpu::Backend::Vulkan, true), (wgpu::Backend::Vulkan, false), (wgpu::Backend::Metal, false)] {
-            let mut target = crate::slang_forward::PathTarget::for_keys(backend == wgpu::Backend::Metal, true,
+        for (backend, split) in [(wgpu::Backend::Vulkan, true), (wgpu::Backend::Metal, false)] {
+            let target = crate::slang_forward::PathTarget::for_keys(backend == wgpu::Backend::Metal, true,
                 crate::disk_cache::Store::for_test(store.path().into()));
-            target.split_medium_leg = split;
-            let jobs = super::setup_jobs(backend, true, &[], true)?;
+            let jobs = super::setup_jobs(backend, &[], true)?;
             let (scene, _, flight) = jobs.iter().find(|(_, mode, _)| *mode == 49)
                 .ok_or_else(|| anyhow::anyhow!("{backend:?}: exhaustive setup lacks stage 49"))?;
             let keys = scene.path_stage_unit_keys(&target, &empty, 49, *flight)?;
@@ -3953,161 +6211,41 @@ mod tests {
     }
 
     #[test]
-    fn path_stage_specialization_is_off_by_default() {
-        use std::ffi::OsStr;
+    fn path_stage_specialization_follows_delivery_and_stage_eligibility() {
+        let bg = PathSpecialization { variants: crate::pipelines::VariantCompile::Background, retained: true };
+        let fallback = PathSpecialization { variants: crate::pipelines::VariantCompile::Fallback, retained: false };
+        let pinned = PathSpecialization { variants: crate::pipelines::VariantCompile::Pinned, retained: true };
 
-        assert!(!super::stage_specialization_opted_in(None));
-        for value in ["", "0", "false"] {
-            assert!(!super::stage_specialization_opted_in(Some(OsStr::new(value))));
-        }
-    }
+        let mut scene = crate::slang_forward::SlangScene::default();
+        scene.direct_surface_slots = vec![1];
+        scene.closest_active_slots = Some([1, 2].into_iter().collect());
+        scene.shadow_active_slots = Some((1..=9).collect());
+        scene.medium = Some(std::sync::Arc::new(crate::medium::Native {
+            point_entries: vec!["fog".into()],
+            ..Default::default()
+        }));
 
-    #[test]
-    fn path_stage_specialization_can_be_enabled_for_measurement() {
-        assert!(super::stage_specialization_opted_in(Some(std::ffi::OsStr::new("1"))));
-    }
+        // Delivery policy gates every eligible stage.
+        assert!(!fallback.specialize_in_background(&scene, slang_forward::MEDIUM_INTEGRATION_STAGE));
+        assert!(!pinned.specialize_in_background(&scene, slang_forward::MEDIUM_INTEGRATION_STAGE));
+        assert!(!fallback.specialize_in_background(&scene, slang_forward::AUTHORED_SURFACE_STAGE));
+        assert!(!pinned.specialize_in_background(&scene, slang_forward::CLOSEST_STAGE));
 
-    #[test]
-    fn closest_queue_probes_start_bounded_tiled_groups() {
-        for mode in [super::CLOSEST_STAGE, 46, 49] {
-            assert!(starts_closest_queue(mode));
-            assert_eq!(PathStage::of(mode).queue_word(), Some(0));
-        }
-        for mode in [6, 32, 37] { assert!(!starts_closest_queue(mode)); }
-        let rounds = 65;
-        for stages_per_round in [1, 17, 64] {
-            let mut pending = 0;
-            for round in 0usize..rounds {
-                if round.is_power_of_two() {
-                    assert_eq!(pending, 0, "probe for round {round} must precede its group");
-                }
-                for stage in 1..=stages_per_round {
-                    pending += 1;
-                    assert!(pending * 2 <= crate::command_finish::METAL_SEGMENT_PASSES as usize);
-                    if finish_tiled_group(pending, stage == stages_per_round, round + 1, rounds) {
-                        pending = 0;
-                    }
-                }
-            }
-            assert_eq!(pending, 0, "tile must finish its last round");
-        }
-    }
+        // Single-density straight medium stages specialize on all targets.
+        assert!(bg.specialize_in_background(&scene, slang_forward::MEDIUM_INTEGRATION_STAGE));
+        assert!(bg.specialize_in_background(&scene, 34));
+        assert!(!bg.specialize_in_background(&scene, slang_forward::SURFACE_STAGE));
 
-    /// Walk the chunks as the frame does: a chunk runs when it starts at the
-    /// next uncovered leaf and is a leaf, or once a launch has been timed, a
-    /// block `fits` allows. Empty interleaved leaves cover without a launch.
-    fn walk(chunks: &[super::Chunk], fits: impl Fn(&super::Chunk) -> bool) -> Vec<usize> {
-        let mut covered = 0;
-        let mut ran = Vec::new();
-        for (index, chunk) in chunks.iter().enumerate() {
-            if chunk.starts_at(covered) && (chunk.is_leaf() || (!ran.is_empty() && fits(chunk))) {
-                covered = chunk.end();
-                if chunk.rows > 0 { ran.push(index); }
-            }
-        }
-        ran
-    }
+        // Non-macOS also specializes authored surface (non-empty direct slots) and
+        // traversal stages with 1..=8 active callables, declining >8 or empty sets.
+        let expect_non_macos = cfg!(not(target_os = "macos"));
+        assert_eq!(bg.specialize_in_background(&scene, slang_forward::AUTHORED_SURFACE_STAGE), expect_non_macos);
+        assert_eq!(bg.specialize_in_background(&scene, slang_forward::CLOSEST_STAGE), expect_non_macos);
+        assert!(!bg.specialize_in_background(&scene, slang_forward::SHADOW_STAGE));
+        assert!(!bg.specialize_in_background(&scene, slang_forward::SHADOW_SHADING_STAGE));
 
-    /// Every (plane, row) the walk launches, each exactly once.
-    fn covers_each_row_once(chunks: &[super::Chunk], ran: &[usize], height: u32, planes: u32) {
-        let mut seen = std::collections::HashSet::new();
-        for &i in ran {
-            let c = &chunks[i];
-            for plane in c.first_plane..c.first_plane + c.planes {
-                for k in 0..c.rows {
-                    let row = c.image_row(k);
-                    assert!(row < height && seen.insert((plane, row)), "chunk {i} repeats a row");
-                }
-            }
-        }
-        assert_eq!(seen.len() as u32, height * planes);
-    }
-
-    #[test]
-    fn cold_tiles_interleave_rows_and_grow_after_one_timed_leaf() {
-        // Black hole, cold: 320x180, 16 planes, leaves of at most 320x50.
-        // Four interleaved leaves hold rows 0, 2, 1 and 3 modulo four.
-        let (chunks, leaves, interleaved) = super::tile_chunks([320, 180], [320, 50], 1, 16, 16, true, 320 * 180 * 16);
-        assert!(interleaved && leaves == 4);
-        let rows: Vec<_> = chunks.iter().filter(|c| c.is_leaf()).take(4).map(|c| (c.row, c.stride, c.rows)).collect();
-        assert_eq!(rows, [(0, 4, 45), (2, 4, 45), (1, 4, 45), (3, 4, 45)]);
-        assert_eq!(chunks.iter().filter(|c| c.is_leaf()).count(), 64);
-        // Unlimited budget: one timed leaf sizes the rest of the first image
-        // (every row not 0 mod 4), then the other fifteen planes at once.
-        let ran = walk(&chunks, |_| true);
-        let shape: Vec<_> = ran.iter().map(|&i| (chunks[i].first_plane, chunks[i].planes, chunks[i].leaves.len())).collect();
-        assert_eq!(shape, [(0, 1, 1), (0, 1, 3), (1, 15, 60)]);
-        let rest = &chunks[ran[1]];
-        assert_eq!((rest.tile(), rest.rows), ([0, 0, 4, 1], 135));
-        assert_eq!((0..5).map(|k| rest.image_row(k)).collect::<Vec<_>>(), [1, 2, 3, 5, 6]);
-        covers_each_row_once(&chunks, &ran, 180, 16);
-        // The rest does not fit: leaf, leaf, then the aligned pair of leaves.
-        let ran = walk(&chunks, |c| c.leaves.len() <= 2);
-        let shape: Vec<_> = ran.iter().take(3).map(|&i| (chunks[i].first_plane, chunks[i].leaves.len())).collect();
-        assert_eq!(shape, [(0, 1), (0, 1), (0, 2)]);
-        assert_eq!((chunks[ran[2]].row, chunks[ran[2]].stride), (1, 2));
-        // No block fits: every leaf runs.
-        assert_eq!(walk(&chunks, |_| false).len(), 64);
-        // Every walk covers each row of each plane once, whatever the budget allows.
-        for most in [2, 3, 4, 8, 16, 32, 64] {
-            let ran = walk(&chunks, |c| c.leaves.len() <= most);
-            covers_each_row_once(&chunks, &ran, 180, 16);
-            assert!(ran.windows(2).all(|w| chunks[w[0]].end() <= chunks[w[1]].leaves.start));
-        }
-        // The pool needs the largest block: fifteen of the sixteen planes.
-        assert_eq!(chunks.iter().map(|c| c.rays(16)).max(), Some(320 * 180 * 15));
-        // A measured recording is contiguous leaves only.
-        let (measured, leaves, interleaved) = super::tile_chunks([320, 180], [320, 50], 1, 16, 16, false, u64::MAX);
-        assert!(!interleaved && leaves == 4 && measured.len() == 64);
-        assert!(measured.iter().all(|c| c.is_leaf() && c.stride == 1));
-        // Leaves narrower than a row stay contiguous and get no block within the image.
-        let (narrow, _, interleaved) = super::tile_chunks([640, 360], [320, 1], 1, 1, 1, true, u64::MAX);
-        assert!(!interleaved && narrow.iter().all(|c| c.is_leaf()));
-    }
-
-    #[test]
-    fn cold_full_hd_first_image_takes_two_launches() {
-        // 1920x1080, one plane per batch, eight samples: 135 leaves of eight
-        // rows round up to 256 interleaved leaves of at most five rows.
-        let (chunks, leaves, _) = super::tile_chunks([1920, 1080], [1920, 8], 1, 1, 8, true, 1920 * 1080);
-        assert_eq!(leaves, 256);
-        assert!(chunks.iter().filter(|c| c.is_leaf()).all(|c| c.rows <= 5 && c.rows >= 4));
-        // One timed leaf, then the rest of the image.
-        let first = walk(&chunks, |_| true);
-        assert_eq!(first.len(), 2);
-        covers_each_row_once(&chunks, &first, 1080, 1);
-        // A pool of half the image: after two leaves, the rest of the first
-        // half (even rows not 0 mod 128), then the other half (odd rows).
-        let (half, _, _) = super::tile_chunks([1920, 1080], [1920, 8], 1, 1, 8, true, 1920 * 540);
-        let ramp = walk(&half, |c| c.leaves.start >= 2);
-        let sizes: Vec<_> = ramp.iter().map(|&i| half[i].leaves.len()).collect();
-        assert_eq!(sizes, [1, 1, 126, 128]);
-        assert_eq!(half[ramp[2]].tile(), [0, 0, 64, 2]);
-        covers_each_row_once(&half, &ramp, 1080, 1);
-        // Two equal leaves give no secant; a pair then does, and the rest of
-        // the image follows from leaf 4 (every row not 0 mod 64).
-        let ramp = walk(&chunks, |c| c.leaves.len() <= 2 || c.leaves.start == 4);
-        let sizes: Vec<_> = ramp.iter().map(|&i| chunks[i].leaves.len()).collect();
-        assert_eq!(sizes, [1, 1, 2, 252]);
-        assert_eq!(chunks[ramp[3]].tile(), [0, 0, 64, 1]);
-        covers_each_row_once(&chunks, &ramp, 1080, 1);
-        // A later sample, once timed, may run the whole image in one launch.
-        assert_eq!(chunks[0].leaves, 0..256);
-        // At most half the image per launch: a leaf, the rest of the first half, the other half.
-        let half = walk(&chunks, |c| c.leaves.len() <= 128);
-        assert_eq!(half.iter().map(|&i| chunks[i].leaves.len()).collect::<Vec<_>>(), [1, 127, 128]);
-        covers_each_row_once(&chunks, &half, 1080, 1);
-    }
-
-    #[test]
-    fn interleaved_leaves_past_the_last_row_are_empty() {
-        // Three rows, one row per leaf: four leaves, the one for row 3 is empty.
-        let (chunks, leaves, interleaved) = super::tile_chunks([64, 3], [64, 1], 1, 1, 1, true, u64::MAX);
-        assert!(interleaved && leaves == 4);
-        assert_eq!(chunks.iter().filter(|c| c.is_leaf() && c.rows == 0).count(), 1);
-        for most in [1, 2, 3, 4] {
-            covers_each_row_once(&chunks, &walk(&chunks, |c| c.leaves.len() <= most), 3, 1);
-        }
+        scene.direct_surface_slots.clear();
+        assert!(!bg.specialize_in_background(&scene, slang_forward::AUTHORED_SURFACE_STAGE));
     }
 
     #[test]
@@ -4200,6 +6338,40 @@ mod tests {
     }
 
     #[test]
+    fn contact_neighbor_errors_bound_abutting_unequal_solids_and_skip_disjoint() {
+        let make = |lo: Vec3, hi: Vec3, model: Mat4| {
+            let contact_bounds = placed_bounds((lo, hi), model);
+            PathSolid {
+                row: 0,
+                lo,
+                hi,
+                contact_bounds,
+                surface_clearance: None,
+                shadow_bounds: Some(contact_bounds),
+                rest_bounds: Some(contact_bounds),
+                error_bound: solid_error_bound((lo, hi), model, contact_bounds),
+            }
+        };
+        let sliver = make(Vec3::new(-0.01, -0.01, -0.001), Vec3::new(0.01, 0.01, 0.001), Mat4::IDENTITY);
+        let large = make(
+            Vec3::new(-0.01, -0.01, -0.45),
+            Vec3::new(0.01, 0.01, 0.45),
+            Mat4::from_translation(Vec3::new(0., 0., 0.451)),
+        );
+        let isolated = make(
+            Vec3::splat(-0.5),
+            Vec3::splat(0.5),
+            Mat4::from_translation(Vec3::new(10., 0., 0.)),
+        );
+        let (sliver_err, large_err) = (sliver.error_bound, large.error_bound);
+        assert!(large_err > 5.0 * sliver_err);
+        let errors = contact_neighbor_errors(&[sliver, large, isolated]);
+        assert!(errors[0] >= large_err, "sliver must see large neighbor error: {errors:?}");
+        assert!(errors[1] >= sliver_err, "large block must see sliver error: {errors:?}");
+        assert_eq!(errors[2], 0.0, "disjoint solid should skip neighbor search: {errors:?}");
+    }
+
+    #[test]
     fn open_solids_are_found_across_groups() {
         // A unit cube: 12 triangles over 8 corners, outward winding.
         let faces = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];
@@ -4224,6 +6396,7 @@ mod tests {
             point_widths: Vec::new(),
             point_normals: Vec::new(),
             shared_point_shape: false,
+            adaptive_point_lod: false,
             refinement: None,
             vertex_ids: Vec::new(),
             primitive_ids: Vec::new(),
@@ -4306,7 +6479,7 @@ mod tests {
     #[test]
     fn camera_exterior_requires_resting_solids_and_missing_origin_balls() {
         let solid=|rest_bounds|PathSolid {lo:Vec3::splat(-1.),hi:Vec3::splat(1.),row:0,
-            contact_bounds:(Vec3::splat(f32::NEG_INFINITY),Vec3::splat(f32::INFINITY)),shadow_bounds:None,rest_bounds};
+            contact_bounds:(Vec3::splat(f32::NEG_INFINITY),Vec3::splat(f32::INFINITY)),surface_clearance:None,shadow_bounds:None,rest_bounds,error_bound:0.0};
         let unit=Some((Vec3::splat(-1.),Vec3::splat(1.)));
         let far=Some((Vec3::new(9.,-1.,-1.),Vec3::new(11.,1.,1.)));
         let ball=|x:f32,radius:f32|(Vec3::new(x,0.,0.),radius);
@@ -4350,6 +6523,38 @@ mod tests {
             assert_eq!(overlap_capacity(&bounds),overlap_capacity_by_all_pairs(&bounds),"{bounds:?}");
         }
     }
+
+    #[test]
+    fn contact_clearances_bound_large_disjoint_sets_conservatively() {
+        let mk = |lo: Vec3, hi: Vec3| PathSolid {
+            lo, hi, row: 0, contact_bounds: (lo, hi), surface_clearance: None, shadow_bounds: Some((lo, hi)), rest_bounds: Some((lo, hi)), error_bound: 0.0,
+        };
+        assert_eq!(contact_clearances(&[mk(Vec3::ZERO, Vec3::ONE)]), vec![f32::INFINITY]);
+        // 12 disjoint solids spaced 3 units apart along X (past the old <=8 cap).
+        let disjoint: Vec<_> = (0..12).map(|i| {
+            let x = i as f32 * 4.0;
+            mk(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0))
+        }).collect();
+        let clearances = contact_clearances(&disjoint);
+        assert_eq!(clearances.len(), 12);
+        for &c in &clearances {
+            assert!(c > 2.99 && c < 3.0, "expected conservative clearance just below 3.0, got {c}");
+        }
+        // Two overlapping solids get zero clearance while a far solid stays > 0.
+        let mixed = vec![
+            mk(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0)),
+            mk(Vec3::new(1.5, 0.0, 0.0), Vec3::new(3.5, 2.0, 2.0)),
+            mk(Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 2.0, 2.0)),
+        ];
+        let mc = contact_clearances(&mixed);
+        assert_eq!(mc[0], 0.0);
+        assert_eq!(mc[1], 0.0);
+        assert!(mc[2] > 6.49 && mc[2] < 6.5, "got {}", mc[2]);
+        // Any unbounded solid forces zero clearance for all solids.
+        let mut unbounded = disjoint;
+        unbounded[5].contact_bounds = UNBOUNDED;
+        assert_eq!(contact_clearances(&unbounded), vec![0.0; 12]);
+    }
     /// Path area audit p-3: 100,000 separated unit cubes in a row along y share
     /// their x and z intervals. All-pairs sweeping along x tested 5·10⁹ pairs;
     /// the axis bound (one) settles it. A 30³ lattice of separated cubes has
@@ -4359,12 +6564,7 @@ mod tests {
     fn overlap_capacity_of_separated_rows_and_lattices_is_one() {
         let cube=|c:Vec3|(c-0.5,c+0.5);
         let row:Vec<_>=(0..100_000).map(|i|cube(Vec3::new(0.,3.*i as f32,0.))).collect();
-        let solids: Vec<_> = row.iter().map(|&(lo, hi)| PathSolid {
-            lo, hi, row: 0, shadow_bounds: Some((lo, hi)),
-            contact_bounds: (lo, hi), rest_bounds: Some((lo, hi)),
-        }).collect();
         assert_eq!(overlap_capacity(&row),1);
-        assert_eq!(prove_plain_boundaries(&solids, solids.iter().map(|_| 0)), (true, 0));
         let lattice:Vec<_>=(0..30*30*30).map(|i|cube(2.*Vec3::new((i%30) as f32,(i/30%30) as f32,(i/900) as f32))).collect();
         assert_eq!(overlap_capacity(&lattice),1);
         // A 50x50x40 lattice puts 2,000 boxes on every axis: about 10^8 pair
@@ -4445,16 +6645,6 @@ mod tests {
         assert!(refusal.contains("path recording exceeds"), "{refusal}");
         recording_fits(512, 640, 256, budget)?;
         assert!(recording_fits(u64::MAX, usize::MAX, 256, u64::MAX - 1).is_err());
-        // The preflight before tile_chunks allocates counts leaf tiles, which
-        // never exceed the chunks it emits: it refuses nothing the exact
-        // check would accept. One path per tile gives one leaf per pixel.
-        for (extent, tile, planes, batch, cold) in [([320, 180], [320, 50], 1, 16, true), ([320, 180], [320, 50], 4, 16, false),
-            ([640, 360], [320, 1], 1, 1, true), ([640, 360], [1, 1], 1, 1, false), ([1920, 1080], [1920, 8], 1, 8, true)] {
-            let (chunks, _, _) = tile_chunks(extent, tile, planes, batch, 8, cold, u64::MAX);
-            assert!(leaf_tiles(extent, tile, planes, batch) <= chunks.len() as u64, "{extent:?} {tile:?}");
-        }
-        assert_eq!(leaf_tiles([1920, 1080], [1, 1], 1, 1), 1920 * 1080);
-        assert!(recording_fits(leaf_tiles([7680, 4320], [1, 1], 1, 4), 300, 256, budget).is_err());
         Ok(())
     }
     #[test]
@@ -4463,7 +6653,7 @@ mod tests {
         let rows=|bounds:&[(Vec3,Vec3)]| {
             let bounded:Vec<_>=bounds.iter().copied().filter(|&b|b!=UNBOUNDED).collect();
             let occupancy=Occupancy {
-                solids:bounds.iter().map(|&(lo,hi)|PathSolid {lo,hi,row:0,contact_bounds:(lo,hi),shadow_bounds:None,rest_bounds:Some((lo,hi))}).collect(),
+                solids:bounds.iter().map(|&(lo,hi)|PathSolid {lo,hi,row:0,contact_bounds:(lo,hi),surface_clearance:None,shadow_bounds:None,rest_bounds:Some((lo,hi)),error_bound:0.0}).collect(),
                 overlap:overlap_capacity(bounds),
                 bounded_overlap:overlap_capacity(&bounded),
                 unbounded:(bounds.len()-bounded.len()) as u32,
@@ -4501,4 +6691,2105 @@ mod tests {
         assert_eq!(rows(&[]),(0,0));
     }
 
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn authored_surface_stage_is_thin_and_surface_stage_has_no_callshader() -> anyhow::Result<()> {
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, PathTarget, SlangScene, SURFACE_STAGE};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+        let scene = SlangScene::queued_mesh();
+        let surface = scene.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+        let flight_surface = scene.path_stage_units(&target, &programs, SURFACE_STAGE, true, None, false)?;
+        let authored = scene.path_stage_units(&target, &programs, AUTHORED_SURFACE_STAGE, false, None, false)?;
+        assert_eq!(surface.len(), 1);
+        assert!(surface[0].builtin_compute);
+        let expected_surface_label = crate::slang_forward::vulkan_stage_pipeline_label(
+            SURFACE_STAGE,
+            if surface[0].builtin_compute {
+                crate::slang_forward::VULKAN_COMPUTE_STAGE_LABEL
+            } else {
+                crate::slang_forward::VULKAN_RAYGEN_LIBRARY_LABEL
+            },
+        );
+        assert_eq!(crate::vulkan_surface_stage_pipeline_label(), expected_surface_label);
+        assert_eq!(flight_surface.len(), 1);
+        assert!(flight_surface[0].builtin_compute, "flight=true SURFACE_STAGE must also use callable-free compute");
+        assert_eq!(authored.len(), 1);
+        assert!(!authored[0].builtin_compute);
+        let count_op_execute_callable = |bytes: &[u8]| -> usize {
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut i = 5;
+            let mut hits = 0;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xffff;
+                assert!(wc > 0 && i + wc <= words.len());
+                if op == 4446 { hits += 1; }
+                i += wc;
+            }
+            hits
+        };
+        assert_eq!(count_op_execute_callable(&surface[0].bytes), 0, "SURFACE_STAGE must not invoke OpExecuteCallableKHR");
+        assert_eq!(count_op_execute_callable(&flight_surface[0].bytes), 0, "flight=true SURFACE_STAGE must not invoke OpExecuteCallableKHR");
+        assert!(count_op_execute_callable(&authored[0].bytes) > 0, "AUTHORED_SURFACE_STAGE must invoke OpExecuteCallableKHR");
+        assert!(authored[0].bytes.len() * 3 < surface[0].bytes.len(),
+            "AUTHORED_SURFACE_STAGE ({} bytes) should be much smaller than SURFACE_STAGE ({} bytes)",
+            authored[0].bytes.len(), surface[0].bytes.len());
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn vulkan_surface_deferred_spectrum_keeps_spectral_weight_out_of_scatter_loop() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SlangScene, SURFACE_STAGE, SurfaceResponse};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+        let mut scene = SlangScene::queued_mesh();
+        scene.setup_catalogue = true;
+        scene.native_curves = false;
+        scene.surface_response = SurfaceResponse::NoFilm;
+        scene.no_local_surface_sources = true;
+        scene.dispersion_only = true;
+        let units = scene.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+        assert_eq!(units.len(), 1);
+        let bytes = &units[0].bytes;
+        vork_slang::spirv::check_compute_surface(bytes)?;
+        vork_slang::spirv::check_engine_loop_bounds(bytes)?;
+        assert_eq!(bytes.len() % 4, 0);
+        let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let mut names = std::collections::HashMap::<u32, String>::new();
+        let mut i = 5;
+        let mut cur_fn: Option<u32> = None;
+        let mut scatter_dont_unroll_loops = 0usize;
+        let mut has_spectral_weight_fn = false;
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            assert!(wc > 0 && i + wc <= words.len());
+            match op {
+                5 if wc >= 3 => { // OpName
+                    let mut raw = Vec::new();
+                    for &w in &words[i + 2..i + wc] {
+                        for b in w.to_le_bytes() {
+                            if b == 0 { break; }
+                            raw.push(b);
+                        }
+                    }
+                    if let Ok(s) = String::from_utf8(raw) {
+                        names.insert(words[i + 1], s);
+                    }
+                }
+                54 if wc >= 5 => { // OpFunction
+                    let id = words[i + 2];
+                    cur_fn = Some(id);
+                    if names.get(&id).is_some_and(|n| n == "spectral_surface_weight") {
+                        has_spectral_weight_fn = true;
+                    }
+                    assert_eq!(words[i + 3] & 2, 0, "OpFunction DontInline must stay cleared");
+                }
+                56 => cur_fn = None, // OpFunctionEnd
+                246 if wc >= 4 => { // OpLoopMerge
+                    if cur_fn.and_then(|id| names.get(&id)).is_some_and(|n| n == "scatter_surface")
+                        && (words[i + 3] & 2) != 0
+                    {
+                        scatter_dont_unroll_loops += 1;
+                    }
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+        assert!(has_spectral_weight_fn, "deferred spectral weighting must stay in outlined spectral_surface_weight");
+        assert!(
+            scatter_dont_unroll_loops <= 2,
+            "scatter_surface must not wrap task_bit/k loops in an outer DontUnroll pass loop (found {scatter_dont_unroll_loops})",
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn vulkan_surface_mode0_uses_fused_bsdf_eval_and_prunes_non_dispersive_curve_spectrum() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SlangScene, SURFACE_STAGE, SurfaceResponse};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+
+        let inspect_spv = |bytes: &[u8]| -> (std::collections::HashSet<String>, usize) {
+            vork_slang::spirv::check_compute_surface(bytes).expect("compute surface check");
+            vork_slang::spirv::check_engine_loop_bounds(bytes).expect("engine loop bounds");
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut names = std::collections::HashMap::<u32, String>::new();
+            let mut fn_names = std::collections::HashSet::<String>::new();
+            let mut i = 5;
+            let mut cur_fn: Option<u32> = None;
+            let mut scatter_dont_unroll = 0usize;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xffff;
+                assert!(wc > 0 && i + wc <= words.len());
+                match op {
+                    5 if wc >= 3 => {
+                        let mut raw = Vec::new();
+                        for &w in &words[i + 2..i + wc] {
+                            for b in w.to_le_bytes() {
+                                if b == 0 { break; }
+                                raw.push(b);
+                            }
+                        }
+                        if let Ok(s) = String::from_utf8(raw) {
+                            names.insert(words[i + 1], s);
+                        }
+                    }
+                    54 if wc >= 5 => {
+                        let id = words[i + 2];
+                        cur_fn = Some(id);
+                        assert_eq!(words[i + 3] & 2, 0, "OpFunction DontInline must stay cleared");
+                        if let Some(name) = names.get(&id) {
+                            fn_names.insert(name.clone());
+                        }
+                    }
+                    56 => cur_fn = None,
+                    246 if wc >= 4 => {
+                        if cur_fn.and_then(|id| names.get(&id)).is_some_and(|n| n == "scatter_surface")
+                            && (words[i + 3] & 2) != 0
+                        {
+                            scatter_dont_unroll += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += wc;
+            }
+            (fn_names, scatter_dont_unroll)
+        };
+
+        // 1. Ordinary NoFilm no-field Surface: fused transport_eval_and_pdf_mask,
+        // no standalone transport_pdf_mask, and unrolled 3-family scatter loop.
+        let mut no_field = SlangScene::queued_mesh();
+        no_field.setup_catalogue = true;
+        no_field.native_curves = false;
+        no_field.surface_response = SurfaceResponse::NoFilm;
+        let nf_units = no_field.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+        assert_eq!(nf_units.len(), 1);
+        let (nf_fns, nf_dont_unroll) = inspect_spv(&nf_units[0].bytes);
+        assert!(
+            nf_fns.iter().any(|n| n.starts_with("transport_eval_and_pdf_mask")),
+            "no-field SURFACE_STAGE must use fused transport_eval_and_pdf_mask",
+        );
+        assert!(
+            !nf_fns.iter().any(|n| n == "transport_pdf_mask"),
+            "no-field SURFACE_STAGE must not keep duplicate standalone transport_pdf_mask",
+        );
+        assert_eq!(
+            nf_dont_unroll, 0,
+            "NoFilm no-field scatter_surface must unroll its 3 light families and 3 event lobes",
+        );
+
+        // 2. Non-dispersive curve Surface: must prune VORK_NO_DEFERRED_SPECTRUM
+        // so Fishy Cat / fur scenes do not retain spectral_surface_weight.
+        let mut curves = SlangScene::queued_mesh();
+        curves.setup_catalogue = true;
+        curves.native_curves = true;
+        curves.surface_response = SurfaceResponse::NoFilm;
+        let curve_key = curves.path_stage_engine_key(&target, &programs, SURFACE_STAGE, false)?
+            .expect("fixed curve surface key");
+        assert!(
+            curve_key.contains("-DVORK_NO_DEFERRED_SPECTRUM"),
+            "non-dispersive curve SURFACE_STAGE must prune deferred spectrum: {curve_key}",
+        );
+        let curve_units = curves.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+        assert_eq!(curve_units.len(), 1);
+        let (curve_fns, _) = inspect_spv(&curve_units[0].bytes);
+        assert!(
+            !curve_fns.iter().any(|n| n == "spectral_surface_weight"),
+            "non-dispersive curve SURFACE_STAGE must omit spectral_surface_weight",
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn vulkan_surface_mode0_shares_single_first_hit_guides_and_avoids_redundant_guard_switch() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SlangScene, SURFACE_STAGE, SurfaceResponse};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+
+        // Issue #6248: NVIDIA Blackwell (RTX 5090, driver 595.112.07) crashes inside
+        // libnvidia-gpucomp when compiling Vulkan compute path stage 0 if scatter_surface
+        // either (a) emits a redundant negated early-return OpSwitch feeding OpPhi %bool %true
+        // under a dominating outer guard (SIGILL), or (b) inlines multiple first_hit_guides
+        // call sites into Full-film scatter_surface (SIGSEGV).
+        for (label, response, dispersion) in [
+            ("base", SurfaceResponse::Base, false),
+            ("full-film", SurfaceResponse::Full, true),
+        ] {
+            let mut scene = SlangScene::queued_mesh();
+            scene.setup_catalogue = true;
+            scene.native_curves = false;
+            scene.surface_response = response;
+            scene.dispersion_only = dispersion;
+            scene.path_aov_passes = true;
+            let units = scene.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+            assert_eq!(units.len(), 1, "{label}");
+            let bytes = &units[0].bytes;
+            vork_slang::spirv::check_compute_surface(bytes)?;
+            vork_slang::spirv::check_engine_loop_bounds(bytes)?;
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let mut names = std::collections::HashMap::<u32, String>::new();
+            let mut bool_type: Option<u32> = None;
+            let mut const_true = std::collections::HashSet::<u32>::new();
+            let mut path_catcher_id: Option<u32> = None;
+            let mut first_hit_guide_calls = 0usize;
+            let mut finish_first_guide_calls = 0usize;
+            let mut catcher_switch_bool_phi_true = 0usize;
+
+            let mut i = 5;
+            let mut in_scatter = false;
+            let mut pending_merge: Option<u32> = None;
+            let mut switch_stack: Vec<(u32, bool)> = Vec::new();
+            let mut cur_closed_catcher_switch = false;
+
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xffff;
+                assert!(wc > 0 && i + wc <= words.len());
+                match op {
+                    5 if wc >= 3 => { // OpName
+                        let mut raw = Vec::new();
+                        for &w in &words[i + 2..i + wc] {
+                            for b in w.to_le_bytes() {
+                                if b == 0 { break; }
+                                raw.push(b);
+                            }
+                        }
+                        if let Ok(s) = String::from_utf8(raw) {
+                            if s == "path_catcher" { path_catcher_id = Some(words[i + 1]); }
+                            names.insert(words[i + 1], s);
+                        }
+                    }
+                    20 if wc >= 2 => bool_type = Some(words[i + 1]), // OpTypeBool
+                    41 if wc >= 3 => { const_true.insert(words[i + 2]); } // OpConstantTrue
+                    54 if wc >= 5 => { // OpFunction
+                        let id = words[i + 2];
+                        in_scatter = names.get(&id).is_some_and(|n| n == "scatter_surface");
+                        pending_merge = None;
+                        switch_stack.clear();
+                        cur_closed_catcher_switch = false;
+                    }
+                    56 => {
+                        in_scatter = false;
+                        pending_merge = None;
+                        switch_stack.clear();
+                        cur_closed_catcher_switch = false;
+                    }
+                    248 if in_scatter && wc >= 2 => { // OpLabel
+                        let lbl = words[i + 1];
+                        let mut closed = false;
+                        while switch_stack.last().is_some_and(|&(merge, _)| merge == lbl) {
+                            let (_, saw_catcher) = switch_stack.pop().unwrap();
+                            closed |= saw_catcher;
+                        }
+                        cur_closed_catcher_switch = closed;
+                        pending_merge = None;
+                    }
+                    247 if in_scatter && wc >= 3 => { // OpSelectionMerge
+                        pending_merge = Some(words[i + 1]);
+                    }
+                    251 if in_scatter && wc == 3 => { // zero-case early-return OpSwitch %sel %default
+                        if let Some(merge) = pending_merge.take() {
+                            switch_stack.push((merge, false));
+                        }
+                    }
+                    245 if in_scatter && cur_closed_catcher_switch && wc >= 5 => { // OpPhi
+                        if Some(words[i + 1]) == bool_type
+                            && words[i + 3..i + wc].chunks_exact(2).any(|pair| const_true.contains(&pair[0]))
+                        {
+                            catcher_switch_bool_phi_true += 1;
+                        }
+                    }
+                    65 if in_scatter && wc >= 4 => { // OpAccessChain
+                        if Some(words[i + 3]) == path_catcher_id {
+                            for entry in &mut switch_stack { entry.1 = true; }
+                        }
+                        pending_merge = None;
+                    }
+                    57 if in_scatter && wc >= 4 => { // OpFunctionCall
+                        if let Some(callee) = names.get(&words[i + 3]) {
+                            if callee == "first_hit_guides" || callee == "first_hit_guides_closure" { first_hit_guide_calls += 1; }
+                            if callee == "finish_first_guides" || callee == "finish_first_guides_closure" { finish_first_guide_calls += 1; }
+                        }
+                        pending_merge = None;
+                    }
+                    _ => {
+                        if op != 247 { pending_merge = None; }
+                    }
+                }
+                i += wc;
+            }
+            assert_eq!(
+                finish_first_guide_calls, 0,
+                "{label}: scatter_surface must not call finish_first_guides separately from extra bounce guides",
+            );
+            assert!(
+                first_hit_guide_calls <= 1,
+                "{label}: scatter_surface must share at most one first_hit_guides call site (found {first_hit_guide_calls})",
+            );
+            assert_eq!(
+                catcher_switch_bool_phi_true, 0,
+                "{label}: scatter_surface must not wrap path_catcher extra-guide reads in an early-return OpSwitch -> OpPhi bool true",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn metal_surface_mode0_has_no_inline_ray_queries_and_prunes_aov_passes() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SlangScene, SURFACE_STAGE, SurfaceResponse};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(true, false, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+
+        // Issue #6250: Metal SURFACE_STAGE (mode 0) must stay free of inline
+        // raytracing intersectors / intersection_query / curve_strand_origin
+        // (curve self-hit filtering runs in CLOSEST_STAGE / SHADOW_STAGE), and
+        // standard renders (path_aov_passes == false) prune lighting layers,
+        // extra guides, light groups, and no-local area spread from mode 0 MSL.
+        for (label, no_local, thin_sheet) in [
+            ("full", false, false),
+            ("no-local", true, false),
+            ("thin-sheet", false, true),
+        ] {
+            let mut scene = SlangScene::queued_mesh();
+            scene.setup_catalogue = true;
+            scene.native_curves = true;
+            scene.surface_response = SurfaceResponse::NoFilm;
+            scene.no_local_surface_sources = no_local;
+            scene.thin_sheet_connection = thin_sheet;
+            let units = scene.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+            assert_eq!(units.len(), 1, "{label}");
+            let msl = std::str::from_utf8(&units[0].bytes)?;
+            assert!(
+                !msl.contains("intersector<")
+                    && !msl.contains("intersection_query<")
+                    && !msl.contains("VorkCurveQuery")
+                    && !msl.contains("curve_strand_origin"),
+                "{label}: Metal SURFACE_STAGE must not emit inline ray queries or curve_strand_origin",
+            );
+            assert!(
+                !msl.contains("layer_bucket_for")
+                    && !msl.contains("add_light_group_pixel_plane")
+                    && !msl.contains("extra_guides_enabled"),
+                "{label}: standard Metal SURFACE_STAGE must prune unused path AOV passes",
+            );
+            if no_local {
+                assert!(
+                    !msl.contains("spread_eval_offset"),
+                    "no-local Metal SURFACE_STAGE must prune area spread helpers",
+                );
+            }
+        }
+
+        // Requesting lighting layers / extra guides / light groups keeps them in mode 0.
+        let mut with_aovs = SlangScene::queued_mesh();
+        with_aovs.setup_catalogue = true;
+        with_aovs.native_curves = true;
+        with_aovs.surface_response = SurfaceResponse::NoFilm;
+        with_aovs.path_aov_passes = true;
+        let aov_units = with_aovs.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+        assert_eq!(aov_units.len(), 1);
+        let aov_msl = std::str::from_utf8(&aov_units[0].bytes)?;
+        assert!(aov_msl.contains("layer_bucket_for") && aov_msl.contains("extra_guides_enabled"));
+        assert!(!aov_msl.contains("VorkCurveQuery") && !aov_msl.contains("curve_strand_origin"));
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn vulkan_photon_gather_mode20_keeps_single_bsdf_eval_and_compact_receiver_state() -> anyhow::Result<()> {
+        use crate::slang_forward::{PHOTON_GATHER_STAGE, PathTarget, SlangScene};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+
+        // Issue #6252: keep PHOTON_GATHER_STAGE (mode 20) within the 128-reg (33.3% Ada occ)
+        // budget by preventing duplicate RGB+spectral BSDF evaluators, 98-word Layers in
+        // PhotonReceiverState, and duplicate photon_grid_has_candidate grid walks.
+        let mut scene = SlangScene::queued_mesh();
+        scene.setup_catalogue = true;
+        scene.native_curves = false;
+        let units = scene.path_stage_units(&target, &programs, PHOTON_GATHER_STAGE, false, None, false)?;
+        assert_eq!(units.len(), 1);
+        let bytes = &units[0].bytes;
+        vork_slang::spirv::check_compute_surface(bytes)?;
+        vork_slang::spirv::check_engine_loop_bounds(bytes)?;
+        assert_eq!(bytes.len() % 4, 0);
+        let words: Vec<u32> = bytes.chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        let mut names = std::collections::HashMap::<u32, String>::new();
+        let mut layers_type_ids = std::collections::HashSet::<u32>::new();
+        let mut receiver_state_members: Vec<u32> = Vec::new();
+        let mut spectral_eval_fns = 0usize;
+        let mut prepare_calls_in_gather = 0usize;
+        let mut grid_check_calls = 0usize;
+
+        let mut i = 5;
+        let mut current_fn = String::new();
+        while i < words.len() {
+            let wc = (words[i] >> 16) as usize;
+            let op = words[i] & 0xffff;
+            assert!(wc > 0 && i + wc <= words.len());
+            match op {
+                5 if wc >= 3 => { // OpName
+                    let mut raw = Vec::new();
+                    for &w in &words[i + 2..i + wc] {
+                        for b in w.to_le_bytes() {
+                            if b == 0 { break; }
+                            raw.push(b);
+                        }
+                    }
+                    if let Ok(s) = String::from_utf8(raw) {
+                        if s == "Layers" { layers_type_ids.insert(words[i + 1]); }
+                        names.insert(words[i + 1], s);
+                    }
+                }
+                30 if wc >= 2 => { // OpTypeStruct
+                    if names.get(&words[i + 1]).is_some_and(|n| n == "PhotonReceiverState") {
+                        receiver_state_members.extend_from_slice(&words[i + 2..i + wc]);
+                    }
+                }
+                54 if wc >= 5 => { // OpFunction
+                    current_fn = names.get(&words[i + 2]).cloned().unwrap_or_default();
+                    if current_fn == "photon_receiver_eval_spectral" {
+                        spectral_eval_fns += 1;
+                    }
+                }
+                56 => current_fn.clear(),
+                57 if wc >= 4 => { // OpFunctionCall
+                    if let Some(callee) = names.get(&words[i + 3]) {
+                        if current_fn == "photon_gather" && callee == "photon_receiver_prepare" {
+                            prepare_calls_in_gather += 1;
+                        }
+                        if callee == "photon_grid_has_candidate" {
+                            grid_check_calls += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += wc;
+        }
+        assert_eq!(spectral_eval_fns, 0, "mode 20 must unify spectral and RGB photon_receiver_eval without photon_receiver_eval_spectral");
+        assert!(
+            prepare_calls_in_gather <= 1,
+            "photon_gather must have at most one photon_receiver_prepare call site (found {prepare_calls_in_gather})",
+        );
+        assert!(
+            grid_check_calls == 1,
+            "shade_photon_gather must emit exactly one pre-shade photon_grid_has_candidate fast-skip (found {grid_check_calls})",
+        );
+        assert!(
+            !receiver_state_members.iter().any(|m| layers_type_ids.contains(m)),
+            "PhotonReceiverState must use compact TransportLayers instead of 98-word Layers",
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn vulkan_surface_mode0_uses_compact_scatter_point_and_transport_layers() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SlangScene, SURFACE_STAGE, SurfaceResponse};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+
+        // Issue #6252: prevent driver-620 mode 0 register bloat (255 regs on Bitterli's
+        // no-local-sources variant and 168 regs on Wooden Stool's Base variant) by keeping
+        // scatter_surface on compact ScatterPoint and unifying transport_eval_and_pdf_mask
+        // on compact TransportLayers.
+        for (label, response, no_local) in [
+            ("no-local", SurfaceResponse::Full, true),
+            ("base", SurfaceResponse::Base, false),
+        ] {
+            let mut scene = SlangScene::queued_mesh();
+            scene.setup_catalogue = true;
+            scene.native_curves = false;
+            scene.surface_response = response;
+            scene.no_local_surface_sources = no_local;
+            let units = scene.path_stage_units(&target, &programs, SURFACE_STAGE, false, None, false)?;
+            assert_eq!(units.len(), 1, "{label}");
+            let bytes = &units[0].bytes;
+            vork_slang::spirv::check_compute_surface(bytes)?;
+            vork_slang::spirv::check_engine_loop_bounds(bytes)?;
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let mut names = std::collections::HashMap::<u32, String>::new();
+            let mut hit_surface_ids = std::collections::HashSet::<u32>::new();
+            let mut ptr_to_hit_surface = std::collections::HashSet::<u32>::new();
+            let mut scatter_hit_surface_params = 0usize;
+            let mut eval_pdf_mask_fns = 0usize;
+            let mut layers_calls_in_eval_pdf_mask = 0usize;
+
+            let mut i = 5;
+            let mut current_fn = String::new();
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xffff;
+                assert!(wc > 0 && i + wc <= words.len());
+                match op {
+                    5 if wc >= 3 => { // OpName
+                        let mut raw = Vec::new();
+                        for &w in &words[i + 2..i + wc] {
+                            for b in w.to_le_bytes() {
+                                if b == 0 { break; }
+                                raw.push(b);
+                            }
+                        }
+                        if let Ok(s) = String::from_utf8(raw) {
+                            if s == "HitSurface" { hit_surface_ids.insert(words[i + 1]); }
+                            names.insert(words[i + 1], s);
+                        }
+                    }
+                    32 if wc >= 4 => { // OpTypePointer
+                        if hit_surface_ids.contains(&words[i + 3]) {
+                            ptr_to_hit_surface.insert(words[i + 1]);
+                        }
+                    }
+                    54 if wc >= 5 => { // OpFunction
+                        current_fn = names.get(&words[i + 2]).cloned().unwrap_or_default();
+                        if current_fn == "transport_eval_and_pdf_mask" {
+                            eval_pdf_mask_fns += 1;
+                        }
+                    }
+                    55 if current_fn == "scatter_surface" && wc >= 3 => { // OpFunctionParameter
+                        let ty = words[i + 1];
+                        if hit_surface_ids.contains(&ty) || ptr_to_hit_surface.contains(&ty) {
+                            scatter_hit_surface_params += 1;
+                        }
+                    }
+                    56 => current_fn.clear(),
+                    57 if current_fn == "transport_eval_and_pdf_mask" && wc >= 4 => { // OpFunctionCall
+                        if names.get(&words[i + 3]).is_some_and(|callee| callee == "layers") {
+                            layers_calls_in_eval_pdf_mask += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i += wc;
+            }
+            assert_eq!(
+                scatter_hit_surface_params, 0,
+                "{label}: scatter_surface must accept compact ScatterPoint rather than 193-word HitSurface",
+            );
+            assert!(
+                eval_pdf_mask_fns <= 1,
+                "{label}: transport_eval_and_pdf_mask must not duplicate bool-specialized copies (found {eval_pdf_mask_fns})",
+            );
+            assert_eq!(
+                layers_calls_in_eval_pdf_mask, 0,
+                "{label}: transport_eval_and_pdf_mask must use compact TransportLayers instead of 98-word Layers",
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn opaque_endpoint_stage_inlines_first_guides_on_vulkan_compute_target() -> anyhow::Result<()> {
+        use crate::passes::path::stages::FIRST_OUTPUTS_STAGE;
+        use crate::slang_forward::{PathTarget, SlangScene};
+        let store_compute = tempfile::tempdir()?;
+        let store_raygen = tempfile::tempdir()?;
+        let store_metal = tempfile::tempdir()?;
+        let target_compute = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store_compute.path().into()));
+        let target_raygen = PathTarget::for_keys(false, false, crate::disk_cache::Store::for_test(store_raygen.path().into()));
+        let target_metal = PathTarget::for_keys(true, false, crate::disk_cache::Store::for_test(store_metal.path().into()));
+        assert!(target_compute.inline_first_guides());
+        assert!(!target_raygen.inline_first_guides());
+        assert!(target_metal.inline_first_guides());
+        let programs = crate::programs::Programs::default();
+        let scene = SlangScene::queued_mesh();
+        let endpoint_compute = scene.path_stage_units(&target_compute, &programs, 27, false, None, false)?;
+        let endpoint_raygen = scene.path_stage_units(&target_raygen, &programs, 27, false, None, false)?;
+        assert_eq!(endpoint_compute.len(), 1);
+        assert_eq!(endpoint_raygen.len(), 1);
+        assert_ne!(endpoint_compute[0].digest, endpoint_raygen[0].digest,
+            "stage 27 must compile with VORK_INLINE_FIRST_GUIDES when Vulkan supports built-in compute");
+        let outputs_compute = scene.path_stage_units(&target_compute, &programs, FIRST_OUTPUTS_STAGE, false, None, false)?;
+        let outputs_raygen = scene.path_stage_units(&target_raygen, &programs, FIRST_OUTPUTS_STAGE, false, None, false)?;
+        assert_ne!(outputs_compute[0].digest, outputs_raygen[0].digest,
+            "FIRST_OUTPUTS_STAGE must match VORK_INLINE_FIRST_GUIDES with SURFACE_STAGE and stage 27");
+        Ok(())
+    }
+
+    #[cfg(any(target_os="linux",target_os="windows"))]
+    #[test]
+    fn callable_free_boundary_and_upkeep_stages_compile_as_vulkan_compute() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SlangScene};
+        let store = tempfile::tempdir()?;
+        let mut target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        target.check_spirv_shape = true;
+        let programs = crate::programs::Programs::default();
+        let mut scene = SlangScene::queued_mesh();
+        scene.boundary_compute = true;
+        let boundary = scene.path_stage_units(&target, &programs, 14, false, None, false)?;
+        assert_eq!(boundary.len(), 1);
+        assert!(boundary[0].builtin_compute, "callable-free mode 14 must compile as Vulkan compute");
+        let prefix = scene.path_stage_units(&target, &programs, 10, false, None, false)?;
+        assert_eq!(prefix.len(), 1);
+        assert!(prefix[0].builtin_compute, "mode 10 must compile as Vulkan compute");
+        let mut resolve_scene = SlangScene::queued_mesh();
+        resolve_scene.thin_sheet_connection = true;
+        resolve_scene.pane_connection = true;
+        let resolve = resolve_scene.path_stage_units(&target, &programs, 9, false, None, false)?;
+        assert_eq!(resolve.len(), 1);
+        assert!(resolve[0].builtin_compute, "mode 9 with thin_sheet/pane ray queries must pass SPIR-V checks on Vulkan compute");
+        let jobs = setup_jobs(wgpu::Backend::Vulkan, &[], false)?;
+        assert!(jobs.iter().any(|(s, m, _)| *m == 14 && s.boundary_compute && !s.boundary_constant_only), "Vulkan setup must warm compute mode 14");
+        assert!(jobs.iter().any(|(s, m, _)| *m == 14 && s.boundary_constant_only && !s.boundary_no_contacts), "Vulkan setup must warm constant-only mode 14");
+        assert!(jobs.iter().any(|(s, m, _)| *m == 14 && s.boundary_no_contacts), "Vulkan setup must warm contact-free constant mode 14");
+        assert!(jobs.iter().any(|(s, m, _)| *m == 14 && !s.boundary_compute), "Vulkan setup must warm callable mode 14");
+        assert!(jobs.iter().any(|(s, m, _)| *m == crate::slang_forward::BOUNDARY_CONTACT_STAGE && s.boundary_constant_only), "Vulkan setup must warm constant boundary contact stage");
+        let metal_jobs = setup_jobs(wgpu::Backend::Metal, &[], false)?;
+        assert!(metal_jobs.iter().any(|(s, m, _)| *m == 14 && s.boundary_compute && !s.boundary_constant_only), "Metal setup must warm NoPrograms mode 14");
+        assert!(metal_jobs.iter().any(|(s, m, _)| *m == 14 && s.boundary_constant_only && !s.boundary_no_contacts), "Metal setup must warm constant-only mode 14");
+        assert!(metal_jobs.iter().any(|(s, m, _)| *m == 14 && s.boundary_no_contacts), "Metal setup must warm contact-free constant mode 14");
+        assert!(metal_jobs.iter().any(|(s, m, _)| *m == crate::slang_forward::BOUNDARY_CONTACT_STAGE && s.boundary_constant_only), "Metal setup must warm constant boundary contact stage");
+
+        let mut const_scene = scene.clone();
+        const_scene.boundary_constant_only = true;
+        let boundary_const = const_scene.path_stage_units(&target, &programs, 14, false, None, false)?;
+        assert_eq!(boundary_const.len(), 1);
+        assert!(boundary_const[0].builtin_compute);
+        assert!(boundary_const[0].bytes.len() < boundary[0].bytes.len(),
+            "constant-only mode 14 ({} B) must be smaller than general compute mode 14 ({} B)",
+            boundary_const[0].bytes.len(), boundary[0].bytes.len());
+
+        let mut no_contact_scene = const_scene.clone();
+        no_contact_scene.boundary_no_contacts = true;
+        let boundary_no_contacts = no_contact_scene.path_stage_units(&target, &programs, 14, false, None, false)?;
+        assert_eq!(boundary_no_contacts.len(), 1);
+        assert!(boundary_no_contacts[0].builtin_compute);
+
+        let boundary_contact = const_scene.path_stage_units(&target, &programs, crate::slang_forward::BOUNDARY_CONTACT_STAGE, false, None, false)?;
+        assert_eq!(boundary_contact.len(), 1);
+        assert!(boundary_contact[0].builtin_compute);
+        assert!(boundary_const[0].bytes.len() < boundary_contact[0].bytes.len(),
+            "ray-query-free mode 14 ({} B) must be smaller than contact-capable stage 28 ({} B)",
+            boundary_const[0].bytes.len(), boundary_contact[0].bytes.len());
+        let attenuate = scene.path_stage_units(&target, &programs, 16, false, None, false)?;
+        assert_eq!(attenuate.len(), 1);
+        assert!(attenuate[0].builtin_compute, "mode 16 attenuate_connection must compile as Vulkan compute");
+
+        let metal_target = PathTarget::for_keys(true, false, crate::disk_cache::Store::for_test(store.path().into()));
+        let metal_const = const_scene.path_stage_units(&metal_target, &programs, 14, false, None, false)?;
+        assert_eq!(metal_const.len(), 1);
+        assert!(!metal_const[0].callable_table, "callable-free mode 14 on Metal must not emit a callable table");
+        let metal_contact = const_scene.path_stage_units(&metal_target, &programs, crate::slang_forward::BOUNDARY_CONTACT_STAGE, false, None, false)?;
+        assert_eq!(metal_contact.len(), 1);
+        assert!(!metal_contact[0].callable_table, "boundary contact stage on Metal must not emit a callable table");
+        let metal_attenuate = scene.path_stage_units(&metal_target, &programs, 16, false, None, false)?;
+        assert_eq!(metal_attenuate.len(), 1);
+        assert!(!metal_attenuate[0].callable_table, "mode 16 attenuate_connection on Metal must not emit a callable table");
+        eprintln!(
+            "mode14 SPV bytes: compute={} const_defer={} const_no_contacts={} contact28={} metal_const={}",
+            boundary[0].bytes.len(),
+            boundary_const[0].bytes.len(),
+            boundary_no_contacts[0].bytes.len(),
+            boundary_contact[0].bytes.len(),
+            metal_const[0].bytes.len(),
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn vm_auxiliary_stages_pass_vulkan_compute_shape_checks() -> anyhow::Result<()> {
+        use crate::slang_forward::{PathTarget, SHADOW_SHADING_STAGE, SlangScene, SurfaceResponse};
+
+        let store = tempfile::tempdir()?;
+        let mut target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        target.check_spirv_shape = true;
+        let programs = crate::programs::Programs::default();
+        let mut scene = SlangScene::queued_mesh();
+        scene.vm_material_stage = true;
+        scene.vm_aux_stages = !0u64;
+
+        for (mode, response, split_shadow) in [
+            (SHADOW_SHADING_STAGE, SurfaceResponse::Full, false),
+            (SHADOW_SHADING_STAGE, SurfaceResponse::Full, true),
+            (SHADOW_SHADING_STAGE, SurfaceResponse::NoFilm, false),
+            (SHADOW_SHADING_STAGE, SurfaceResponse::NoFilm, true),
+            (13, SurfaceResponse::Full, false),
+            (14, SurfaceResponse::Full, false),
+        ] {
+            scene.surface_response = response;
+            scene.split_shadow = split_shadow;
+            let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
+            assert_eq!(units.len(), 1);
+            assert!(units[0].builtin_compute, "VM stage {mode} must compile as Vulkan compute");
+        }
+        Ok(())
+    }
+
+    #[cfg(vork_private_tests)]
+    #[test]
+    fn installed_concentric_glass_shells_retain_positive_surface_clearance() -> anyhow::Result<()> {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/scoreboard3d/fixtures/glass/glass-8.json");
+        let mut doc = vork_scene::v2::Scene::from_json(&std::fs::read(&fixture)?)?;
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        doc.render.settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        for backend in [wgpu::Backend::Vulkan, wgpu::Backend::Metal] {
+            renderer.adapter_info.backend = backend;
+            super::INSTALLED_STAGES.set(Some(Vec::new()));
+            super::INSTALLED_SOLID_CLEARANCES.set(Some(Vec::new()));
+            let _installed = renderer.install(doc.clone(), fixture.parent().unwrap())?;
+            let stages = super::INSTALLED_STAGES.take().unwrap();
+            let clearances = super::INSTALLED_SOLID_CLEARANCES.take().unwrap();
+            assert!(!stages.is_empty());
+            assert!(stages.iter().all(|(s, _, _)| s.boundary_compute), "{backend:?}: glass-8 must use callable-free boundary compute");
+            assert!(stages.iter().all(|(s, _, _)| s.boundary_constant_only), "{backend:?}: glass-8 must use constant-boundary-only mode 14");
+            assert_eq!(clearances.len(), 8);
+            for (i, &c) in clearances.iter().enumerate() {
+                assert!(c > 0.01, "{backend:?}: concentric glass shell {i} must prove positive surface clearance, got {c}");
+            }
+            if backend == wgpu::Backend::Vulkan {
+                eprintln!("glass-8 clearances: {clearances:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn surface_bvh_distance_separates_concentric_shells_and_detects_contacts() {
+        let cube_tris = |half: f32, offset: Vec3| -> Vec<[Vec3; 3]> {
+            let v = [
+                Vec3::new(-half, -half, -half) + offset, Vec3::new(half, -half, -half) + offset,
+                Vec3::new(half, half, -half) + offset, Vec3::new(-half, half, -half) + offset,
+                Vec3::new(-half, -half, half) + offset, Vec3::new(half, -half, half) + offset,
+                Vec3::new(half, half, half) + offset, Vec3::new(-half, half, half) + offset,
+            ];
+            let faces = [
+                [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4], [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+            ];
+            faces.iter().map(|&[a, b, c]| [v[a], v[b], v[c]]).collect()
+        };
+        // Concentric cubes: AABBs overlap completely, surfaces are separated by 0.2.
+        let outer = SolidSurfaceBvh::build(cube_tris(1.0, Vec3::ZERO)).unwrap();
+        let inner = SolidSurfaceBvh::build(cube_tris(0.8, Vec3::ZERO)).unwrap();
+        let d = bvh_min_dist_sq(&outer, &inner, 65_536).sqrt();
+        assert!((d - 0.2).abs() < 1e-4, "expected 0.2 surface distance, got {d}");
+
+        // Piercing cubes (overlapping faces): exact distance must be 0.
+        let piercing = SolidSurfaceBvh::build(cube_tris(1.0, Vec3::new(0.5, 0.0, 0.0))).unwrap();
+        assert_eq!(bvh_min_dist_sq(&outer, &piercing, 65_536), 0.0);
+
+        // Touching face-to-face cubes: exact distance must be 0.
+        let touching = SolidSurfaceBvh::build(cube_tris(1.0, Vec3::new(2.0, 0.0, 0.0))).unwrap();
+        assert_eq!(bvh_min_dist_sq(&outer, &touching, 65_536), 0.0);
+
+        // Coplanar overlapping triangles: exact distance must be 0.
+        let t_outer = SolidSurfaceBvh::build(vec![[Vec3::new(-2., -2., 0.), Vec3::new(2., -2., 0.), Vec3::new(0., 2., 0.)]]).unwrap();
+        let t_inner = SolidSurfaceBvh::build(vec![[Vec3::new(-0.5, -0.5, 0.), Vec3::new(0.5, -0.5, 0.), Vec3::new(0., 0.5, 0.)]]).unwrap();
+        assert_eq!(bvh_min_dist_sq(&t_outer, &t_inner, 65_536), 0.0);
+
+        // Parallel offset triangles: distance equals z gap.
+        let t_shift = SolidSurfaceBvh::build(vec![[Vec3::new(-0.5, -0.5, 0.35), Vec3::new(0.5, -0.5, 0.35), Vec3::new(0., 0.5, 0.35)]]).unwrap();
+        let dz = bvh_min_dist_sq(&t_outer, &t_shift, 65_536).sqrt();
+        assert!((dz - 0.35).abs() < 1e-5, "expected 0.35, got {dz}");
+    }
+
+    #[test]
+    fn stage_callable_mask_and_replace_surface_handle_multi_program_scenes() -> anyhow::Result<()> {
+        use crate::passes::path::stages::FIRST_OUTPUTS_STAGE;
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, CLOSEST_STAGE, SHADOW_SHADING_STAGE};
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let mut programs_json = serde_json::Map::new();
+        let mut materials_json = serde_json::Map::new();
+        let mut nodes = vec![
+            json!({"type":"camera", "translation":[0,0,5]}),
+            json!({"type":"light", "shape":"environment", "energy":1}),
+        ];
+        for i in 0..4 {
+            let name = format!("p{i}");
+            let src = if i == 0 {
+                "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_color = float3(0.5); c.transmission_weight = 1.0; c.specular_ior = 1.5; c.geometry_opacity = 1.0; return c; }".to_string()
+            } else if i == 1 {
+                "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_color = float3(0.2); c.emission_luminance = 2.0; c.emission_color = float3(1.0); c.geometry_opacity = 1.0; return c; }".to_string()
+            } else {
+                format!("import vork; struct Inputs {{}}; Closure surface(ShadingContext ctx, Inputs i) {{ Closure c = {{}}; c.base_color = float3(0.{i}, 0.2, 0.3); c.geometry_opacity = 1.0; return c; }}")
+            };
+            programs_json.insert(name.clone(), json!({"source": src}));
+            materials_json.insert(name.clone(), json!({"program": name}));
+            nodes.push(json!({"type":"mesh", "geometry":"tri", "materials":[name], "translation":[i as f32 * 2.0, 0.0, 0.0]}));
+        }
+        let mut doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"tri": {"topology": "triangles", "attributes": {"POSITION": {
+                "type": "vec3", "data": [[-0.5, -0.5, 0], [0.5, -0.5, 0], [0, 0.5, 0]]}}}},
+            "programs": programs_json,
+            "materials": materials_json,
+            "nodes": nodes
+        }))?;
+        doc.render.settings = settings;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let res = renderer.install(doc, std::path::Path::new("."));
+        let installed = super::INSTALLED_STAGES.take().unwrap();
+        res?;
+        let (scene, programs, queues) = installed.into_iter().next().expect("installed path stage");
+        assert!(queues.authored_surface);
+        // CLOSEST_STAGE, shadow_trace (3), and AOV-free FIRST_OUTPUTS_STAGE (with inline first guides) need zero callables.
+        for stage in [CLOSEST_STAGE, 3, FIRST_OUTPUTS_STAGE] {
+            let mask = programs.stage_callable_mask(stage, queues, scene.procedural_hits, false, true,
+                &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+            assert!(mask.iter().all(|&keep| !keep), "stage {stage} should need 0 callables, got {mask:?}");
+        }
+        // Without inline first guides or when scene AOVs are requested, every authored
+        // surface can reach first_hit_outputs and invoke CallShader(tag - 1).
+        for (has_aovs, inline_first_guides) in [(false, false), (true, true), (true, false)] {
+            let mask = programs.stage_callable_mask(FIRST_OUTPUTS_STAGE, queues,
+                scene.procedural_hits, has_aovs, inline_first_guides,
+                &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+            assert_eq!(mask.iter().take(4).filter(|&&k| k).count(), 4,
+                "FIRST_OUTPUTS_STAGE must keep all authored surface callables when has_aovs={has_aovs}, inline_first_guides={inline_first_guides}: {mask:?}");
+        }
+        // AUTHORED_SURFACE_STAGE needs all 4 surface callables; stage 22 needs only the emission callable.
+        let authored_mask = programs.stage_callable_mask(AUTHORED_SURFACE_STAGE, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        assert_eq!(authored_mask.iter().take(4).filter(|&&k| k).count(), 4);
+        let shadow_mask = programs.stage_callable_mask(SHADOW_SHADING_STAGE, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        assert!(shadow_mask.iter().filter(|&&k| k).count() <= 1, "only glass should remain in shadow_shade: {shadow_mask:?}");
+        // active_stage_slots and mask_stage_units match stage_callable_mask + stage_active_callables.
+        assert_eq!(
+            super::active_stage_slots(&scene, &programs, queues, true, AUTHORED_SURFACE_STAGE),
+            vec![1, 2, 3, 4]
+        );
+        assert!(super::active_stage_slots(&scene, &programs, queues, true, CLOSEST_STAGE).is_empty());
+        let mut restricted = scene.clone();
+        restricted.shadow_shade_active_slots = Some([2, 3].into());
+        let filtered_shadow = super::active_stage_slots(&restricted, &programs, queues, true, SHADOW_SHADING_STAGE);
+        assert!(filtered_shadow.iter().all(|&slot| slot == 2 || slot == 3));
+        let mut units: Vec<_> = (0..=programs.callable_count()).map(|i| super::StageCode::new(vec![i as u8 + 1], true)).collect();
+        super::mask_stage_units(&scene, &programs, queues, true, CLOSEST_STAGE, CLOSEST_STAGE, &mut units);
+        assert!(!units[0].is_unused(), "raygen unit at slot 0 must never be masked");
+        assert!(units[1..].iter().all(super::StageCode::is_unused), "masked-out closest callables must become unused");
+        let mut authored_units: Vec<_> = (0..=programs.callable_count()).map(|i| super::StageCode::new(vec![i as u8 + 1], true)).collect();
+        super::mask_stage_units(&scene, &programs, queues, true, AUTHORED_SURFACE_STAGE, AUTHORED_SURFACE_STAGE, &mut authored_units);
+        assert!(authored_units[1..=4].iter().all(|u| !u.is_unused()), "kept authored surface slots must stay active");
+        // In-place surface replacement succeeds on every compiled slot regardless of new identity order.
+        let compiled_len = programs.compiled_surface_count();
+        assert_eq!(compiled_len, 4);
+        let original: Vec<_> = (1..=compiled_len as u32).map(|id| programs.compiled_surface(id)).collect();
+        for idx in 0..compiled_len {
+            let mut copy = programs.callable_bank();
+            let replacement = original[(idx + 1) % compiled_len].clone();
+            let replaced = copy.replace_surface(&original[idx], replacement);
+            assert!(replaced.is_some(), "replace_surface must succeed for slot {idx} regardless of blake3 hash order");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn medium_first_outputs_coverage_uses_mesh_coverage_call_for_triangles() -> anyhow::Result<()> {
+        use super::MediumFirstOutputs;
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let opacity_src = r#"
+            import vork;
+            struct Inputs { Attribute<float2> uv; };
+            Closure surface(ShadingContext ctx, Inputs i) {
+                float2 uv = read_attribute(i.uv, ctx).value;
+                Closure c = {};
+                c.base_color = float3(uv.x, uv.y, 0.5);
+                c.geometry_thin_walled = true;
+                c.geometry_opacity = 0.5;
+                return c;
+            }
+        "#;
+        let mist_src = r#"
+            import vork;
+            struct Inputs {};
+            MediumCoefficients medium(MediumContext ctx, Inputs i) {
+                MediumCoefficients m = {};
+                m.scattering = float3(0.05);
+                m.absorption = float3(0.01);
+                return m;
+            }
+        "#;
+        let mut doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {
+                "sheet": {
+                    "topology": "triangles",
+                    "attributes": {
+                        "POSITION": {"type": "vec3", "data": [[-1, -1, 0], [1, -1, 0], [0, 1, 0]]},
+                        "TEXCOORD_0": {"type": "vec2", "data": [[0, 0], [1, 0], [0.5, 1]]}
+                    }
+                },
+                "mist_box": {
+                    "topology": "triangles",
+                    "attributes": {
+                        "POSITION": {"type": "vec3", "data": [
+                            [-5, -5, -5], [5, -5, -5], [0, 5, -5], [0, 0, 5]
+                        ]}
+                    },
+                    "indices": {"type": "u32", "data": [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]}
+                },
+                "water_box": {
+                    "topology": "triangles",
+                    "attributes": {
+                        "POSITION": {"type": "vec3", "data": [
+                            [-1, -1, -1], [1, -1, -1], [0, 1, -1], [0, 0, 1]
+                        ]}
+                    },
+                    "indices": {"type": "u32", "data": [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]}
+                },
+                "pts": {
+                    "topology": "points",
+                    "attributes": {"POSITION": {"type": "vec3", "data": [[0, 0, 50]]}},
+                    "widths": {"type": "f32", "data": [0.1]}
+                }
+            },
+            "programs": {
+                "waterfall": {"source": opacity_src},
+                "mist": {"source": mist_src}
+            },
+            "materials": {
+                "mat_waterfall": {"program": "waterfall", "inputs": {"uv": {"attribute": "TEXCOORD_0"}}},
+                "mat_mist": {"program": "mist"},
+                "mat_water": {"program": "std/openpbr", "inputs": {"transmission_weight": 1.0, "specular_ior": 1.333}},
+                "mat_pt": {"program": "std/openpbr"}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "environment", "energy": 1},
+                {"type": "mesh", "geometry": "mist_box", "materials": ["mat_mist"]},
+                {"type": "mesh", "geometry": "water_box", "translation": [0, -1, 0], "materials": ["mat_water"]},
+                {"type": "mesh", "geometry": "sheet", "materials": ["mat_waterfall"]},
+                {"type": "mesh", "geometry": "pts", "materials": ["mat_pt"]}
+            ]
+        }))?;
+        doc.render.settings = settings;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let res = renderer.install(doc, std::path::Path::new("."));
+        let installed = super::INSTALLED_STAGES.take().unwrap();
+        res?;
+        let (scene, programs, queues) = installed.into_iter().next().expect("installed path stage");
+        assert!(queues.medium && queues.solid && scene.procedural_hits);
+        assert!(queues.first_outputs == Some(MediumFirstOutputs::Coverage));
+        let stage55 = MediumFirstOutputs::Coverage as u32;
+        let mask = programs.stage_callable_mask(stage55, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        let cov_slot = programs.callable_slots()[0][0];
+        assert_ne!(cov_slot, u32::MAX, "fractional authored opacity material must emit a MeshCoverageCall slot");
+        assert!(mask[0], "stage 55 must keep surface callable slot");
+        assert!(mask[cov_slot as usize], "stage 55 must keep MeshCoverageCall slot for triangle candidates");
+
+        let store = tempfile::tempdir()?;
+        let target = crate::slang_forward::PathTarget::for_keys(false, true,
+            crate::disk_cache::Store::for_test(store.path().into()));
+        let keys = scene.path_stage_unit_keys(&target, &programs, stage55, false)?;
+        let raygen_key = keys[0].as_deref().expect("fixed stage 55 raygen key");
+        assert!(!raygen_key.contains("VORK_MEDIUM_CAMERA_COVERAGE"),
+            "stage 55 must not route triangle coverage through SurfaceCall while CandidateQuery is live: {raygen_key}");
+        Ok(())
+    }
+
+    #[test]
+    fn medium_first_outputs_stage_callable_mask_drops_emission_and_lit_slots() -> anyhow::Result<()> {
+        use super::{MediumFirstOutputs, stages::FIRST_OUTPUTS_STAGE};
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let cov_src = r#"
+            import vork;
+            struct Inputs {};
+            Closure surface(ShadingContext ctx, Inputs i) {
+                Closure c = {};
+                c.base_color = float3(0.4, 0.5, 0.6);
+                c.geometry_thin_walled = true;
+                c.geometry_opacity = 0.5;
+                return c;
+            }
+        "#;
+        let emit_src = r#"
+            import vork;
+            struct Inputs {};
+            Closure surface(ShadingContext ctx, Inputs i) {
+                Closure c = {};
+                c.base_color = float3(0.2);
+                c.emission_luminance = 2.0;
+                c.emission_color = float3(1.0);
+                c.geometry_opacity = 1.0;
+                return c;
+            }
+        "#;
+        let lit_src = r#"
+            import vork;
+            struct Inputs {};
+            Closure surface(ShadingContext ctx, Inputs i) {
+                Closure c = {};
+                c.base_color = float3(0.7, 0.3, 0.2);
+                c.geometry_opacity = 1.0;
+                return c;
+            }
+            Closure lit(ShadingContext ctx, Inputs i, Lighting l) {
+                return unlit(l.color);
+            }
+        "#;
+        let mut doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"tri": {"topology": "triangles", "attributes": {"POSITION": {
+                "type": "vec3", "data": [[-0.5, -0.5, 0], [0.5, -0.5, 0], [0, 0.5, 0]]}}}},
+            "programs": {
+                "p_cov": {"source": cov_src},
+                "p_emit": {"source": emit_src},
+                "p_lit": {"source": lit_src}
+            },
+            "materials": {
+                "m_cov": {"program": "p_cov"},
+                "m_emit": {"program": "p_emit"},
+                "m_lit": {"program": "p_lit"}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 5]},
+                {"type": "light", "shape": "environment", "energy": 1},
+                {"type": "mesh", "geometry": "tri", "materials": ["m_cov"], "translation": [-2.0, 0.0, 0.0]},
+                {"type": "mesh", "geometry": "tri", "materials": ["m_emit"], "translation": [0.0, 0.0, 0.0]},
+                {"type": "mesh", "geometry": "tri", "materials": ["m_lit"], "translation": [2.0, 0.0, 0.0]}
+            ]
+        }))?;
+        doc.render.settings = settings;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let res = renderer.install(doc, std::path::Path::new("."));
+        let installed = super::INSTALLED_STAGES.take().unwrap();
+        res?;
+        let (scene, programs, queues) = installed.into_iter().next().expect("installed path stage");
+        let compiled_len = programs.compiled_surface_count();
+        assert_eq!(compiled_len, 3);
+        let slots = programs.callable_slots();
+        let cov_slots: Vec<usize> = slots.iter().filter_map(|s| (s[0] != u32::MAX).then_some(s[0] as usize)).collect();
+        let emit_slots: Vec<usize> = slots.iter().filter_map(|s| (s[1] != u32::MAX).then_some(s[1] as usize)).collect();
+        let lit_slots: Vec<usize> = slots.iter().filter_map(|s| (s[2] != u32::MAX).then_some(s[2] as usize)).collect();
+        assert!(!cov_slots.is_empty(), "expected at least one coverage callable slot: {slots:?}");
+        assert!(!emit_slots.is_empty(), "expected at least one emission callable slot: {slots:?}");
+        assert!(!lit_slots.is_empty(), "expected at least one lit callable slot: {slots:?}");
+
+        // Stage 55 (MediumFirstOutputs::Coverage): keeps surface + coverage slots, drops emission + lit slots.
+        let mask55 = programs.stage_callable_mask(MediumFirstOutputs::Coverage as u32, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        for i in 0..compiled_len {
+            assert!(mask55[i], "stage 55 must keep surface slot {i}: {mask55:?}");
+        }
+        for &slot in &cov_slots {
+            assert!(mask55[slot], "stage 55 must keep coverage slot {slot}: {mask55:?}");
+        }
+        for &slot in &emit_slots {
+            assert!(!mask55[slot], "stage 55 must drop emission slot {slot}: {mask55:?}");
+        }
+        for &slot in &lit_slots {
+            assert!(!mask55[slot], "stage 55 must drop lit slot {slot}: {mask55:?}");
+        }
+
+        // Stage 56 (MediumFirstOutputs::Opaque): material_table is false, keeps zero callables.
+        let mask56 = programs.stage_callable_mask(MediumFirstOutputs::Opaque as u32, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        assert!(mask56.iter().all(|&keep| !keep), "stage 56 (Opaque) must keep 0 callables: {mask56:?}");
+
+        // Stage 57 (MediumFirstOutputs::TriangleGuides): Coverage = NoPrograms, keeps only surface slots.
+        let mask57 = programs.stage_callable_mask(MediumFirstOutputs::TriangleGuides as u32, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        for i in 0..compiled_len {
+            assert!(mask57[i], "stage 57 must keep surface slot {i}: {mask57:?}");
+        }
+        for &slot in cov_slots.iter().chain(&emit_slots).chain(&lit_slots) {
+            assert!(!mask57[slot], "stage 57 must drop non-surface slot {slot}: {mask57:?}");
+        }
+
+        // Stage 30 (FIRST_OUTPUTS_STAGE): keeps surface slots only when !inline_first_guides || has_aovs.
+        let mask30_inline = programs.stage_callable_mask(FIRST_OUTPUTS_STAGE, queues,
+            scene.procedural_hits, false, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        assert!(mask30_inline.iter().all(|&keep| !keep), "stage 30 inline without AOVs must keep 0 callables: {mask30_inline:?}");
+        let mask30_aov = programs.stage_callable_mask(FIRST_OUTPUTS_STAGE, queues,
+            scene.procedural_hits, true, true,
+            &scene.shadow_surface_programs, &scene.solid_surface_programs, &scene.endpoint_surface_programs);
+        for i in 0..compiled_len {
+            assert!(mask30_aov[i], "stage 30 with AOVs must keep surface slot {i}: {mask30_aov:?}");
+        }
+        for &slot in cov_slots.iter().chain(&emit_slots).chain(&lit_slots) {
+            assert!(!mask30_aov[slot], "stage 30 with AOVs must drop non-surface slot {slot}: {mask30_aov:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batched_live_slots_bound_multi_sample_frames_without_shrinking_single_sample_tiles() {
+        let bound = SlotBound { dispatch: MAX_LIVE_SLOTS, batch: 64 };
+        // Small preview frames still batch multiple samples within MAX_BATCHED_LIVE_SLOTS.
+        assert_eq!(bound.batch_for(512 * 288), 5);
+        assert_eq!(bound.live(512 * 288), 5 * 512 * 288);
+        assert_eq!(bound.batch_for(640 * 360), 3);
+        assert_eq!(bound.live(640 * 360), 3 * 640 * 360);
+        // 960x540 already fills the batched slot bound with a single sample plane.
+        assert_eq!(bound.batch_for(960 * 540), 1);
+        assert_eq!(bound.live(960 * 540), 960 * 540);
+        // Large frames keep the full single-sample MAX_LIVE_SLOTS tiling capacity.
+        assert_eq!(bound.batch_for(1280 * 720), 1);
+        assert_eq!(bound.live(1280 * 720), 1280 * 720);
+        assert_eq!(bound.batch_for(1920 * 1080), 1);
+        assert_eq!(bound.live(1920 * 1080), u64::from(MAX_LIVE_SLOTS));
+        // Dispatch limits smaller than MAX_BATCHED_LIVE_SLOTS and single-sample frames are respected.
+        let small = SlotBound { dispatch: 262_144, batch: 16 };
+        assert_eq!(small.batch_for(512 * 288), 1);
+        assert_eq!(small.live(512 * 288), 512 * 288);
+        assert_eq!(small.batch_for(320 * 180), 4);
+        assert_eq!(small.live(320 * 180), 4 * 320 * 180);
+        assert_eq!(SlotBound { dispatch: MAX_LIVE_SLOTS, batch: 1 }.batch_for(512 * 288), 1);
+        assert_eq!(bound.batch_for(0), 1);
+        assert_eq!(bound.live(0), 0);
+
+        // StateLayout::batch_size under MAX_BATCHED_LIVE_SLOTS agrees with SlotBound::batch_for.
+        let layout = pool::StateLayout { planes: 204, buckets: 2, header_words: 1000 };
+        let state_budget = u64::from(u32::MAX);
+        let capacity = layout.capacity(MAX_LIVE_SLOTS, state_budget);
+        assert_eq!(capacity, MAX_LIVE_SLOTS);
+        let batched_capacity = capacity.min(MAX_BATCHED_LIVE_SLOTS);
+        assert_eq!(layout.batch_size(batched_capacity, 512 * 288, 12, state_budget, bound.batch_for(512 * 288)), 5);
+        assert_eq!(layout.batch_size(batched_capacity, 960 * 540, 12, state_budget, bound.batch_for(960 * 540)), 1);
+    }
+    #[test]
+    fn shadow_filter_program_without_coverage_callable_installs_without_overflow() -> anyhow::Result<()> {
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let cases = [
+            (
+                "thin_transmissive",
+                "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { \
+                 Closure c = {}; c.base_weight = 0.0; c.transmission_weight = 1.0; \
+                 c.specular_roughness = 0.0; c.specular_ior = 1.0; \
+                 c.geometry_thin_walled = true; c.geometry_opacity = 1.0; return c; }",
+            ),
+            (
+                "surface_and_lit",
+                "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { \
+                 return unlit(float3(0.0)); } \
+                 Closure lit(ShadingContext ctx, Inputs i, Lighting light) { \
+                 return unlit(ctx.POSITION.x > 0.5 ? float3(1.0) : float3(0.0)); }",
+            ),
+        ];
+        for (label, source) in cases {
+            let mut doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+                "version": 2,
+                "geometry": {"tri": {"topology": "triangles", "attributes": {"POSITION": {
+                    "type": "vec3", "data": [[-1, -1, 0], [1, -1, 0], [0, 1, 0]]}}}},
+                "programs": {"p": {"source": source}},
+                "materials": {"m": {"program": "p"}},
+                "nodes": [
+                    {"type": "camera", "translation": [0, 0, 3]},
+                    {"type": "light", "shape": "environment", "energy": 1},
+                    {"type": "mesh", "geometry": "tri", "materials": ["m"]}
+                ]
+            }))?;
+            doc.render.settings = settings.clone();
+            super::INSTALLED_STAGES.set(Some(Vec::new()));
+            let res = renderer.install(doc, std::path::Path::new("."));
+            let installed = super::INSTALLED_STAGES.take().unwrap_or_default();
+            res?;
+            let (scene, programs, _) = installed
+                .into_iter()
+                .next()
+                .expect("installed path stage");
+            assert_eq!(
+                programs.callable_slots()[0][0],
+                u32::MAX,
+                "{label}: expected no coverage callable slot"
+            );
+            assert!(
+                scene.shadow_filter_programs.contains(&1),
+                "{label}: expected program 1 in shadow_filter_programs"
+            );
+            assert_eq!(
+                scene.shadow_active_slots,
+                Some(Default::default()),
+                "{label}: shadow trace slots should stay empty without a coverage callable"
+            );
+            assert_eq!(
+                scene.shadow_shade_active_slots,
+                Some([1].into()),
+                "{label}: shadow shade slots should keep the surface program slot"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn photon_caustics_requires_matte_receiver_and_allows_batching() -> anyhow::Result<()> {
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let tri = json!({
+            "topology": "triangles",
+            "attributes": {"POSITION": {"type": "vec3", "data": [[-1, 0, -1], [1, 0, -1], [0, 0, 1]]}}
+        });
+        let tet = json!({
+            "topology": "triangles",
+            "attributes": {"POSITION": {"type": "vec3", "data": [
+                [-0.5, 0.3, -0.5], [0.5, 0.3, -0.5], [0.0, 0.3, 0.5],
+                [-0.5, 0.3, -0.5], [0.0, 0.6, 0.0], [0.5, 0.3, -0.5],
+                [0.5, 0.3, -0.5], [0.0, 0.6, 0.0], [0.0, 0.3, 0.5],
+                [0.0, 0.3, 0.5], [0.0, 0.6, 0.0], [-0.5, 0.3, -0.5]
+            ]}}
+        });
+        let mut glass_only: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"slab": tet},
+            "programs": {
+                "hero": {
+                    "source": "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_weight = 0.; c.transmission_weight = 1.; c.specular_roughness = 0.02; return c; }"
+                }
+            },
+            "materials": {"glass": {"program": "hero"}},
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 5]},
+                {"type": "light", "shape": "sun", "energy": 2},
+                {"type": "mesh", "geometry": "slab", "materials": ["glass"]}
+            ]
+        }))?;
+        glass_only.render.settings = settings.clone();
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let installed_glass = renderer.install(glass_only, std::path::Path::new("."))?;
+        let _ = super::INSTALLED_STAGES.take();
+        assert!(!installed_glass.photon_caustics, "glass-only scene without matte receivers must not enable photon caustics");
+
+        let mut glass_and_floor: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"slab": tet, "floor": tri},
+            "materials": {
+                "glass": {"inputs": {"transmission_weight": 1, "specular_roughness": 0, "specular_ior": 1.5}},
+                "white": {"inputs": {"base_color": [0.7, 0.7, 0.7], "specular_roughness": 0.9}}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 1.1, 2.2]},
+                {"type": "light", "shape": "point", "translation": [0, 1.6, 0], "radius": 0.03, "energy": 40},
+                {"type": "mesh", "geometry": "slab", "materials": ["glass"]},
+                {"type": "mesh", "geometry": "floor", "materials": ["white"]}
+            ],
+            "render": {"resolution": [512, 288]}
+        }))?;
+        glass_and_floor.render.settings = settings;
+        let installed_slab = renderer.install(glass_and_floor, std::path::Path::new("."))?;
+        assert!(installed_slab.photon_caustics, "glass slab over matte floor with point lamp must enable photon caustics");
+        let view = &installed_slab.graph.views.entries[0];
+        let batch = super::batch_limit(&installed_slab, &renderer, view);
+        assert!(batch > 1, "photon caustics should allow multi-sample batching, got {batch}");
+        assert!(batch <= 4, "photon caustics batch should stay bounded for progressive passes, got {batch}");
+
+        let mut gold_and_floor: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"ring": tet, "floor": tri},
+            "materials": {
+                "gold": {"inputs": {"base_color": [0.97, 0.80, 0.42], "base_metalness": 1.0, "specular_roughness": 0.02}},
+                "paper": {"inputs": {"base_color": [0.8, 0.8, 0.8], "specular_roughness": 0.9}}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 1.1, 2.2]},
+                {"type": "light", "shape": "sun", "energy": 6},
+                {"type": "light", "shape": "point", "translation": [0, 1.5, 0], "energy": 20},
+                {"type": "mesh", "geometry": "ring", "materials": ["gold"]},
+                {"type": "mesh", "geometry": "floor", "materials": ["paper"]}
+            ],
+            "render": {"resolution": [512, 288]}
+        }))?;
+        gold_and_floor.render.settings = installed_slab.render.settings.clone();
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let installed_gold = renderer.install(gold_and_floor, std::path::Path::new("."))?;
+        let stages_gold = super::INSTALLED_STAGES.take().unwrap_or_default();
+        assert!(installed_gold.photon_caustics, "polished metal over matte floor with sun must enable photon caustics");
+        assert!(!stages_gold.is_empty() && stages_gold.iter().all(|(scene, _, _)| !scene.shared_lamp_hits),
+            "multi-light metal photon scene must clear shared_lamp_hits so boundary records stay disjoint");
+
+        let mut semi_metal_and_floor: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"ring": tet, "floor": tri},
+            "materials": {
+                "semi": {"inputs": {"base_color": [0.8, 0.8, 0.8], "base_metalness": 0.7, "specular_roughness": 0.02}},
+                "paper": {"inputs": {"base_color": [0.8, 0.8, 0.8], "specular_roughness": 0.9}}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 1.1, 2.2]},
+                {"type": "light", "shape": "sun", "energy": 6},
+                {"type": "mesh", "geometry": "ring", "materials": ["semi"]},
+                {"type": "mesh", "geometry": "floor", "materials": ["paper"]}
+            ],
+            "render": {"resolution": [512, 288]}
+        }))?;
+        semi_metal_and_floor.render.settings = installed_slab.render.settings.clone();
+        let installed_semi = renderer.install(semi_metal_and_floor, std::path::Path::new("."))?;
+        assert!(!installed_semi.photon_caustics, "semi-metal receiver (metalness 0.7) must not be a reflective caster");
+
+        let mut rough_metal_and_floor: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"ring": tet, "floor": tri},
+            "materials": {
+                "brushed": {"inputs": {"base_color": [0.8, 0.8, 0.8], "base_metalness": 1.0, "specular_roughness": 0.45}},
+                "paper": {"inputs": {"base_color": [0.8, 0.8, 0.8], "specular_roughness": 0.9}}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 1.1, 2.2]},
+                {"type": "light", "shape": "sun", "energy": 6},
+                {"type": "mesh", "geometry": "ring", "materials": ["brushed"]},
+                {"type": "mesh", "geometry": "floor", "materials": ["paper"]}
+            ],
+            "render": {"resolution": [512, 288]}
+        }))?;
+        rough_metal_and_floor.render.settings = installed_slab.render.settings.clone();
+        let installed_rough = renderer.install(rough_metal_and_floor, std::path::Path::new("."))?;
+        assert!(!installed_rough.photon_caustics, "rough metal (roughness 0.45) must not trigger photon caustics");
+
+        let make_multi_light_gold = |settings| -> anyhow::Result<vork_scene::v2::Scene> {
+            let mut s: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+                "version": 2,
+                "geometry": {"ring": tet, "floor": tri},
+                "materials": {
+                    "gold": {"inputs": {"base_color": [0.97, 0.80, 0.42], "base_metalness": 1.0, "specular_roughness": 0.02}},
+                    "paper": {"inputs": {"base_color": [0.8, 0.8, 0.8], "specular_roughness": 0.9}}
+                },
+                "nodes": [
+                    {"type": "camera", "translation": [0, 1.1, 2.2]},
+                    {"type": "light", "shape": "sun", "energy": 6},
+                    {"type": "light", "shape": "point", "translation": [0, 1.5, 0], "energy": 20},
+                    {"type": "mesh", "geometry": "ring", "materials": ["gold"]},
+                    {"type": "mesh", "geometry": "floor", "materials": ["paper"]}
+                ],
+                "render": {"resolution": [512, 288]}
+            }))?;
+            s.render.settings = settings;
+            Ok(s)
+        };
+        let mut reflective_off_settings = installed_slab.render.settings.clone();
+        reflective_off_settings.integrator.path_mut().unwrap().quality.caustics.reflective = false;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        let installed_reflective_off = renderer.install(make_multi_light_gold(reflective_off_settings)?, std::path::Path::new("."))?;
+        let stages_reflective_off = super::INSTALLED_STAGES.take().unwrap_or_default();
+        assert!(!installed_reflective_off.photon_caustics,
+            "conductor-only scene must not enable photon caustics when caustics.reflective=false");
+        assert!(stages_reflective_off.iter().any(|(scene, _, _)| scene.shared_lamp_hits),
+            "multi-light conductor scene should retain shared_lamp_hits when photon caustics are off");
+
+        let mut zero_glossy_settings = installed_slab.render.settings.clone();
+        zero_glossy_settings.integrator.path_mut().unwrap().quality.bounces.glossy = 0;
+        let installed_zero_glossy = renderer.install(make_multi_light_gold(zero_glossy_settings)?, std::path::Path::new("."))?;
+        assert!(!installed_zero_glossy.photon_caustics,
+            "conductor-only scene must not enable photon caustics when bounces.glossy=0");
+        Ok(())
+    }
+
+    #[test]
+    fn split_shadow_keeps_shadow_trace_callable_free_for_alpha_and_opaque_curves() -> anyhow::Result<()> {
+        use serde_json::json;
+        let mut renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        renderer.adapter_info.backend = wgpu::Backend::Vulkan;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let tri = json!({
+            "topology": "triangles",
+            "attributes": {"POSITION": {"type": "vec3", "data": [[-1, -1, 0], [1, -1, 0], [0, 1, 0]]}}
+        });
+        let curves = json!({
+            "topology": "curves",
+            "attributes": {"POSITION": {"type": "vec3", "data": [[0, 0, -1], [0, 1, -1]]}},
+            "widths": {"type": "f32", "data": [0.05, 0.01]},
+            "curve_vertex_counts": {"type": "u32", "data": [2]}
+        });
+        let alpha_source = "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { \
+            Closure c = {}; c.base_color = float3(0.2, 0.6, 0.2); c.geometry_opacity = ctx.POSITION.x > 0.0 ? 1.0 : 0.0; return c; }";
+        let glass_source = "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { \
+            Closure c = {}; c.base_weight = 0.0; c.transmission_weight = 1.0; c.specular_roughness = 0.0; c.geometry_thin_walled = true; return c; }";
+        let mut alpha_doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"leaf": tri},
+            "programs": {"leaf_prog": {"source": alpha_source}},
+            "materials": {"leaf_mat": {"program": "leaf_prog"}},
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "sun", "energy": 2},
+                {"type": "mesh", "geometry": "leaf", "materials": ["leaf_mat"]}
+            ]
+        }))?;
+        alpha_doc.render.settings = settings.clone();
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        renderer.install(alpha_doc, std::path::Path::new("."))?;
+        let (scene, _, _) = super::INSTALLED_STAGES.take().unwrap_or_default().into_iter().next().expect("alpha install");
+        assert!(scene.split_shadow, "alpha-tested triangle scene should use split_shadow on Vulkan");
+        assert!(!scene.opaque_procedural_shadow);
+        assert_eq!(scene.shadow_active_slots, Some(Default::default()), "split_shadow mode 3 must link zero callables");
+        assert!(scene.shadow_shade_active_slots.as_ref().is_some_and(|s| !s.is_empty()));
+
+        let mut curve_doc: vork_scene::v2::Scene = vork_scene::v2::from_test_value(json!({
+            "version": 2,
+            "geometry": {"pane": tri, "fur": curves},
+            "programs": {"glass_prog": {"source": glass_source}},
+            "materials": {
+                "glass_mat": {"program": "glass_prog"},
+                "fur_mat": {"inputs": {"base_color": [0.4, 0.3, 0.2]}}
+            },
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "sun", "energy": 2},
+                {"type": "mesh", "geometry": "pane", "materials": ["glass_mat"]},
+                {"type": "mesh", "geometry": "fur", "materials": ["fur_mat"]}
+            ]
+        }))?;
+        curve_doc.render.settings = settings;
+        super::INSTALLED_STAGES.set(Some(Vec::new()));
+        renderer.install(curve_doc, std::path::Path::new("."))?;
+        let (scene, _, _) = super::INSTALLED_STAGES.take().unwrap_or_default().into_iter().next().expect("curve install");
+        assert!(scene.split_shadow, "opaque-curve + glass scene should use split_shadow on Vulkan");
+        assert!(scene.opaque_procedural_shadow, "opaque curves should enable VORK_OPAQUE_PROCEDURAL in split_shadow");
+        assert_eq!(scene.shadow_active_slots, Some(Default::default()), "split_shadow curve mode 3 must link zero callables");
+        assert!(scene.shadow_shade_active_slots.as_ref().is_some_and(|s| !s.is_empty()));
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn environment_unit_scene_enables_prepass_even_for_constant_setup_image() -> anyhow::Result<()> {
+        let renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        let constant_camera = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("constant camera"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let primary = crate::environment_program::Primary {
+            spatial: false,
+            uses_time: false,
+            builtin_image: true,
+            modules: vec![("camera_environment".into(), String::new())],
+            include: Vec::new(),
+            words: Vec::new(),
+            layout: vork_slang::InputLayout { fields: Vec::new(), words: 0 },
+            material: "world".into(),
+            image_data: None,
+            constant_camera: Some(constant_camera),
+        };
+        let slang = super::environment_unit_scene(primary);
+        assert!(slang.path_environment_prepass(), "setup environment unit must clear constant_camera so path_environment_unit compiles");
+        let mut raygen = super::StageCode::new(vec![1], true);
+        raygen.unit = "path_raygen";
+        let mut unrelated = super::StageCode::new(vec![2], false);
+        unrelated.unit = "path_camera_unit";
+        assert!(
+            super::ensure_environment_unit_warmed(&[raygen.clone(), unrelated]).is_err(),
+            "two unrelated units must not satisfy warm_environment_unit",
+        );
+        let mut empty_env = super::StageCode::unused();
+        empty_env.unit = crate::slang_forward::PATH_ENVIRONMENT_UNIT;
+        assert!(
+            super::ensure_environment_unit_warmed(&[raygen.clone(), empty_env]).is_err(),
+            "unused environment unit must not satisfy warm_environment_unit",
+        );
+        let mut env_unit = super::StageCode::new(vec![3], false);
+        env_unit.unit = crate::slang_forward::PATH_ENVIRONMENT_UNIT;
+        super::ensure_environment_unit_warmed(&[raygen, env_unit])?;
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn fixed_surface_photon_and_miss_stages_share_keys_across_curves_and_thin_sheet() -> anyhow::Result<()> {
+        let store = tempfile::tempdir()?;
+        let programs = crate::programs::Programs::default();
+        for metal in [false, true] {
+            let target = crate::slang_forward::PathTarget::for_keys(
+                metal,
+                true,
+                crate::disk_cache::Store::for_test(store.path().into()),
+            );
+            for mode in [
+                crate::slang_forward::SURFACE_STAGE,
+                crate::slang_forward::AUTHORED_SURFACE_STAGE,
+                crate::slang_forward::PHOTON_SURFACE_STAGE,
+                crate::slang_forward::PHOTON_GATHER_STAGE,
+            ] {
+                let mut no_curves = crate::slang_forward::SlangScene::queued_mesh();
+                no_curves.native_curves = false;
+                let mut with_curves = no_curves.clone();
+                with_curves.native_curves = true;
+                assert_eq!(
+                    no_curves.path_stage_engine_key(&target, &programs, mode, false)?,
+                    with_curves.path_stage_engine_key(&target, &programs, mode, false)?,
+                    "metal={metal} stage {mode} must share one fixed engine key across native_curves",
+                );
+            }
+            let mut plain_miss = crate::slang_forward::SlangScene::queued_mesh();
+            plain_miss.thin_sheet_connection = false;
+            let mut thin_miss = plain_miss.clone();
+            thin_miss.thin_sheet_connection = true;
+            assert_eq!(
+                plain_miss.path_stage_engine_key(&target, &programs, 4, false)?,
+                thin_miss.path_stage_engine_key(&target, &programs, 4, false)?,
+                "metal={metal} stage 4 (shade_miss) must share one fixed engine key across thin_sheet_connection",
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn cancelled_path_stage_build_aborts_before_slang() -> anyhow::Result<()> {
+        let store = tempfile::tempdir()?;
+        let target = crate::slang_forward::PathTarget::for_keys(
+            false,
+            true,
+            crate::disk_cache::Store::for_test(store.path().into()),
+        );
+        let programs = crate::programs::Programs::default();
+        let scene = crate::slang_forward::SlangScene::queued_mesh();
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let cancel = crate::pipelines::VariantCancel::for_test(flag);
+        let err = scene
+            .path_stage_units_cancellable(
+                &target,
+                &programs,
+                crate::slang_forward::SURFACE_STAGE,
+                false,
+                None,
+                false,
+                None,
+                &cancel,
+            )
+            .err()
+            .expect("pre-cancelled build must abort");
+        assert!(err.to_string().contains("cancelled"), "unexpected error: {err:#}");
+        assert!(std::fs::read_dir(store.path())?.next().is_none(), "cancelled build must not compile or write cache");
+        Ok(())
+    }
+
+    #[test]
+    fn vm_ready_mask_is_atomic_and_pinned_across_request_batches() {
+        let vm_mask = (1u64 << crate::slang_forward::AUTHORED_SURFACE_STAGE) | (1u64 << 12);
+        let direct_bit = 1u64 << 2;
+        // Partial VM completion (stage 58 ready, stage 12 pending) holds back the whole VM generation.
+        let partial_raw = !0u64 & !(1u64 << 12) & !direct_bit;
+        let partial = super::atomic_vm_ready_mask(partial_raw, vm_mask);
+        assert_eq!(partial & vm_mask, 0, "VM generation must stay fallback until all VM stages are ready");
+        assert_eq!(partial & direct_bit, 0);
+
+        // Once both VM stages complete, the whole VM generation flips atomically at a request boundary.
+        let complete_raw = !0u64;
+        let complete = super::atomic_vm_ready_mask(complete_raw, vm_mask);
+        assert_eq!(complete & vm_mask, vm_mask);
+
+        // Mid-request sample-batch refresh adopts interchangeable non-VM stages (`direct_bit`)
+        // while keeping the VM/native generation pinned to what the request started with.
+        let mid_request = super::pin_vm_generation(partial, complete, vm_mask);
+        assert_eq!(mid_request & direct_bit, direct_bit, "interchangeable direct stage may flip mid-request");
+        assert_eq!(mid_request & vm_mask, 0, "VM/native generation must stay pinned until the next request boundary");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn vulkan_compute_dispatch_back_covers_live_compute_stages_only() {
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, CLOSEST_STAGE, PHOTON_GATHER_STAGE, PHOTON_SURFACE_STAGE, SHADOW_STAGE, SURFACE_STAGE};
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(false, true, false, SURFACE_STAGE, false),
+            None
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, false, SURFACE_STAGE, false),
+            Some(super::layout::COMPUTE_SURFACE_BACK)
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, false, 14, false),
+            None
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, true, false, 14, false),
+            Some(super::layout::COMPUTE_BOUNDARY_BACK)
+        );
+        for rt_stage in [AUTHORED_SURFACE_STAGE, CLOSEST_STAGE, SHADOW_STAGE] {
+            assert_eq!(
+                super::vulkan_compute_dispatch_back(true, true, false, rt_stage, false),
+                None,
+                "RT stage {rt_stage} must not receive a compute indirect dispatch slot"
+            );
+        }
+        // Issues #6291, #6302, #6303: non-Blackwell Vulkan keeps compute surface (0/19)
+        // and photon gather (20/21), while NVIDIA Blackwell Vulkan dispatches those four
+        // stages as ray-generation libraries while keeping PHOTON_SURFACE_STAGE and the
+        // other compute stages (5/9/10/11/14/15/16/28) on compute.
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, false, 19, false),
+            Some(super::layout::COMPUTE_WALK_EXIT_BACK)
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, false, PHOTON_GATHER_STAGE, false),
+            Some(super::layout::COMPUTE_SURFACE_BACK)
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, false, super::layout::MARKER_WALK_EXIT_PHOTON_GATHER, false),
+            Some(super::layout::COMPUTE_WALK_EXIT_BACK)
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, true, SURFACE_STAGE, false),
+            None
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, true, 19, false),
+            None
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, true, PHOTON_GATHER_STAGE, false),
+            None
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, true, super::layout::MARKER_WALK_EXIT_PHOTON_GATHER, false),
+            None
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, true, PHOTON_SURFACE_STAGE, false),
+            Some(super::layout::COMPUTE_SURFACE_BACK)
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, false, true, 9, false),
+            Some(super::layout::COMPUTE_SURFACE_BACK)
+        );
+        assert_eq!(
+            super::vulkan_compute_dispatch_back(true, true, true, 14, false),
+            Some(super::layout::COMPUTE_BOUNDARY_BACK)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn blackwell_vulkan_compiles_surface_and_photon_gather_stages_as_raygen() -> anyhow::Result<()> {
+        use crate::slang_forward::{PHOTON_GATHER_STAGE, PHOTON_SURFACE_STAGE, PathTarget, SURFACE_STAGE, SlangScene};
+        let store_default = tempfile::tempdir()?;
+        let store_bw = tempfile::tempdir()?;
+        let target_default = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store_default.path().into()));
+        let target_bw = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store_bw.path().into()))
+            .with_blackwell_vulkan(true);
+        let programs = crate::programs::Programs::default();
+
+        let mut scene = SlangScene::queued_mesh();
+        scene.setup_catalogue = true;
+        scene.native_curves = false;
+        scene.path_field_sources = true;
+
+        let entry_execution_model = |bytes: &[u8]| -> Option<u32> {
+            let words: Vec<u32> = bytes.chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            let mut i = 5;
+            while i < words.len() {
+                let wc = (words[i] >> 16) as usize;
+                let op = words[i] & 0xffff;
+                if op == 15 && wc >= 3 { // OpEntryPoint
+                    return Some(words[i + 1]);
+                }
+                i += wc;
+            }
+            None
+        };
+
+        // Non-Blackwell Vulkan keeps GLCompute (5) for SURFACE_STAGE and PHOTON_GATHER_STAGE.
+        for (stage, flight) in [(SURFACE_STAGE, false), (SURFACE_STAGE, true), (PHOTON_GATHER_STAGE, false)] {
+            let units = scene.path_stage_units(&target_default, &programs, stage, flight, None, false)?;
+            assert_eq!(units.len(), 1);
+            assert!(units[0].builtin_compute, "non-Blackwell stage {stage} flight={flight} stays compute");
+            assert_eq!(entry_execution_model(&units[0].bytes), Some(5)); // GLCompute
+        }
+
+        // Blackwell Vulkan compiles SURFACE_STAGE (both flight modes) and PHOTON_GATHER_STAGE
+        // as callable-free RayGenerationKHR (5313) while keeping PHOTON_SURFACE_STAGE on GLCompute (5).
+        for (stage, flight) in [(SURFACE_STAGE, false), (SURFACE_STAGE, true), (PHOTON_GATHER_STAGE, false)] {
+            let units = scene.path_stage_units(&target_bw, &programs, stage, flight, None, false)?;
+            assert_eq!(units.len(), 1);
+            assert!(!units[0].builtin_compute, "Blackwell stage {stage} flight={flight} must compile as raygen");
+            assert_eq!(entry_execution_model(&units[0].bytes), Some(5313)); // RayGenerationKHR
+        }
+
+        let bw_photon_surface = scene.path_stage_units(&target_bw, &programs, PHOTON_SURFACE_STAGE, false, None, false)?;
+        assert_eq!(bw_photon_surface.len(), 1);
+        assert!(bw_photon_surface[0].builtin_compute);
+        assert_eq!(entry_execution_model(&bw_photon_surface[0].bytes), Some(5)); // GLCompute
+        Ok(())
+    }
+
+    #[test]
+    fn photon_admission_and_allocation_share_resolution_target() {
+        use vork_slang::registry::{PHOTON_IDS, PHOTON_RECORD_WORDS};
+
+        // Resolution, sample-count, and spectral sizing branches, including the
+        // 2M-pixel and 32-spp HD quality boundaries.
+        let ordinary_target = super::photon_target_count(640 * 360, 64, false);
+        let spectral_target = super::photon_target_count(640 * 360, 64, true);
+        let hd_target = super::photon_target_count(1920 * 1080, 32, false);
+        assert_eq!(ordinary_target, 131_072);
+        assert_eq!(super::photon_target_count(1600 * 900, 8, false), 131_072);
+        assert_eq!(super::photon_target_count(1_999_999, 64, false), 131_072);
+        assert_eq!(super::photon_target_count(1920 * 1080, 8, false), 131_072);
+        assert_eq!(super::photon_target_count(1920 * 1080, 31, false), 131_072);
+        assert_eq!(spectral_target, 262_144);
+        assert_eq!(super::photon_target_count(1_999_999, 64, true), 262_144);
+        assert_eq!(super::photon_target_count(1920 * 1080, 8, true), 262_144);
+        assert_eq!(super::photon_target_count(2_000_000, 32, false), PHOTON_IDS);
+        assert_eq!(super::photon_target_count(2_000_000, 32, true), PHOTON_IDS);
+        assert_eq!(hd_target, PHOTON_IDS);
+        assert_eq!(super::photon_target_count(1920 * 1080, 64, true), PHOTON_IDS);
+
+        // At 524,288 candidate slots (and above), ordinary preview saves 21 MiB
+        // and spectral/dispersive preview saves 14 MiB relative to PHOTON_IDS.
+        let light_cap = 16usize;
+        for candidate in [PHOTON_IDS, PHOTON_IDS + 65_536] {
+            let hd_words = super::photon_map_words(light_cap, hd_target, candidate);
+            let spectral_words = super::photon_map_words(light_cap, spectral_target, candidate);
+            let ordinary_words = super::photon_map_words(light_cap, ordinary_target, candidate);
+            assert_eq!(
+                (hd_words - ordinary_words) * 4,
+                u64::from(PHOTON_IDS - 131_072) * u64::from(PHOTON_RECORD_WORDS) * 4,
+            );
+            assert_eq!((hd_words - ordinary_words) * 4, 21 << 20);
+            assert_eq!(
+                (hd_words - spectral_words) * 4,
+                u64::from(PHOTON_IDS - 262_144) * u64::from(PHOTON_RECORD_WORDS) * 4,
+            );
+            assert_eq!((hd_words - spectral_words) * 4, 14 << 20);
+        }
+
+        // Admission accounting and buffer allocation agree identically for every
+        // sizing branch and candidate slot count.
+        let branches = [
+            ("ordinary_preview", 800u64 * 600, 64u32, false, 131_072u32),
+            ("low_spp_1600x900", 1600u64 * 900, 8u32, false, 131_072u32),
+            ("low_spp_1080p", 1920u64 * 1080, 8u32, false, 131_072u32),
+            ("spectral_preview", 800u64 * 600, 64u32, true, 262_144u32),
+            ("hd_1080p_quality", 1920u64 * 1080, 32u32, false, PHOTON_IDS),
+        ];
+        for (label, pixels, spp, spectral, expected_target) in branches {
+            let target = super::photon_target_count(pixels, spp, spectral);
+            assert_eq!(target, expected_target, "{label}");
+            for slots in [0u32, 65_536, 131_072, 262_144, 480_000, PHOTON_IDS, 786_432] {
+                let admission = super::photon_map_words(light_cap, target, slots);
+                let photon_slots = target.min(slots);
+                let allocation = super::photon_map_words(light_cap, target, photon_slots);
+                assert_eq!(
+                    admission, allocation,
+                    "{label}: slots={slots} admission words ({admission}) != allocation words ({allocation})"
+                );
+            }
+        }
+
+        // Both non-streaming and streaming capacity searches admit the full
+        // candidate count when the budget matches the branch's real allocation,
+        // without overcharging for unallocated PHOTON_IDS records.
+        let non_stream_ws = super::pool::StateLayout {
+            planes: 210,
+            buckets: 1,
+            header_words: 1_200,
+        };
+        let stream_ws = super::pool::StateLayout {
+            planes: 212,
+            buckets: 1,
+            header_words: 300,
+        };
+        let blocker_words = 42u64;
+        let transfer_words = 32u64;
+        let candidate = PHOTON_IDS;
+        let generous_storage = u64::from(u32::MAX);
+
+        for (ws_label, ws) in [("non_stream", &non_stream_ws), ("stream", &stream_ws)] {
+            let ord_photons = super::photon_map_words(light_cap, ordinary_target, candidate);
+            let spec_photons = super::photon_map_words(light_cap, spectral_target, candidate);
+            let hd_photons = super::photon_map_words(light_cap, hd_target, candidate);
+
+            let ord_plan = ws.output_start(candidate) + ord_photons;
+            let spec_plan = ws.output_start(candidate) + spec_photons;
+            let hd_plan = ws.output_start(candidate) + hd_photons;
+
+            // Plan-memory bound: each branch fits its own exact budget; larger
+            // targets drop below candidate on a smaller branch's budget.
+            let ord_at_ord = super::admit_path_slots(
+                candidate, ws, ord_plan, blocker_words, generous_storage, transfer_words, false,
+                |s| super::photon_map_words(light_cap, ordinary_target, s),
+            );
+            let spec_at_ord = super::admit_path_slots(
+                candidate, ws, ord_plan, blocker_words, generous_storage, transfer_words, false,
+                |s| super::photon_map_words(light_cap, spectral_target, s),
+            );
+            let spec_at_spec = super::admit_path_slots(
+                candidate, ws, spec_plan, blocker_words, generous_storage, transfer_words, false,
+                |s| super::photon_map_words(light_cap, spectral_target, s),
+            );
+            let hd_at_spec = super::admit_path_slots(
+                candidate, ws, spec_plan, blocker_words, generous_storage, transfer_words, false,
+                |s| super::photon_map_words(light_cap, hd_target, s),
+            );
+            let hd_at_hd = super::admit_path_slots(
+                candidate, ws, hd_plan, blocker_words, generous_storage, transfer_words, false,
+                |s| super::photon_map_words(light_cap, hd_target, s),
+            );
+            assert_eq!(ord_at_ord, candidate, "{ws_label}: ordinary preview must fit exact ordinary budget");
+            assert!(spec_at_ord < candidate, "{ws_label}: spectral preview allocates +7 MiB and must not fit ordinary budget");
+            assert_eq!(spec_at_spec, candidate, "{ws_label}: spectral preview must fit exact spectral budget");
+            assert!(hd_at_spec < candidate, "{ws_label}: HD allocates +14 MiB and must not fit spectral budget");
+            assert_eq!(hd_at_hd, candidate, "{ws_label}: HD must fit exact HD budget");
+
+            // Blocker storage-binding bound: same separation under storage / 4.
+            let generous_plan = u64::MAX / 4;
+            let ord_storage = (1 + blocker_words * u64::from(candidate) + ord_photons) * 4;
+            let spec_storage = (1 + blocker_words * u64::from(candidate) + spec_photons) * 4;
+            let hd_storage = (1 + blocker_words * u64::from(candidate) + hd_photons) * 4;
+
+            assert_eq!(
+                super::admit_path_slots(
+                    candidate, ws, generous_plan, blocker_words, ord_storage, transfer_words, false,
+                    |s| super::photon_map_words(light_cap, ordinary_target, s),
+                ),
+                candidate,
+                "{ws_label}: ordinary preview must fit exact blocker storage budget"
+            );
+            assert!(
+                super::admit_path_slots(
+                    candidate, ws, generous_plan, blocker_words, ord_storage, transfer_words, false,
+                    |s| super::photon_map_words(light_cap, spectral_target, s),
+                ) < candidate,
+                "{ws_label}: spectral preview must not fit ordinary storage budget"
+            );
+            assert_eq!(
+                super::admit_path_slots(
+                    candidate, ws, generous_plan, blocker_words, spec_storage, transfer_words, false,
+                    |s| super::photon_map_words(light_cap, spectral_target, s),
+                ),
+                candidate,
+                "{ws_label}: spectral preview must fit exact blocker storage budget"
+            );
+            assert!(
+                super::admit_path_slots(
+                    candidate, ws, generous_plan, blocker_words, spec_storage, transfer_words, false,
+                    |s| super::photon_map_words(light_cap, hd_target, s),
+                ) < candidate,
+                "{ws_label}: HD must not fit spectral storage budget"
+            );
+            assert_eq!(
+                super::admit_path_slots(
+                    candidate, ws, generous_plan, blocker_words, hd_storage, transfer_words, false,
+                    |s| super::photon_map_words(light_cap, hd_target, s),
+                ),
+                candidate,
+                "{ws_label}: HD must fit exact blocker storage budget"
+            );
+        }
+    }
+
+    #[test]
+    fn first_outputs_stage_is_skipped_when_inline_guides_cover_all_outputs() {
+        // Guide-only 1080p denoise=True on inline-first-guides targets skips stage 30 completely.
+        assert!(!super::needs_first_outputs_stage(true, true, false, 0, false, false, false, 0, 0));
+        assert!(!super::needs_first_outputs_stage(true, true, false, 0, true, false, false, 0, 0));
+        // Built-in-only scene with unused AOV declaration also handles everything inline.
+        assert!(!super::needs_first_outputs_stage(true, true, false, 1, false, false, false, 0, 0));
+        // Non-inline target, spectral, authored AOV, medium+AOV, catcher, crypto, or controls keep stage 30.
+        assert!(super::needs_first_outputs_stage(true, false, false, 0, false, false, false, 0, 0));
+        assert!(super::needs_first_outputs_stage(true, true, true, 0, false, false, false, 0, 0));
+        assert!(super::needs_first_outputs_stage(true, true, false, 1, true, false, false, 0, 0));
+        assert!(super::needs_first_outputs_stage(true, true, false, 1, false, true, false, 0, 0));
+        assert!(super::needs_first_outputs_stage(true, true, false, 0, false, false, true, 0, 0));
+        assert!(super::needs_first_outputs_stage(true, true, false, 0, false, false, false, 4, 0));
+        // Primary controls emitted in the nominal pass are written inline by surface shading;
+        // only inline capture controls keep stage 30 alongside non-inline/spectral/AOV/catcher/crypto.
+        assert!(!super::needs_first_outputs_stage(true, true, false, 0, false, false, false, 0, super::layout::OUTPUT_NORMALS));
+        assert!(super::needs_first_outputs_stage(true, true, false, 0, false, false, false, 0, super::layout::OUTPUT_INLINE_CONTROLS));
+        assert!(!super::needs_first_outputs_stage(false, false, true, 1, true, true, true, 4, super::layout::OUTPUT_CONTROLS));
+    }
+
+    #[test]
+    fn photon_light_pass_clears_first_outputs_when_packed_direct_guides_is_active() {
+        // Photon light passes clear DIRECT_ACCUMULATE and DIRECT_GUIDES; when packed direct guides
+        // omitted FIRST_OUTPUT_PLANES from tail_planes, FIRST_OUTPUTS must also clear on light_pass
+        // so reset_all's tail_start check agrees with host queue_layout.z.
+        assert!(!super::photon_stage_first_outputs(true, true, true));
+        // Camera pass keeps FIRST_OUTPUTS so inline guide accumulation stays active.
+        assert!(super::photon_stage_first_outputs(true, false, true));
+        // Non-packed first_outputs keeps FIRST_OUTPUT_PLANES in tail_planes, so light_pass keeps FIRST_OUTPUTS.
+        assert!(super::photon_stage_first_outputs(true, true, false));
+        assert!(!super::photon_stage_first_outputs(false, true, true));
+        assert!(!super::photon_stage_first_outputs(false, false, false));
+    }
+
+    #[test]
+    fn direct_accumulate_keeps_1080p_and_4k_stream_batch_at_64() {
+        let output_cap = 64u64 << 20;
+        let hd = 1920u64 * 1080;
+        let uhd = 3840u64 * 2160;
+        // Without direct accumulation, GUIDE_PLANES (11 words/sample) collapses 1080p to 2.
+        assert_eq!(super::stream_batch_limit(hd, 11, output_cap, 0), 2);
+        // With direct guides only (4 words/sample), 1080p stays at 8.
+        assert_eq!(super::stream_batch_limit(hd, 4, output_cap, 0), 8);
+        // With direct beauty (4 words/pixel) or packed direct beauty+guides (8 words/pixel), 1080p and 4K reach 64.
+        assert_eq!(super::stream_batch_limit(hd, 0, output_cap, 4), 64);
+        assert_eq!(super::stream_batch_limit(hd, 0, output_cap, 8), 64);
+        assert_eq!(super::stream_batch_limit(uhd, 0, output_cap, 8), 64);
+        // Extreme 8K (4 * 35.4M > 64M cap) safely falls back to 1.
+        assert_eq!(super::stream_batch_limit(8192 * 4320, 0, output_cap, 4), 1);
+        assert_eq!(super::stream_batch_limit(8192 * 4320, 0, output_cap, 8), 1);
+    }
+
+    #[test]
+    fn tile_major_stream_work_id_is_exact_bijection() {
+        let decode = |id: u32, pixels: u32, batch_planes: u32| -> (u32, u32) {
+            let tile_pixels = 32768u32.min(pixels);
+            let full_tile_work = tile_pixels * batch_planes;
+            let tile = id / full_tile_work;
+            let tile_start = tile * tile_pixels;
+            let rem_pixels = tile_pixels.min(pixels - tile_start);
+            let in_tile = id - tile * full_tile_work;
+            (tile_start + (in_tile % rem_pixels), in_tile / rem_pixels)
+        };
+        for &(pixels, planes) in &[(1920 * 1080u32, 64u32), (32769, 7), (32768, 4), (100, 16), (1, 64)] {
+            if pixels <= 40_000 {
+                let total = pixels * planes;
+                let mut seen = vec![false; total as usize];
+                for id in 0..total {
+                    let (local, plane) = decode(id, pixels, planes);
+                    assert!(local < pixels && plane < planes, "id={id} -> ({local}, {plane})");
+                    let key = (plane * pixels + local) as usize;
+                    assert!(!seen[key], "duplicate ({local}, {plane}) for pixels={pixels} planes={planes}");
+                    seen[key] = true;
+                }
+                assert!(seen.into_iter().all(|v| v));
+            } else {
+                // Spot-check first tile, tile boundary, and partial remainder tile at 1080p.
+                let total = pixels * planes;
+                assert_eq!(decode(0, pixels, planes), (0, 0));
+                assert_eq!(decode(32768, pixels, planes), (0, 1));
+                assert_eq!(decode(32768 * planes, pixels, planes), (32768, 0));
+                let rem_start = (pixels / 32768) * 32768;
+                let rem_pixels = pixels - rem_start;
+                assert_eq!(decode(rem_start * planes, pixels, planes), (rem_start, 0));
+                assert_eq!(decode(rem_start * planes + rem_pixels, pixels, planes), (rem_start, 1));
+                assert_eq!(decode(total - 1, pixels, planes), (pixels - 1, planes - 1));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn vulkan_vm_stages_clear_dontinline_and_keep_single_vm_call() -> anyhow::Result<()> {
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, PathTarget, SHADOW_SHADING_STAGE, SlangScene};
+        let store = tempfile::tempdir()?;
+        let target = PathTarget::for_keys(false, true, crate::disk_cache::Store::for_test(store.path().into()));
+        let programs = crate::programs::Programs::default();
+        let mut scene = SlangScene::queued_mesh();
+        scene.vm_material_stage = true;
+        scene.vm_aux_stages = !0u64;
+        // Exercise Full-film shadow shading (mode 12) too so !no_film never
+        // re-enables transforms.driver_inline = false on VM compute stages.
+        scene.surface_response = crate::slang_forward::SurfaceResponse::Full;
+
+        let inspect = |bytes: &[u8]| -> (usize, usize) {
+            let words: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut dont_inline = 0usize;
+            let mut vm_fn_id = None;
+            let mut i = 5usize;
+            while i < words.len() {
+                let op = words[i] & 0xffff;
+                let len = (words[i] >> 16) as usize;
+                assert!(len >= 1 && i + len <= words.len());
+                if op == 5 && len >= 3 {
+                    // OpName <target> <literal string>
+                    let name_bytes: Vec<u8> = words[i + 2..i + len].iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let nul = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+                    if let Ok(name) = std::str::from_utf8(&name_bytes[..nul])
+                        && name.starts_with("vm_eval_surface_status")
+                    {
+                        vm_fn_id = Some(words[i + 1]);
+                    }
+                } else if op == 54 && len >= 4 && (words[i + 3] & 0x2) != 0 {
+                    dont_inline += 1;
+                }
+                i += len;
+            }
+            let mut vm_calls = 0usize;
+            if let Some(target_id) = vm_fn_id {
+                let mut i = 5usize;
+                while i < words.len() {
+                    let op = words[i] & 0xffff;
+                    let len = (words[i] >> 16) as usize;
+                    if op == 57 && len >= 4 && words[i + 3] == target_id {
+                        vm_calls += 1;
+                    }
+                    i += len;
+                }
+            }
+            (dont_inline, vm_calls)
+        };
+
+        for mode in [AUTHORED_SURFACE_STAGE, SHADOW_SHADING_STAGE, 22, 27, 13, 14] {
+            let units = scene.path_stage_units(&target, &programs, mode, false, None, false)?;
+            assert_eq!(units.len(), 1, "VM stage {mode} must compile as a single callable-free unit");
+            assert!(units[0].builtin_compute, "VM stage {mode} must compile as Vulkan compute");
+            let (dont_inline, vm_calls) = inspect(&units[0].bytes);
+            eprintln!("VM stage {mode}: bytes={} dont_inline={dont_inline} vm_calls={vm_calls}", units[0].bytes.len());
+            assert_eq!(
+                dont_inline, 0,
+                "VM compute stage {mode} must clear OpFunction DontInline (issue #6466 / #5865)"
+            );
+            if mode == AUTHORED_SURFACE_STAGE {
+                assert_eq!(vm_calls, 1, "stage 58 must share the VM across surface and emission evaluation");
+            }
+        }
+        Ok(())
+    }
 }

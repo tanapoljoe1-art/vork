@@ -160,10 +160,6 @@ impl Contour {
         (sx / n, sy / n)
     }
 
-    fn len(&self) -> f64 {
-        self.segs.iter().map(Seg::approx_len).sum()
-    }
-
     /// Split the longest segments in half until there are `n` (the first of equally long ones; a segment with a
     /// NaN length only when every one has). A heap keeps it O(k log n) for k splits: a contour of 100k anchors
     /// blended with a square needs about that many.
@@ -748,9 +744,4 @@ pub fn correspond(a: &Shape, b: &Shape) -> (Shape, Shape) {
         out_b.contours.push(y);
     }
     (out_a, out_b)
-}
-
-/// Total outline length (used by tests and the smooth-colour step count).
-pub fn shape_len(s: &Shape) -> f64 {
-    s.contours.iter().map(Contour::len).sum()
 }

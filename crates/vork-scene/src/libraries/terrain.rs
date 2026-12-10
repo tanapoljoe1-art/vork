@@ -5,7 +5,7 @@ use serde::Deserialize;
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TerrainOptions {
-    /// Name prefix for the generated mesh. Use a nonblank name without `.` or `/`.
+    /// Name prefix for the generated <name>_mesh geometry and mesh node. Use a nonblank name without `.` or `/`.
     pub name: String,
     /// Rectangular grid of heights in metres, at least 2 × 2, with rows along Z and columns along X.
     pub height: Vec<Vec<f64>>,

@@ -204,7 +204,7 @@ fn clear(marker: &Path, record: &Value, run: &Run, progress: &mut Progress) -> R
         }
         anyhow::ensure!(
             retire_locked(marker, run, progress, |aside| open_regular(aside)
-                .and_then(|file| serde_json::from_reader::<_, Value>(file).ok())
+                .and_then(|file| read_record::<Value>(file).ok())
                 .as_ref()
                 == Some(record))?,
             "{} changed during recovery",
@@ -306,7 +306,7 @@ pub(super) fn superseded(
                 continue;
             }
             let Some(record) =
-                open_regular(&marker).and_then(|f| serde_json::from_reader::<_, Value>(f).ok())
+                open_regular(&marker).and_then(|f| read_record::<Value>(f).ok())
             else {
                 continue;
             };
@@ -386,7 +386,7 @@ pub(crate) fn restore(
             prepared.push(Prepared {
                 run,
                 path,
-                record: serde_json::from_reader(file)?,
+                record: read_record(file)?,
             });
         }
     }

@@ -10,7 +10,7 @@ fn main() {
     let shaders = PathBuf::from("../vork-render/shaders");
     let shader = shaders.join("terrain_erosion.slang");
     println!("cargo:rerun-if-changed={}", shader.display());
-    for source in ["src/terrain/host.cpp", "../../dist/slang.json"] {
+    for source in ["src/terrain/host.cpp", "src/sky_host.cpp", "../../libraries/std/sky.slang", "../../dist/slang.json"] {
         println!("cargo:rerun-if-changed={source}");
     }
     for name in ["VORK_SLANGC", "VORK_BUILD_REAL_SLANGC"] {
@@ -68,12 +68,59 @@ fn main() {
     let source = slang_prelude::resolve(&source).expect("resolve generated Slang C++ prelude");
     fs::write(&generated, source).unwrap();
 
+    // Compile std/sky's atmospheric sun-transmission from the same Slang source.
+    let sky_entry = out.join("sky_host_entry.slang");
+    fs::write(
+        &sky_entry,
+        r#"[__AttributeUsage(_AttributeTargets.Var)]
+struct InputRangeAttribute { float min; float max; bool min_closed; bool max_closed; };
+#define SKY_HOST 1
+#include "sky.slang"
+
+[[vk::binding(0,0)]] ConstantBuffer<Inputs> host_inputs : register(b0);
+[[vk::binding(1,0)]] RWStructuredBuffer<float> host_out : register(u1);
+
+[numthreads(1,1,1)]
+void sky_sun_host(uint3 id : SV_DispatchThreadID) {
+    let i = host_inputs;
+    let sun = sky_sun_direction(i);
+    let irradiance = SKY_SOLAR * sky_sun_transmission(sky_origin(i), sun, i);
+    host_out[0] = sun.x;
+    host_out[1] = sun.y;
+    host_out[2] = sun.z;
+    host_out[3] = irradiance.x;
+    host_out[4] = irradiance.y;
+    host_out[5] = irradiance.z;
+}
+"#,
+    )
+    .unwrap();
+    let sky_generated = out.join("sky_stages.cpp");
+    let mut sky_command = Command::new(&compiler);
+    sky_command
+        .arg(&sky_entry)
+        .args(["-I", "../../libraries/std"])
+        .args(["-target", "cpp", "-entry", "sky_sun_host", "-stage", "compute"])
+        .arg("-o")
+        .arg(&sky_generated);
+    assert!(
+        sky_command
+            .status()
+            .expect("run slangc on sky.slang")
+            .success(),
+        "compile sky Slang for host execution"
+    );
+    let sky_source = fs::read_to_string(&sky_generated).unwrap();
+    let sky_source = slang_prelude::resolve(&sky_source).expect("resolve generated sky C++ prelude");
+    fs::write(&sky_generated, sky_source).unwrap();
+
     cc::Build::new()
         .cpp(true)
         .std("c++17")
         .include(include)
         .include(out)
         .file("src/terrain/host.cpp")
+        .file("src/sky_host.cpp")
         .warnings(false) // Generated Slang C++.
         .compile("vork_terrain_host");
 }

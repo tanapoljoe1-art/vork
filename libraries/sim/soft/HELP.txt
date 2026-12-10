@@ -1,4 +1,13 @@
-Start with a USD physics asset (.usd, .usda or .usdc). Install the reader with
+Simulate a native triangle mesh as cloth or a USD physics deformable body
+(surface or volume) using one shared XPBD + coupled-contact engine.
+
+For native cloth, pass a triangle mesh node as body (including std shapes such
+as {"std": "grid"}) plus optional pins, collider, and cloth-unit options
+(density, stretch_modulus, bending_rigidity, damping, collision_margin,
+friction, self_collision, gravity, iterations, dt). All cloth passes use fixed
+pre-registered sim/soft_* programs with zero per-scene shader compilation.
+
+For a USD physics asset (.usd, .usda or .usdc), install the reader with
 vork setup --usd, then place the file as a scene asset node. The composed stage
 needs a prim with OmniPhysicsDeformableBodyAPI and a bound physics material
 with elasticity and positive density or body mass. Both body types need one
@@ -7,20 +16,38 @@ initial points, restShapePoints and int3[] restTriVtxIndices. It can double as
 the collision mesh. For a volume, set physxDeformableBody:cookingSourceMesh
 to a closed, triangulated mesh and author physxDeformableBody:resolution and
 physxDeformableBody:solverPositionIterationCount.
-Copy the minimal surface USDA and runnable request in vork help sim/soft --all.
+Copy the minimal native cloth and USD surface examples in vork help sim/soft --all.
 
 <!-- help-reference -->
 vork sim soft REQUEST.json --output reply.json
 <!-- /help-reference -->
 Pass {"scene": SCENE, "options": OPTIONS} as JSON, a file path or - for stdin.
-The builder resolves relative asset paths from the working directory.
-Example options: {"name":"fabric","body":"patch","collider":"floor"}.
+Relative asset paths resolve against the request FILE's folder, or the current working directory for stdin (-) and inline JSON.
+--output FILE writes the reply with resource paths rebased once relative to FILE's directory and any buffer sidecars beside FILE. To chain a saved reply, pass a request file in its folder, run from its folder, or chain stdout replies until the final --output.
+Example native cloth options:
+  {"name":"drape","body":"cloth","collider":"body","pins":[0,1],"dt":"1/480","iterations":128}
+Example USD options:
+  {"name":"fabric","body":"patch","collider":"floor"}
 Each scene supports one sim/soft solver. Use the same solver name to rebuild it.
-body names an asset node with one deformable body, or an absolute composed
-prim path that resolves to one placement. The optional collider names a
-triangle mesh node with source POSITION and NORMAL attributes. Save the
-reply's .scene beside the reply and its binary sidecar, preserving relative
-asset paths. Rebuild from the original scene when the body or collider changes.
+body names a native triangle mesh node, an asset node with one deformable body,
+or an absolute composed USD prim path that resolves to one placement. The
+optional collider names a triangle mesh node with source POSITION and NORMAL
+attributes. Save the reply's .scene beside the reply and its binary sidecar,
+preserving relative asset paths. Rebuild from the original scene when the body
+or collider changes.
+
+Native cloth options (SI units, refused on USD bodies whose parameters come from USD):
+  pins: vertex indices to hold fixed (animated via mesh morphs/skin when present)
+  dt: fixed tick duration in seconds or rational string (default "1/240")
+  iterations: solver projection sweeps per tick (default 64)
+  density: areal mass density in kg/m^2 (default 0.2)
+  stretch_modulus: membrane stiffness in N/m (default 50000)
+  bending_rigidity: dihedral bending stiffness in N*m (default 0.002)
+  damping: linear velocity damping rate in 1/s (default 0.8)
+  collision_margin: collider clearance thickness in m (default 0.004)
+  friction: Coulomb friction coefficient (default 0.6)
+  self_collision: enable cloth self-contact (default true)
+  gravity: constant acceleration vector in m/s^2 (default [0, -9.81, 0])
 
 <!-- all -->
 If the reader for this build is unpublished, set VORK_DOWNLOAD_BASE to a
@@ -88,16 +115,11 @@ For surfaces the coefficient acts as a damping rate in 1/seconds.
 The scene displays the simulation boundary by default. A separate USD render
 surface follows the deformation and replaces the visible boundary.
 The returned scene records the library and options in simulation.solvers.
-For pins, forces and native triangle cloth authoring, use vork help cloth --all.
-
-Native cloth evaluates the acceleration callback once per simulation tick.
-For isotropic wind acceleration k*(wind-v), k is in 1/s. With steady wind
-and no other forces or damping, k*dt <= 1 approaches the wind speed without
-overshoot. For normal pressure c*abs(u)*u, u is the normal component of
-wind minus cloth velocity in m/s. Keep c*abs(u)*dt below 1 so a single
-force update cannot reverse that relative velocity. Use the largest expected
-relative speed, including motion of the cloth itself. These estimates cover
-the drag update alone. Pins, folding, contact and changing wind also affect motion.
+For native cloth meshes, the authored mesh node keeps its materials, UVs and
+custom attributes while the solver drives its rendered POSITION, NORMAL and
+TANGENT through its published surface visual. Static pins hold rest positions;
+pins on a mesh with morphs or skin follow the deformed source mesh each tick.
+Time/space-varying external force fields await the general simulation force hook.
 
 Volume contact acts on the source boundary embedded in the cooked cells.
 If the solver cannot complete a tick, it restores the previous tick's state.

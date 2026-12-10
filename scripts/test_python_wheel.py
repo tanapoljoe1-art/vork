@@ -45,34 +45,48 @@ def check_launcher(empty):
         assert result.stdout == b'', result
 
 
-if sys.argv[1:] == ['--check-launcher']:
-    with tempfile.TemporaryDirectory() as directory:
-        check_launcher(directory)
-    sys.exit(0)
-
-
 ROOT = Path(__file__).resolve().parents[1]
-p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('wheel', type=Path)
-a = p.parse_args()
-version = tomllib.loads((ROOT / 'packages/python/pyproject.toml').read_text())['project']['version']
-assert (ROOT / 'packages/python/LICENSE').read_bytes() == (ROOT / 'LICENSE').read_bytes()
-# The release wheel also supplies the native renderer launcher.
-loader = importlib.machinery.SourceFileLoader('package_registries', str(ROOT / 'scripts/package-registries'))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-module = importlib.util.module_from_spec(spec)
-sys.path.insert(0, str(ROOT / 'scripts'))
-loader.exec_module(module)
-with tempfile.TemporaryDirectory(prefix='vork-wheel-') as directory:
-    work = Path(directory)
-    module.wheel(work, 'vork', version, 'any', module.sdk_wheel_members())
-    # Test each packaging route in its own fresh environment.
-    for index, wheel in enumerate((a.wheel.resolve(), next(work.glob('*.whl')))):
-        env = work / str(index)
-        venv.EnvBuilder(with_pip=True).create(env)
-        python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
-        subprocess.run([str(python), '-m', 'pip', 'install', '--no-index', str(wheel)], check=True)
-        subprocess.run([str(python), '-I', '-c', '''
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv == ['--check-launcher']:
+        with tempfile.TemporaryDirectory() as directory:
+            check_launcher(directory)
+        return 0
+
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('wheel', nargs='?', type=Path, help='prebuilt Python SDK wheel (omit with --build)')
+    p.add_argument('--build', action='store_true', help='build the Python SDK wheel with pip before testing')
+    a = p.parse_args(argv)
+    if bool(a.wheel) == bool(a.build):
+        p.error('pass either a wheel path or --build')
+    version = tomllib.loads((ROOT / 'packages/python/pyproject.toml').read_text())['project']['version']
+    assert (ROOT / 'packages/python/LICENSE').read_bytes() == (ROOT / 'LICENSE').read_bytes()
+    # The release wheel also supplies the native renderer launcher.
+    loader = importlib.machinery.SourceFileLoader('package_registries', str(ROOT / 'scripts/package-registries'))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(ROOT / 'scripts'))
+    loader.exec_module(module)
+    with tempfile.TemporaryDirectory(prefix='vork-wheel-') as directory:
+        work = Path(directory)
+        if a.build:
+            built_dir = work / 'built'
+            subprocess.run([sys.executable, '-m', 'pip', 'wheel', '--no-deps',
+                            str(ROOT / 'packages/python'), '--wheel-dir', str(built_dir)], check=True)
+            pip_wheel = next(built_dir.glob('vork-*.whl'))
+        else:
+            pip_wheel = a.wheel.resolve()
+        module.wheel(work, 'vork', version, 'any', module.sdk_wheel_members())
+        # Test each packaging route in its own fresh environment.
+        for index, wheel in enumerate((pip_wheel, next(work.glob('*.whl')))):
+            env = work / str(index)
+            venv.EnvBuilder(with_pip=True).create(env)
+            python = env / ('Scripts/python.exe' if sys.platform == 'win32' else 'bin/python')
+            subprocess.run([str(python), '-m', 'pip', 'install', '--no-index', str(wheel)], check=True)
+            subprocess.run([str(python), '-I', '-c', '''
 from importlib.metadata import distribution
 from pathlib import Path
 import os, sys, tempfile
@@ -111,6 +125,11 @@ with tempfile.TemporaryDirectory() as empty:
             raise AssertionError('missing renderer must explain installation')
 print('Installed SDK import, metadata and missing-renderer checks passed')
 ''', version, str(index), str(ROOT)], cwd=work, check=True)
-        if index == 1:
-            subprocess.run([str(python), '-I', str(Path(__file__).resolve()), '--check-launcher'],
-                           cwd=work, check=True)
+            if index == 1:
+                subprocess.run([str(python), '-I', str(Path(__file__).resolve()), '--check-launcher'],
+                               cwd=work, check=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

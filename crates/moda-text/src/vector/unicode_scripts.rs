@@ -1,7 +1,5 @@
-//! Unicode script classification — port of `utils/msdf/unicodeScripts.ts`
-//! (`classifyCodepoint` over the full `SCRIPT_RANGES` table, first match
-//! wins). Phase 3's per-script fallback (`script_fallback.rs`) consumes this
-//! where Phase 1a only needed the CJK subset.
+//! Unicode script classification over `SCRIPT_RANGES` (first match wins),
+//! consumed by per-script font fallback (`script_fallback.rs`).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnicodeScript {
@@ -36,9 +34,9 @@ pub enum UnicodeScript {
     Unknown,
 }
 
-/// `SCRIPT_RANGES` (unicodeScripts.ts:34-162), order preserved (first match
-/// wins — e.g. 0x0d80-0x0dff hits 'sinhala' only because malayalam's range
-/// ends at 0x0d7f, but the scan order is part of the contract).
+/// Ordered Unicode script ranges (first match wins — e.g. `0x0D80..=0x0DFF`
+/// hits `Sinhala` only because Malayalam's range ends at `0x0D7F`, so scan
+/// order is significant).
 const SCRIPT_RANGES: &[(u32, u32, UnicodeScript)] = &[
     // CJK Unified Ideographs (+ extensions, compatibility)
     (0x4e00, 0x9fff, UnicodeScript::Cjk),
@@ -155,7 +153,7 @@ const SCRIPT_RANGES: &[(u32, u32, UnicodeScript)] = &[
     (0x2b00, 0x2bff, UnicodeScript::Symbols), // Misc Symbols and Arrows       — Sym2 219/256, Math 74/256
     // ASTRAL symbol blocks (Q-131 follow-up). Before these rows the table
     // stopped at 0x2BFF, so an astral pictograph demoted off the emoji lane by
-    // the shipped-SVG gate (`emoji.rs` / `emoji.ts`) classified `Unknown`,
+    // the shipped-SVG gate (`emoji.rs`) classified `Unknown`,
     // resolved an EMPTY fallback chain, and — when it was the only uncovered
     // codepoint — declined the whole node to the degraded tier instead of
     // reaching the per-codepoint retry. 'Noto Sans Symbols 2' actually covers
@@ -173,7 +171,7 @@ const SCRIPT_RANGES: &[(u32, u32, UnicodeScript)] = &[
     (0x1fa00, 0x1fa6f, UnicodeScript::Symbols), // Chess Symbols              — Sym2 98/112,  Math 0/112
 ];
 
-/// `classifyCodepoint` (unicodeScripts.ts:164-169).
+/// Classify a Unicode codepoint into its [`UnicodeScript`].
 pub fn classify_codepoint(cp: u32) -> UnicodeScript {
     if cp == 0x00b1 {
         return UnicodeScript::MathSymbols;

@@ -54,8 +54,13 @@ FieldHit field_intersection<G:IHitGeometry>(G g,uint descriptor,uint object,floa
     // out of the driver compiler, including retained classification kernels.
     FieldHit absent={};return absent;
 #else
+    let world_ray_valid=all(isfinite(origin)) && all(isfinite(direction)) && any(direction!=float3(0.))
+        && isfinite(minimum) && isfinite(maximum);
     let inverse=(float3x4)object_normal(object);
     let p=mul(inverse,float4(origin,1.));let d=mul(inverse,float4(direction,0.));
+    if(world_ray_valid && (!all(isfinite(p)) || !all(isfinite(d)) || all(d==float3(0.)))) {
+        FieldHit absent={};return absent;
+    }
     SceneImplicitGrid<G> grid;grid.g=g;grid.descriptor=descriptor;
     grid.acceleration=g.word(descriptor+4u+4u*g.word(descriptor+3u));
     let strictly_positive=g.load(grid.acceleration,0u)==2u;

@@ -56,6 +56,11 @@ pub struct Buffer {
     pub count: Option<u32>,
 }
 impl Buffer {
+    /// Numeric rows, optionally declared as a zero-initialized one-dimensional array.
+    pub fn is_row_buffer(&self) -> bool {
+        self.grid.is_none() && matches!(self.dims, None | Some([_, 1, 1]))
+    }
+
     pub fn is_volume_grid(&self) -> bool {
         (self.grid.is_some() || self.dims.is_some())
             && matches!(self.element_type, BufferType::F32 | BufferType::Vec3)
@@ -296,7 +301,7 @@ impl Instances {
     }
     /// Buffers a take plays recorded poses into.
     pub fn take_destinations(&self) -> impl Iterator<Item = &String> {
-        self.take.iter().flat_map(|_| self.take_columns().map(|(_, name)| name))
+        self.take.iter().flat_map(|_| self.take_columns().map(|(_, name)| name).chain(self.count.iter()))
     }
 }
 

@@ -1,4 +1,4 @@
-//! Illustrator's Appearance model (E8.2, `docs/roadmap/appearance-model.md`): what the engine reads to draw
+//! Illustrator's Appearance model: what the engine reads to draw
 //! a node's fills and strokes as ONE ordered stack, with effects scoped to a single fill or stroke, and fills
 //! and strokes on groups.
 //!

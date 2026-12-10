@@ -4,10 +4,61 @@
 use super::{OpenPbrKind, OpenPbrParam};
 /// Blender 5.2.1 EEVEE offline render accumulation samples.
 pub const RENDER_SAMPLES: u32 = 64;
+/// Default Cryptomatte rank count per pixel (Cryptomatte 1.2.0 / Blender default: 6 ranks = 3 RGBA layers).
+pub const CRYPTOMATTE_LEVELS: u32 = 6;
+/// Valid even range for `render.cryptomatte_levels`.
+pub const CRYPTOMATTE_LEVELS_MIN: u32 = 2;
+pub const CRYPTOMATTE_LEVELS_MAX: u32 = 16;
 /// Built-in `--channels` output tokens in default order (the renderer parses
 /// exactly these). EXR layers use the same names (`object_index.X`) and an AOV
 /// writes `<name>.*`, so AOVs may not take these names.
 pub const OUTPUT_CHANNELS: &[&str] = &["color", "depth", "object_index", "view_normal", "motion", "camera", "shadow_catcher"];
+/// Standard `std/path` EXR-only lighting layer, variance, and denoising guide channel tokens.
+pub const PATH_PASS_CHANNELS: &[&str] = &[
+    "diffuse",
+    "diffuse_direct",
+    "diffuse_indirect",
+    "glossy",
+    "glossy_direct",
+    "glossy_indirect",
+    "transmission",
+    "transmission_direct",
+    "transmission_indirect",
+    "volume",
+    "volume_direct",
+    "volume_indirect",
+    "emission",
+    "environment",
+    "variance",
+    "denoising_albedo",
+    "denoising_normal",
+    "roughness",
+    "specular_hit_distance",
+    "bounce_albedo",
+    "bounce_normal",
+    "bounce_count",
+    "mask_caustic",
+    "mask_volume",
+    "mask_hair",
+];
+/// Reserved light group name for sources without an authored `lightgroup`.
+pub const LIGHTGROUP_UNGROUPED: &str = "ungrouped";
+/// Valid authored or requested light group name (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_lightgroup_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+/// EXR layer names and prefixes reserved for built-in channels, light groups, path passes, and Cryptomatte.
+pub fn is_reserved_aov_name(name: &str) -> bool {
+    OUTPUT_CHANNELS.contains(&name)
+        || PATH_PASS_CHANNELS.contains(&name)
+        || matches!(name, "noisy_image" | "crypto_object" | "crypto_material" | "crypto_asset")
+        || name.starts_with("lightgroup_")
+        || name.starts_with("CryptoObject")
+        || name.starts_with("CryptoMaterial")
+        || name.starts_with("CryptoAsset")
+}
 /// OpenPBR Surface 1.1.1 parameters, generated from `openpbr-params.md` (the spec's reference table).
 pub const OPENPBR: &[OpenPbrParam] = include!(concat!(env!("OUT_DIR"), "/openpbr.rs"));
 /// Inputs consumed by the GPU table. Approximation-only metadata cannot change

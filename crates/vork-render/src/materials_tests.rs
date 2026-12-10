@@ -1432,6 +1432,8 @@
             response_program: 0,
             zero_surface_metal: false,
             zero_program_absorption_depth: false,
+            zero_program_base_weight: false,
+            program_blocks_straight_crossing: false,
             unique: unique.map(str::to_owned),
         };
         assert_ne!(pending(None).key(), pending(Some("paint")).key());
@@ -1439,6 +1441,135 @@
         let mut imported = native.clone();
         imported.preserve_solid_backfaces = false;
         assert_ne!(native.key(), imported.key());
+    }
+
+    #[test]
+    fn photon_receiver_admits_layered_diffuse_and_rejects_pure_glass_and_metal() {
+        let s = scene(serde_json::json!({
+            "paint": {},
+            "matte": {"inputs": {"base_color": [0.7, 0.7, 0.7]}},
+            "linen_fuzz": {"inputs": {"base_color": [0.7, 0.7, 0.7], "fuzz_weight": 0.16}},
+            "pure_fuzz": {"inputs": {"base_weight": 0.0, "fuzz_weight": 0.5}},
+            "varnished_wood": {"inputs": {"base_color": [0.5, 0.3, 0.2], "coat_weight": 0.8, "coat_roughness": 0.1}},
+            "marble_sss": {"inputs": {"base_color": [0.7, 0.7, 0.7], "subsurface_weight": 0.8}},
+            "partial_metal": {"inputs": {"base_color": [0.7, 0.5, 0.3], "base_metalness": 0.4}},
+            "thin_cloth": {"inputs": {"base_color": [0.7, 0.7, 0.7], "geometry_thin_walled": true}},
+            "pure_glass": {"inputs": {"transmission_weight": 1.0}},
+            "dusty_glass": {"inputs": {"transmission_weight": 1.0, "fuzz_weight": 0.1}},
+            "pure_metal": {"inputs": {"base_metalness": 1.0}},
+            "black_base": {"inputs": {"base_weight": 0.0}}
+        }));
+        let check = |name: &str| {
+            let record = values(&s, name).unwrap().builder.record;
+            PendingMaterial {
+                uv_sources: [0, 1],
+                emission_animated: false,
+                source_emission: false,
+                record,
+                taps: Vec::new(),
+                alpha_mask: false,
+                double_sided: false,
+                preserve_solid_backfaces: true,
+                transparent: false,
+                transmissive: false,
+                lobes: false,
+                lit: false,
+                hair: false,
+                physical_hair: false,
+                program_coverage: None,
+                opacity_animated: false,
+                shading: 0,
+                response_animated: 0,
+                response_program: 0,
+                zero_surface_metal: false,
+                zero_program_absorption_depth: false,
+                zero_program_base_weight: false,
+                program_blocks_straight_crossing: false,
+                unique: None,
+            }
+            .photon_receiver()
+        };
+        for expected_true in [
+            "matte", "linen_fuzz", "pure_fuzz", "varnished_wood",
+            "marble_sss", "partial_metal", "thin_cloth", "dusty_glass",
+        ] {
+            assert!(check(expected_true), "{expected_true} must be admitted as a photon receiver");
+        }
+        for expected_false in ["pure_glass", "pure_metal", "black_base"] {
+            assert!(!check(expected_false), "{expected_false} must not be admitted as a photon receiver");
+        }
+    }
+    #[test]
+    fn reflective_caster_admits_pure_polished_conductors_and_rejects_controls() {
+        let s = scene(serde_json::json!({
+            "paint": {},
+            "mirror": {"inputs": {"base_color": [1.0, 1.0, 1.0], "base_metalness": 1.0, "specular_roughness": 0.0}},
+            "polished_gold": {"inputs": {"base_color": [0.97, 0.80, 0.42], "base_metalness": 1.0, "specular_roughness": 0.02}},
+            "boundary_metal": {"inputs": {"base_color": [0.9, 0.9, 0.9], "base_metalness": 1.0, "specular_roughness": 0.15}},
+            "just_rough_metal": {"inputs": {"base_color": [0.9, 0.9, 0.9], "base_metalness": 1.0, "specular_roughness": 0.16}},
+            "rough_metal": {"inputs": {"base_color": [0.8, 0.8, 0.8], "base_metalness": 1.0, "specular_roughness": 0.45}},
+            "fractional_metal": {"inputs": {"base_color": [0.8, 0.8, 0.8], "base_metalness": 0.7, "specular_roughness": 0.02}},
+            "almost_metal": {"inputs": {"base_color": [0.8, 0.8, 0.8], "base_metalness": 0.99, "specular_roughness": 0.01}},
+            "fuzzy_metal": {"inputs": {"base_color": [0.9, 0.9, 0.9], "base_metalness": 1.0, "specular_roughness": 0.02, "fuzz_weight": 0.05}},
+            "zero_base_metal": {"inputs": {"base_weight": 0.0, "base_metalness": 1.0, "specular_roughness": 0.02}},
+            "matte": {"inputs": {"base_color": [0.7, 0.7, 0.7], "specular_roughness": 0.01}},
+            "pure_glass": {"inputs": {"transmission_weight": 1.0, "specular_roughness": 0.01}}
+        }));
+        let pending = |name: &str| {
+            let record = values(&s, name).unwrap().builder.record;
+            PendingMaterial {
+                uv_sources: [0, 1],
+                emission_animated: false,
+                source_emission: false,
+                record,
+                taps: Vec::new(),
+                alpha_mask: false,
+                double_sided: false,
+                preserve_solid_backfaces: true,
+                transparent: false,
+                transmissive: false,
+                lobes: false,
+                lit: false,
+                hair: false,
+                physical_hair: false,
+                program_coverage: None,
+                opacity_animated: false,
+                shading: 0,
+                response_animated: 0,
+                response_program: 0,
+                zero_surface_metal: false,
+                zero_program_absorption_depth: false,
+                zero_program_base_weight: false,
+                program_blocks_straight_crossing: false,
+                unique: None,
+            }
+        };
+        for expected_true in ["mirror", "polished_gold", "boundary_metal"] {
+            let mat = pending(expected_true);
+            assert!(mat.reflective_caster(), "{expected_true} must be admitted as a reflective caster");
+            assert!(!mat.photon_receiver(), "{expected_true} reflective caster must stay disjoint from photon_receiver");
+        }
+        for expected_false in [
+            "just_rough_metal", "rough_metal", "fractional_metal", "almost_metal",
+            "fuzzy_metal", "zero_base_metal", "matte", "pure_glass",
+        ] {
+            assert!(!pending(expected_false).reflective_caster(),
+                "{expected_false} must not be admitted as a reflective caster");
+        }
+        let mut hair = pending("polished_gold");
+        hair.hair = true;
+        assert!(!hair.reflective_caster(), "hair must not be a reflective caster");
+        let mut authored = pending("polished_gold");
+        authored.record.tag[0] = 1;
+        assert!(!authored.reflective_caster(), "authored surface program must not be a reflective caster");
+        let mut unique = pending("polished_gold");
+        unique.unique = Some("polished_gold".to_owned());
+        assert!(!unique.reflective_caster(), "unique material must not be a reflective caster");
+        for bound_field in ["base_metalness", "fuzz_weight", "specular_roughness"] {
+            let mut bound = pending("polished_gold");
+            bound.record.inputs[param(bound_field).0] = 1;
+            assert!(!bound.reflective_caster(), "bound {bound_field} must not be admitted as a reflective caster");
+        }
     }
     #[test]
     fn material_tracks_read_the_installed_record() {
@@ -1508,5 +1639,196 @@
             asset["images"].as_array_mut().unwrap().push(serde_json::json!({"uri":"blue.png"}));
             asset["textures"].as_array_mut().unwrap().push(serde_json::json!({"source":3}));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compressed_texture_cache_probes_once_on_miss_and_skips_decode_on_hit() -> Result<()> {
+        let mut renderer = pollster::block_on(Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let root = tempfile::tempdir()?;
+        let cache_dir = root.path().join("cache");
+        renderer.disk_cache = disk_cache::Store::for_test(cache_dir.clone());
+        let slots = Default::default();
+
+        let count_kind = |reads: &[PathBuf], kind: &str| {
+            reads
+                .iter()
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.contains(&format!(".{kind}-v")))
+                })
+                .count()
+        };
+
+        // 1. Authored 8-bit block-aligned image: 1 compressed probe on miss,
+        //    1 compressed probe and 0 decodes on prepared hit.
+        let authored = root.path().join("authored.png");
+        image::RgbImage::from_fn(16, 16, |x, y| {
+            image::Rgb([(x * 15) as u8, (y * 15) as u8, 128])
+        })
+        .save(&authored)?;
+        {
+            let mut installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) =
+                disk_cache::record_mapped_reads(|| installer.file_image(authored.clone(), true));
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(
+                count_kind(&reads, "compressed-texture"),
+                1,
+                "authored cold miss should probe compressed-texture once: {reads:?}"
+            );
+            assert_eq!(count_kind(&reads, "native-decoded-texture"), 1);
+        }
+        for entry in std::fs::read_dir(&cache_dir)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".native-decoded-texture-v"))
+            {
+                std::fs::remove_file(path)?;
+            }
+        }
+        {
+            let mut installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) =
+                disk_cache::record_mapped_reads(|| installer.file_image(authored.clone(), true));
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(
+                count_kind(&reads, "compressed-texture"),
+                1,
+                "authored prepared hit should probe compressed-texture once: {reads:?}"
+            );
+            assert_eq!(
+                count_kind(&reads, "native-decoded-texture"),
+                0,
+                "authored prepared hit must skip decoded pixel cache: {reads:?}"
+            );
+            let decoded_entries = std::fs::read_dir(&cache_dir)?
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.contains(".native-decoded-texture-v"))
+                })
+                .count();
+            assert_eq!(decoded_entries, 0, "authored prepared hit must not decode pixels");
+        }
+
+        // 2. Non-block-aligned authored 8-bit image and 16-bit authored image:
+        //    0 compressed-texture probes.
+        let unaligned = root.path().join("unaligned.png");
+        image::RgbImage::from_pixel(5, 5, image::Rgb([10, 20, 30])).save(&unaligned)?;
+        {
+            let mut installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) =
+                disk_cache::record_mapped_reads(|| installer.file_image(unaligned.clone(), true));
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(count_kind(&reads, "compressed-texture"), 0);
+        }
+        let png16 = root.path().join("sixteen.png");
+        image::ImageBuffer::from_pixel(16, 16, image::Rgb([1000u16, 20000, 60000])).save(&png16)?;
+        {
+            let mut installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) =
+                disk_cache::record_mapped_reads(|| installer.file_image(png16.clone(), false));
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(count_kind(&reads, "compressed-texture"), 0);
+        }
+
+        // 3. Direct upload without an authored header probe (e.g. decoded data):
+        //    1 compressed probe on miss, 1 on prepared hit.
+        let direct_pixels = (0..16 * 16)
+            .flat_map(|i| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255])
+            .collect::<Vec<_>>();
+        let direct_key = blake3::hash(&direct_pixels);
+        let direct = Image::from(gltf::image::Data {
+            width: 16,
+            height: 16,
+            format: gltf::image::Format::R8G8B8A8,
+            pixels: direct_pixels,
+        });
+        for phase in ["miss", "hit"] {
+            let installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) = disk_cache::record_mapped_reads(|| {
+                installer.upload(Some((&direct, direct_key)), true, true)
+            });
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(
+                count_kind(&reads, "compressed-texture"),
+                1,
+                "direct upload {phase} should probe compressed-texture once: {reads:?}"
+            );
+        }
+
+        // 4. glTF 8-bit block-aligned image: 1 compressed probe on miss,
+        //    1 compressed probe and 0 pixel decodes on prepared hit.
+        let gltf_tex = root.path().join("gltf.png");
+        image::RgbImage::from_fn(16, 16, |x, y| {
+            image::Rgb([200, (x * 13) as u8, (y * 13) as u8])
+        })
+        .save(&gltf_tex)?;
+        let gltf_path = root.path().join("scene.gltf");
+        std::fs::write(
+            &gltf_path,
+            serde_json::to_vec(&serde_json::json!({
+                "asset": {"version": "2.0"},
+                "images": [{"uri": "gltf.png"}],
+                "textures": [{"source": 0}],
+                "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}]
+            }))?,
+        )?;
+        {
+            let mut decoders = ImageDecoders::default();
+            let (_, _, images) = load_cached(&gltf_path, &renderer.disk_cache, &mut decoders, 1024)?;
+            decoders.finish()?;
+            let (im, key) = &images.entries[0];
+            assert!(im.data.get().is_none(), "glTF image should start lazy");
+            let installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) = disk_cache::record_mapped_reads(|| {
+                installer.upload(Some((im, *key)), true, false)
+            });
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(
+                count_kind(&reads, "compressed-texture"),
+                1,
+                "glTF cold miss should probe compressed-texture once: {reads:?}"
+            );
+            assert!(im.data.get().is_some(), "glTF cold miss must decode pixels");
+        }
+        {
+            let mut decoders = ImageDecoders::default();
+            let (_, _, images) = load_cached(&gltf_path, &renderer.disk_cache, &mut decoders, 1024)?;
+            decoders.finish()?;
+            let (im, key) = &images.entries[0];
+            assert!(im.data.get().is_none());
+            let installer = TextureInstaller::new(&renderer, &slots);
+            let (result, reads) = disk_cache::record_mapped_reads(|| {
+                installer.upload(Some((im, *key)), true, false)
+            });
+            result?;
+            installer.preparation.finish(&renderer)?;
+            assert_eq!(
+                count_kind(&reads, "compressed-texture"),
+                1,
+                "glTF prepared hit should probe compressed-texture once: {reads:?}"
+            );
+            assert!(
+                im.data.get().is_none(),
+                "glTF prepared hit must not decode pixels"
+            );
+        }
+
         Ok(())
     }

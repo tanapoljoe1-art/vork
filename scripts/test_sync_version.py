@@ -26,7 +26,8 @@ class VersionTests(unittest.TestCase):
                                 ('0.1.0-internal.9', '0.1.0.dev9')]:
             with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                for name in ['scripts/sync-version', 'scripts/release_version.py', 'docs/help/index.md', 'dist/release.json',
+                for name in ['scripts/sync-version', 'scripts/release_version.py', 'scripts/runtime_platform.py',
+                             'docs/help/index.md', 'dist/release.json', 'dist/macos-minimum.txt',
                              'packages/ts/package.json',
                              'packages/ts/package-lock.json', 'packages/ts/scene.schema.json',
                              'install.sh', 'install.ps1', 'packages/python/pyproject.toml',
@@ -78,8 +79,52 @@ class VersionTests(unittest.TestCase):
                     subprocess.run(command, check=True, capture_output=True)
                     self.assertIn("$windowsFallback = ''", (root / 'install.ps1').read_text())
                     self.assertIn("WINDOWS_FALLBACK_VERSION = ''", (root / 'packages/python/vork/_version.py').read_text())
+                if version == '1.2.3':
+                    install_sh = root / 'install.sh'
+                    saved_sh = install_sh.read_text()
+                    install_sh.write_text(saved_sh.replace('a[1]>=15', 'a[1]>=14'))
+                    self.assertNotEqual(subprocess.run(command + ['--check'], capture_output=True).returncode, 0)
+                    install_sh.write_text(saved_sh.replace('a[2]>=35', 'a[2]>=34'))
+                    self.assertNotEqual(subprocess.run(command + ['--check'], capture_output=True).returncode, 0)
+                    install_sh.write_text(saved_sh)
                 (root / 'install.sh').write_text('drift')
                 self.assertNotEqual(subprocess.run(command + ['--check'], capture_output=True).returncode, 0)
+
+    def test_require_dev_flag_and_next_dev_version(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        from release_version import is_dev_version, next_dev_version, version_core
+
+        self.assertTrue(is_dev_version('0.9.2-dev'))
+        self.assertFalse(is_dev_version('0.9.0'))
+        self.assertFalse(is_dev_version('0.9.2-rc.1'))
+        self.assertEqual(version_core('0.9.2-dev'), (0, 9, 2))
+        self.assertEqual(next_dev_version('0.9.1'), '0.9.2-dev')
+        self.assertEqual(next_dev_version('0.10.0'), '0.10.1-dev')
+        for bad in ('0.9.2-dev', 'v0.9.1', '0.9'):
+            with self.assertRaises(ValueError):
+                next_dev_version(bad)
+
+        for version, allowed in [('0.9.2-dev', True), ('0.9.0', False), ('0.9.2-rc.1', False)]:
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in ['scripts/sync-version', 'scripts/release_version.py', 'scripts/runtime_platform.py',
+                             'docs/help/index.md', 'dist/release.json', 'dist/macos-minimum.txt',
+                             'packages/ts/package.json', 'packages/ts/package-lock.json',
+                             'packages/ts/scene.schema.json', 'install.sh', 'install.ps1',
+                             'packages/python/pyproject.toml', 'packages/python/uv.lock',
+                             'packages/python/vork/_version.py']:
+                    dest = root / name
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(ROOT / name, dest)
+                (root / 'Cargo.toml').write_text(f'[workspace]\nmembers = []\n[workspace.package]\nversion = "{version}"\n')
+                command = [sys.executable, str(root / 'scripts/sync-version')]
+                subprocess.run(command, check=True, capture_output=True)
+                result = subprocess.run(command + ['--check', '--require-dev'], capture_output=True, text=True)
+                if allowed:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('must be a -dev version', result.stderr)
 
 
 if __name__ == '__main__':

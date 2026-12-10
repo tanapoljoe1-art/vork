@@ -10,7 +10,7 @@ import environment_proposal;
 // distribution_size.w offsets bounded dispatches into the output texture.
 struct FilterParams { float4 settings; float4 sh[4]; float4 distribution_size; };
 [[vk::binding(2, 0)]] ConstantBuffer<FilterParams> params : register(b0);
-[[vk::binding(3, 0)]] StructuredBuffer<float2> environment_distribution : register(t1);
+[[vk::binding(3, 0)]] StructuredBuffer<uint> environment_distribution : register(t1);
 
 float3 half_vector(float2 x,float r) {
     let a=specular_alpha(r);let t=normalize(float2(a*sqrt(x.y),sqrt(1.-x.y)));let s=t.x;let c=t.y;

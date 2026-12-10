@@ -354,3 +354,94 @@ struct Grid:IImplicitGrid {{
     }
     drop(mapped);read.unmap();renderer.errors.check()?;Ok(())
 }
+
+#[test]
+#[ignore = "requires Metal/Vulkan and pinned Slang; scripts/ci-tests.py --suite gpu"]
+fn extreme_ray_geometry_helpers_stay_finite() -> Result<()> {
+    let renderer = Renderer::new()?;
+    let shader = r#"
+import vork_constants;
+import vork_prelude;
+import hit_geometry;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> results;
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let nan = asfloat(0x7fc00000u);
+    let inf = asfloat(0x7f800000u);
+    // Nonfinite and out-of-simplex barycentrics collapse to valid simplex weights.
+    results[0] = float4(finite_barycentrics(float2(nan, nan)), 0.);
+    results[1] = float4(finite_barycentrics(float2(inf, -inf)), 0.);
+    results[2] = float4(finite_barycentrics(float2(0.25, 0.5)), 0.);
+    // Extreme vertices under an overflowing scale clamp finitely instead of Inf/NaN.
+    let scale2 = float4x4(
+        float4(2.,0.,0.,0.), float4(0.,2.,0.,0.),
+        float4(0.,0.,2.,0.), float4(0.,0.,0.,1.));
+    results[3] = float4(finite_triangle_world(
+        float3(-3e38, 0., 0.), float3(3e38, 0., 0.), float3(0., 3e38, 0.),
+        float3(0., 1., 0.), scale2), 0.);
+    // Extreme origin offsets stay finite and never step past ±FLT_MAX.
+    results[4] = float4(surface_ray_origin(
+        float3(3e38, 0., 0.), float3(REG_FP32_MAX), float3(1., 1., 1.), float3(1., 0., 0.)), 0.);
+    // Segment normalization avoids length() squaring overflow above sqrt(FLT_MAX) (~1.8e19).
+    results[5] = surface_ray_connection(
+        float3(0., 0., 1.25e32), float3(0.), float3(0., 0., 1.), 2.);
+    results[6] = finite_ray_segment(float3(-3e38, 0., 0.), float3(3e38, 0., 0.));
+    results[7] = finite_ray_segment(float3(1., 2., 3.), float3(1., 2., 3.));
+}
+"#;
+    let entries = [pipelines::buffer_entry(
+        0,
+        wgpu::ShaderStages::COMPUTE,
+        wgpu::BufferBindingType::Storage { read_only: false },
+    )];
+    let (pipeline, errors) = medium::test_loop_pipeline(&renderer, shader, &medium::Native::default(), &entries, (1, 1, 1))?;
+    let bytes = (8 * 16) as u64;
+    let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("extreme ray geometry results"),
+        size: bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("extreme ray geometry readback"),
+        size: bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let bind = renderer.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: output.as_entire_binding() },
+            crate::entry(1, errors.as_entire_binding()),
+        ],
+    });
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &read, 0, bytes);
+    let submission = renderer.queue.submit([encoder.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    read.slice(..).map_async(wgpu::MapMode::Read, move |v| { let _ = tx.send(v); });
+    renderer.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
+    rx.recv()??;
+    let mapped = read.slice(..).get_mapped_range();
+    let r: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+    assert_eq!(&r[0][..3], &[1., 0., 0.], "NaN barycentrics must fall back to anchor: {:?}", r[0]);
+    assert_eq!(&r[1][..3], &[1., 0., 0.], "Inf barycentrics must fall back to anchor: {:?}", r[1]);
+    assert_eq!(&r[2][..3], &[0.25, 0.25, 0.5], "normal barycentrics must be preserved: {:?}", r[2]);
+    assert!(r[3][..3].iter().all(|v| v.is_finite()) && r[3][0] == f32::MAX, "overflowed triangle world must clamp finitely: {:?}", r[3]);
+    assert!(r[4][..3].iter().all(|v| v.is_finite()), "extreme surface_ray_origin must remain finite: {:?}", r[4]);
+    assert!(r[5].iter().all(|v| v.is_finite()) && (r[5][2] + 1.).abs() < 1e-5 && (r[5][3] - 1.25e32).abs() / 1.25e32 < 1e-5,
+        "surface_ray_connection must avoid length() overflow above sqrt(FLT_MAX): {:?}", r[5]);
+    assert!(r[6].iter().all(|v| v.is_finite()) && (r[6][0] - 1.).abs() < 1e-5 && r[6][3] == f32::MAX,
+        "opposite extreme finite_ray_segment must stay unit and finite: {:?}", r[6]);
+    assert_eq!(r[7], [0., 0., 0., 0.], "zero-length segment must return w==0: {:?}", r[7]);
+    drop(mapped);
+    read.unmap();
+    renderer.errors.check()?;
+    Ok(())
+}

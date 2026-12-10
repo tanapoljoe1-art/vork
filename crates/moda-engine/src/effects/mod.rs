@@ -1,28 +1,27 @@
-//! effects/ — drop/inner shadows, masks, blend modes, opacity. OWNED BY M3d.
+//! effects/ — drop/inner shadows, masks, blend modes, and opacity.
 //!
-//! The seam this module implements (SEAMS.md §4/§5 + change log):
+//! Covers:
 //! - `seams::DrawItem::Shadow` carrying `seams::ShadowInstance` (160-byte
-//!   `RectangleShadowData` ABI of the extracted `path-shadow` module);
-//!   shadow-first ordering inside EXACT (fractional) z buckets; inner
-//!   shadows at z + `seams::INNER_SHADOW_Z_OFFSET`,
+//!   `RectangleShadowData` ABI of the `path-shadow` module); shadow-first
+//!   ordering inside exact (fractional) z buckets; inner shadows at
+//!   `z + seams::INNER_SHADOW_Z_OFFSET`,
 //! - `seams::MaskRef`/`seams::MaskPlan` + the engine mask bind group
-//!   (r8unorm coverage, dpr-1 pinned, linear sample, outside-UV discard,
-//!   nested ancestor compose),
-//! - blend modes consumed FROM `moda_shaders::manifest().blend_modes`
-//!   (overlay = src-alpha color factor — extracted data, not prose; wired
-//!   by M1's executor, asserted in seams.rs tests),
-//! - group opacity: a group, or a frame with children, at an opacity between 0 and 1 composites its subtree as one
-//!   unit (`moda_scene::scene::is_opacity_group`): `frame.rs` opens a subtree capture for it and wraps everything
-//!   it drew in a `BlendBegin` / `StackEnd { mode: 0 (source-over), opacity }` split, and its layers draw at their
-//!   own opacity inside (`Scene::ancestor_opacity_product_except` skips the open fade). Elsewhere (no split context)
-//!   an ancestor's opacity is multiplied into each leaf, as before,
-//! - drop shadows ONLY for rect/ellipse-derived silhouettes (Q-05), one quad
-//!   per drawing drop / inner shadow in `effects` order (back to front),
-//!   multiSample 9-tap falloff pinned in the extracted WGSL.
+//!   (`r8unorm` coverage, linear sample, outside-UV discard, nested ancestor
+//!   compose),
+//! - blend modes consumed from `moda_shaders::manifest().blend_modes`
+//!   (overlay = `src-alpha` color factor),
+//! - group opacity: a group, or a frame with children, at an opacity between 0
+//!   and 1 composites its subtree as one unit (`moda_scene::scene::is_opacity_group`):
+//!   `frame.rs` opens a subtree capture for it and wraps everything it drew in
+//!   a `BlendBegin` / `StackEnd { mode: 0 (source-over), opacity }` split, and
+//!   its layers draw at their own opacity inside (`Scene::ancestor_opacity_product_except`
+//!   skips the open fade). Elsewhere (no split context) an ancestor's opacity is
+//!   multiplied into each leaf,
+//! - drop shadows for rect/ellipse-derived silhouettes, one quad per drawing
+//!   drop / inner shadow in `effects` order (back to front).
 //!
 //! Split: `shadow.rs` = pure instance packing (plan side); `mask.rs` = pure
-//! mask planning (plan side) + `MaskAtlas` (executor side). frame.rs calls
-//! into these at the integration points recorded in SEAMS.md's change log.
+//! mask planning (plan side) + `MaskAtlas` (executor side).
 
 pub mod mask;
 mod mask_filter;

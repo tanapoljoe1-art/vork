@@ -5,6 +5,6 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 publish = false
-description = "Deterministic colour tables shared by the paint engine and the renderer"
+description = "Deterministic colour tables and shared forgiving CSS color parsing"
 
 [dependencies]

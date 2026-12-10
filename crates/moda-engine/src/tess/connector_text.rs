@@ -1,36 +1,10 @@
-//! M4b — connector-label geometry: text position / rotation / offsets along
+//! Connector-label geometry: text position / rotation / offsets along
 //! a line, arc-length samplers, and the text-gap calculator.
 //!
-//! Faithful ports of (line citations to each file):
-//! - `core/scene/connectorTextHelpers.ts`: `hasConnectorText` (:71-76),
-//!   `buildLineSegments` (:97-121), `getTotalPathLength` (:126-128),
-//!   `getCenterSegmentMidpointT` (:138-180), `getConnectorTextPosition`
-//!   (:259-393) + straight/segmented samplers (:398-488),
-//!   `applyTextOffsets` (:498-519), `getLineLength` (:533-550),
-//!   `getConnectorTextPositionT` (:575-578) + `remapTextPositionForArrows`
-//!   (:589-617), `MIN_LINE_LENGTH_FOR_TEXT`/`isLineLongEnoughForText`
-//!   (:622-629), `calculateTextRotation` (:772-795),
-//!   `getConnectorTextAnchorLocalX` (:1306-1310),
-//!   `CONNECTOR_TEXT_WIDTH/HEIGHT` (:841-842)
-//! - `utils/lineToPath.ts`: `getCurvedLineArcLength` (:2010-2016) — now a THIN
-//!   DELEGATOR to `getElbowedLineArcLength` (:2028-2037) at
-//!   `CURVED_LINE_CORNER_RADIUS`, `sampleElbowedLineAtArcLengthT` (:2049-2106),
-//!   `convertPolylineDistanceToElbowedRenderedT` (:2119-2156),
-//!   `sampleCurvedLineAtArcLengthT` (:2292-2300) — now delegates to the
-//!   elbowed sampler, `computeCurvedLineBodyEndpoints` (:2327-2379) — now trims
-//!   along the waypoint polyline direction (start→waypoints[0],
-//!   waypoints[last]→end), not the deleted cubic control points cp1/cp2
-//! - `renderers/webgpu/utils/WebGPULineToPath.ts`: `calculateLineTextGap`
-//!   (:139-228)
-//!
-//! Coordinate spaces copy production exactly: position sampling runs on
-//! CANVAS-ABSOLUTE coordinates (`getAbsoluteLineCoordinates` — node canvas
-//! affine applied to endpoints/waypoints), EXCEPT the rounded-elbow sampler
-//! which samples in LINE-LOCAL space and pushes the result through the
-//! canvas affine (`getConnectorTextPosition` :335-386). The gap calculator
-//! runs on the raw LINE-LOCAL `line.points` (production passes `line`
-//! directly), which is identical for the unscaled/unrotated common case and
-//! copies any divergence for transformed lines.
+//! Coordinate spaces: position sampling runs on canvas-absolute coordinates
+//! (node canvas affine applied to endpoints/waypoints), EXCEPT the rounded-elbow
+//! sampler which samples in line-local space and pushes the result through the
+//! canvas affine. The gap calculator runs on the raw line-local `line.points`.
 
 use super::dash::{
     build_elbowed_path_segments, find_t_at_arc_length_quadratic, quadratic_at, Pt, Seg,
@@ -39,13 +13,13 @@ use super::line_to_path::{
     arrow_trim_distance, LineSpec, Routing, TextGap, CURVED_LINE_CORNER_RADIUS,
 };
 
-/// `MIN_LINE_LENGTH_FOR_TEXT` (:622).
+/// Minimum line length (px) required to display connector text.
 pub const MIN_LINE_LENGTH_FOR_TEXT: f64 = 40.0;
-/// `CONNECTOR_TEXT_WIDTH` / `CONNECTOR_TEXT_HEIGHT` (:841-842).
+/// Default connector text layout box width and height (px).
 pub const CONNECTOR_TEXT_WIDTH: f64 = 300.0;
 pub const CONNECTOR_TEXT_HEIGHT: f64 = 50.0;
 
-/// `ConnectorTextPosition` (:42-51) — canvas position + tangent angle (rad).
+/// Canvas position and tangent angle (radians) along a connector line.
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectorTextPosition {
     pub x: f64,
@@ -109,16 +83,14 @@ fn arrow_trim_for_endpoint(spec: &LineSpec, start: bool) -> f64 {
     }
 }
 
-/// `getCurvedLineArcLength` (lineToPath.ts:2010-2016) — now a THIN DELEGATOR.
-/// Curved lines render as the elbowed rounded-corner path, so the visible
-/// length is the rendered elbowed arc length at `CURVED_LINE_CORNER_RADIUS`.
-/// With empty waypoints the elbowed builder yields a single `[start, end]`
-/// line segment, so this still returns the straight start→end distance.
+/// Arc length of a curved line, computed via `get_elbowed_line_arc_length` at
+/// `CURVED_LINE_CORNER_RADIUS`. With empty waypoints the elbowed builder yields
+/// a single `[start, end]` line segment, returning the straight distance.
 pub fn get_curved_line_arc_length(start: Pt, end: Pt, waypoints: &[Pt]) -> f64 {
     get_elbowed_line_arc_length(start, end, waypoints, CURVED_LINE_CORNER_RADIUS)
 }
 
-/// `getElbowedLineArcLength` (:2230-2239).
+/// Total arc length of an elbowed line with rounded corners of `corner_radius`.
 pub fn get_elbowed_line_arc_length(
     start: Pt,
     end: Pt,
@@ -369,11 +341,9 @@ pub fn sample_elbowed_line_at_arc_length_t(
     }
 }
 
-/// `sampleCurvedLineAtArcLengthT` (lineToPath.ts:2292-2300) — now a THIN
-/// DELEGATOR. Curved lines render as the elbowed rounded-corner path, so we
-/// delegate to `sample_elbowed_line_at_arc_length_t` at
-/// `CURVED_LINE_CORNER_RADIUS`. (The elbowed sampler already drops the TS
-/// `segmentIndex` field, which the curved `{ x, y, angle }` shape never had.)
+/// Sample position and tangent along a curved line at arc-length fraction `t`,
+/// delegating to `sample_elbowed_line_at_arc_length_t` at
+/// `CURVED_LINE_CORNER_RADIUS`.
 pub fn sample_curved_line_at_arc_length_t(
     start: Pt,
     end: Pt,
@@ -383,10 +353,9 @@ pub fn sample_curved_line_at_arc_length_t(
     sample_elbowed_line_at_arc_length_t(start, end, waypoints, CURVED_LINE_CORNER_RADIUS, t)
 }
 
-/// `computeCurvedLineBodyEndpoints` (lineToPath.ts:2327-2379). Curved lines now
-/// follow the waypoint polyline (with rounded corners), so the first/last
-/// segment directions are start→waypoints[0] and waypoints[last]→end — the same
-/// tangents the renderer trims along — NOT the cubic control points cp1/cp2.
+/// Trim curved-line endpoints inward along the first and last waypoint polyline
+/// segments (`start → waypoints[0]` and `waypoints[last] → end`) to clear any
+/// arrowheads.
 pub fn compute_curved_line_body_endpoints(
     start: Pt,
     end: Pt,
@@ -430,17 +399,17 @@ pub fn compute_curved_line_body_endpoints(
 }
 
 /// Canvas-absolute line geometry the position sampler runs on. The caller
-/// (text_draw) computes these by applying the node canvas affine to the
-/// endpoints and waypoints (`getAbsoluteLineCoordinates`, :190-248) and
-/// supplies the LINE-LOCAL geometry too for the rounded-elbow branch.
+/// (`text_draw`) computes these by applying the node canvas affine to the
+/// endpoints and waypoints and supplies the line-local geometry too for the
+/// rounded-elbow branch.
 pub struct AbsLineGeometry {
     pub x1: f64,
     pub y1: f64,
     pub x2: f64,
     pub y2: f64,
     pub waypoints: Vec<Pt>,
-    /// `affineFromTRS`-shaped canvas affine [a, b, c, d, e, f] (column pairs
-    /// like `core/scene/affineTransform.ts`): canvas = [a c e; b d f]·local.
+    /// 2D canvas affine `[a, b, c, d, e, f]` (column pairs):
+    /// `canvas = [a c e; b d f] · local`.
     pub canvas_affine: Option<[f64; 6]>,
 }
 
@@ -533,10 +502,10 @@ fn segmented_line_text_position(segments: &[LineSegment], t: f64) -> ConnectorTe
     }
 }
 
-/// `getConnectorTextPosition` (:259-393). `abs` carries the canvas-absolute
-/// endpoints/waypoints; `spec` carries the LINE-LOCAL geometry + styling for
-/// the rounded-elbow local-space sampling and the curved-arrow body
-/// adjustment.
+/// Compute the connector label's canvas position and tangent angle at parameter
+/// `t`. `abs` carries canvas-absolute endpoints/waypoints; `spec` carries
+/// line-local geometry and styling for rounded-elbow local-space sampling and
+/// curved-arrow body adjustment.
 pub fn get_connector_text_position(
     spec: &LineSpec,
     abs: &AbsLineGeometry,
@@ -594,8 +563,8 @@ pub fn get_connector_text_position(
         );
     }
 
-    // Elbowed + rounded corners: sample in LINE-LOCAL space, then push the
-    // result (and tangent) through the canvas affine (:350-386).
+    // Elbowed + rounded corners: sample in line-local space, then push the
+    // result (and tangent) through the canvas affine.
     if spec.routing == Routing::Elbowed
         && spec.corner_radius.unwrap_or(0.0) > 0.0
         && !waypoints.is_empty()
@@ -632,8 +601,8 @@ pub fn get_connector_text_position(
     segmented_line_text_position(&segments, clamped_t)
 }
 
-/// `applyTextOffsets` (:498-519): offsetX is perpendicular (-90° of the
-/// tangent so positive moves "up"), offsetY is parallel.
+/// Apply perpendicular (`offset_x`, -90° from tangent so positive moves "up")
+/// and parallel (`offset_y`) text offsets along the connector.
 pub fn apply_text_offsets(pos: &ConnectorTextPosition, offset_x: f64, offset_y: f64) -> (f64, f64) {
     // affineFromTRS(rotation deg) of the angle, applied to (1,0) and (0,-1)
     // — equivalent to direct trig on the angle.
@@ -646,8 +615,8 @@ pub fn apply_text_offsets(pos: &ConnectorTextPosition, offset_x: f64, offset_y: 
     )
 }
 
-/// `calculateTextRotation` (:772-795). `text_rotation` is the raw node
-/// string; unrecognized/missing values mean 'none'.
+/// Compute connector text rotation (radians) for `"follow"`, `"perpendicular"`,
+/// or `"none"` (default for unrecognized/missing values), keeping text upright.
 pub fn calculate_text_rotation(angle: f64, text_rotation: Option<&str>) -> f64 {
     let mode = text_rotation.unwrap_or("none");
     if mode != "follow" && mode != "perpendicular" {
@@ -665,7 +634,7 @@ pub fn calculate_text_rotation(angle: f64, text_rotation: Option<&str>) -> f64 {
     rotation
 }
 
-/// `getConnectorTextAnchorLocalX` (:1306-1310).
+/// Local X anchor coordinate for a connector label of `width` given text alignment.
 pub fn connector_text_anchor_local_x(align: &str, width: f64) -> f64 {
     match align {
         "left" => 0.0,
@@ -674,9 +643,9 @@ pub fn connector_text_anchor_local_x(align: &str, width: f64) -> f64 {
     }
 }
 
-/// `calculateLineTextGap` (`WebGPULineToPath.ts:139-228`). `line_angle` is
-/// the tangent at the text position; `text_position_t` is the
-/// already-arrow-remapped t.
+/// Compute the arc-length gap `[start_t, end_t]` carved out of a connector line
+/// behind its text label. `line_angle` is the tangent at the text position;
+/// `text_position_t` is the arrow-remapped parameter `t`.
 pub fn calculate_line_text_gap(
     spec: &LineSpec,
     text_width: f64,

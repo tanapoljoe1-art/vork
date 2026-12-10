@@ -1,6 +1,5 @@
-//! Illustrator's Paragraph panel beyond alignment: indents, hyphenation, the composer and word spacing. Mirrored by
-//! `utils/richtext/paragraphFormat.ts` (same properties, same parse, same canonical form), so the editor measures
-//! what the engine draws.
+//! Paragraph formatting properties beyond alignment: indents, hyphenation,
+//! composer mode, CJK spacing, and word spacing.
 //!
 //! Stored as inherited CSS on the paragraph (the paragraph a run opens takes it, like `text-wrap`):
 //!

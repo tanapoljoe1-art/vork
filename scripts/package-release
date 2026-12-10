@@ -12,10 +12,11 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from build_receipt import digest, read_build_receipt
+from build_receipt import read_build_receipt
 from package_native import dependency_manifests, signed_dependencies, verify_native_executables
-from release_platforms import PLATFORMS, WINDOWS, archive_name, compact_name
-from shader_bundle import package_release_shaders as package_shaders, verify_archive_seeds, linux_seed_assets, SEED_INDEX
+from release_platforms import PLATFORMS, WINDOWS, archive_name, compact_name, sha256_file
+from shader_bundle import package_release_shaders, verify_archive_seeds
+from release_inventory import SLANG, OIDN, copy_selected
 from release_payload import stage_archive_payload
 from runtime_platform import check_runtime_platform, macos_manifest
 from vdb_dist import stage_take_io
@@ -35,7 +36,7 @@ def write_checksums(output, archives):
     rows = sums.read_text(encoding='utf-8').splitlines() if sums.exists() else []
     names = {archive.name for archive in archives}
     rows = [r for r in rows if r.split()[-1] not in names]
-    rows += [f'{digest(archive)}  {archive.name}' for archive in archives]
+    rows += [f'{sha256_file(archive)}  {archive.name}' for archive in archives]
     sums.write_text('\n'.join(sorted(rows)) + '\n', encoding='utf-8', newline='\n')
     for archive in archives:
         print(f'{archive}: {archive.stat().st_size} bytes')
@@ -49,10 +50,11 @@ if sys.argv[1:2] == ['archive-macos']:
                                 description='Archive a staged macOS release tree after signing.')
     p.add_argument('tree', type=lambda path: Path(path).resolve())
     p.add_argument('--output', type=lambda path: Path(path).resolve(), required=True)
+    p.add_argument('--version', help='release version (defaults to Cargo.toml)')
     a = p.parse_args(sys.argv[2:])
     if not a.tree.is_dir() or a.output.is_relative_to(a.tree):
         p.error('expected a staged tree and an output directory outside it')
-    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    version = a.version or tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
     a.output.mkdir(parents=True, exist_ok=True)
     platform = 'darwin-arm64'
     for name, relative in dependency_manifests(platform).items():
@@ -117,42 +119,6 @@ for required in ['doc/LICENSE.txt', 'doc/third-party-programs.txt', 'bin', 'lib'
     if not (a.oidn_toolchain / required).exists():
         p.error(f'OIDN distribution missing {required}')
 subprocess.run([sys.executable, str(ROOT / 'scripts/generate-notice'), '--check'], check=True)
-# Ship what vork runs plus every upstream notice. vork drives slangc only for
-# Metal, SPIR-V and WGSL, so Slang's LLVM (CPU/host targets only), language
-# server, interpreter, GFX, headers and docs stay out. Standard modules and the
-# GLSL module stay: authored programs may import them. The SPIR-V optimizer stays where Vulkan runs.
-# OIDN keeps every runtime library (all device backends and built-in models)
-# and drops its sample tools, headers, CMake files and manuals.
-NOTICES = ['LICENSE', 'LICENSES', 'third-party-notices']
-SLANG = {
-    'darwin-arm64': NOTICES + ['vork-build.json', 'bin/slangc', 'lib/libslang-compiler.0.*.dylib', 'lib/libslang-glsl-module-*.dylib', 'lib/slang-standard-module-*'],
-    'linux-x64': NOTICES + ['bin/slangc', 'lib/libslang-compiler.so.*', 'lib/libslang-glsl-module-*.so', 'lib/libslang-glslang-*.so', 'lib/slang-standard-module-*'],
-    'windows-x64': NOTICES + ['bin/slangc.exe', 'bin/slang-compiler.dll', 'bin/slang-glsl-module.dll', 'bin/slang-glslang.dll', 'bin/slang-standard-module-*'],
-}
-OIDN_NOTICES = ['vork-oidn.json', 'doc/LICENSE.txt', 'doc/third-party-programs*.txt']
-OIDN = {
-    'darwin-arm64': OIDN_NOTICES + ['lib/*.dylib'],
-    'linux-x64': OIDN_NOTICES + ['lib/*.so*'],
-    'windows-x64': OIDN_NOTICES + ['bin/*.dll'],
-}
-
-
-def copy_selected(source, destination, patterns):
-    for pattern in patterns:
-        matches = sorted(source.glob(pattern))
-        if not matches:
-            p.error(f'{source} has no {pattern}')
-        for f in matches:
-            target = destination / f.relative_to(source)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if f.is_symlink():
-                target.symlink_to(f.readlink())
-            elif f.is_dir():
-                shutil.copytree(f, target, symlinks=True, ignore=shutil.ignore_patterns('._*'))
-            else:
-                shutil.copy2(f, target)
-
-
 from msvc_runtime import ship_vc_runtime
 
 a.output.mkdir(parents=True, exist_ok=True)
@@ -162,7 +128,7 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     if a.platform == 'linux-x64':
         build_receipt = a.binary.resolve().with_name('vork-build.json')
         try:
-            receipt = read_build_receipt(a.binary.resolve(), binary_sha256=digest(stage / 'vork'), required=True)
+            receipt = read_build_receipt(a.binary.resolve(), binary_sha256=sha256_file(stage / 'vork'), required=True)
         except (OSError, ValueError) as error:
             p.error(f'Linux distribution requires a build receipt: {error}')
         required = json.loads((ROOT / 'dist/linux-build.json').read_text())['native_footage_reader']
@@ -182,18 +148,13 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
     shaders = a.shader_cache or a.binary.resolve().parent / 'shaders'
     if not shaders.is_dir():
         p.error('portable shaders are required: run scripts/prepare-shaders with this binary before packaging')
-    package_shaders(stage / ('vork.exe' if windows else 'vork'), shaders, stage / 'shaders')
-    expected_seeds = {p.name: digest(p) for p in (stage / 'shaders/pipeline-seeds').glob('*.vorkseed')}
-    seed_assets = []
-    if a.platform == 'linux-x64' and expected_seeds:
-        directory = stage / 'shaders/pipeline-seeds'
-        index = linux_seed_assets(sorted(directory.iterdir()), cargo_version, a.output)
-        (stage / SEED_INDEX).write_bytes(index)
-        seed_assets = [a.output / item['name'] for item in json.loads(index)['seeds'].values()]
-        shutil.rmtree(directory)
-        expected_seeds = {}
+    package_release_shaders(a.binary.resolve(), shaders, stage / 'shaders')
+    expected_seeds = {p.name: sha256_file(p) for p in (stage / 'shaders/pipeline-seeds').glob('*.vorkseed')}
     for source, name, patterns in [(a.slang_toolchain, 'slang', SLANG[a.platform]), (a.oidn_toolchain, 'oidn', OIDN[a.platform])]:
-        copy_selected(source, stage / name, patterns)
+        try:
+            copy_selected(source, stage / name, patterns)
+        except ValueError as error:
+            p.error(str(error))
     if windows:
         # vork.exe and Slang are static-CRT; OIDN's DLLs import MSVCP140/VCRUNTIME140.
         # vork loads OIDN with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, so its dependencies resolve here.
@@ -220,9 +181,9 @@ with tempfile.TemporaryDirectory(dir=a.output) as tmp:
         if expected_seeds:
             for path in archives:
                 verify_archive_seeds(path, expected_seeds)
-        elif not seed_assets:
+        else:
             print(f'WARNING: {a.platform} archive has no native pipeline seed', file=sys.stderr)
-    write_checksums(a.output, archives + seed_assets)
+    write_checksums(a.output, archives)
     if a.usd:
         component = a.output / 'usd'
         component.mkdir(exist_ok=True)

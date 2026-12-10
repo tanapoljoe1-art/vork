@@ -243,7 +243,7 @@ fn draw_key(cache: &mut DrawIdentities, items: &[DrawItem]) -> Option<u64> {
                     let img = &p.texture.image;
                     (img.width, img.height, img.straight).hash(&mut h);
                     if let Some(ext) = &img.external {
-                        (&ext.key, ext.upload_id).hash(&mut h);
+                        ext.identity().hash(&mut h);
                     } else {
                         DrawIdentities::hash(&mut cache.pixels, &img.rgba_premultiplied, |bytes, h| bytes.hash(h)).hash(&mut h);
                     }

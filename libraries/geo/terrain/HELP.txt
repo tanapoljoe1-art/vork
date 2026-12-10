@@ -1,5 +1,6 @@
 Build a terrain mesh from height samples.
 Bake a rectangular grid with optional erosion, rock beds and cliff refinement.
+Emits geometry and a mesh node named <name>_mesh (with <name>_mesh_* buffers).
 The mesh carries _SOIL, _FLOW, _WEAR and _DEPOSITION. Strata adds _HARD_WEAR.
 Requesting masks adds _HEIGHT_MASK or _SLOPE_MASK.
 _TALUS measures thermally weathered debris retained within _SOIL (metres).

@@ -302,8 +302,7 @@ pub fn plan_at(node: &RawNode, opacity: f64) -> LayerPlan {
     }
 
     let mut layers = Vec::with_capacity(fills.len() + strokes.len());
-    let top_video = top_video_layer(&fills);
-    for (i, f) in fills.into_iter().enumerate() {
+    for f in fills {
         let (opacity, blend) = (
             layer_opacity(f.opacity),
             layer_blend(f.blend_mode.as_deref()),
@@ -316,10 +315,6 @@ pub fn plan_at(node: &RawNode, opacity: f64) -> LayerPlan {
             ..f
         };
         let mut m = layer_base(node, layers.len());
-        if top_video == Some(i) {
-            let stream = node.str(VIDEO_STREAM_KEY).unwrap_or(node.id()).to_string();
-            m.insert(VIDEO_STREAM_KEY.into(), Value::String(stream));
-        }
         sp::set_fills(&mut m, vec![bare]);
         layers.push(PaintLayer {
             node: node.with_fields(m),
@@ -378,9 +373,6 @@ fn appearance_stack(node: &RawNode) -> Option<LayerPlan> {
     if !ap::has_custom_stack(node, &fills, &strokes) {
         return None;
     }
-    let top_video = fills
-        .iter()
-        .rposition(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && matches!(f.paint, Paint::Video(_)));
     let mut layers = Vec::new();
     for entry in ap::ordered_entries(node, &fills, &strokes, false) {
         match entry {
@@ -401,10 +393,6 @@ fn appearance_stack(node: &RawNode) -> Option<LayerPlan> {
                     ..f.clone()
                 };
                 let mut m = layer_base(node, layers.len());
-                if top_video == Some(i) {
-                    let stream = node.str(VIDEO_STREAM_KEY).unwrap_or(node.id()).to_string();
-                    m.insert(VIDEO_STREAM_KEY.into(), Value::String(stream));
-                }
                 sp::set_fills(&mut m, vec![bare]);
                 layers.push(PaintLayer {
                     node: node.with_fields(m),
@@ -506,18 +494,6 @@ pub fn text_fill_paint(node: &RawNode) -> Option<Paint> {
     }
 }
 
-/// The node field naming whose live video a layer clone draws: set on the clone of the node's top visible
-/// video layer (the host streams one video per node, under `video:<nodeId>`); other video layers draw their
-/// posters.
-pub const VIDEO_STREAM_KEY: &str = "_videoStreamId";
-
-/// The index (in `fills`) of the top visible video layer.
-fn top_video_layer(fills: &[Fill]) -> Option<usize> {
-    fills
-        .iter()
-        .rposition(|f| matches!(f.paint, Paint::Video(_)))
-}
-
 /// The synthetic id of layer `k` of `node`.
 pub fn layer_id(node_id: &str, k: usize) -> String {
     format!("{node_id}::paint::{k}")
@@ -546,7 +522,6 @@ fn layer_base(node: &RawNode, k: usize) -> Map {
             m.remove("effects");
         }
     }
-    m.remove(VIDEO_STREAM_KEY);
     m.remove(ap::APPEARANCE_ORDER_KEY);
     let source = moda_scene::scene::paint_transform_id(node).to_string();
     m.insert("_transformSourceId".into(), Value::String(source));
@@ -699,7 +674,7 @@ mod tests {
         let n = raw(json!({"id": "n", "type": "line",
             "strokes": [{"id": "s", "blendMode": "screen", "paint": {"type": "solid", "color": "#f00"}, "width": 2}]}));
         assert_eq!(stack(&plan(&n))[0].blend, BlendMode::Screen);
-        // Opacity 0 hides a layer (the TS `layerShows`).
+        // Opacity 0 hides a layer.
         let n = raw(json!({"id": "n", "type": "rectangle", "fills": [
             {"id": "a", "opacity": 0, "paint": {"type": "solid", "color": "#f00"}}, solid("b", "#0f0")]}));
         assert!(matches!(plan(&n), LayerPlan::Single(None)));

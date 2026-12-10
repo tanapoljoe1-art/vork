@@ -40,6 +40,7 @@ impl Resources {
         cluster_lights: &wgpu::Buffer,
         rays: Option<&crate::rt::FrameRays>,
         material: &wgpu::BindGroup,
+        shader_errors: &wgpu::Buffer,
         enabled: bool,
         retain_budget: bool,
         recorder: &mut crate::graph::Recorder,
@@ -57,13 +58,17 @@ impl Resources {
         let v=decoupled.context("reflections need decoupled receiver guides")?;
         let (slots,reflection_records,reflection_guides)=(&v.slots,&v.reflection_records,&v.reflection_guides);
         let record_fields=record_fields(reflection_records,v.reflection_field_bytes,v.reflection_fields_per_buffer);
-        let batch=constants::REFLECTION_BATCH_SAMPLES;
+        let wavefront_max_hits = s.reflections_wavefront.as_ref().map(|_| crate::rt::secondary_wavefront_max_hits(d));
+        let classes = constants::REFLECTION_CLASSES;
+        // ReflectionSlots scans 32-sample bitmask words (`begin / 32`), so the
+        // batch size must always remain REFLECTION_BATCH_SAMPLES (32) to avoid
+        // repeating samples across phases when samples <= 32.
+        let batch = constants::REFLECTION_BATCH_SAMPLES;
         let samples=v.samples();
         let chunks=samples.div_ceil(batch);
         let packet_pixels=v.packet_storage_pixels;
         let packet_count=if v.packets {v.bands} else {1};
         let threads = crate::native::REFLECTIONS_HITS_COMPUTE.threads.0;
-        let classes = constants::REFLECTION_CLASSES;
         let stride = d.limits().min_uniform_buffer_offset_alignment.max(32);
         let granule = crate::raster_budget::MIN_GROUPS / classes * threads;
         let phases = if v.spatial_lighting { 2 } else { chunks };
@@ -78,12 +83,14 @@ impl Resources {
                 // Trace donors in the halo before resolving only the owned rows.
                 let rows = if v.spatial_lighting && phase == 1 { &core } else { &work };
                 let pixels = rows.start * w..rows.end * w;
-                dispatch_ranges.push((u32::try_from(ranges.len() * 4)?, pixels.clone()));
+                let sample_start = phase * batch;
+                let sample_end = ((phase + 1) * batch).min(samples);
+                dispatch_ranges.push((u32::try_from(ranges.len() * 4)?, pixels.clone(), phase, sample_start, sample_end));
                 for pixel in pixels.step_by(granule as usize) {
                     let at = ranges.len();
                     ranges.resize(at + stride as usize/4, 0);
                     ranges[at..at+8].copy_from_slice(&[
-                        phase*batch, ((phase+1)*batch).min(samples), emitters,
+                        sample_start, sample_end, emitters,
                         pixel | if v.direct_keys { 0 } else { constants::REFLECTION_MERGED_SLOTS },
                         packet_pixels, rows.end*w, work.start*w, if v.spatial_lighting { phase+1 } else { 0 },
                     ]);
@@ -115,7 +122,8 @@ impl Resources {
             .context("ray reflections need the scene TLAS")?;
         let alpha = &installed_rays.alpha;
         let weights = frame_rays.emitter_weights_binding(installed_rays)?;
-        let pipeline = s.reflections.as_ref().map(|pipeline|pipeline.current(false))
+        let pipeline = s.reflections_wavefront.as_ref().map(|wf| wf.trace.current(false))
+            .or_else(|| s.reflections.as_ref().map(|pipeline|pipeline.current(false)))
             .context("incomplete installed ray reflection plan")?;
         let geometry=frame_rays.hit_bindings();
         let field_entries=vec![entry(0,wgpu::BindingResource::BufferArray(&geometry)),entry(1,wgpu::BindingResource::BufferArray(&record_fields))];
@@ -151,30 +159,156 @@ impl Resources {
             layout: &pipeline.get_bind_group_layout(0),
             entries: &entries,
         });
+        let max_pixels = wavefront_max_hits.map_or(constants::REFLECTION_DISPATCH_PIXELS, |max_hits| {
+            let cap = if d.adapter_info().backend == wgpu::Backend::Metal {
+                constants::REFLECTION_DISPATCH_PIXELS
+            } else {
+                65_536
+            };
+            let capped = (max_hits / (classes * samples.min(batch).max(1))).clamp(granule, cap);
+            (capped / granule).max(1) * granule
+        });
+        let refl_wavefront = if let Some(refl_wf) = &s.reflections_wavefront {
+            let max_hits = wavefront_max_hits.unwrap();
+            let pixel_slots = max_pixels * classes;
+            let has_continue = refl_wf.continue_trace.is_some();
+            let bufs = crate::rt::secondary_wavefront_buffers(
+                d,
+                s,
+                frame_rays,
+                uniform,
+                objects,
+                lights,
+                cluster_config,
+                cluster_lights,
+                light_tree,
+                max_hits,
+                pixel_slots,
+                7,
+                pixel_slots,
+                has_continue,
+            )?;
+            let prepare_continue = has_continue
+                .then(|| s.pipelines.hit_eval_prepare_continue_pipeline.get().context("secondary hit wavefront continue reset pipeline").cloned())
+                .transpose()?;
+            let resolve_params = crate::init(
+                d,
+                "secondary hit wavefront reflections resolve params",
+                bytemuck::cast_slice(&[samples.max(1), 0u32, 0u32, 0u32]),
+                wgpu::BufferUsages::UNIFORM,
+            );
+            let resolve_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("secondary hit wavefront reflections resolve"),
+                layout: &crate::rt::hit_eval_refl_resolve_layout(d),
+                entries: &[
+                    entry(0, wgpu::BindingResource::TextureView(&output)),
+                    entry(1, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &ranges,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(32),
+                    })),
+                    entry(2, accumulation.as_entire_binding()),
+                    entry(3, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &bufs.config,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(16),
+                    })),
+                    entry(4, bufs.bins.as_entire_binding()),
+                    entry(5, bufs.pending.as_entire_binding()),
+                    entry(6, resolve_params.as_entire_binding()),
+                    entry(7, shader_errors.as_entire_binding()),
+                ],
+            });
+            Some((
+                std::sync::Arc::new(crate::graph::SecondaryWavefront {
+                    reset: s.pipelines.hit_eval_reset_pipeline.get().context("secondary hit wavefront reset pipeline")?.clone(),
+                    prefix: s.pipelines.hit_eval_prefix_pipeline.get().context("secondary hit wavefront prefix pipeline")?.clone(),
+                    scatter: s.pipelines.hit_eval_scatter_pipeline.get().context("secondary hit wavefront scatter pipeline")?.clone(),
+                    prepare_continue,
+                    eval_globals: bufs.eval_globals,
+                    eval_hits: bufs.eval_hits,
+                    eval_units: s.hit_eval_units.clone(),
+                    shade: refl_wf.shade.clone(),
+                    continue_trace: refl_wf.continue_trace.clone(),
+                    resolve: s.pipelines.hit_eval_refl_resolve_pipeline.get().context("secondary hit wavefront reflections resolve pipeline")?.clone(),
+                    prefix_bind: bufs.prefix_bind,
+                    wf_bind: bufs.wf_bind,
+                    args: bufs.args,
+                    config_stride: bufs.config_stride,
+                    max_continue_rounds: if has_continue { vork_slang::registry::REFLECTION_WAVEFRONT_CONTINUE_ROUNDS } else { 0 },
+                }),
+                refl_wf.trace.clone(),
+                resolve_bind,
+            ))
+        } else {
+            None
+        };
         let probes = s.probes.as_ref().map(|p| p.read_bind(d));
         let budget = if retain_budget { s.reflection_budget.clone() } else { Default::default() };
-        let max_pixels = constants::REFLECTION_DISPATCH_PIXELS;
+        let spatial = v.spatial_lighting;
+        let cold_ms = crate::raster_budget::reflection_cold_ms(samples.min(batch));
         let works = packets.into_iter().map(|ranges| {
             let trace = trace.clone();
             let pipeline = pipeline.clone();
-            let variant = s.reflections.as_ref().unwrap().clone();
+            let variant = refl_wavefront.as_ref().map(|(_, trace, _)| trace.clone()).unwrap_or_else(|| s.reflections.as_ref().unwrap().clone());
+            let wavefront = refl_wavefront.as_ref().map(|(wf, _, _)| wf.clone());
+            let resolve_bind = refl_wavefront.as_ref().map(|(_, _, bind)| bind.clone());
             let material = material.clone();
             let field_bind = field_bind.clone();
             let probes = probes.clone();
-            crate::raster_budget::Work::new(max_pixels/threads*classes, budget.clone(), crate::raster_budget::REFLECTION_COLD_MS, !v.packets, move |groups| {
-                let pixels = (groups/classes*threads).min(max_pixels);
-                let mut dispatches = Vec::new();
-                for (offset, range) in &ranges {
-                    for pixel in range.clone().step_by(pixels as usize) {
-                        let at = offset + ((pixel-range.start)/granule)*stride;
-                        let groups = pixels.min(range.end-pixel).div_ceil(threads);
-                        dispatches.push(crate::graph::Dispatch::new(&pipeline, trace.clone(), [groups, 1, classes])
+            let total_groups: u32 = ranges
+                .iter()
+                .map(|(_, range, _, _, _)| (range.end - range.start).div_ceil(threads).saturating_mul(classes))
+                .fold(0u32, u32::saturating_add);
+            crate::raster_budget::Work::adaptive(
+                max_pixels / threads * classes,
+                total_groups,
+                budget.clone(),
+                cold_ms,
+                !v.packets,
+                move |mut range_index, mut pixel_offset, chunk_groups| {
+                    while let Some((offset, range, phase, sample_start, sample_end)) = ranges.get(range_index) {
+                        let span = range.end.saturating_sub(range.start);
+                        if pixel_offset >= span {
+                            range_index += 1;
+                            pixel_offset = 0;
+                            continue;
+                        }
+                        let pixels = ((chunk_groups / classes).max(1) * threads).clamp(granule, max_pixels);
+                        // Keep every dispatch start aligned to `granule` so the prebuilt uniform table indexes directly.
+                        let pixels = (pixels / granule).max(1) * granule;
+                        let pixel = range.start + pixel_offset;
+                        let end_pixel = (pixel + pixels).min(range.end);
+                        let at = offset + (pixel_offset / granule) * stride;
+                        let groups = (end_pixel - pixel).div_ceil(threads);
+                        let phase_boundary = range_index > 0 && pixel_offset == 0;
+                        let (next_range, next_offset) = if end_pixel < range.end {
+                            (range_index, end_pixel - range.start)
+                        } else {
+                            (range_index + 1, 0)
+                        };
+                        let dispatch = crate::graph::Dispatch::new(&pipeline, trace.clone(), [groups, 1, classes])
                             .with_offset(at).with_pipeline(variant.clone())
-                            .with_material(&material).with_hits(field_bind.clone()).with_read_table(probes.clone()));
+                            .with_material(&material).with_hits(field_bind.clone()).with_read_table(probes.clone())
+                            .with_label(format!(
+                                "reflections phase={phase} samples={sample_start}..{sample_end} pixels={pixel}..{end_pixel} ({}px) groups={groups}x{classes} spatial={spatial}",
+                                end_pixel - pixel
+                            ));
+                        let dispatch = if let (Some(wf), Some(res_bind)) = (&wavefront, &resolve_bind) {
+                            dispatch.with_wavefront(wf.clone()).with_resolve_bind(res_bind.clone(), at)
+                        } else {
+                            dispatch
+                        };
+                        return Some(crate::raster_budget::AdaptiveChunk {
+                            dispatch,
+                            next_range,
+                            next_offset,
+                            phase_boundary,
+                        });
                     }
-                }
-                dispatches
-            })
+                    None
+                },
+            )
         }).collect::<Vec<_>>();
         if v.packets {
             ensure!(v.packet_reflections.set(works).is_ok(), "camera packet reflections installed twice");
@@ -263,17 +397,14 @@ void numerical_test(uint3 gid : SV_DispatchThreadID) {
         Ok(())
     }
 
-    #[test]
-    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
-    fn evaluation_storage_preserves_full_precision_coat_and_adjacent_fields() -> Result<()> {
-        let r = crate::test_renderer()?;
+    fn evaluation_storage_test_source() -> String {
         // Exercise the production codec with diffusion/AOV offsets and two adjacent
         // records. Values differ below FP16 precision, so early quantization fails.
         let generated=crate::camera_native::evaluation_source("// EVALUATION_STORAGE");
         let codec=generated[generated.find("float4 evaluation_load").unwrap()..]
             .replace("evaluation_pages.buffers[page][at]","fixture_storage[at]")
             .replace("evaluation_pages[NonUniformResourceIndex(page)][at]","fixture_storage[at]");
-        let source=format!(r#"
+        format!(r#"
 import vork_constants;
 #define VORK_CAMERA_DIFFUSION 1u
 #define VORK_CAMERA_AOVS 2u
@@ -308,7 +439,45 @@ static const Config camera_config={{2u,8u+6u+2u+REG_REFLECTION_EVALUATION_VECTOR
     for(uint i=0u;i<VORK_CAMERA_AOVS;i++) {{errors+=uint(any(actual.aovs[i]!=e.aovs[i]));}}
     result[id.x]=float4(float(errors),0.,0.,0.);
 }}
-"#);
+"#)
+    }
+
+    #[test]
+    fn evaluation_storage_codec_compiles_standalone_with_and_without_outlining() -> Result<()> {
+        let source = evaluation_storage_test_source();
+        let vork_constants = crate::native::SOURCES
+            .iter()
+            .find(|&&(name, _)| name == "vork_constants")
+            .expect("vork_constants runtime module")
+            .1;
+        let modules = [
+            ("vork_constants", vork_constants),
+            ("evaluation_storage_test", source.as_str()),
+        ];
+        let compiler = vork_slang::Compiler::discover();
+        let (_, target, flags) = crate::forward_variant::SPIRV_TARGET;
+        for extra in [&[][..], &["-DVORK_CAMERA_SLANG_OUTLINE"][..]] {
+            let args: Vec<_> = ["-target", target]
+                .into_iter()
+                .chain(flags.iter().copied())
+                .chain(extra.iter().copied())
+                .collect();
+            let spirv = compiler.compile_modules(
+                &modules,
+                "evaluation_storage_test",
+                &[("numerical_test", "compute")],
+                &args,
+            )?;
+            assert!(!spirv.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn evaluation_storage_preserves_full_precision_coat_and_adjacent_fields() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let source = evaluation_storage_test_source();
         let entries=[0,1].map(|binding|pipelines::buffer_entry(binding,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:false}));
         let pipeline=crate::medium::test_pipeline(&r,&source,&crate::medium::Native::default(),&entries,(1,1,1))?;
         let words=8+6+2+vork_slang::registry::REFLECTION_EVALUATION_VECTORS;
@@ -405,7 +574,9 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         var direct=ReflectionSlots(slots,uint2(2u),int2(1),f,0u,0u,1u,false);
         ReflectionSite site;uint index;
         let found=direct.next(slots,records,film,f,site,index);
-        result[id.x]=id.x==17u ? float4(site.receiver.roughness,site.receiver.reflected.r,site.position.z,float(found)) : site.bsdf.data[id.x==18u ? REG_REFLECTION_BSDF_VECTORS-1u : (id.x>=20u ? id.x-11u : 0u)];return;
+        result[id.x]=id.x==17u ? float4(site.receiver.roughness,site.receiver.reflected.r,site.position.z,float(found))
+            : id.x==22u ? float4(site.bsdf.data[0].w,site.bsdf.data[7].w,site.bsdf.data[8].w,float(direct.consume_baseline()))
+            : site.bsdf.data[id.x==18u ? REG_REFLECTION_BSDF_VECTORS-1u : (id.x>=20u ? id.x-11u : 0u)];return;
     }
     if (id.x==16u) {let selected=reflection_receiver(guides,uint2(2u),uint2(0u),0u);result[id.x]=float4(float2(selected.pixel),selected.source_tag,float(selected.eligible));return;}
     if (id.x>=14u) {
@@ -474,10 +645,13 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         let compact=records[..VISIBILITY_REFLECTION_WORDS as usize].to_vec();
         records[3*VISIBILITY_REFLECTION_WORDS as usize..4*VISIBILITY_REFLECTION_WORDS as usize].copy_from_slice(&compact);
         let direct=3*VISIBILITY_REFLECTION_WORDS as usize;
-        records[direct+6]=half2(6.,7.);records[direct+7]=half2(8.,9.);
+        records[direct+6]=half2(6.,7.);records[direct+7]=half2(8.,0.);
         records[direct+25]=half2(10.,4.);
         records[direct+27]=half2(11.,5.);
-        records[direct+VISIBILITY_REFLECTION_WORDS as usize-1]=half2(2.,3.);
+        records[direct+28]=half2(2.,3.);
+        records[direct+29]=9f32.to_bits();
+        records[direct+30]=100000.25f32.to_bits();
+        records[direct+31]=123456.5f32.to_bits();
         for (pixel,c,coverage) in [(0,0,5f32/7.),(0,1,1./7.),(1,0,1.),(1,1,0.)] {
             guide_words[pixel*classes+c]=coverage.to_bits();
         }
@@ -494,7 +668,7 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         let record_fields=record_fields(&records,field_bytes,per_buffer);
         let film:Vec<u32>=(0..7).flat_map(|i|crate::sampling::offset(i,7).map(f32::to_bits)).collect();
         let film=crate::init(d,"reflection film fixture",bytemuck::cast_slice(&film),wgpu::BufferUsages::STORAGE);
-        let groups=22u32;
+        let groups=23u32;
         let output=crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:None,size:u64::from(groups)*16,
             usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
         let bind=d.create_bind_group(&wgpu::BindGroupDescriptor {label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
@@ -524,6 +698,7 @@ struct TestReflectionFields {StructuredBuffer<uint> buffers[REG_VISIBILITY_REFLE
         assert_eq!(values[19],[6.,7.,8.,9.],"BSDF vector straddling allocations was corrupted");
         assert_eq!(values[20],[0.,0.,10.,0.],"optical IOR was corrupted by the shared coat word");
         assert_eq!(values[21],[0.,0.,11.,0.],"compensation was corrupted by the shared coat word");
+        assert_eq!(values[22],[9.,100000.25,123456.5,1.],"FP32 environment baseline was quantized or corrupted");
         assert_eq!(values[16],[0.,0.,1.,1.],"reflection receiver borrowed a neighbouring pixel instead of retaining its own coverage");
         Ok(())
     }
@@ -977,25 +1152,376 @@ import vork_control_sample;
         let mut json: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/depth-folds.json"))?;
         json["render"]["settings"] = serde_json::json!({"integrator": "path", "samples": 4, "denoiser": null});
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        // A shared object, separate objects sharing a public pass index, and distinct
-        // public indices must all select the same near fold.
-        for split in 0..3 {
-            let mut scene = json.clone();
-            if split != 0 {
-                let mut rear = scene["nodes"][0].clone();
-                scene["nodes"][0]["geometry"]["indices"]["data"] = serde_json::json!([3,5,4]);
-                rear["geometry"]["indices"]["data"] = serde_json::json!([0,2,1]);
-                rear["name"] = serde_json::json!("rear");
-                if split == 2 { rear["pass_index"] = serde_json::json!(81); }
-                scene["nodes"].as_array_mut().unwrap().push(rear);
+        // Under 4x MSAA, pixel (167, 108) covers the near fold on samples 0..2
+        // and the rear fold on samples 2..4: a shared object, separate objects
+        // sharing a public pass index, and distinct public indices must all
+        // keep depth on the near fold instead of averaging between folds.
+        // Under default calibrated single-sample controls, pixel centre
+        // (167.5, 108.5) lies only on the rear triangle (z ≈ 6.0520 m), while
+        // (167.5, 107.5) lies only on the near triangle (z ≈ 4.6050 m).
+        for msaa in [true, false] {
+            for split in 0..3 {
+                let mut scene = json.clone();
+                if split != 0 {
+                    let mut rear = scene["nodes"][0].clone();
+                    scene["nodes"][0]["geometry"]["indices"]["data"] = serde_json::json!([3,5,4]);
+                    rear["geometry"]["indices"]["data"] = serde_json::json!([0,2,1]);
+                    rear["name"] = serde_json::json!("rear");
+                    if split == 2 { rear["pass_index"] = serde_json::json!(81); }
+                    scene["nodes"].as_array_mut().unwrap().push(rear);
+                }
+                let mut installed = renderer.install_with_options(
+                    vork_scene::v2::from_test_value(scene)?,
+                    &base,
+                    crate::InstallOptions { test_msaa4: msaa, ..Default::default() },
+                )?;
+                assert_eq!(installed.pipelines.raster_samples, if msaa { crate::constants::RASTER_MSAA_SAMPLES } else { 1 });
+                let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
+                let output = installed.render_frame(&renderer, &mut slot, 2./7.)?;
+                let at = 108 * 320 + 167;
+                let z = output.depth_f32.as_ref().unwrap()[at];
+                if msaa {
+                    assert_eq!(output.ids[at], 80);
+                    assert!((4.56..=4.5966).contains(&z), "msaa split {split}: depth {z} lies off the near fold");
+                } else {
+                    let expected_id = if split == 2 { 81 } else { 80 };
+                    assert_eq!(output.ids[at], expected_id);
+                    assert!((z - 6.0520328).abs() < 1e-3, "centre split {split}: rear depth {z} drifted from pixel centre");
+                    let near_at = 107 * 320 + 167;
+                    let near_z = output.depth_f32.as_ref().unwrap()[near_at];
+                    assert_eq!(output.ids[near_at], 80);
+                    assert!((near_z - 4.6050493).abs() < 1e-3, "centre split {split}: near depth {near_z} drifted from pixel centre");
+                }
             }
-            let mut installed = renderer.install(vork_scene::v2::from_test_value(scene)?, &base)?;
-            let mut slot = installed.create_frame_slot(&renderer, crate::ReadbackPrecision::Float)?;
-            let output = installed.render_frame(&renderer, &mut slot, 2./7.)?;
-            let at = 108 * 320 + 167;
-            let z = output.depth_f32.as_ref().unwrap()[at];
-            assert_eq!(output.ids[at], 80);
-            assert!((4.56..=4.5966).contains(&z), "split {split}: depth {z} lies off the near fold");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn wavefront_reflection_resolve_walks_beyond_2048_and_reports_corrupt_links() -> Result<()> {
+        use vork_slang::registry::{LOOP_EXHAUSTED, LOOP_SITE_REFLECTION_RESOLVE, LOOP_SITE_WORD, SHADER_DIAGNOSTICS_WORDS};
+        let r = crate::test_renderer()?;
+        let d = &r.device;
+        let bind_layout = crate::rt::hit_eval_refl_resolve_layout(d);
+        let pipeline_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("test hit_eval_refl_resolve layout"),
+            bind_group_layouts: &[Some(&bind_layout)],
+            immediate_size: 0,
+        });
+        let module = crate::native::shader_module(d, &crate::native::HIT_EVAL_REFL_RESOLVE_REFLECTIONS_RESOLVE);
+        let pipeline = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("test hit_eval_refl_resolve"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(crate::native::HIT_EVAL_REFL_RESOLVE_REFLECTIONS_RESOLVE.entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let run_case = |max_hits: u32, head: u32, pending: &[[f32; 4]]| -> Result<([f32; 4], Vec<u32>)> {
+            let classes = constants::REFLECTION_CLASSES;
+            let pixel_slots = classes;
+            let total_bins = 2u32;
+            let output_tex = d.create_texture(&wgpu::TextureDescriptor {
+                label: Some("test refl resolve output"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: classes },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: OUTPUT_FORMAT,
+                usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let output_view = output_tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            let dispatch_words: [u32; 8] = [0, 1, 0, 0, 1, 1, 0, 0];
+            let dispatch_buf = crate::init(d, "test refl dispatch", bytemuck::cast_slice(&dispatch_words), wgpu::BufferUsages::UNIFORM);
+            let accum_buf = crate::init(d, "test refl accum", &[0u8; 32], wgpu::BufferUsages::STORAGE);
+            let config_words: [u32; 4] = [0, max_hits, total_bins, pixel_slots];
+            let config_buf = crate::init(d, "test refl config", bytemuck::cast_slice(&config_words), wgpu::BufferUsages::UNIFORM);
+            let head_offset = (3 + 3 * total_bins + max_hits) as usize;
+            let mut bins_words = vec![0u32; head_offset + pixel_slots as usize];
+            bins_words[head_offset] = head;
+            bins_words[head_offset + 1] = u32::MAX;
+            let bins_buf = crate::init(d, "test refl bins", bytemuck::cast_slice(&bins_words), wgpu::BufferUsages::STORAGE);
+            let pending_buf = crate::init(d, "test refl pending", bytemuck::cast_slice(pending), wgpu::BufferUsages::STORAGE);
+            let params_words: [u32; 4] = [1, 0, 0, 0];
+            let params_buf = crate::init(d, "test refl params", bytemuck::cast_slice(&params_words), wgpu::BufferUsages::UNIFORM);
+            let errors_buf = crate::init(
+                d,
+                "test refl resolve errors",
+                bytemuck::cast_slice(&crate::materials::SHADER_DIAGNOSTICS_INIT),
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            );
+            let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("test refl resolve bind"),
+                layout: &bind_layout,
+                entries: &[
+                    entry(0, wgpu::BindingResource::TextureView(&output_view)),
+                    entry(1, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &dispatch_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(32),
+                    })),
+                    entry(2, accum_buf.as_entire_binding()),
+                    entry(3, config_buf.as_entire_binding()),
+                    entry(4, bins_buf.as_entire_binding()),
+                    entry(5, pending_buf.as_entire_binding()),
+                    entry(6, params_buf.as_entire_binding()),
+                    entry(7, errors_buf.as_entire_binding()),
+                ],
+            });
+            let pixel_readback = crate::gpu_memory::buffer(d, &wgpu::BufferDescriptor {
+                label: Some("test refl pixel readback"),
+                size: 256,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let errors_bytes = 4 * u64::from(SHADER_DIAGNOSTICS_WORDS);
+            let errors_readback = crate::gpu_memory::buffer(d, &wgpu::BufferDescriptor {
+                label: Some("test refl errors readback"),
+                size: errors_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[0]);
+                pass.dispatch_workgroups(1, 1, classes);
+            }
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &output_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &pixel_readback,
+                    layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) },
+                },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            encoder.copy_buffer_to_buffer(&errors_buf, 0, &errors_readback, 0, errors_bytes);
+            let submission = r.queue.submit([encoder.finish()]);
+            let (tx_p, rx_p) = std::sync::mpsc::channel();
+            let (tx_e, rx_e) = std::sync::mpsc::channel();
+            pixel_readback.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx_p.send(v); });
+            errors_readback.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx_e.send(v); });
+            d.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
+            rx_p.recv()??;
+            rx_e.recv()??;
+            let pixel: [f32; 4] = *bytemuck::from_bytes(&pixel_readback.get_mapped_range(..16));
+            let errors: Vec<u32> = bytemuck::cast_slice(&errors_readback.get_mapped_range(..)).to_vec();
+            pixel_readback.unmap();
+            errors_readback.unmap();
+            r.errors.check()?;
+            Ok((pixel, errors))
+        };
+
+        // 1. Valid acyclic list with 2500 nodes (> the former hardcoded 2048 cap)
+        // inside max_hits = 4096 must sum every node without truncating.
+        let max_hits = 4096u32;
+        let nodes = 2500u32;
+        let words_per_node = 7usize;
+        let mut pending = vec![[0.0f32; 4]; max_hits as usize * words_per_node + constants::REFLECTION_CLASSES as usize];
+        for i in 0..nodes {
+            let base = i as usize * words_per_node;
+            let next = if i + 1 < nodes { i + 1 } else { u32::MAX };
+            pending[base] = [0.0, 0.0, 0.0, f32::from_bits(next)];
+            pending[base + 1] = [0.25, 0.5, 0.75, 1.0];
+            pending[base + 3] = [1.0, 1.0, 1.0, 0.0];
+        }
+        pending[max_hits as usize * words_per_node] = [0.0, 0.0, 0.0, 1.0];
+        let (pixel, errors) = run_case(max_hits, 0, &pending)?;
+        assert_eq!(&errors[..], &crate::materials::SHADER_DIAGNOSTICS_INIT[..], "valid 2500-node list must not report diagnostics");
+        assert!((pixel[0] - 625.0).abs() < 1e-3 && (pixel[1] - 1250.0).abs() < 1e-3 && (pixel[2] - 1875.0).abs() < 1e-3 && pixel[3] == 1.0,
+            "resolve walk truncated a 2500-node list: {pixel:?}");
+
+        // 2. Cyclic list (0 -> 1 -> 0) must hit the producer max_hits bound and report LOOP_SITE_REFLECTION_RESOLVE.
+        let small_cap = 64u32;
+        let mut cyclic = vec![[0.0f32; 4]; small_cap as usize * words_per_node + constants::REFLECTION_CLASSES as usize];
+        cyclic[0] = [0.0, 0.0, 0.0, f32::from_bits(1)];
+        cyclic[words_per_node] = [0.0, 0.0, 0.0, f32::from_bits(0)];
+        let (_, errors) = run_case(small_cap, 0, &cyclic)?;
+        assert_eq!(errors[0], LOOP_EXHAUSTED, "cyclic pending list must report LOOP_EXHAUSTED");
+        assert_eq!(errors[LOOP_SITE_WORD as usize], LOOP_SITE_REFLECTION_RESOLVE);
+
+        // 3. Out-of-bounds link (node == max_hits) must be rejected before indexing hit_eval_pending.
+        let mut oob = vec![[0.0f32; 4]; small_cap as usize * words_per_node + constants::REFLECTION_CLASSES as usize];
+        oob[0] = [0.0, 0.0, 0.0, f32::from_bits(small_cap)];
+        let (_, errors) = run_case(small_cap, 0, &oob)?;
+        assert_eq!(errors[0], LOOP_EXHAUSTED, "OOB pending list link must report LOOP_EXHAUSTED");
+        assert_eq!(errors[LOOP_SITE_WORD as usize], LOOP_SITE_REFLECTION_RESOLVE);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn wavefront_reflection_continuation_depth_below_at_and_beyond_limit() -> Result<()> {
+        let r = crate::test_renderer()?;
+        if !r.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY | crate::rt::HIT_BUFFER_FEATURES) {
+            return Ok(());
+        }
+        let limit = vork_slang::registry::REFLECTION_WAVEFRONT_CONTINUE_ROUNDS;
+        let build_scene = |panes: u32, sky_backdrop: bool, authored_mirror: bool| -> serde_json::Value {
+            let mut materials = serde_json::json!({
+                "pane": {
+                    "inputs": {
+                        "base_weight": 0.0,
+                        "specular_weight": 0.0,
+                        "specular_ior": 1.0,
+                        "specular_roughness": 0.0,
+                        "transmission_weight": 1.0,
+                        "transmission_color": [0.9, 0.9, 0.9],
+                        "geometry_thin_walled": true
+                    }
+                },
+                "backdrop": {
+                    "inputs": {
+                        "base_weight": 0.0,
+                        "specular_weight": 0.0,
+                        "emission_color": [1.0, 1.0, 1.0],
+                        "emission_luminance": 10.0
+                    }
+                }
+            });
+            let mut programs = serde_json::Map::new();
+            if authored_mirror {
+                programs.insert(
+                    "mirror_prog".into(),
+                    serde_json::json!({
+                        "source": "struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_color = float3(1.0); c.base_weight = 1.0; c.base_metalness = 1.0; c.specular_roughness = 0.0; return c; }"
+                    }),
+                );
+                materials["mirror"] = serde_json::json!({ "program": "mirror_prog" });
+            } else {
+                materials["mirror"] = serde_json::json!({
+                    "inputs": {
+                        "base_color": [1.0, 1.0, 1.0],
+                        "base_weight": 1.0,
+                        "base_metalness": 1.0,
+                        "specular_roughness": 0.0
+                    }
+                });
+            }
+            let mut nodes = vec![
+                serde_json::json!({
+                    "type": "camera",
+                    "translation": [0.0, 0.0, 3.0],
+                    "material": {
+                        "program": "std/camera",
+                        "inputs": { "projection": "ortho", "ortho_scale": 0.2 }
+                    }
+                }),
+                serde_json::json!({
+                    "type": "mesh",
+                    "name": "mirror",
+                    "geometry": "quad",
+                    "materials": ["mirror"]
+                }),
+            ];
+            for k in 0..panes {
+                nodes.push(serde_json::json!({
+                    "type": "mesh",
+                    "name": format!("pane_{k}"),
+                    "geometry": "quad",
+                    "materials": ["pane"],
+                    "translation": [0.0, 0.0, 4.0 + 0.1 * f64::from(k)],
+                    "rotation": [0.0, 1.0, 0.0, 0.0]
+                }));
+            }
+            if sky_backdrop {
+                nodes.push(serde_json::json!({
+                    "type": "light",
+                    "shape": "environment",
+                    "color": [10.0, 10.0, 10.0]
+                }));
+            } else {
+                let backdrop_z = 4.0 + 0.1 * f64::from(panes) + 0.5;
+                nodes.push(serde_json::json!({
+                    "type": "mesh",
+                    "name": "backdrop",
+                    "geometry": "quad",
+                    "materials": ["backdrop"],
+                    "translation": [0.0, 0.0, backdrop_z],
+                    "rotation": [0.0, 1.0, 0.0, 0.0]
+                }));
+                nodes.push(serde_json::json!({
+                    "type": "light",
+                    "shape": "environment",
+                    "color": [0.0, 0.0, 0.0]
+                }));
+            }
+            serde_json::json!({
+                "version": 2,
+                "render": { "resolution": [16, 16], "background": [0, 0, 0] },
+                "buffers": {
+                    "p": { "type": "vec3", "data": [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, 2, 0]] },
+                    "n": { "type": "vec3", "data": [[0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]] },
+                    "i": { "type": "u32", "data": [0, 1, 2, 0, 2, 3] }
+                },
+                "geometry": { "quad": { "attributes": { "POSITION": "p", "NORMAL": "n" }, "indices": "i" } },
+                "programs": programs,
+                "materials": materials,
+                "nodes": nodes
+            })
+        };
+
+        let render_mean = |doc: serde_json::Value, profile: &str, expect_wavefront: bool| -> Result<(f64, Vec<crate::warnings::RenderWarning>)> {
+            let collector = crate::warnings::Collector::quiet();
+            let _scope = collector.enter();
+            let mut scene = crate::test_scene(doc, Path::new("."))?;
+            let settings = vork_scene::Profile::load(profile)?.resolve(&Default::default())?;
+            let mut overrides = serde_json::json!({ "samples": 32, "denoiser": null });
+            if profile == "std/final" {
+                overrides["shadow_method"] = "ray".into();
+                overrides["fast_gi"] = serde_json::Value::Null;
+                overrides["reflections"] = "ray".into();
+            }
+            scene.render.settings = vork_scene::test_settings(&settings, overrides.as_object().unwrap())?;
+            if let Some(path) = scene.render.settings.integrator.path_mut() {
+                path.quality.bounces.total = limit + 8;
+                path.quality.bounces.transmission = limit + 8;
+                path.quality.bounces.transparent = limit + 8;
+            }
+            let mut installed = r.install(scene, Path::new("."))?;
+            if expect_wavefront {
+                let wf = installed.reflections_wavefront.as_ref().context("authored mirror must use reflections wavefront")?;
+                assert!(wf.continue_trace.is_some(), "null-connection panes must install reflection continuation stage");
+            }
+            let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+            let frame = installed.render_frame(&r, &mut slot, 0.)?;
+            let pixels = frame.linear_rgba.as_ref().context("float readback")?;
+            let mean = pixels.iter().map(|p| f64::from(p[0])).sum::<f64>() / pixels.len() as f64;
+            Ok((mean, collector.snapshot()))
+        };
+
+        // Below (4), at (8, both opaque backdrop and sky), and beyond (9) the continuation limit.
+        for (panes, sky_backdrop) in [(4, false), (limit, false), (limit, true), (limit + 1, false)] {
+            let (wf_mean, wf_warnings) = render_mean(build_scene(panes, sky_backdrop, true), "std/final", true)?;
+            let (ref_final, ref_final_warnings) = render_mean(build_scene(panes, sky_backdrop, false), "std/final", false)?;
+            let (ref_path, _) = render_mean(build_scene(panes, sky_backdrop, false), "std/path", false)?;
+            let analytic = 10.0 * 0.9f64.powi(panes as i32);
+            eprintln!("panes={panes} sky={sky_backdrop}: wf={wf_mean:.4} ref_final={ref_final:.4} ref_path={ref_path:.4} analytic={analytic:.4}");
+            assert!((ref_final / analytic - 1.0).abs() < 0.04, "monolithic final reference drifted: {ref_final} vs {analytic}");
+            assert!((ref_path / analytic - 1.0).abs() < 0.04, "path reference drifted: {ref_path} vs {analytic}");
+            let limit_warnings: Vec<_> = wf_warnings.iter().filter(|w| w.code == "reflection_continuation_limit").collect();
+            assert!(ref_final_warnings.iter().all(|w| w.code != "reflection_continuation_limit"));
+            if panes <= limit {
+                assert!((wf_mean / ref_path - 1.0).abs() < 0.04, "panes={panes} sky={sky_backdrop}: wavefront {wf_mean} disagreed with path {ref_path}");
+                assert!(limit_warnings.is_empty(), "unexpected continuation warning at panes={panes}: {limit_warnings:?}");
+            } else {
+                assert!(wf_mean < 0.05 * ref_path, "panes={panes}: expected omitted backdrop beyond limit, got {wf_mean} vs {ref_path}");
+                assert_eq!(limit_warnings.len(), 1, "expected reflection_continuation_limit warning beyond limit, got {wf_warnings:?}");
+                assert_eq!(limit_warnings[0].requested["node"], format!("pane_{limit}"), "warning should name the exhausted pane: {:?}", limit_warnings[0]);
+                assert!(limit_warnings[0].dropped.contains(&format!("{limit}-round")), "{}", limit_warnings[0].dropped);
+            }
         }
         Ok(())
     }

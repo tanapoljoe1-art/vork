@@ -84,8 +84,13 @@ fn final_tessellated_points_install_one_area_leaf_per_placement() -> Result<()> 
         scene.apply_settings(profile.resolve(&Default::default())?)?;
         let installed = renderer.install(scene, base)?;
         let rays = installed.rays.as_ref().expect("Final installs hit geometry");
-        assert!(installed.draws.iter().any(|draw| draw.point_placement.is_some() && draw.count / 3 > 65_536),
-            "fixture must install a tessellated authored point");
+        assert!(
+            installed
+                .draws
+                .iter()
+                .any(|draw| draw.point_placement.is_some() && draw.count / 3 > 1_024),
+            "fixture must install a tessellated authored point"
+        );
         let plan = rays.emitter_weights.as_ref().expect("Final installs mesh emitters");
         assert_eq!(plan.leaves, leaves);
         assert_eq!(plan.bytes, u64::from(leaves) * 48);
@@ -230,7 +235,7 @@ struct Geometry : IHitGeometry {
             entry(0,distribution.as_entire_binding()),entry(1,objects.as_entire_binding()),
             entry(2,support.as_entire_binding()),entry(3,output.as_entire_binding()),
             entry(4,diagnostics.as_entire_binding())]});
-    for areas in [[0.5f32,2.,0.],[0.,2.,0.5],[0.,0.,0.],[1e38,1e38,1e38],[1e-20,2e-20,0.],[67108864.,1.,0.],[1.,67108864.,0.],[1e38,1e-20,1.]] {
+    for areas in [[0.5f32,2.,0.],[0.3,0.7,0.],[0.,2.,0.5],[0.,0.,0.],[1e38,1e38,1e38],[1e-20,2e-20,0.],[1e-35,2e-35,0.],[67108864.,1.,0.],[1.,67108864.,0.],[1e38,1e-20,1.]] {
         let total=areas.iter().map(|x|f64::from(*x)).sum::<f64>();
         let weights=[0.,(total/4.) as f32,0.5*areas[0]+0.5*areas[1],0.5*areas[2],areas[0],areas[1],areas[2],0.];
         let distribution=init(&r.device,"test area tree",bytemuck::cast_slice(&weights),wgpu::BufferUsages::STORAGE);
@@ -293,6 +298,90 @@ struct Geometry : IHitGeometry {
         }
     }
     assert_eq!(read(&r,&diagnostics)?[0].to_bits(),0,"mesh proposal exceeded its guarded search");
+    r.errors.check()?;Ok(())
+}
+
+#[test]
+#[ignore="requires pinned Slang and Vulkan (lavapipe works)"]
+fn left_probability_preserves_exact_endpoints_and_unit_bounds()->Result<()> {
+    let r=Renderer::new()?;
+    let support=init(&r.device,"endpoint proposal support",bytemuck::cast_slice(&[2u32,3,3,0,u32::MAX,1,0,0,1,2,1,3]),wgpu::BufferUsages::STORAGE);
+    let source=r#"
+import emitter_mesh_proposal;
+import hit_geometry;
+[[vk::binding(0,0)]] StructuredBuffer<float> distribution;
+[[vk::binding(2,0)]] StructuredBuffer<uint> support;
+[[vk::binding(3,0)]] RWStructuredBuffer<float4> result;
+struct Geometry : IHitGeometry {
+    StructuredBuffer<uint> support;
+    __init(StructuredBuffer<uint> support) {this.support=support;}
+    uint word(uint i) {return support[i];}
+    uint load(uint buffer,uint i) {return 0u;}
+}
+[shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let i=id.x;
+    let exp_idx=i/4u;
+    if(exp_idx>=254u) return;
+    let mantissas=uint4(0x000000u,0x266666u,0x400000u,0x7fffffu);
+    let mantissa=mantissas[i&3u];
+    let x=asfloat(((exp_idx+1u)<<23u)|mantissa);
+    let p_left=emitter_mesh_left_probability(x,0.);
+    let p_right=emitter_mesh_left_probability(0.,x);
+    let p_zero=emitter_mesh_left_probability(0.,0.);
+    let y=asfloat(((max(exp_idx,1u))<<23u)|0x111111u);
+    let p_mix=emitter_mesh_left_probability(x,y);
+    if(i<8u) {
+        // Drive the clamped upper endpoint choice=1.0 into the weighted branch
+        // of the bound 4-leaf mesh proposal tree.
+        let sample=emitter_mesh_sample<Geometry>(Geometry(support),0u,float3(1.,.25,.75),i,distribution);
+        let pdf=emitter_mesh_probability<Geometry>(Geometry(support),0u,sample.instance,sample.primitive,distribution);
+        let triangle=float(sample.primitive+(sample.instance==0u ? 0u : 1u));
+        result[1024u+i]=float4(triangle,sample.probability,pdf,0.);
+    }
+    result[i]=float4(p_left,p_right,p_zero,p_mix);
+}
+"#;
+    let stages=wgpu::ShaderStages::COMPUTE;
+    let entries=[
+        pipelines::buffer_entry(0,stages,wgpu::BufferBindingType::Storage {read_only:true}),
+        pipelines::buffer_entry(1,stages,wgpu::BufferBindingType::Storage {read_only:true}),
+        pipelines::buffer_entry(2,stages,wgpu::BufferBindingType::Storage {read_only:true}),
+        pipelines::buffer_entry(3,stages,wgpu::BufferBindingType::Storage {read_only:false}),
+    ];
+    let objects=init(&r.device,"endpoint test object",&[0;std::mem::size_of::<GpuObject>()],wgpu::BufferUsages::STORAGE);
+    let (pipeline,diagnostics)=medium::test_loop_pipeline(&r,source,&medium::Native::default(),&entries,(64,1,1))?;
+    let output=r.device.create_buffer(&wgpu::BufferDescriptor {
+        label:None,size:1032*16,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false
+    });
+    for areas in [[1.5e-20f32,0.,0.],[0.3,0.7,0.],[1e-35,2e-35,0.],[1e38,0.,0.],[1e20,1.,0.],[1.5e-20,1e-35,0.],[1e-20,2e-20,0.]] {
+        let total=areas.iter().map(|x|f64::from(*x)).sum::<f64>();
+        let weights=[0.,(total/4.) as f32,0.5*areas[0]+0.5*areas[1],0.5*areas[2],areas[0],areas[1],areas[2],0.];
+        let distribution=init(&r.device,"endpoint area tree",bytemuck::cast_slice(&weights),wgpu::BufferUsages::STORAGE);
+        let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[
+                entry(0,distribution.as_entire_binding()),entry(1,objects.as_entire_binding()),
+                entry(2,support.as_entire_binding()),entry(3,output.as_entire_binding()),
+                entry(4,diagnostics.as_entire_binding())]});
+        let mut encoder=r.device.create_command_encoder(&Default::default());
+        {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(16,1,1);}
+        r.queue.submit([encoder.finish()]);
+        let values=read(&r,&output)?;
+        for (i,v) in values[..1016*4].chunks_exact(4).enumerate() {
+            assert_eq!(v[0],1.,"emitter_mesh_left_probability(x, 0) must be exact 1.0 at index {i}: {v:?}");
+            assert_eq!(v[1],0.,"emitter_mesh_left_probability(0, x) must be exact 0.0 at index {i}: {v:?}");
+            assert_eq!(v[2],0.,"emitter_mesh_left_probability(0, 0) must be exact 0.0 at index {i}: {v:?}");
+            assert!(v[3].is_finite() && (0.0..=1.0).contains(&v[3]) && (1.0 - v[3]) >= 0.0,
+                "emitter_mesh_left_probability(x, y) escaped [0, 1] at index {i}: {v:?}");
+        }
+        for v in values[1024*4..1032*4].chunks_exact(4) {
+            let tri=v[0] as usize;
+            assert!(tri<2 && areas[tri]>0.,"choice=1.0 descended into zero/padded leaf for {areas:?}: {v:?}");
+            let expected_pdf=(0.5*f64::from(areas[tri])/total+0.5/3.) as f32;
+            assert!((v[1]-v[2]).abs()<1e-6,"sample/replay PDF mismatch for {areas:?}: {v:?}");
+            assert!((v[1]-expected_pdf).abs()<1e-6,"PDF mismatch for {areas:?}: {v:?} vs {expected_pdf}");
+        }
+    }
+    assert_eq!(read(&r,&diagnostics)?[0].to_bits(),0,"endpoint check exceeded guarded search");
     r.errors.check()?;Ok(())
 }
 

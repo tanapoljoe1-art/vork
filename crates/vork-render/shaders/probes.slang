@@ -179,6 +179,9 @@ public float2 probe_moments(uint probe,float3 direction) {
 // Select one stencil and return radiance, accepted weight and support status.
 // Capture validity and the consumer's installed-TLAS connection policy decide
 // acceptance together. Rejected corners enter neither energy nor normalization.
+#if defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))
+[noinline]
+#endif
 public ProbeFieldSample probe_field_sample<S:IProbeVisibility>(float3 world,float3 n,float3 view,float3 direction,float l1,float3 geometric,float3 position_error) {
     ProbeFieldSample result=ProbeFieldSample(float3(0.),0.,0.,false,false);
     if(probe_grid().field.x==0u) {return result;}

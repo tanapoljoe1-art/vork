@@ -1,6 +1,5 @@
 //! Adobe's Every-line Composer: Knuth–Plass total-fit line breaking ("Breaking Paragraphs into Lines", 1981) over
-//! boxes, glue and penalties. Mirrored by `utils/richtext/composer.ts` (same passes, same constants, the same
-//! arithmetic in the same order), so both lanes pick the same breaks.
+//! boxes, glue and penalties.
 //!
 //! The wrap (`crate::wrap::compose_paragraph`) turns a paragraph into items: a box per word piece, glue per space
 //! (natural width the desired word spacing; justified text stretches it to the maximum and shrinks it to the

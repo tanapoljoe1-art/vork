@@ -6,7 +6,7 @@ mod records;
 mod revision;
 pub use process::{DecoderProcess, PixelPipes, stop_decoders_for_exit};
 pub use vork_inputs::{DiagnosticTail, tool_command};
-pub use revision::{ApertureFrame, MediaBinding, MediaReader, MediaRevision, Streams};
+pub use revision::{ApertureFrame, AudioStream, MediaBinding, MediaReader, MediaRevision, Streams, VideoStream};
 
 use anyhow::{Context, Result, ensure};
 use std::{

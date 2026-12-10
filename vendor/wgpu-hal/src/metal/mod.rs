@@ -24,8 +24,9 @@ mod compile_admission;
 mod completion;
 mod conv;
 mod device;
+pub(crate) use device::{tlas_instance_layout, tlas_instance_to_bytes};
 #[doc(hidden)]
-pub use device::StageTables;
+pub use device::{MaterialUnit, StageTables};
 mod library_from_metallib;
 mod surface;
 mod time;
@@ -482,7 +483,10 @@ impl Queue {
         raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         timestamp_period: f32,
     ) -> Self {
-        let completion = Arc::new(completion::QueueCompletion::default());
+        let timestamp_event = raw.device().newSharedEvent().unwrap();
+        let completion = Arc::new(completion::QueueCompletion::with_timestamp_event(
+            timestamp_event.clone(),
+        ));
         // Seed the queue-wide AS dependency before any recorded buffer can wait on it.
         let acceleration_structure_fence = raw.device().newFence().unwrap();
         autoreleasepool(|_| {
@@ -498,6 +502,8 @@ impl Queue {
         Self {
             shared: Arc::new(QueueShared {
                 acceleration_structure_fence,
+                timestamp_event,
+                timestamp_value: atomic::AtomicU64::new(0),
                 completion,
                 raw,
                 command_buffer_created_not_submitted: atomic::AtomicUsize::new(0),
@@ -517,6 +523,14 @@ pub struct QueueShared {
     // Evaluated in submission order, not CPU recording order. Covers AS accesses
     // across independently recorded command buffers on this queue.
     acceleration_structure_fence: Retained<ProtocolObject<dyn MTLFence>>,
+    // Queue-owned shared event ordering MTLCounterSampleBuffer writes and
+    // resolveCounters on Apple Silicon (including M4, where MTLFence and
+    // GPU-local MTLEvent do not serialize counter sample resolution).
+    // Retained by QueueShared and QueueCompletion for the queue's lifetime and
+    // signaled to u64::MAX on any queue error or drop so queued waits never
+    // stall teardown.
+    timestamp_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    timestamp_value: atomic::AtomicU64,
     raw: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     // Tracks command buffers created via `CommandEncoder::begin_encoding` that
     // have not yet been submitted or discarded. Used to proactively fail
@@ -528,9 +542,30 @@ pub struct QueueShared {
     command_buffer_created_not_submitted: atomic::AtomicUsize,
 }
 
+impl Drop for QueueShared {
+    fn drop(&mut self) {
+        self.timestamp_event.setSignaledValue(u64::MAX);
+    }
+}
+
 struct MaterialFunction {
     raw: Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>,
     table_slots: usize,
+}
+
+struct InFlightMaterial {
+    result: std::sync::Mutex<
+        Option<Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>, String>>,
+    >,
+    ready: std::sync::Condvar,
+}
+
+type MaterialFunctionKey = (String, wgt::ShaderMathMode);
+
+#[derive(Default)]
+struct MaterialFunctionCache {
+    cached: std::collections::HashMap<MaterialFunctionKey, MaterialFunction>,
+    in_flight: std::collections::HashMap<MaterialFunctionKey, Arc<InFlightMaterial>>,
 }
 
 pub struct Device {
@@ -538,7 +573,7 @@ pub struct Device {
     features: wgt::Features,
     counters: Arc<wgt::HalCounters>,
     pending_materials: device::PendingMaterials,
-    material_functions: Mutex<std::collections::HashMap<String, MaterialFunction>>,
+    material_functions: Mutex<MaterialFunctionCache>,
 }
 
 pub struct Surface {
@@ -591,18 +626,23 @@ impl crate::Queue for Queue {
         // (`crate::MAX_PENDING_NATIVE_BUFFERS`). The first failure it reports is this submission's.
         autoreleasepool(|_| {
             let extra = command_buffers.is_empty().then(|| {
-                let raw = self.shared.raw.commandBufferWithUnretainedReferences().unwrap();
+                let raw = self.shared.raw.commandBuffer().unwrap();
                 raw.setLabel(Some(ns_string!("(wgpu internal) Signal")));
                 raw
             });
-            let last = command_buffers.last().map(|cmd| &*cmd.raw).or(extra.as_deref()).unwrap();
+            let last = command_buffers
+                .last()
+                .map(|cmd| &*cmd.raw)
+                .or(extra.as_deref())
+                .unwrap();
             if let Some(event) = &signal_fence.shared_event {
                 last.encodeSignalEvent_value(event.as_ref(), signal_value);
             }
             let mut serial = 0;
             for cmd in command_buffers {
                 serial = self.shared.completion.commit(
-                    &cmd.raw, Some(&self.shared.command_buffer_created_not_submitted),
+                    &cmd.raw,
+                    Some(&self.shared.command_buffer_created_not_submitted),
                 )?;
             }
             if let Some(raw) = extra {
@@ -836,6 +876,7 @@ pub struct PipelineLayout {
     total_immediates: u32,
     per_stage_map: MultiStageResources,
     argument_array_counts: MultiStageData<Vec<(u32, u32)>>,
+    immutable_buffers: MultiStageData<usize>,
 }
 
 impl crate::DynPipelineLayout for PipelineLayout {}
@@ -909,6 +950,7 @@ pub struct PassthroughShader {
     /// Bytes of the source or library this module was created from: the compile admission's cost signal.
     pub source_bytes: u64,
     pub num_workgroups: (u32, u32, u32),
+    pub math_mode: wgt::ShaderMathMode,
 }
 
 unsafe impl Send for PassthroughShader {}
@@ -1024,7 +1066,7 @@ impl crate::DynRenderPipeline for RenderPipeline {}
 
 #[derive(Debug)]
 pub struct ComputePipeline {
-    material_slots: Vec<String>,
+    material_slots: Vec<MaterialFunctionKey>,
     intersection_table: Option<Retained<ProtocolObject<dyn objc2_metal::MTLIntersectionFunctionTable>>>,
     material_table: Option<Retained<ProtocolObject<dyn objc2_metal::MTLVisibleFunctionTable>>>,
     raw: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
@@ -1138,9 +1180,8 @@ pub struct CommandEncoder {
     shared: Arc<AdapterShared>,
     queue_shared: Arc<QueueShared>,
     raw_cmd_buf: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
-    timestamp_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
-    timestamp_value: u64,
     timestamp_barrier_needed: bool,
+    cmd_buf_resolved_timestamps: bool,
     state: CommandState,
     temp: Temp,
     counters: Arc<wgt::HalCounters>,
@@ -1376,18 +1417,12 @@ pub enum OsType {
     Tvos,
     VisionOs,
 }
-/// A renderer may supply its packaged library for the exact finalized MSL.
+/// A renderer may supply its packaged library for the exact finalized MSL and math policy.
 /// An error indicates that the package declared a library but it could not be read.
-pub static PACKAGED_LIBRARY: std::sync::OnceLock<fn(&str, bool) -> Option<Result<Vec<u8>, ()>>> =
+pub static PACKAGED_LIBRARY: std::sync::OnceLock<fn(&str, wgt::ShaderMathMode) -> Option<Result<Vec<u8>, ()>>> =
     std::sync::OnceLock::new();
 
 /// Apply the same argument array specialization as native pipeline creation.
 pub fn specialize_argument_arrays(source: &str, counts: &[(u32, u32)]) -> Result<String, String> {
     crate::metal_shader::specialize_argument_arrays(source, counts)
-}
-
-/// Whether a passthrough module requests safe arithmetic and precise functions.
-pub fn passthrough_safe_math(source: &str) -> bool {
-    source.lines().take_while(|line| line.starts_with("#pragma"))
-        .any(|line| line.trim() == "#pragma METAL fp math_mode(safe)")
 }

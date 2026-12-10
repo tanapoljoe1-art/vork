@@ -41,7 +41,7 @@ fn stdout_test_command(root: &std::path::Path) -> impl Fn(&[&str]) -> Command {
         let archive = tar.into_inner().unwrap().finish().unwrap();
         let version = env!("CARGO_PKG_VERSION");
         let name = format!("vork-vdb-{version}-{platform}.tar.gz");
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(&archive);
+        let digest = vork_render::sha256::Sha256::digest(&archive);
         std::fs::write(downloads.join(&name), archive).unwrap();
         std::fs::write(downloads.join("SHA256SUMS"), format!("{digest:x}  {name}\n")).unwrap();
 

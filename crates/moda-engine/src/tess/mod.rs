@@ -1,10 +1,6 @@
-//! tess/ — path tessellation. OWNED BY M2 (PLAN §0 rule 4).
+//! tess/ — path tessellation.
 //!
-//! M2 replaced the M1 placeholder WHOLESALE with the faithful port of
-//! `renderers/webgpu/geometry/WebGPUPathTessellator.ts`, gated by the vertex
-//! oracle (`fixtures/oracle/*/tessellation.json`, tol 1e-4 via
-//! `tools/oracle/diff_vertices.py` — stroke vertices; fills are lyon's, not
-//! the TS ear clipper's, and are pinned by area/coverage tests + goldens):
+//! Submodules:
 //!   - `tessellator.rs` — De Casteljau flattening, lyon sweep-line fills
 //!     (evenodd/nonzero on self-intersecting outlines, holes from winding),
 //!     stroke alignment, caps, joins, and dash routing.
@@ -12,31 +8,23 @@
 //!         of their zoom band. Projection includes the camera, output scale,
 //!         and node transform. Tessellations are cached per node and band.
 //!       - Expensive fill sweeps split into cells. Host memory, coordinate
-//!         precision and draw address range failures carry a reason.
+//!         precision, and draw address range failures carry a reason.
 //!       - Every stroke piece also obeys a turn limit derived from the stroke's
-//!         outer offset (half the width centred, the whole width inside /
-//!         outside), so wide curved strokes have no visible facets. This one
-//!         changes 1× output for wide curved strokes (a few more edges; golden
-//!         deltas in #87).
+//!         outer offset (half the width centered, the whole width inside /
+//!         outside), so wide curved strokes have no visible facets.
 //!       - Dashes walk the flattened curve (each curve's pieces keep its arc
 //!         length) instead of chords between dash ends.
 //!       - Inner joins fill to the legs' offset crossing (the miter limit only
 //!         clips the outer tip); past a short leg they pivot through the vertex.
-//!     `fixtures/oracle/strokes-dashes.json/tessellation.json` was regenerated
-//!     from `examples/dump_tess` for the dash change; the other oracle fixtures
-//!     are unchanged.
-//!   - `arc.rs` — arcs → cubics per `core/svg/arcUtils.ts`.
-//!   - `dash.rs` — arc-length walk (`utils/lineToPath.ts`), strokeWidth/2
-//!     pattern scaling, odd-pattern doubling; dash kills joins/align/closure.
+//!   - `arc.rs` — SVG elliptical arcs → cubic Bezier segments.
+//!   - `dash.rs` — arc-length walk, `stroke_width / 2` pattern scaling,
+//!     odd-pattern doubling; dashing disables stroke alignment and closure.
 //!   - `shape_paths.rs` — star/polygon inscribed paths + the distort outline warp.
-//!   - `line_to_path.rs` — line bodies + arrowheads
-//!     (`WebGPULineToPath.ts`, `core/scene/arrowheads.ts`).
+//!   - `line_to_path.rs` — line bodies + arrowheads.
 //!
-//! INTERFACE (frozen with seams.rs): `tessellate_combined` keeps the M1
-//! signature and returns `seams::TessellatedGeometry` (fill vertices first,
-//! then stroke; vertex_types 0.0 = fill / 1.0 = stroke).
-//! `tessellate_combined_with_dash` is the M2 superset (additive — see the
-//! SEAMS.md change log).
+//! `tessellate_combined` and `tessellate_combined_with_dash` return
+//! `seams::TessellatedGeometry` (fill vertices first, then stroke;
+//! `vertex_types`: `0.0` = fill, `1.0` = stroke).
 
 mod arc;
 mod bounds;
@@ -154,8 +142,7 @@ pub fn path_cmds_for_node(
     )
 }
 
-/// Path-command model the tessellator consumes — mirrors
-/// `core/scene/nodes.ts` PathPoint variants (move/line/curve/quadratic/arc).
+/// Path-command model the tessellator consumes (move/line/curve/quadratic/arc).
 pub mod moda_engine_path_types {
     pub use moda_scene::blend::BlendPathPoint as PathCmd;
 
@@ -196,18 +183,6 @@ pub mod moda_engine_path_types {
     /// [`cmds_from_node_points`] of their JSON.
     pub fn cmds_from_path_points(points: moda_scene::path_points::PathPoints<'_>) -> Vec<PathCmd> {
         points.draw_commands().collect()
-    }
-
-    /// `node.dash` → dash pattern. Non-array values (the WEB-NEXTJS-13T
-    /// regression: a string at runtime) are silently skipped, exactly like
-    /// the TS `Array.isArray(dash)` guard.
-    pub fn dash_from_node_value(v: Option<&moda_scene::value::Value>) -> Option<Vec<f64>> {
-        let arr = v?.as_array()?;
-        Some(
-            arr.iter()
-                .filter_map(moda_scene::value::Value::as_f64)
-                .collect::<Vec<f64>>(),
-        )
     }
 
     pub fn fill_rule_from_str(s: Option<&str>) -> FillRule {

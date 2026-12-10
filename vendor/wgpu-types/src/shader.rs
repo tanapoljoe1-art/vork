@@ -95,6 +95,31 @@ impl Default for ShaderRuntimeChecks {
     }
 }
 
+/// Floating-point math policy for passthrough MSL compilation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ShaderMathMode {
+    /// Default Metal fast floating-point math and fast FP32 library functions.
+    #[default]
+    Fast,
+    /// Safe floating-point math (`MTLMathMode::Safe`) and precise FP32 library functions.
+    Safe,
+}
+
+impl ShaderMathMode {
+    /// Returns `true` when safe floating-point math is requested.
+    #[must_use]
+    pub const fn is_safe(self) -> bool {
+        matches!(self, Self::Safe)
+    }
+
+    /// Converts a safe-math boolean into the structured policy.
+    #[must_use]
+    pub const fn from_safe(safe: bool) -> Self {
+        if safe { Self::Safe } else { Self::Fast }
+    }
+}
+
 /// Descriptor for a shader module given by any of several sources.
 /// These shaders are passed through directly to the underlying api.
 /// At least one shader type that may be used by the backend must be `Some` or a panic is raised.
@@ -105,6 +130,8 @@ pub struct CreateShaderModuleDescriptorPassthrough<'a, L> {
     pub label: L,
     /// Number of workgroups in each dimension x, y and z. Unused for Spir-V.
     pub num_workgroups: (u32, u32, u32),
+    /// Floating-point math policy for passthrough MSL compilation.
+    pub math_mode: ShaderMathMode,
 
     /// Binary SPIR-V data, in 4-byte words.
     pub spirv: Option<Cow<'a, [u32]>>,
@@ -129,6 +156,7 @@ impl<'a, L: Default> Default for CreateShaderModuleDescriptorPassthrough<'a, L> 
         Self {
             label: Default::default(),
             num_workgroups: (0, 0, 0),
+            math_mode: ShaderMathMode::Fast,
             spirv: None,
             dxil: None,
             metallib: None,
@@ -149,6 +177,7 @@ impl<'a, L> CreateShaderModuleDescriptorPassthrough<'a, L> {
         CreateShaderModuleDescriptorPassthrough {
             label: fun(&self.label),
             num_workgroups: self.num_workgroups,
+            math_mode: self.math_mode,
             spirv: self.spirv.clone(),
             metallib: self.metallib.clone(),
             dxil: self.dxil.clone(),

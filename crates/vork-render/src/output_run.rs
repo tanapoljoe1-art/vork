@@ -20,12 +20,13 @@ pub(crate) fn directory_marked(path: &Path) -> bool {
     path.as_os_str().to_string_lossy().ends_with(std::path::is_separator)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Destination { Directory, Png, Exr, Video, Audio, Unknown }
+pub(crate) enum Destination { Directory, Png, Jpeg, Exr, Video, Audio, Unknown }
 impl Destination {
     pub(crate) fn of(path: &Path) -> Self {
         if directory_marked(path) { return Self::Directory; }
         match path.extension() {
             None => Self::Directory,
+            Some(e) if e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg") => Self::Jpeg,
             Some(e) if e.eq_ignore_ascii_case("png") => Self::Png,
             Some(e) if e.eq_ignore_ascii_case("exr") => Self::Exr,
             Some(e) if e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov") => Self::Video,
@@ -403,20 +404,7 @@ fn foreign_frame(path: &Path) -> anyhow::Error {
 /// The identity of the file `path` resolves to (links followed): its volume and file
 /// index. None when nothing is there or it cannot be identified.
 fn file_id(path: &Path) -> Option<(u64, u128)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = fs::metadata(path).ok()?;
-        Some((meta.dev(), meta.ino().into()))
-    }
-    #[cfg(not(unix))]
-    {
-        let file = fs::File::open(path).ok()?;
-        match vork_media::MediaBinding::from_file(&file, &file.metadata().ok()?) {
-            vork_media::MediaBinding::File { volume, index } => Some((volume, index)),
-            vork_media::MediaBinding::Open(_) => None,
-        }
-    }
+    vork_inputs::path_file_identity(path).ok().flatten()
 }
 
 /// The files a scene reads, by identity. No file a run writes or replaces may be one
@@ -500,8 +488,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 }
 
 fn sha256(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(bytes))
+    format!("{:x}", crate::sha256::Sha256::digest(bytes))
 }
 
 /// Open `path` for reading only if it is a regular file, without following a link.
@@ -525,10 +512,9 @@ fn open_regular(path: &Path) -> Option<fs::File> {
 
 /// The SHA-256 and, when asked, the BLAKE3 of an open file, read from its start.
 fn file_digests(file: &mut fs::File, blake: bool) -> std::io::Result<(String, Option<String>)> {
-    use sha2::{Digest, Sha256};
     use std::io::{Read, Seek};
     file.seek(std::io::SeekFrom::Start(0))?;
-    let (mut sha, mut b3) = (Sha256::new(), blake3::Hasher::new());
+    let (mut sha, mut b3) = (crate::sha256::Sha256::new(), blake3::Hasher::new());
     let mut buffer = vec![0; 1 << 20];
     loop {
         let n = file.read(&mut buffer)?;
@@ -595,8 +581,12 @@ struct Head {
     kept: Vec<StoredFile>,
 }
 
+fn read_record<T: serde::de::DeserializeOwned>(reader: impl std::io::Read) -> serde_json::Result<T> {
+    serde_json::from_reader(std::io::BufReader::new(reader))
+}
+
 fn read_head(file: &fs::File) -> Option<Head> {
-    serde_json::from_reader(std::io::BufReader::new(file)).ok()
+    read_record(file).ok()
 }
 
 impl Head {
@@ -695,7 +685,7 @@ fn load_records(destination: &Path, receipt: &Path) -> Result<Loaded> {
             let mut indices = head.files.iter().filter_map(|file| ranges::frame_of(destination, &file.name)).peekable();
             if indices.peek().is_some() {
                 frames.extend(indices);
-            } else if let Some(record) = open_regular(&path).and_then(|file| serde_json::from_reader::<_, serde_json::Value>(file).ok())
+            } else if let Some(record) = open_regular(&path).and_then(|file| read_record::<serde_json::Value>(file).ok())
                 && let Some(rows) = record["frames"].as_array() {
                 frames.extend(rows.iter().filter_map(ranges::row_index));
             }
@@ -732,7 +722,7 @@ fn load_records(destination: &Path, receipt: &Path) -> Result<Loaded> {
 
 /// The one sibling ledger a 0.9.0 render of `destination` wrote, read only.
 pub(crate) fn legacy_ledger(destination: &Path) -> PathBuf {
-    use sha2::{Digest, Sha256};
+    use crate::sha256::Sha256;
     let key = format!("{:x}", Sha256::digest(if frame_directory(destination) { &[][..] } else { destination.file_name().unwrap().as_encoded_bytes() }));
     directory(destination).join(format!(".vork-frames-{}", &key[..32]))
 }
@@ -1034,8 +1024,19 @@ impl Run {
 
     fn publish_bytes(&self, files: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
         let staged = files.into_iter().map(|(path, bytes)| {
-            let staged = self.stage(&path, |file| Ok(file.write_all(&bytes)?))?;
-            Ok((path, staged, sha256(&bytes)))
+            // Overlap disk staging with SHA-256 on large payloads (EXR/PNG frames).
+            if bytes.len() >= 256 * 1024 {
+                let (staged, digest) = std::thread::scope(|scope| {
+                    let hash = scope.spawn(|| sha256(&bytes));
+                    let staged = self.stage(&path, |file| Ok(file.write_all(&bytes)?));
+                    let digest = hash.join().expect("sha256 worker panicked");
+                    (staged, digest)
+                });
+                Ok((path, staged?, digest))
+            } else {
+                let staged = self.stage(&path, |file| Ok(file.write_all(&bytes)?))?;
+                Ok((path, staged, sha256(&bytes)))
+            }
         }).collect::<Result<Vec<_>>>()?;
         self.publish(staged)
     }
@@ -1257,6 +1258,20 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Publish a content-addressed file atomically when absent, without truncating
+/// or rewriting an already published destination.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn write_atomic_once(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.try_exists()? {
+        return Ok(());
+    }
+    match stage(parent(path), path, |file| Ok(file.write_all(bytes)?))?.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error.error).with_context(|| format!("publish {}", path.display())),
+    }
+}
+
 /// Publish a content-addressed resource once. An existing regular file can be
 /// reused when it contains the expected bytes, but can never be replaced.
 pub fn publish_immutable(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1399,6 +1414,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn receipt_reader_reads_large_records_in_blocks() {
+        struct Blocks<'a>(&'a [u8]);
+        impl std::io::Read for Blocks<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(buffer.len() > 1, "receipt parser issued a single-byte read");
+                self.0.read(buffer)
+            }
+        }
+        let value = "r".repeat(64 * 1024);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert_eq!(read_record::<String>(Blocks(&bytes)).unwrap(), value);
+    }
+
+    #[test]
     fn immutable_sidecar_concurrent_exports_leave_only_the_shared_output() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("shared.bin");
@@ -1436,6 +1465,48 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn write_atomic_once_never_exposes_truncated_bytes_or_leftovers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let payload = vec![b'M'; 128 * 1024];
+        for round in 0..8 {
+            let path = dir.path().join(format!("entry-{round}.metal"));
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let barrier = std::sync::Barrier::new(9);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    barrier.wait();
+                    while !done.load(std::sync::atomic::Ordering::Acquire) {
+                        match fs::read(&path) {
+                            Ok(bytes) => assert_eq!(bytes, payload),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => panic!("unexpected read error: {error}"),
+                        }
+                    }
+                });
+                std::thread::scope(|writers| {
+                    for _ in 0..8 {
+                        writers.spawn(|| {
+                            barrier.wait();
+                            for _ in 0..16 {
+                                write_atomic_once(&path, &payload).unwrap();
+                            }
+                        });
+                    }
+                });
+                done.store(true, std::sync::atomic::Ordering::Release);
+                reader.join().unwrap();
+            });
+            assert_eq!(fs::read(&path)?, payload);
+        }
+        let mut names: Vec<_> = fs::read_dir(dir.path())?
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, (0..8).map(|r| format!("entry-{r}.metal")).collect::<Vec<_>>());
+        Ok(())
+    }
+
     /// The channels these tests render unless they say otherwise.
     fn test_outputs() -> Vec<Output> {
         Output::builtins().chain(["old", "mask", "custom-name"].map(|name| Output::Aov(name.into()))).collect()
@@ -1456,6 +1527,31 @@ mod tests {
     fn run_directories(dir: &Path) -> Vec<PathBuf> {
         fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path())
             .filter(|path| path.file_name().unwrap().as_encoded_bytes().starts_with(RUN_PREFIX.as_bytes())).collect()
+    }
+
+    #[test]
+    fn overwriting_a_sequence_with_a_large_receipt() -> Result<()> {
+        use std::time::{Duration, Instant};
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("preview-%06d.exr");
+        let frame = exr_frame_path(&destination, 0);
+        let receipt = sidecar(&destination, "meta.json", None);
+        let metadata = serde_json::to_vec(&serde_json::json!({"detail": "x".repeat(3 * 1024 * 1024)}))?;
+        let publish = |payload: &[u8]| -> Result<Duration> {
+            let start = Instant::now();
+            let run = begin(std::slice::from_ref(&destination), None, false)?;
+            write_frame(&run, &destination, &frame, payload)?;
+            run.complete(&[(receipt.clone(), metadata.clone())])?;
+            drop(run);
+            Ok(start.elapsed())
+        };
+        let fresh = publish(b"first")?;
+        let overwrite = publish(b"second")?;
+        assert_eq!(fs::read(frame)?, b"second");
+        // Allow extra receipt parses and scheduler noise. Byte-at-a-time file
+        // reads add millions of syscalls for this size of production receipt.
+        assert!(overwrite < fresh * 20 + Duration::from_secs(1), "fresh {fresh:?}, overwrite {overwrite:?}");
+        Ok(())
     }
 
     #[test]
@@ -2876,6 +2972,82 @@ mod tests {
     }
 
     #[test]
+    fn retiring_a_still_receipt_after_removing_its_frame_allows_another_frame() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let exr = root.path().join("edge.%06d.exr");
+        let receipt = sidecar(&exr, "meta.json", None);
+        let render = |frame: u32, payload: &[u8]| -> Result<()> {
+            let run = OutputRun::begin(
+                std::slice::from_ref(&exr),
+                &[Output::Color],
+                frame..=frame,
+                Selection::Still,
+                &Default::default(),
+            )?;
+            let out = exr_frame_path(&exr, frame as usize);
+            run.sink(&exr).write_frames(vec![(out, payload.to_vec())])?;
+            let meta = serde_json::json!({"version": 3, "frames": [{"index": frame}]});
+            run.complete(&[(receipt.clone(), serde_json::to_vec(&meta)?)])
+        };
+        render(6, b"frame 6")?;
+        fs::remove_file(exr_frame_path(&exr, 6))?;
+        render(7, b"frame 7")?;
+        assert!(!sidecar(&exr, "meta.json", Some(&(6..=6))).exists());
+        assert_eq!(fs::read(exr_frame_path(&exr, 7))?, b"frame 7");
+        assert_eq!(listed_files_match(&receipt), Some(true));
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+        assert_eq!(record["frames"], serde_json::json!([{"index": 7}]));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_replacement_splits_only_intact_surviving_frames() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let frames = root.path().join("frames/");
+        fs::create_dir(&frames)?;
+        let channels = [Output::Color, Output::Depth];
+        let render = |range: RangeInclusive<u32>, selection: Selection, generation: &str| -> Result<()> {
+            let run = OutputRun::begin(std::slice::from_ref(&frames), &channels, range.clone(), selection, &Default::default())?;
+            for i in range.clone() {
+                for suffix in [".png", ".depth.png"] {
+                    write_frame(&run, &frames, &png_frame_path(&frames, i as usize, suffix),
+                        format!("{generation} {i} {suffix}").as_bytes())?;
+                }
+            }
+            let rows: Vec<_> = range.clone().map(|i| serde_json::json!({"index": i})).collect();
+            let chunk = (selection == Selection::Chunk).then_some(&range);
+            let meta = serde_json::json!({"version": 3, "run": generation, "frames": rows});
+            run.complete(&[(sidecar(&frames, "meta.json", chunk), serde_json::to_vec(&meta)?)])
+        };
+        render(0..=5, Selection::Clip, "old")?;
+        fs::remove_file(png_frame_path(&frames, 1, ".png"))?;
+        fs::write(png_frame_path(&frames, 4, ".png"), b"user edit")?;
+
+        render(2..=2, Selection::Chunk, "new")?;
+        assert!(!frames.join("meta.json").exists());
+        let names = fs::read_dir(&frames)?.map(|e| e.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+        let mut actual: Vec<_> = receipt_names(&frames, &names).into_iter().filter(|p| p.exists()).collect();
+        actual.sort();
+        let mut expected: Vec<_> = [0..=0, 2..=2, 3..=3, 5..=5].into_iter()
+            .map(|r| sidecar(&frames, "meta.json", Some(&r))).collect();
+        expected.sort();
+        assert_eq!(actual, expected);
+        for (range, generation) in [(0..=0, "old"), (2..=2, "new"), (3..=3, "old"), (5..=5, "old")] {
+            let receipt = sidecar(&frames, "meta.json", Some(&range));
+            let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+            assert_eq!(record["run"], generation);
+            assert_eq!(listed_files_match(&receipt), Some(true));
+        }
+        assert_eq!(incomplete_frames(&frames, 0..=5)?.collect::<Vec<_>>(), [1, 4]);
+        // Externally edited frame 4 remains protected; untouched depth sibling of deleted frame 1 remains ours.
+        assert!(render(4..=4, Selection::Chunk, "blocked").is_err());
+        assert_eq!(fs::read(png_frame_path(&frames, 4, ".png"))?, b"user edit");
+        render(1..=1, Selection::Chunk, "repaired")?;
+        assert_eq!(incomplete_frames(&frames, 0..=5)?.collect::<Vec<_>>(), [4]);
+        Ok(())
+    }
+
+    #[test]
     fn take_inputs_protect_archives_and_manifest_members_by_identity() -> Result<()> {
         let root = tempfile::tempdir()?;
         let archive = root.path().join("spray.vtake");
@@ -3087,7 +3259,7 @@ mod tests {
     /// 0.9.0 recorded a still's siblings in one ledger; it still vouches for them.
     #[test]
     fn a_0_9_0_sibling_ledger_vouches_for_its_files() -> Result<()> {
-        use sha2::{Digest, Sha256};
+        use crate::sha256::Sha256;
         let root = tempfile::tempdir()?;
         let still = root.path().join("look.png");
         let depth = png_frame_path(&still, 0, ".depth.png");
@@ -3101,6 +3273,27 @@ mod tests {
         let run = begin()?;
         publish_planes(&run, &still, &[(".png", b"colour"), (".depth.png", b"depth")])?;
         assert_eq!(fs::read(&depth)?, b"depth");
+        Ok(())
+    }
+
+    #[test]
+    fn large_payload_publish_records_exact_sha256_matching_disk() -> Result<()> {
+        use crate::sha256::Sha256;
+        let root = tempfile::tempdir()?;
+        let exr = root.path().join("frame.%06d.exr");
+        let receipt = sidecar(&exr, "meta.json", None);
+        let payload: Vec<u8> = (0..(512 * 1024 + 137)).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let expected = format!("{:x}", Sha256::digest(&payload));
+        assert_eq!(sha256(&payload), expected);
+        let run = OutputRun::begin(std::slice::from_ref(&exr), &[Output::Color], 0..=0, Selection::Clip, &Default::default())?;
+        let out_file = exr_frame_path(&exr, 0);
+        run.sink(&exr).write_frames(vec![(out_file.clone(), payload.clone())])?;
+        run.complete(&[(receipt.clone(), br#"{"version":3}"#.to_vec())])?;
+        drop(run);
+        assert_eq!(fs::read(&out_file)?, payload);
+        assert_eq!(payload_digest(&out_file).as_deref(), Some(expected.as_str()));
+        let record: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+        assert_eq!(record["files"][0]["sha256"].as_str(), Some(expected.as_str()));
         Ok(())
     }
 }

@@ -217,6 +217,7 @@ pub(crate) fn triangle_geometry<'a>(
             point_widths: Vec::new(),
             point_normals: Vec::new(),
             shared_point_shape: false,
+            adaptive_point_lod: false,
         },
         retained,
     ))

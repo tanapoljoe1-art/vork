@@ -182,3 +182,115 @@ fn integer16_material_formats_follow_adapter_support() -> Result<()> {
     std::fs::remove_dir_all(base)?;
     Ok(())
 }
+
+#[test]
+fn unorm16_mip_support_resolution_and_receipt_validation() -> Result<()> {
+    use wgpu::{Features, TextureFormat::*, TextureFormatFeatureFlags, TextureFormatFeatures, TextureUsages};
+
+    let full = TextureFormatFeatures {
+        allowed_usages: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
+        flags: TextureFormatFeatureFlags::FILTERABLE,
+    };
+    let required = Features::TEXTURE_FORMAT_16BIT_NORM | Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+
+    // Missing either required device feature disables all 16-bit unorm mips.
+    for features in [
+        Features::empty(),
+        Features::TEXTURE_FORMAT_16BIT_NORM,
+        Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+    ] {
+        let support = materials::Unorm16MipSupport::from_target(features, |_| full);
+        assert_eq!(support.bits(), 0);
+        for format in [R16Unorm, Rg16Unorm, Rgba16Unorm] {
+            assert!(!support.supports(format));
+        }
+    }
+
+    // Per-format filtering and usage requirements are resolved independently.
+    let partial = materials::Unorm16MipSupport::from_target(required, |format| match format {
+        R16Unorm => full,
+        Rg16Unorm => TextureFormatFeatures { flags: TextureFormatFeatureFlags::empty(), ..full },
+        Rgba16Unorm => TextureFormatFeatures {
+            allowed_usages: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            ..full
+        },
+        _ => full,
+    });
+    assert!(partial.supports(R16Unorm));
+    assert!(!partial.supports(Rg16Unorm));
+    assert!(!partial.supports(Rgba16Unorm));
+    assert!(!partial.supports(R16Float));
+    assert!(!partial.supports(Rg16Float));
+    assert!(!partial.supports(Rgba8Unorm));
+
+    for bits in 0u8..=0b111 {
+        assert_eq!(materials::Unorm16MipSupport::from_bits(bits)?.bits(), bits);
+    }
+    for invalid in [0b1000u8, 0xff] {
+        assert!(materials::Unorm16MipSupport::from_bits(invalid).is_err());
+    }
+
+    // Receipt validation rejects masks claiming unorm16 support without device features.
+    let base = pollster::block_on(Renderer::create_device(
+        DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::Recipes), Default::default(), None,
+    ))?;
+    let mut caps = disk_cache::RasterCapabilities::capture(&base.adapter, &base.device);
+    assert!(caps.unorm16_mips(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES).is_err());
+    caps.unorm16_mips = 0;
+    assert_eq!(caps.unorm16_mips(Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)?.bits(), 0);
+    caps.unorm16_mips = 0b101;
+    assert_eq!(caps.unorm16_mips(required)?.bits(), 0b101);
+    caps.unorm16_mips = 0b1000;
+    assert!(caps.unorm16_mips(required).is_err());
+
+    // Serialized receipts missing unorm16_mips are refused instead of silently defaulting.
+    let mut json_caps = serde_json::to_value(&caps)?;
+    json_caps.as_object_mut().unwrap().remove("unorm16_mips");
+    assert!(serde_json::from_value::<disk_cache::RasterCapabilities>(json_caps).is_err());
+    Ok(())
+}
+
+#[test]
+fn setup_recipe_replay_uses_captured_unorm16_mip_capabilities() -> Result<()> {
+    use wgpu::Features;
+
+    let base = pollster::block_on(Renderer::create_device(
+        DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::Recipes), Default::default(), None,
+    ))?;
+    let template = disk_cache::RasterCapabilities::capture(&base.adapter, &base.device);
+    let enabled = Features::from_bits(template.enabled_features).expect("valid enabled features");
+    assert!(enabled.contains(
+        Features::TEXTURE_FORMAT_16BIT_NORM | Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
+    ));
+    assert_eq!(template.unorm16_mips, 0b111);
+
+    let mut catalogues = std::collections::BTreeSet::new();
+    for mask in [0b000u8, 0b001, 0b101, 0b111] {
+        let mut caps_json = serde_json::to_value(&template)?;
+        caps_json["unorm16_mips"] = json!(mask);
+        let caps: disk_cache::RasterCapabilities = serde_json::from_value(caps_json)?;
+
+        let renderer = pollster::block_on(Renderer::create_device(
+            DeviceNeeds::ALL, DeviceMode::Noop(NoopWork::Recipes), Default::default(), Some((&caps, false)),
+        ))?;
+        let capture = renderer.recipe_capture.clone().expect("recipe recorder");
+        materials::warm_high_precision_mips(&renderer);
+
+        // R16Float and Rg16Float are always warmed.
+        assert!(renderer.pipelines.high_precision_mips[0].get().is_some());
+        assert!(renderer.pipelines.high_precision_mips[1].get().is_some());
+        // R16Unorm, Rg16Unorm, Rgba16Unorm follow the captured capability mask,
+        // never the permissive Noop adapter.
+        for bit in 0..3 {
+            let expected = (mask & (1 << bit)) != 0;
+            assert_eq!(
+                renderer.pipelines.high_precision_mips[2 + bit].get().is_some(),
+                expected,
+                "mask={mask:#05b}, unorm bit={bit}",
+            );
+        }
+        assert!(catalogues.insert(*capture.catalogue()?.as_bytes()), "mask={mask:#05b} reused another catalogue digest");
+    }
+    assert_eq!(catalogues.len(), 4);
+    Ok(())
+}

@@ -54,6 +54,11 @@ pub(super) fn full_schema() -> schemars::Schema {
     schema.get_mut("$defs").unwrap()["Profile"] = settings;
     // Render-call intent still supplies the typed CLI fields and their help.
     let mut call = schemars::schema_for!(super::RenderSettings).to_value();
+    if let Some(call_defs) = call.as_object_mut().unwrap().remove("$defs") {
+        for (name, definition) in call_defs.as_object().unwrap() {
+            schema.get_mut("$defs").unwrap()[name.as_str()] = definition.clone();
+        }
+    }
     call.as_object_mut().unwrap().remove("$schema");
     schema.get_mut("$defs").unwrap()["Settings"] = call;
     let mut destination = schemars::generate::SchemaSettings::draft2020_12().for_deserialize()
@@ -983,6 +988,13 @@ Point sphere expansion is checked against {MAX_INSTALL_POINT_TRIANGLE_INSTANCES}
             format!("{}\n", serde_json::to_string_pretty(&self::schema().to_value()).unwrap()),
         ),
         (
+            "packages/ts/builders.schema.json",
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&crate::libraries::builders::builder_schemas()).unwrap()
+            ),
+        ),
+        (
             "crates/vork-scene/src/v2/reference.txt",
             format!("{store}\n"),
         ),
@@ -1048,7 +1060,6 @@ mod tests {
         let shapes = super::help_shapes(&schema);
         assert_eq!(shapes["node.instances.attributes (mesh)"], "{name: string|Buffer object}");
         let documents = super::documents();
-        let reference = &documents.iter().find(|(path, _)| *path == "crates/vork-scene/src/v2/reference.txt").unwrap().1;
         let index = &documents.iter().find(|(path, _)| *path == "docs/help/index.md").unwrap().1;
         assert!(!index.contains("JSON shape:"));
     }

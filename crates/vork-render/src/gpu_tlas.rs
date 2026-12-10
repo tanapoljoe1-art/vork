@@ -5,6 +5,17 @@
 use crate::*;
 use std::fmt::Write as _;
 
+/// Masked-out TLAS slots still need a finite nonsingular transform on backends
+/// that validate or invert instance matrices during build. Keeping the placeholder
+/// tiny (2^-24, det = 2^-72, exact in f32) prevents thousands of inactive particle
+/// or instance tail slots from stacking overlapping 2 m bounds at the origin on
+/// Metal, where mask-zero instances remain in the TLAS BVH until traversal.
+const MASKED_PLACEHOLDER_SCALE: f32 = 1.0 / 16_777_216.0;
+
+/// Bit in `mapping[i].z` forcing a finite non-singular hidden (`metadata.y == 0`)
+/// static collider proxy to retain its low-8-bit TLAS mask in compute snapshots.
+pub(crate) const FORCE_HIDDEN_MASK: u32 = 1 << 16;
+
 /// One compact point row's TLAS placement: its pose's first word and, for a
 /// disc row, its frame (u, v, normal as three vec4s) in a per-row frame buffer.
 #[derive(Clone)]
@@ -107,22 +118,29 @@ fn source(
     let a=rows[0].xyz; let b=rows[1].xyz; let c=rows[2].xyz;
     let determinant=dot(a,cross(b,c));
     var mask=object.metadata.y & (mapping[i].z & 255u);
-    // A masked descriptor must still carry a finite nonsingular placeholder.
+    if((mapping[i].z & {force_hidden}u)!=0u && mask==0u) {{
+        mask=mapping[i].z & 255u;
+    }}
+    // A masked descriptor must still carry a finite nonsingular placeholder,
+    // collapsed to a tiny scale so inactive tail slots do not overlap active rays.
     if(mask==0u || determinant==0. || !finite_f32(determinant) ||
        !finite4(rows[0]) ||
        !finite4(rows[1]) ||
        !finite4(rows[2])) {{
-        mask=0u; rows=mat3x4<f32>(vec4(1.,0.,0.,0.),vec4(0.,1.,0.,0.),vec4(0.,0.,1.,0.));
+        let s=bitcast<f32>({masked_scale_bits}u);
+        mask=0u; rows=mat3x4<f32>(vec4(s,0.,0.,0.),vec4(0.,s,0.,0.),vec4(0.,0.,s,0.));
     }}
     if(mapping[i].y!=0u && (mask & {diffuse}u)!=0u) {{ mask=mask | {occluder}u; }}
     if(mapping[i].w!=0u && (mask & {shadow}u)!=0u) {{mask=mask | {solid}u;}}
     // Private walk hierarchies replace the surviving visibility bits with an owner mask.
-    let owner_mask=mapping[i].z >> 8u;
+    let owner_mask=(mapping[i].z >> 8u) & 255u;
     if(mask!=0u && owner_mask!=0u) {{mask=owner_mask;}}
     let base=i*{words}u;
 "#,
         object_abi = crate::object_abi::wgsl("Object"),
         finite_checks = crate::compute::FINITE_WGSL,
+        masked_scale_bits = MASKED_PLACEHOLDER_SCALE.to_bits(),
+        force_hidden = FORCE_HIDDEN_MASK,
         shadow=constants::RAY_SHADOW,
         solid=constants::RAY_SHADOW_SOLID,
         diffuse = constants::RAY_DIFFUSE,
@@ -288,8 +306,8 @@ impl Placement {
     for(var row=0u;row<3u;row++) {{let original=rows[row];rows[row]=vec4<f32>((original.xyz*axes)*radius,dot(original.xyz,pose.xyz)+original.w);}}
     let determinant=dot(rows[0].xyz,cross(rows[1].xyz,rows[2].xyz));
     if(!(radius>0.) || determinant==0. || !finite_f32(determinant) || !finite4(pose) || !finite4(rows[0]) || !finite4(rows[1]) || !finite4(rows[2])) {{mask=0u;}}
-    if(mask==0u) {{rows=mat3x4<f32>(vec4(1.,0.,0.,0.),vec4(0.,1.,0.,0.),vec4(0.,0.,1.,0.));}}
-"#,finite_checks=crate::compute::FINITE_WGSL,object_abi=crate::object_abi::wgsl("Object"),dispatch_width=width*64,words=layout.stride/4,mask_word=layout.mask,mask_shift=layout.mask_shift,
+    if(mask==0u) {{let s=bitcast<f32>({masked_scale_bits}u);rows=mat3x4<f32>(vec4(s,0.,0.,0.),vec4(0.,s,0.,0.),vec4(0.,0.,s,0.));}}
+"#,finite_checks=crate::compute::FINITE_WGSL,object_abi=crate::object_abi::wgsl("Object"),masked_scale_bits=MASKED_PLACEHOLDER_SCALE.to_bits(),dispatch_width=width*64,words=layout.stride/4,mask_word=layout.mask,mask_shift=layout.mask_shift,
                 frame_binding=if frames.is_some() {"@group(0) @binding(4) var<storage,read> frames:array<vec4<f32>>;"} else {""},
                 frame_load=if frames.is_some() {"axes=mat3x3<f32>(frames[map.w].xyz,frames[map.w+1u].xyz,frames[map.w+2u].xyz);"} else {""});
             for (coefficient,offset) in layout.transform.into_iter().enumerate() {
@@ -358,6 +376,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_tlas_wgsl_parses_and_validates() -> Result<()> {
+        let wgsl = source(64, [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11], 13, 0, 65535);
+        let module = wgpu::naga::front::wgsl::parse_str(&wgsl)
+            .map_err(|error| anyhow::anyhow!("{}", error.emit_to_string(&wgsl)))?;
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator.validate(&module)?;
+        assert_eq!(MASKED_PLACEHOLDER_SCALE.to_bits(), 0x3380_0000);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
     fn native_descriptor_packing_preserves_references_and_masks_tails() -> Result<()> {
         let r = crate::test_renderer()?;
@@ -379,7 +411,15 @@ mod tests {
         let mapping = init(
             &r.device,
             "packing map",
-            bytemuck::cast_slice(&[[0u32, 1, 255, 0], [1, 1, 0x8001, 0], [2, 1, 1, 0], [0, 1, 0, 0], [0, 0, 0x8001, 0]]),
+            bytemuck::cast_slice(&[
+                [0u32, 1, 255, 0],
+                [1, 1, 0x8001, 0],
+                [2, 1, 1, 0],
+                [0, 1, 0, 0],
+                [0, 0, 0x8001, 0],
+                [1, 1, 255 | FORCE_HIDDEN_MASK, 0],
+                [2, 1, 255 | FORCE_HIDDEN_MASK, 0],
+            ]),
             wgpu::BufferUsages::STORAGE,
         );
         // Exercise both native ABIs even on a device without ray-query support.
@@ -388,7 +428,7 @@ mod tests {
             (72, [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11], 13, 0),
         ] {
             let words = stride / 4;
-            let initial: Vec<u32> = (0..5 * words).map(|i| 0x12345600 + i).collect();
+            let initial: Vec<u32> = (0..7 * words).map(|i| 0x12345600 + i).collect();
             let output = init(
                 &r.device,
                 "packing descriptors",
@@ -435,11 +475,11 @@ mod tests {
             let bytes = readback.get_mapped_range(..);
             let actual: &[u32] = bytemuck::cast_slice(&bytes);
             let mut expected = initial;
-            for i in 0..5usize {
-                let rows = if i == 0 || i == 4 {
+            for i in 0..7usize {
+                let rows = if i == 0 || i == 4 || i == 5 {
                     visible.gpu().model
                 } else {
-                    Object::new(Mat4::IDENTITY).gpu().model
+                    Object::new(Mat4::from_scale(Vec3::splat(MASKED_PLACEHOLDER_SCALE))).gpu().model
                 };
                 for (coefficient, offset) in transform.into_iter().enumerate() {
                     expected[i * words as usize + offset as usize] =
@@ -450,6 +490,8 @@ mod tests {
                     visible.metadata[1] | constants::RAY_GI_OCCLUDER
                 } else if i == 4 {
                     0x80
+                } else if i == 5 {
+                    255
                 } else {
                     0
                 };

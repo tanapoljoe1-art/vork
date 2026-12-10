@@ -557,10 +557,16 @@ def simulation_case(kind, binary, out):
                   {"type": "light", "shape": "environment", "energy": 1},
                   {"audio": {"file": "tone.wav"}}],
     }
-    options = {"name": "test", "dt": "1/32", "seed": 42}
+    options = {"name": "test", "dt": 1 / 32, "seed": 42}
     if kind == "smoke":
-        options.update(radius=0.32, source={"rate": [4, 30000, 2]}, domain={"resolution": [12, 12, 12], "size": [1, 1, 1],
-                                            "origin": [-0.5, -0.5, -0.5]})
+        options.update(
+            domain={"center": [0, 0, 0], "size": [1, 1, 1], "voxel_size": 1 / 12},
+            sources=[
+                {"shape": "sphere", "center": [0, -0.2, 0], "radius": 0.32, "field": "density", "operation": "add", "value": 4},
+                {"shape": "sphere", "center": [0, -0.2, 0], "radius": 0.32, "field": "temperature", "operation": "add", "value": 30000},
+                {"shape": "sphere", "center": [0, -0.2, 0], "radius": 0.32, "field": "fuel", "operation": "add", "value": 2},
+            ],
+        )
     else:
         scene["geometry"] = {"piece": {"attributes": {"POSITION": {"type": "vec3", "data":
             [[-0.3, -0.2, 0], [0.3, -0.2, 0], [0, 0.4, 0]]}}}}
@@ -607,7 +613,7 @@ def simulation_case(kind, binary, out):
         scene["buffers"]["seen"] = {"type": "u32", "data": [0]}
         scene["programs"]["read_status"] = {
             "schedule": "simulation", "dispatch": 1,
-            "source": "#ifdef VORK_FLUID_STATUS_BOUND\n#error solver-owned binding incorrectly writable\n#endif\n"
+            "source": "#ifdef VORK_BOUND_fluid_status\n#error solver-owned binding incorrectly writable\n#endif\n"
                       "struct Inputs {}; void compute(ComputeContext c, Inputs i) { seen_store(0,fluid_status_count); }",
         }
         scene["materials"]["read_status"] = {"program": "read_status", "inputs": {

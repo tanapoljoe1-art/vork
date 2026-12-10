@@ -68,7 +68,7 @@ fn studio_contact_shadows_cover_partial_msaa_receivers() -> Result<()> {
             contact_radius: 0.45,
             contact_strength: strength,
         });
-        let mut installed = renderer.install_with_options(
+        let installed = renderer.install_with_options(
             scene,
             std::path::Path::new("."),
             InstallOptions {

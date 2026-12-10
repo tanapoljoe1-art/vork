@@ -4,6 +4,57 @@ use super::*;
 use naga::{Expression as E, Statement as S};
 use std::{cell::RefCell, collections::HashMap};
 mod interval;
+pub(crate) use interval::carrier_majorant;
+
+#[derive(Clone, Debug)]
+struct Parts(std::sync::Arc<Vec<Value>>);
+
+impl Parts {
+    fn new(v: Vec<Value>) -> Self {
+        Self(std::sync::Arc::new(v))
+    }
+    fn ptr_eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+    fn make_mut(&mut self) -> &mut Vec<Value> {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl PartialEq for Parts {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other) || *self.0 == *other.0
+    }
+}
+impl std::ops::Deref for Parts {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        &self.0
+    }
+}
+impl From<Vec<Value>> for Parts {
+    fn from(v: Vec<Value>) -> Self {
+        Self::new(v)
+    }
+}
+impl FromIterator<Value> for Parts {
+    fn from_iter<T: IntoIterator<Item = Value>>(iter: T) -> Self {
+        Self::new(iter.into_iter().collect())
+    }
+}
+impl IntoIterator for Parts {
+    type Item = Value;
+    type IntoIter = std::vec::IntoIter<Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        std::sync::Arc::unwrap_or_clone(self.0).into_iter()
+    }
+}
+impl<'a> IntoIterator for &'a Parts {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Value {
@@ -22,9 +73,12 @@ enum Value {
     UnitAlphaImage,
     NumberRange(f64, f64),
     PossiblyNaN(Box<Value>),
-    Parts(Vec<Value>),
+    Parts(Parts),
 }
 impl Value {
+    fn parts(v: Vec<Value>) -> Self {
+        Self::Parts(Parts::new(v))
+    }
     fn time(&self) -> bool {
         match self {
             Self::Time => true,
@@ -42,6 +96,7 @@ impl Value {
 
     fn part(&self, index: usize) -> Self {
         match self {
+            Self::Parts(v) if index == usize::MAX => Self::dependent(v.iter().cloned()),
             Self::Parts(v) => v.get(index).cloned().unwrap_or(Self::Unknown),
             Self::ShellPosition {axes,..} => axes.get(index).map_or(Self::Unknown, |[a,b]| Self::NumberRange(f64::from(*a),f64::from(*b))),
             Self::Time => Self::Time,
@@ -58,14 +113,20 @@ impl Value {
             (Self::NumberRange(a, b), Self::NumberRange(c, d)) =>
                 a.to_bits() == c.to_bits() && b.to_bits() == d.to_bits(),
             (Self::Parts(a), Self::Parts(b)) =>
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_bits(y)),
+                a.ptr_eq(b) || (a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_bits(y))),
             (Self::PossiblyNaN(a), Self::PossiblyNaN(b)) => a.same_bits(b),
             _ => self == other,
         }
     }
     fn widen(&self, other: &Self) -> Self {
-        match (self,other) {
-            (Self::Parts(a),Self::Parts(b)) if a.len()==b.len() => Self::Parts(a.iter().zip(b).map(|(a,b)|a.widen(b)).collect()),
+        match (self, other) {
+            (Self::Parts(a), Self::Parts(b)) if a.ptr_eq(b) => self.clone(),
+            (Self::Parts(a), Self::Parts(b)) if a.len() == b.len() => {
+                if a.iter().zip(b).all(|(x, y)| x.same_bits(y)) {
+                    return self.clone();
+                }
+                Self::Parts(a.iter().zip(b).map(|(a, b)| a.widen(b)).collect())
+            }
             _ if self.same_bits(other) => self.clone(),
             _ if self.time() || other.time() => Self::Time,
             _ => Self::Unknown,
@@ -84,7 +145,7 @@ impl Value {
                     Some(condition.select(accept.part(i), reject.part(i), spatial))
                 }).collect();
                 if let Some(lanes) = lanes {
-                    return Self::Parts(lanes);
+                    return Self::parts(lanes);
                 }
             }
             _ => {}
@@ -173,6 +234,25 @@ fn live_context(module: &naga::Module, ty: naga::Handle<naga::Type>, wavelength:
         _ => Value::Time,
     }
 }
+fn side_context(module: &naga::Module, ty: naga::Handle<naga::Type>, front_facing: bool) -> Value {
+    let base = |name: &str| name.rsplit_once('_').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(base, _)| base).to_owned();
+    match &module.types[ty].inner {
+        naga::TypeInner::Struct { members, .. } => Value::Parts(
+            members.iter().map(|m| {
+                if m.name.as_deref().is_some_and(|n| base(n) == "front_facing") {
+                    match &module.types[m.ty].inner {
+                        naga::TypeInner::Scalar(s) if s.kind == naga::ScalarKind::Bool => Value::Bool(front_facing),
+                        naga::TypeInner::Scalar(s) if matches!(s.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint) => Value::Integer(i64::from(u8::from(front_facing))),
+                        _ => Value::Unknown,
+                    }
+                } else {
+                    Value::Unknown
+                }
+            }).collect(),
+        ),
+        _ => Value::Unknown,
+    }
+}
 
 #[derive(Default)]
 struct QueryReads {filters: BTreeSet<QueryFilter>, incomplete: bool}
@@ -205,16 +285,34 @@ struct State {
     /// an enclosing loop.
     in_switch: bool,
     switch_exit: bool,
-    observed: Option<(BTreeMap<usize, Value>, Vec<Value>)>,
+    observed: Option<(Vec<Value>, Vec<Value>)>,
     time_control: bool,
     /// Set: the analysis asks what varies while the object stays put, so the
     /// sources that do read as Time (`Live`).
     live: Option<Live>,
     arguments: Vec<Value>,
-    locals: BTreeMap<usize, Value>,
-    expressions: BTreeMap<usize, Value>,
+    locals: Vec<Value>,
+    expressions: std::sync::Arc<Vec<Option<Value>>>,
     effects: BTreeMap<usize, Value>,
     exits: Option<(Value, Vec<Value>)>,
+}
+impl State {
+    fn local(&self, index: usize) -> Value {
+        self.locals.get(index).cloned().unwrap_or(Value::Unknown)
+    }
+    fn local_mut(&mut self, index: usize) -> &mut Value {
+        if index >= self.locals.len() {
+            self.locals.resize(index + 1, Value::Unknown);
+        }
+        &mut self.locals[index]
+    }
+    fn set_expression(&mut self, index: usize, value: Option<Value>) {
+        let exprs = std::sync::Arc::make_mut(&mut self.expressions);
+        if index >= exprs.len() {
+            exprs.resize(index + 1, None);
+        }
+        exprs[index] = value;
+    }
 }
 fn zero(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Value {
     match &module.types[ty].inner {
@@ -222,7 +320,7 @@ fn zero(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Value {
             Value::Parts(members.iter().map(|m| zero(module, m.ty)).collect())
         }
         naga::TypeInner::Vector { size, .. } => {
-            Value::Parts(vec![Value::Number(0.); *size as usize])
+            Value::parts(vec![Value::Number(0.); *size as usize])
         }
         naga::TypeInner::Scalar(s) => match s.kind {
             naga::ScalarKind::Sint | naga::ScalarKind::Uint => Value::Integer(0),
@@ -254,8 +352,8 @@ fn exact_f32(op: naga::BinaryOperator, a: f64, b: f64) -> Value {
     // Subnormals are not exact either: a backend may flush them to zero.
     if exact && r.is_finite() && f64::from(r as f32) == r && [a, b, r].into_iter().all(normal_f32) { Value::Number(r) } else { Value::Unknown }
 }
-/// Zero or a normal f32 magnitude: no backend flushes it.
-fn normal_f32(x: f64) -> bool { x == 0. || x.abs() >= f64::from(f32::MIN_POSITIVE) }
+/// Zero or a normal finite f32 magnitude: no backend flushes it.
+fn normal_f32(x: f64) -> bool { x.is_finite() && (x == 0. || x.abs() >= f64::from(f32::MIN_POSITIVE)) }
 fn compare<T: PartialOrd>(op: naga::BinaryOperator, a: T, b: T) -> Option<Value> {
     use naga::BinaryOperator as B;
     Some(Value::Bool(match op {
@@ -272,6 +370,7 @@ struct Evaluation<'a> {
     /// Each function's stores and evaluation positions, read once per
     /// function for the quotient proof rather than once per quotient.
     places: RefCell<HashMap<*const naga::Function, std::rc::Rc<interval::Places>>>,
+    front_facing: Option<bool>,
 }
 
 impl Evaluation<'_> {
@@ -310,7 +409,7 @@ fn expression(
     state: &State,
     handle: naga::Handle<E>,
 ) -> Value {
-    if let Some(value) = state.expressions.get(&handle.index()) {
+    if let Some(Some(value)) = state.expressions.get(handle.index()) {
         return value.clone();
     }
     let module = evaluation.module;
@@ -325,17 +424,19 @@ fn expression(
             }
         }
     }
-    if state.numeric && !state.certified && !state.dependency {
+    if state.numeric && !state.dependency {
         if let E::Math {fun:naga::MathFunction::Sqrt,arg,..} = function.expressions[handle] {
             fn sqrt(v: Value) -> Value {
                 match v {
-                    Value::Number(n) if n >= 0. => Value::Number((n as f32).sqrt().into()),
+                    Value::Number(n) if n >= 0. && normal_f32(n) => Value::Number((n as f32).sqrt().into()),
                     Value::Parts(v) => Value::Parts(v.into_iter().map(sqrt).collect()),
                     _ => Value::Unknown,
                 }
             }
             return sqrt(get(arg));
         }
+    }
+    if state.numeric && !state.certified && !state.dependency {
         if let E::Math {fun:naga::MathFunction::Max,arg,arg1:Some(b),..} = function.expressions[handle] {
             fn maximum(a: Value, b: Value) -> Value {
                 match (a,b) {
@@ -368,7 +469,7 @@ fn expression(
                 let modulation = get(color);
                 if interval::bounds(&intensity).is_some()
                     && (0..size as usize).all(|i| interval::bounds(&modulation.part(i)).is_none()) {
-                    return Value::Parts(vec![intensity; size as usize]);
+                    return Value::parts(vec![intensity; size as usize]);
                 }
             }
         }
@@ -396,30 +497,40 @@ fn expression(
         E::Literal(naga::Literal::I32(v)) => Value::Integer(i64::from(*v)),
         E::Literal(naga::Literal::U32(v)) => Value::Integer(i64::from(*v)),
         E::ZeroValue(ty) => zero(module, *ty),
-        E::GlobalVariable(g) if state.live.is_some() && module.global_variables[*g].name.as_deref().is_some_and(|n| n.starts_with("vork_context")) => {
-            live_context(module, module.global_variables[*g].ty,state.live.as_ref().unwrap().wavelength)
+        E::GlobalVariable(g) if (state.live.is_some() || evaluation.front_facing.is_some()) && module.global_variables[*g].name.as_deref().is_some_and(|n| n.starts_with("vork_context")) => {
+            if let Some(side) = evaluation.front_facing {
+                side_context(module, module.global_variables[*g].ty, side)
+            } else {
+                live_context(module, module.global_variables[*g].ty,state.live.as_ref().unwrap().wavelength)
+            }
         }
         E::FunctionArgument(i) => state
             .arguments
             .get(*i as usize)
             .cloned()
             .unwrap_or(Value::Unknown),
-        E::LocalVariable(h) => state
-            .locals
-            .get(&h.index())
-            .cloned()
-            .unwrap_or(Value::Unknown),
+        E::LocalVariable(h) => state.local(h.index()),
         E::Load { pointer } => {
             if let Some((root, path)) = place(function, *pointer) {
-                path.iter().fold(
-                    state.locals.get(&root).cloned().unwrap_or(Value::Unknown),
+                let loaded = path.iter().fold(
+                    state.local(root),
                     |v, i| v.part(*i),
-                )
+                );
+                if pointer_index_dependencies(function, *pointer, &get).0 {
+                    Value::Time
+                } else {
+                    loaded
+                }
             } else if let Some((root, path)) = argument_place(function, *pointer) {
-                path.iter().fold(
+                let loaded = path.iter().fold(
                     state.arguments.get(root).cloned().unwrap_or(Value::Unknown),
                     |v, i| v.part(*i),
-                )
+                );
+                if pointer_index_dependencies(function, *pointer, &get).0 {
+                    Value::Time
+                } else {
+                    loaded
+                }
             } else {
                 get(*pointer)
             }
@@ -460,6 +571,7 @@ fn expression(
                 (Some(n), naga::ScalarKind::Uint, 4) if n >= 0. && n <= u32::MAX as f64 => {
                     Value::Integer(n as u32 as i64)
                 }
+                (Some(n), naga::ScalarKind::Bool, _) if n.is_finite() => Value::Bool(n != 0.),
                 _ => Value::dependent([get(*expr)]),
             }
         }
@@ -505,13 +617,13 @@ fn expression(
                         lanes.extend((0..width).map(|i| value.part(i)));
                     }
                 }
-                Value::Parts(lanes)
+                Value::parts(lanes)
             }
             // Validated all-scalar vectors, matrix columns, array elements
             // and struct fields already have one operand per addressable part.
             _ => Value::Parts(components.iter().map(|h| get(*h)).collect()),
         },
-        E::Splat { size, value } => Value::Parts(vec![get(*value); *size as usize]),
+        E::Splat { size, value } => Value::parts(vec![get(*value); *size as usize]),
         E::Binary { op, left, right } => match (get(*left), get(*right)) {
             (Value::Bool(a),Value::Bool(b)) if state.numeric || state.certified => match op {
                 naga::BinaryOperator::LogicalAnd => Value::Bool(a && b),
@@ -568,7 +680,7 @@ fn expression(
             (a, b) if !state.live.as_ref().is_some_and(|l|l.query_bounds) && *op == naga::BinaryOperator::Multiply && (a.is_zero() || b.is_zero()) => {
                 let (zero, other) = if a.is_zero() { (a, b) } else { (b, a) };
                 match other {
-                    Value::Parts(parts) if matches!(zero, Value::Number(_)) => Value::Parts(vec![Value::Number(0.); parts.len()]),
+                    Value::Parts(parts) if matches!(zero, Value::Number(_)) => Value::parts(vec![Value::Number(0.); parts.len()]),
                     _ => zero,
                 }
             }
@@ -577,14 +689,20 @@ fn expression(
         E::Select { condition, accept, reject } => {
             get(*condition).select(get(*accept), get(*reject), state.dependency)
         }
-        E::Math { fun: naga::MathFunction::Min, arg, arg1: Some(other), .. } => {
-            let bounds=|value:Value| match value {Value::Integer(n)=>Some((n,n)),Value::IntegerRange(a,b)=>Some((a.clone(),b.clone())),_=>None};
-            match (bounds(get(*arg)),bounds(get(*other))) {
-                (Some((a,b)),Some((c,d))) => {
-                    let (a,b)=(a.min(c),b.min(d));
-                    if a==b {Value::Integer(a)} else {Value::IntegerRange(a,b)}
+        E::Math { fun: fun @ (naga::MathFunction::Min | naga::MathFunction::Max), arg, arg1: Some(other), .. } => {
+            let (va, vb) = (get(*arg), get(*other));
+            let bounds=|value:&Value| match value {Value::Integer(n)=>Some((*n,*n)),Value::IntegerRange(a,b)=>Some((*a,*b)),_=>None};
+            match (&va, &vb) {
+                (Value::Number(a), Value::Number(b)) if [*a, *b].into_iter().all(normal_f32) => {
+                    Value::Number(if *fun == naga::MathFunction::Min { a.min(*b) } else { a.max(*b) })
+                }
+                _ => match (bounds(&va), bounds(&vb)) {
+                    (Some((a,b)),Some((c,d))) => {
+                        let (a,b)=if *fun == naga::MathFunction::Min {(a.min(c),b.min(d))} else {(a.max(c),b.max(d))};
+                        if a==b {Value::Integer(a)} else {Value::IntegerRange(a,b)}
+                    },
+                    _=>Value::dependent([va,vb]),
                 },
-                _=>Value::dependent([get(*arg),get(*other)]),
             }
         },
         E::Unary { op: naga::UnaryOperator::Negate, expr } if state.numeric || state.certified => match get(*expr) {
@@ -623,6 +741,31 @@ fn expression(
             }
         }
         E::Math {
+            fun: naga::MathFunction::Saturate,
+            arg,
+            ..
+        } => match get(*arg) {
+            Value::Number(x) if normal_f32(x) => Value::Number(x.clamp(0., 1.)),
+            v => Value::dependent([v]),
+        },
+        E::Math {
+            fun: naga::MathFunction::Clamp,
+            arg,
+            arg1: Some(lo),
+            arg2: Some(hi),
+            ..
+        } => {
+            let (v, a, b) = (get(*arg), get(*lo), get(*hi));
+            match (&v, &a, &b) {
+                (Value::Number(x), Value::Number(lo), Value::Number(hi))
+                    if lo <= hi && [*x, *lo, *hi].into_iter().all(normal_f32) =>
+                {
+                    Value::Number(x.clamp(*lo, *hi))
+                }
+                _ => Value::dependent([v, a, b]),
+            }
+        }
+        E::Math {
             arg,
             arg1,
             arg2,
@@ -646,7 +789,7 @@ fn expression(
 // loads against current locals, including a proven dynamic array index.
 fn spatial_load(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[Value],state:&State,pointer:naga::Handle<E>)->Value {
     match &function.expressions[pointer] {
-        E::LocalVariable(h)=>state.locals.get(&h.index()).cloned().unwrap_or(Value::Unknown),
+        E::LocalVariable(h)=>state.local(h.index()),
         E::FunctionArgument(i)=>state.arguments.get(*i as usize).cloned().unwrap_or(Value::Unknown),
         E::AccessIndex {base,index}=>spatial_load(evaluation,function,args,state,*base).part(*index as usize),
         E::Access {base,index}=> {
@@ -686,7 +829,7 @@ fn spatial_operator(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[V
             fn float_zero(value:Value)->Option<Value> {
                 match value {
                     Value::Integer(0)|Value::Number(0.)=>Some(Value::Number(0.)),
-                    Value::Parts(parts)=>parts.into_iter().map(float_zero).collect::<Option<Vec<_>>>().map(Value::Parts),
+                    Value::Parts(parts)=>parts.into_iter().map(float_zero).collect::<Option<Vec<_>>>().map(Value::parts),
                     _=>None,
                 }
             }
@@ -724,7 +867,7 @@ fn spatial_operator(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[V
                     },
                     B::And=>Value::Integer(a&b),B::InclusiveOr=>Value::Integer(a|b),
                     B::ExclusiveOr=>Value::Integer(a^b),B::Equal=>Value::Bool(a==b),B::NotEqual=>Value::Bool(a!=b),
-                    B::Less=>Value::Bool(a<b),B::Greater=>Value::Bool(a>b),
+                    B::Less=>Value::Bool(a<b),B::LessEqual=>Value::Bool(a<=b),B::Greater=>Value::Bool(a>b),B::GreaterEqual=>Value::Bool(a>=b),
                     _=>Value::Independent,
                 }
             },
@@ -735,7 +878,7 @@ fn spatial_operator(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[V
                     || (b.is_zero() && a.finite_spatial_operand())) => {
                 let (zero,other)=if a.is_zero() {(a,b)} else {(b,a)};
                 match other {
-                    Value::Parts(parts) if matches!(zero,Value::Number(_))=>Value::Parts(vec![Value::Number(0.);parts.len()]),
+                    Value::Parts(parts) if matches!(zero,Value::Number(_))=>Value::parts(vec![Value::Number(0.);parts.len()]),
                     _=>zero,
                 }
             },
@@ -775,6 +918,7 @@ fn spatial_operator(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[V
         E::Math {fun,arg,arg1:Some(other),..} if matches!(fun,naga::MathFunction::Min|naga::MathFunction::Max)=> {
             fn extrema(a:Value,b:Value,maximum:bool)->Value {
                 match (a,b) {
+                    (Value::Integer(a),Value::Integer(b))=>Value::Integer(if maximum {a.max(b)} else {a.min(b)}),
                     (Value::Number(a),Value::Number(b)) if normal_f32(a) && normal_f32(b)=>Value::Number(if maximum {a.max(b)} else {a.min(b)}),
                     (Value::Parts(a),Value::Parts(b)) if a.len()==b.len()=>Value::Parts(a.into_iter().zip(b).map(|(a,b)|extrema(a,b,maximum)).collect()),
                     (a,b) if a.independent() && b.independent()=>Value::Independent,
@@ -798,6 +942,26 @@ fn spatial_operator(evaluation:&Evaluation<'_>,function:&naga::Function,args:&[V
     };Some(value)
 }
 
+fn pointer_index_dependencies(
+    function: &naga::Function,
+    mut handle: naga::Handle<E>,
+    get: &impl Fn(naga::Handle<E>) -> Value,
+) -> (bool, bool) {
+    let mut has_time = false;
+    let mut all_independent = true;
+    loop {
+        match &function.expressions[handle] {
+            E::Access { base, index } => {
+                let index = get(*index);
+                has_time |= index.time();
+                all_independent &= index.independent();
+                handle = *base;
+            }
+            E::AccessIndex { base, .. } => handle = *base,
+            _ => return (has_time, all_independent),
+        }
+    }
+}
 fn place(function: &naga::Function, handle: naga::Handle<E>) -> Option<(usize, Vec<usize>)> {
     match &function.expressions[handle] {
         E::LocalVariable(h) => Some((h.index(), Vec::new())),
@@ -832,16 +996,36 @@ fn argument_place(function: &naga::Function, h: naga::Handle<E>) -> Option<(usiz
 }
 fn observe(state: &mut State) {
     if let Some((locals, arguments)) = &mut state.observed {
-        for (key, value) in locals.iter_mut() {
-            *value=value.widen(state.locals.get(key).unwrap_or(&Value::Unknown));
+        if locals.len() < state.locals.len() {
+            locals.resize(state.locals.len(), Value::Unknown);
         }
-        for (a,b) in arguments.iter_mut().zip(&state.arguments) { *a=a.widen(b); }
+        for (value, cur) in locals.iter_mut().zip(&state.locals) {
+            if !value.same_bits(cur) {
+                *value = value.widen(cur);
+            }
+        }
+        for (a, b) in arguments.iter_mut().zip(&state.arguments) {
+            if !a.same_bits(b) {
+                *a = a.widen(b);
+            }
+        }
     }
 }
 fn merge_observed(state: &mut State, other: &State) {
-    if let (Some((locals,args)), Some((others,other_args))) = (&mut state.observed,&other.observed) {
-        for (key,value) in locals { *value=value.widen(others.get(key).unwrap_or(&Value::Unknown)); }
-        for (a,b) in args.iter_mut().zip(other_args) {*a=a.widen(b);}
+    if let (Some((locals, args)), Some((others, other_args))) = (&mut state.observed, &other.observed) {
+        if locals.len() < others.len() {
+            locals.resize(others.len(), Value::Unknown);
+        }
+        for (value, cur) in locals.iter_mut().zip(others) {
+            if !value.same_bits(cur) {
+                *value = value.widen(cur);
+            }
+        }
+        for (a, b) in args.iter_mut().zip(other_args) {
+            if !a.same_bits(b) {
+                *a = a.widen(b);
+            }
+        }
     }
 }
 fn unknown(state: &mut State) -> Option<Value> {
@@ -849,9 +1033,9 @@ fn unknown(state: &mut State) -> Option<Value> {
     if let Some(work)=&state.work {work.lock().unwrap().failure.get_or_insert_with(||"unsupported control flow in medium work proof".into());}
     if let Some(reads)=&state.image_reads {reads.lock().unwrap().slots=None;}
     // A live probe abandons code that may read a live source.
-    let value = if state.live.is_some() { Value::Time } else { Value::dependent(state.arguments.iter().chain(state.locals.values()).cloned()) };
+    let value = if state.live.is_some() { Value::Time } else { Value::dependent(state.arguments.iter().chain(state.locals.iter()).cloned()) };
     state.arguments.fill(value.clone());
-    state.locals.values_mut().for_each(|v| *v = value.clone());
+    state.locals.fill(value.clone());
     Some(value)
 }
 fn exit(state: &mut State, value: Value, arguments: Vec<Value>) {
@@ -887,12 +1071,14 @@ fn merge_state(state: &mut State, a: &State, b: &State) {
     state.time_control = a.time_control || b.time_control;
     state.effects.extend(a.effects.clone());
     state.effects.extend(b.effects.clone());
-    for (key, value) in &mut state.locals {
-        *value = a
-            .locals
-            .get(key)
-            .unwrap_or(&Value::Unknown)
-            .merge(b.locals.get(key).unwrap_or(&Value::Unknown));
+    let max_locals = state.locals.len().max(a.locals.len()).max(b.locals.len());
+    if state.locals.len() < max_locals {
+        state.locals.resize(max_locals, Value::Unknown);
+    }
+    for (i, value) in state.locals.iter_mut().enumerate() {
+        let va = a.locals.get(i).unwrap_or(&Value::Unknown);
+        let vb = b.locals.get(i).unwrap_or(&Value::Unknown);
+        *value = va.merge(vb);
     }
     for (i, value) in state.arguments.iter_mut().enumerate() {
         *value = a.arguments[i].merge(&b.arguments[i]);
@@ -915,9 +1101,16 @@ fn assign(value: &mut Value, path: &[usize], new: Value) {
         *value = Value::Parts((0..3).map(|i| value.part(i)).collect());
     }
     if let Value::Parts(parts) = value {
-        if let Some(part) = parts.get_mut(path[0]) {
+        if let Some(part) = parts.make_mut().get_mut(path[0]) {
             assign(part, &path[1..], new);
+        } else {
+            *value = Value::dependent([value.clone(), new]);
         }
+    } else if matches!(value, Value::Independent) && new.independent() {
+        // An independent aggregate stays independent across fixed-path updates
+        // whose selector and written value are independent.
+    } else {
+        *value = Value::dependent([value.clone(), new]);
     }
 }
 fn block(
@@ -940,7 +1133,6 @@ fn block(
             }
             work.operations+=cost;
         }
-        observe(state);
         if (state.simulate_loop && state.loop_flow.is_some()) || state.switch_exit { return None; }
         match statement {
             S::Break if state.in_switch => {state.switch_exit=true;return None;}
@@ -949,9 +1141,11 @@ fn block(
             S::Emit(range) => {
                 if state.certified { state.proof_emit = range.index_range(); }
                 for h in range.clone() {
-                    state.expressions.remove(&h.index());
+                    if state.expressions.get(h.index()).is_some_and(Option::is_some) {
+                        state.set_expression(h.index(), None);
+                    }
                     let value = get(state, h);
-                    state.expressions.insert(h.index(), value);
+                    state.set_expression(h.index(), Some(value));
                 }
                 state.proof_emit = 0..0;
             }
@@ -962,13 +1156,29 @@ fn block(
                     get(state, *value)
                 };
                 if let Some((root, path)) = place(function, *pointer) {
-                    assign(
-                        state.locals.entry(root).or_insert(Value::Unknown),
-                        &path,
-                        value,
-                    );
+                    let (index_time, index_independent) =
+                        pointer_index_dependencies(function, *pointer, &|h| get(state, h));
+                    let value = if index_time {
+                        Value::Time
+                    } else if state.dependency && !index_independent {
+                        Value::dependent([value])
+                    } else {
+                        value
+                    };
+                    assign(state.local_mut(root), &path, value);
+                    observe(state);
                 } else if let Some((root, path)) = argument_place(function, *pointer) {
+                    let (index_time, index_independent) =
+                        pointer_index_dependencies(function, *pointer, &|h| get(state, h));
+                    let value = if index_time {
+                        Value::Time
+                    } else if state.dependency && !index_independent {
+                        Value::dependent([value])
+                    } else {
+                        value
+                    };
                     assign(&mut state.arguments[root], &path, value);
+                    observe(state);
                 } else if let E::AccessIndex { base, index } = &function.expressions[*pointer] {
                     if let E::GlobalVariable(global) = function.expressions[*base] {
                         if module.global_variables[global]
@@ -986,10 +1196,15 @@ fn block(
                             .as_deref()
                             .is_some_and(|name| name.starts_with("vork_effects"))
                         {
-                            if let Value::Integer(index) = get(state, *index) {
-                                state.effects.insert(index as usize, value);
+                            let index_value = get(state, *index);
+                            if let Value::Integer(index) = index_value
+                                && let Ok(index) = usize::try_from(index)
+                            {
+                                state.effects.insert(index, value);
                             } else {
-                                state.effects.insert(usize::MAX,Value::Unknown);
+                                let entry =
+                                    state.effects.entry(usize::MAX).or_insert(Value::Unknown);
+                                *entry = Value::dependent([entry.clone(), index_value, value]);
                             }
                         }
                     }
@@ -1000,22 +1215,41 @@ fn block(
                 arguments,
                 result,
             } => {
-                let values: Vec<_> = arguments
-                    .iter()
-                    .map(|h| {
-                        if let Some((root, path)) = place(function, *h) {
-                            path.iter().fold(
-                                state.locals.get(&root).cloned().unwrap_or(Value::Unknown),
-                                |v, i| v.part(*i),
-                            )
-                        } else if let Some((root, path)) = argument_place(function, *h) {
-                            path.iter()
-                                .fold(state.arguments.get(root).cloned().unwrap_or(Value::Unknown), |v, i| v.part(*i))
-                        } else {
-                            get(state, *h)
-                        }
-                    })
-                    .collect();
+                let callee_args = &module.functions[*callee].arguments;
+                let mut values = Vec::with_capacity(arguments.len());
+                let mut pointer_indices = Vec::with_capacity(arguments.len());
+                for (i, h) in arguments.iter().enumerate() {
+                    let is_pointer = matches!(
+                        module.types[callee_args[i].ty].inner,
+                        naga::TypeInner::Pointer { .. }
+                    );
+                    let (index_time, index_independent) = if is_pointer {
+                        pointer_index_dependencies(function, *h, &|e| get(state, e))
+                    } else {
+                        (false, true)
+                    };
+                    pointer_indices.push((is_pointer, index_time, index_independent));
+                    let value = if !is_pointer {
+                        get(state, *h)
+                    } else if state.dependency {
+                        spatial_load(evaluation, function, args, state, *h)
+                    } else if let Some((root, path)) = place(function, *h) {
+                        let loaded = path.iter().fold(
+                            state.local(root),
+                            |v, idx| v.part(*idx),
+                        );
+                        if index_time { Value::Time } else { loaded }
+                    } else if let Some((root, path)) = argument_place(function, *h) {
+                        let loaded = path.iter().fold(
+                            state.arguments.get(root).cloned().unwrap_or(Value::Unknown),
+                            |v, idx| v.part(*idx),
+                        );
+                        if index_time { Value::Time } else { loaded }
+                    } else {
+                        get(state, *h)
+                    };
+                    values.push(value);
+                }
                 let (value, mut after) =
                     evaluate_function(evaluation, &module.functions[*callee], &values, depth + 1,state.dependency,state.words.clone(),state.live.clone(),state.certified,state.numeric,state.image_reads.clone(),state.query_reads.clone(),state.work.clone(),state.output_slice,state.input_ranges.clone());
                 if state.certified {
@@ -1026,27 +1260,34 @@ fn block(
                     after.arguments.iter_mut().for_each(|a| *a = Value::Time);
                     after.effects.values_mut().for_each(|e| *e = Value::Time);
                 }
+                let mut mutated_ptr = false;
                 for (i, h) in arguments.iter().enumerate() {
-                    if !matches!(
-                        module.types[module.functions[*callee].arguments[i].ty].inner,
-                        naga::TypeInner::Pointer { .. }
-                    ) {
+                    let (is_pointer, index_time, index_independent) = pointer_indices[i];
+                    if !is_pointer {
                         continue;
                     }
                     let written = after.arguments.get(i).cloned().unwrap_or(Value::Unknown);
+                    let written = if state.time_control || index_time {
+                        Value::Time
+                    } else if state.dependency && !index_independent {
+                        Value::dependent([written])
+                    } else {
+                        written
+                    };
                     if let Some((root, path)) = place(function, *h) {
-                        assign(
-                            state.locals.entry(root).or_insert(Value::Unknown),
-                            &path,
-                            written,
-                        );
+                        assign(state.local_mut(root), &path, written);
+                        mutated_ptr = true;
                     } else if let Some((root, path)) = argument_place(function, *h) {
                         assign(&mut state.arguments[root], &path, written);
+                        mutated_ptr = true;
                     }
+                }
+                if mutated_ptr {
+                    observe(state);
                 }
                 state.effects.extend(after.effects);
                 if let Some(result) = result {
-                    state.expressions.insert(result.index(), value);
+                    state.set_expression(result.index(), Some(value));
                 }
             }
             S::Return { value } => {
@@ -1208,36 +1449,56 @@ fn block(
             }
             S::Switch { selector, cases } => {
                 if state.dependency && !get(state,*selector).independent() {return unknown(state);}
-                // A case body runs until its end or a `break` that leaves the switch.
-                let case = |state: &mut State, body: &naga::Block| {
+                // Run from a matched case through consecutive `fall_through`
+                // cases until a case ends without fall-through, executes
+                // `break`, leaves an enclosing loop, or returns.
+                let run_from = |state: &mut State, start: usize| -> Option<Value> {
                     let outer = state.in_switch;
                     state.in_switch = true;
-                    let value = block(evaluation, function, args, state, body, depth);
+                    let mut returned = None;
+                    for each in &cases[start..] {
+                        if let Some(value) = block(evaluation, function, args, state, &each.body, depth) {
+                            returned = Some(value);
+                            break;
+                        }
+                        if state.switch_exit
+                            || !each.fall_through
+                            || (state.simulate_loop && state.loop_flow.is_some())
+                        {
+                            break;
+                        }
+                    }
                     (state.in_switch, state.switch_exit) = (outer, false);
-                    value
+                    returned
                 };
-                // A known selector runs its own case (or the default) only.
+                // A known selector runs from its matching case (or the default) only.
                 if let Value::Integer(n) = get(state, *selector) {
-                    let taken = cases.iter().find(|case| match case.value {
+                    let start = cases.iter().position(|case| match case.value {
                         naga::SwitchValue::I32(v) => v as u32 == n as u32,
                         naga::SwitchValue::U32(v) => v == n as u32,
                         naga::SwitchValue::Default => false,
-                    }).or_else(|| cases.iter().find(|case| case.value == naga::SwitchValue::Default));
-                    if let Some(taken) = taken.filter(|taken| !taken.fall_through) {
-                        if let Some(value) = case(state, &taken.body) {return Some(value);}
-                        continue;
+                    }).or_else(|| cases.iter().position(|case| case.value == naga::SwitchValue::Default));
+                    if let Some(start) = start {
+                        if let Some(value) = run_from(state, start) { return Some(value); }
                     }
+                    continue;
                 }
                 state.time_control |= get(state, *selector).time();
-                if cases.iter().any(|case| case.fall_through) {
-                    return unknown(state);
-                }
-                let mut live: Option<State> = None;
+                let mut live: Option<State> = if cases.iter().any(|case| case.value == naga::SwitchValue::Default) {
+                    None
+                } else {
+                    Some(state.clone())
+                };
                 let mut terminal = state.clone();
                 let mut returned: Option<Value> = None;
-                for each in cases {
+                for (i, each) in cases.iter().enumerate() {
+                    // An empty fall-through label (e.g. WGSL `case A, B:`)
+                    // executes the exact same path as the next case.
+                    if each.body.is_empty() && each.fall_through && i + 1 < cases.len() {
+                        continue;
+                    }
                     let mut branch = state.clone();
-                    if let Some(value) = case(&mut branch, &each.body) {
+                    if let Some(value) = run_from(&mut branch, i) {
                         let arguments = branch.arguments.clone();
                         exit(&mut branch, value.clone(), arguments);
                         returned = Some(returned.map_or(value.clone(), |v| v.merge(&value)));
@@ -1259,7 +1520,7 @@ fn block(
                 }
             }
             S::Atomic {result,..} if state.query_reads.is_some() => {
-                if let Some(result)=result {state.expressions.insert(result.index(),Value::Unknown);}
+                if let Some(result)=result {state.set_expression(result.index(), Some(Value::Unknown));}
             }
             S::Atomic { .. } | S::ImageStore { .. } | S::Kill => return unknown(state),
             _ => {}
@@ -1397,10 +1658,22 @@ fn evaluate_mode(
     output_slice: bool,
     input_ranges: Option<std::sync::Arc<BTreeMap<usize, MediumInputRange>>>,
 ) -> (Value, State) {
-    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default() };
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: None };
     evaluate_function(
         &evaluation, function, args, depth, dependency, words, live, certified, numeric,
         image_reads, query_reads, work, output_slice, input_ranges,
+    )
+}
+fn evaluate_front_facing(
+    module: &naga::Module,
+    function: &naga::Function,
+    words: Option<std::sync::Arc<[Option<u32>]>>,
+    front_facing: bool,
+) -> (Value, State) {
+    let evaluation = Evaluation { module, types: RefCell::default(), places: RefCell::default(), front_facing: Some(front_facing) };
+    evaluate_function(
+        &evaluation, function, &[], 0, false, words, None, false, false,
+        None, None, None, false, None,
     )
 }
 
@@ -1423,9 +1696,9 @@ fn evaluate_function(
     let module = evaluation.module;
     if function.name.as_deref() == Some("vork_trace_field") {
         if let Some(reads)=&query_reads {
-            let mask=match args.get(4) {Some(Value::Integer(mask))=>(*mask as u32&255) as u8,_=>255};
+            let (mask,include_hidden)=match args.get(4) {Some(Value::Integer(mask))=>((*mask as u32&255) as u8,(*mask as u32&0x100)!=0),_=> (255,false)};
             let object=match args.get(5) {Some(Value::Integer(object))=>u32::try_from(*object).ok().filter(|&object|object!=u32::MAX),_=>None};
-            reads.lock().unwrap().filters.insert(QueryFilter {mask,object});
+            reads.lock().unwrap().filters.insert(QueryFilter {mask,object,include_hidden});
         }
         let value=if live.as_ref().is_some_and(|live|!live.wavelength) {Value::Time} else {Value::dependent(args.iter().cloned())};
         return (value, State { arguments: args.to_vec(), ..Default::default() });
@@ -1462,7 +1735,7 @@ fn evaluate_function(
         let value = match name {
             _ if CAMERA_CALLS.contains(&name) => Some(if live.wavelength {Value::dependent(args.iter().cloned())} else {Value::Time}),
             // A texel varies with live texels or with its coordinates, slot and gradients.
-            SAMPLE_IMAGE if matches!(args.first(), Some(Value::UnitAlphaImage)) => Some(Value::Parts(vec![
+            SAMPLE_IMAGE if matches!(args.first(), Some(Value::UnitAlphaImage)) => Some(Value::parts(vec![
                 Value::Unknown, Value::Unknown, Value::Unknown, Value::NumberRange(0., 1.),
             ])),
             SAMPLE_IMAGE if live.texels => Some(Value::Time),
@@ -1504,33 +1777,68 @@ fn evaluate_function(
     // Dense sampling is a convex interpolant clamped to the reduced finite
     // range. These words are renderer-owned publication metadata, never an
     // authored maximum. Exterior samples are exactly zero.
-    if function.name.as_deref().is_some_and(|n| n.starts_with("vork_dense_sample")) {
+    // `vork_grid_endpoint` is the reserved std.grid dispatch into either dense
+    // sampling or sparse PNanoVDB traversal. Sparse traversal reads an
+    // installation-validated NanoVDB tree (bounded work, no provable value
+    // range from raw words), so abstract-interpreting pnanovdb.slang never
+    // tightens any proof and wastes fixpoint iterations on unknown grid words.
+    if let Some(name) = function.name.as_deref()
+        && (name.starts_with("vork_dense_sample") || name.starts_with("vork_grid_endpoint"))
+    {
+        if let Some(reads) = &image_reads {
+            let mut reads = reads.lock().unwrap();
+            let value = match reads.probe {
+                ResourceProbe::WordAddresses => {
+                    reads.slots = None;
+                    Value::Unknown
+                }
+                ResourceProbe::WordInfluence(_) => Value::dependent(args.iter().cloned()),
+                ResourceProbe::ImageSlots => Value::Unknown,
+            };
+            drop(reads);
+            return (value, State { image_reads, arguments: args.to_vec(), ..Default::default() });
+        }
+        if work.is_some() {
+            return (Value::Unknown, State { work, words, arguments: args.to_vec(), ..Default::default() });
+        }
+        let is_endpoint = name.starts_with("vork_grid_endpoint");
         let value = if certified {
-            if let (Some(words),Some(Value::Integer(slot))) = (&words,args.first()) {
-                let at=usize::try_from(*slot).unwrap_or(usize::MAX);
-                let word=|i:usize| at.checked_add(i).and_then(|i|words.get(i)).copied().flatten();
-                match (word(0),word(4),word(5)) {
-                    (Some(u32::MAX),Some(lo),Some(hi)) => {
-                        let (lo,hi)=(f32::from_bits(lo),f32::from_bits(hi));
+            if let (Some(words), Some(Value::Integer(slot))) = (&words, args.first()) {
+                let word = |at: usize, i: usize| at.checked_add(i).and_then(|i| words.get(i)).copied().flatten();
+                let at = u32::try_from(*slot).ok().and_then(|mut at| {
+                    if is_endpoint && word(at as usize, 0) == Some(registry::SPARSE_GRID_POINTER_TAG) {
+                        at = at.wrapping_add(word(at as usize, registry::SPARSE_GRID_POINTER_OFFSET)?);
+                    }
+                    Some(at as usize)
+                });
+                match at.map(|at| (at, word(at, 0), word(at, 4), word(at, 5))) {
+                    Some((at, Some(u32::MAX), Some(lo), Some(hi))) => {
+                        let (lo, hi) = (f32::from_bits(lo), f32::from_bits(hi));
                         // A warp can read several tiles or an entirely different one.
                         // Narrow only when the entire lookup interval fits in the
                         // tile that supplied the halo-inclusive publication range.
-                        let (lo,hi)=match input_ranges.as_ref().and_then(|ranges|ranges.get(&at)) {
-                            Some(MediumInputRange::GridTile {position,values}) if args.get(1).is_some_and(|p|
-                                position.iter().enumerate().all(|(axis,[min,max])|
-                                    interval::bounds(&p.part(axis)).is_some_and(|(a,b)|a>=f64::from(*min) && b<=f64::from(*max)))) =>
-                                (lo.max(values[0]),hi.min(values[1])),
-                            _ => (lo,hi),
+                        let (lo, hi) = match input_ranges.as_ref().and_then(|ranges| ranges.get(&at)) {
+                            Some(MediumInputRange::GridTile { position, values }) if args.get(1).is_some_and(|p|
+                                position.iter().enumerate().all(|(axis, [min, max])|
+                                    interval::bounds(&p.part(axis)).is_some_and(|(a, b)| a >= f64::from(*min) && b <= f64::from(*max)))) =>
+                                (lo.max(values[0]), hi.min(values[1])),
+                            _ => (lo, hi),
                         };
-                        if lo.is_finite() && hi.is_finite() && lo<=hi {
-                            Value::Parts(vec![Value::NumberRange(f64::from(lo.min(0.)),f64::from(hi.max(0.)));3])
-                        } else {Value::Unknown}
-                    },
-                    _=>Value::Unknown,
+                        if lo.is_finite() && hi.is_finite() && lo <= hi {
+                            Value::parts(vec![Value::NumberRange(f64::from(lo.min(0.)), f64::from(hi.max(0.))); 3])
+                        } else { Value::Unknown }
+                    }
+                    _ => Value::Unknown,
                 }
-            } else {Value::Unknown}
-        } else {Value::dependent(args.iter().cloned())};
-        return (value,State {dependency,words,live,arguments:args.to_vec(),..Default::default()});
+            } else { Value::Unknown }
+        } else if live.as_ref().is_some_and(|l| !l.wavelength) {
+            // A grid bound to surface opacity may be updated between frames by
+            // a simulation channel; live_texels tracks images only.
+            Value::Time
+        } else {
+            Value::dependent(args.iter().cloned())
+        };
+        return (value, State { dependency, words, live, arguments: args.to_vec(), ..Default::default() });
     }
     // Runtime resources have unknown values, but retain time-dependent addresses
     // and coordinates. Their own revisions are tracked separately from sample time.
@@ -1570,12 +1878,14 @@ fn evaluate_function(
             state,
         );
     }
+    state.locals = vec![Value::Unknown; function.local_variables.len()];
+    state.expressions = std::sync::Arc::new(vec![None; function.expressions.len()]);
     for (h, local) in function.local_variables.iter() {
         let value = local
             .init
             .map(|h| expression(evaluation, function, args, &state, h))
             .unwrap_or_else(|| zero(module, local.ty));
-        state.locals.insert(h.index(), value);
+        state.locals[h.index()] = value;
     }
     let value =
         block(evaluation, function, args, &mut state, &function.body, depth).unwrap_or(Value::Unknown);
@@ -1606,17 +1916,17 @@ pub(super) fn environment_constant_camera(wgsl: &str, entry: &str, uniform_image
         .map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
     let function = module.functions.iter().find(|(_,f)| f.name.as_deref()==Some(entry))
         .context("environment entry missing")?.1;
-    let spatial=Value::Parts(vec![Value::Position;3]);
+    let spatial=Value::parts(vec![Value::Position;3]);
     let (_,state)=evaluate_mode(&module,function,&[spatial.clone(),spatial,Value::Position,Value::Independent,
-        Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);2])],0,true,None,None,false,false,None,None,None,true,None);
+        Value::parts(vec![Value::parts(vec![Value::Number(0.);4]);2])],0,true,None,None,false,false,None,None,None,true,None);
     Ok(state.arguments[4].part(1).independent())
 }
 fn environment_depends_on(wgsl: &str, entry: &str, origin: bool) -> Result<bool> {
-    let unknown=Value::Parts(vec![Value::Unknown;3]);
+    let unknown=Value::parts(vec![Value::Unknown;3]);
     output_uses_time(wgsl,entry,&[
-        if origin {Value::Parts(vec![Value::Time;3])} else {unknown.clone()},
+        if origin {Value::parts(vec![Value::Time;3])} else {unknown.clone()},
         unknown, if origin {Value::Unknown} else {Value::Time}, Value::Unknown,
-        Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);2]),
+        Value::parts(vec![Value::parts(vec![Value::Number(0.);4]);2]),
     ],4)
 }
 /// Inspect reads after Slang's inlining and dead-code elimination. An argument can
@@ -1742,15 +2052,15 @@ pub(super) fn previous_columns(module: &naga::Module) -> Result<BTreeSet<u32>> {
     Ok(columns)
 }
 
-pub(super) fn displacement_words(wgsl: &str, entry: &str, abi: &Abi) -> Result<Option<Vec<u32>>> {
-    let module = super::validated_module(wgsl, abi)?;
+pub(super) fn displacement_words_in(module: &naga::Module, entry: &str) -> Result<Option<Vec<u32>>> {
     let function = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry))
         .context("displacement wrapper missing")?.1;
     let mut args = vec![Value::Unknown; function.arguments.len()];
     args[3] = Value::Integer(0); // Decode input offsets relative to material base zero.
-    Ok(result_word_reads(&module, function, &args))
+    Ok(result_word_reads(module, function, &args))
 }
 
+#[cfg(test)]
 pub(super) fn displacement_depends_on(wgsl: &str, entry: &str, parameter: usize) -> Result<bool> {
     let source = super::coordinates::validation_stubs().to_owned()
         + &format!(
@@ -1758,6 +2068,10 @@ pub(super) fn displacement_depends_on(wgsl: &str, entry: &str, parameter: usize)
         );
     let module = naga::front::wgsl::parse_str(&source)
         .map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
+    displacement_depends_on_in(&module, entry, parameter)
+}
+
+pub(super) fn displacement_depends_on_in(module: &naga::Module, entry: &str, parameter: usize) -> Result<bool> {
     let function = module
         .functions
         .iter()
@@ -1820,18 +2134,18 @@ pub(super) fn displacement_depends_on(wgsl: &str, entry: &str, parameter: usize)
         }
     }
     let mut args = vec![
-        Value::Parts(vec![Value::Unknown; 3]),
-        Value::Parts(vec![Value::Unknown; 3]),
+        Value::parts(vec![Value::Unknown; 3]),
+        Value::parts(vec![Value::Unknown; 3]),
         Value::Unknown,
         Value::Unknown,
     ];
     args.resize(function.arguments.len(),Value::Unknown);
     args[parameter] = if parameter < 2 {
-        Value::Parts(vec![Value::Time; 3])
+        Value::parts(vec![Value::Time; 3])
     } else {
         Value::Time
     };
-    Ok(evaluate(&module, function, &args, 0, false, None, None, false).0.time())
+    Ok(evaluate(module, function, &args, 0, false, None, None, false).0.time())
 }
 /// Trace lowered image handles through structs, helpers and control flow with
 /// the same interprocedural evaluator as material proofs. The shared observation
@@ -1903,13 +2217,17 @@ pub(super) fn displacement_reads(wgsl: &str, count: usize) -> Result<Vec<bool>> 
         .collect())
 }
 
-pub(super) fn calls_trace(wgsl: &str, entry: &str, abi: &Abi) -> Result<bool> {
-    Ok(calls_intrinsics(wgsl, entry, abi, ["vork_trace_field"])?[0])
+pub(super) fn calls_trace_in(module: &naga::Module, entry: &str) -> Result<bool> {
+    Ok(calls_intrinsics_in(module, entry, ["vork_trace_field"])?[0])
 }
 
 pub(super) fn calls_intrinsics<const N: usize>(wgsl: &str, entry: &str, abi: &Abi, names: [&str; N]) -> Result<[bool; N]> {
-    let mut found = [false; N];
     let module = super::validated_module(wgsl, abi)?;
+    calls_intrinsics_in(&module, entry, names)
+}
+
+pub(super) fn calls_intrinsics_in<const N: usize>(module: &naga::Module, entry: &str, names: [&str; N]) -> Result<[bool; N]> {
+    let mut found = [false; N];
     let function = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry)).map(|(_, f)|f)
         .or_else(||module.entry_points.iter().find(|e|e.name==entry).map(|e|&e.function)).context("query analysis entry missing")?;
     let mut pending=Vec::new(); calls(&function.body,&mut pending);
@@ -1944,13 +2262,12 @@ pub(super) fn compute_query_filters(wgsl:&str,abi:&Abi)->Result<Vec<QueryFilter>
 }
 
 /// Admission requires finite caller loops, independently of the runtime ray budget.
-pub(super) fn require_bounded_query_caller(wgsl: &str, entry: &str, abi: &Abi) -> Result<()> {
-    let module = super::validated_module(wgsl, abi)?;
+pub(super) fn require_bounded_query_caller_in(module: &naga::Module, entry: &str) -> Result<()> {
     let function = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry)).context("query entry missing")?.1;
     let args = vec![Value::Unknown; function.arguments.len()];
     // Signature stubs are not runtime values: inputs and image samples must
     // remain unknown. The non-time live domain keeps fixed loop counters exact.
-    let (_, state) = evaluate(&module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}), true);
+    let (_, state) = evaluate(module, function, &args, 0, false, Some(Vec::<Option<u32>>::new().into()), Some(Live { volume_guide:false, emission_guide:false, unit_alpha_words:None,texels:false,wavelength:true,query_bounds:true}), true);
     let failures = state.proof_failures.lock().unwrap();
     if let Some(reason)=query_bound_failure(&failures) {anyhow::bail!("trace: {reason}");}
     Ok(())
@@ -2021,17 +2338,27 @@ fn reads_struct_field(module: &naga::Module, function: &naga::Function, type_pre
 
 /// Follow compiler-resolved calls, including imported helpers and nested control
 /// flow. Retained calls count even when their result is unused: conservative.
+#[cfg(test)]
 pub(super) fn program_dependencies(wgsl: &str, entry: &str, abi: &Abi) -> Result<ProgramDependencies> {
     Ok(program_input_facts(wgsl, entry, abi, None)?.0)
 }
 
+#[cfg(test)]
 pub(super) fn program_input_facts(wgsl: &str, entry: &str, abi: &Abi, lit: Option<&str>) -> Result<(ProgramDependencies, bool, bool)> {
     let source = super::coordinates::validation_stubs().to_owned() + &format!(
         "fn vork_blend_overflow(count:u32,capacity:u32) {{}} fn {WAVELENGTH_EFFECT}(v:f32)->f32{{return v;}} fn {MATERIAL_WORD}(i:u32)->u32{{return i;}} fn {SAMPLE_IMAGE}(s:u32,u:vec2<f32>,x:vec2<f32>,y:vec2<f32>)->vec4<f32>{{return vec4(f32(s)+dot(u+x+y,vec2<f32>(1.)));}} fn vork_attribute(s:u32,d:u32)->vec4<f32>{{return vec4(0.);}}\n{wgsl}");
     let module = naga::front::wgsl::parse_str(&source).map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
+    program_input_facts_in(&module, entry, abi, lit)
+}
+
+pub(super) fn program_dependencies_in(module: &naga::Module, entry: &str, abi: &Abi) -> Result<ProgramDependencies> {
+    Ok(program_input_facts_in(module, entry, abi, None)?.0)
+}
+
+pub(super) fn program_input_facts_in(module: &naga::Module, entry: &str, abi: &Abi, lit: Option<&str>) -> Result<(ProgramDependencies, bool, bool)> {
     let function = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(entry)).context("surface entry missing")?.1;
     let mut dependencies = ProgramDependencies::default();
-    let mut reads_footprint = reads_surface_differentials(&module, function)?;
+    let mut reads_footprint = reads_surface_differentials(module, function)?;
     let mut solves_surface_gradient = false;
     let mut pending = Vec::new();
     calls(&function.body, &mut pending);
@@ -2052,38 +2379,100 @@ pub(super) fn program_input_facts(wgsl: &str, entry: &str, abi: &Abi, lit: Optio
             _ => (),
         }
         if !reads_footprint {
-            reads_footprint = reads_surface_differentials(&module, callee)?;
+            reads_footprint = reads_surface_differentials(module, callee)?;
         }
         calls(&callee.body, &mut pending);
     }
     // A texture filter can use both position differentials without solving for
     // a slope. Its projected screen footprint may legitimately be a line.
     dependencies.surface_differentials = reads_footprint && solves_surface_gradient;
-    let mut context = vec![Value::Parts(vec![Value::Unknown; 4]); abi.context_vec4s()];
+    let mut context = vec![Value::parts(vec![Value::Unknown; 4]); abi.context_vec4s()];
     for (i, field, _) in slots(&abi.context) {
         if field.name == "time" {
-            if let Value::Parts(parts) = &mut context[i / 4] { parts[i % 4] = Value::Time; }
+            if let Value::Parts(parts) = &mut context[i / 4] { parts.make_mut()[i % 4] = Value::Time; }
         }
     }
     fn initial(module: &naga::Module, ty: naga::Handle<naga::Type>) -> Value {
         match module.types[ty].inner {
             naga::TypeInner::Pointer { base, .. } => initial(module, base),
-            naga::TypeInner::Array { base, size: naga::ArraySize::Constant(n), .. } => Value::Parts(vec![initial(module, base); n.get() as usize]),
+            naga::TypeInner::Array { base, size: naga::ArraySize::Constant(n), .. } => Value::parts(vec![initial(module, base); n.get() as usize]),
             _ => zero(module, ty),
         }
     }
     let mut args: Vec<_> = function.arguments.iter().map(|a| {
         if matches!(module.types[a.ty].inner, naga::TypeInner::Pointer { .. }) {
-            initial(&module, a.ty)
+            initial(module, a.ty)
         } else { Value::Unknown }
     }).collect();
-    args[0] = Value::Parts(context);
+    args[0] = Value::parts(context);
     args[1] = Value::Unknown;
-    let (_, state) = evaluate(&module, function, &args, 0, false, None, None, false);
+    let (_, state) = evaluate(module, function, &args, 0, false, None, None, false);
     // Resource reads do not imply clock reads. Their changing coordinates and
     // addresses propagate Time through opaque calls; consumers track camera,
     // object/geometry and image changes through the separate dependency facts.
     dependencies.time = state.arguments.iter().skip(2).any(Value::time);
+    // Prove whether the program reads any ShadingContext field beyond what the
+    // mesh callable bank already carries directly from the caller.
+    const DIRECT_BANK_CONTEXT: &[&str] = &[
+        "POSITION",
+        "NORMAL",
+        "incoming",
+        "time",
+        "wavelength",
+        "object_id",
+        "object_index",
+        "instance_index",
+        "front_facing",
+        "sample_spread",
+        "rest_position",
+    ];
+    const ZERO_FOOTPRINT_CONTEXT: &[&str] = &[
+        "dP_dx",
+        "dP_dy",
+        "duv_dx",
+        "duv_dy",
+        "incoming_dx",
+        "incoming_dy",
+        "unperturbed_normal_dx",
+        "unperturbed_normal_dy",
+    ];
+    dependencies.hit_reconstruction = if dependencies.attributes
+        || dependencies.surface_differentials
+        || dependencies.trace
+    {
+        true
+    } else {
+        let mut hit_context = vec![Value::parts(vec![Value::Unknown; 4]); abi.context_vec4s()];
+        for (i, field, _) in slots(&abi.context) {
+            if !DIRECT_BANK_CONTEXT.contains(&field.name.as_str()) {
+                if let Value::Parts(parts) = &mut hit_context[i / 4] {
+                    parts.make_mut()[i % 4] = Value::Time;
+                }
+            }
+        }
+        args[0] = Value::parts(hit_context);
+        let (_, hit_state) = evaluate(module, function, &args, 0, false, None, None, false);
+        hit_state.arguments.iter().skip(2).any(Value::time)
+    };
+    dependencies.zero_footprint_hit_reconstruction = if !dependencies.hit_reconstruction {
+        false
+    } else if dependencies.attributes || dependencies.trace {
+        true
+    } else {
+        let mut zero_context = vec![Value::parts(vec![Value::Unknown; 4]); abi.context_vec4s()];
+        for (i, field, _) in slots(&abi.context) {
+            if let Value::Parts(parts) = &mut zero_context[i / 4] {
+                if ZERO_FOOTPRINT_CONTEXT.contains(&field.name.as_str()) {
+                    parts.make_mut()[i % 4] = Value::Number(0.);
+                } else if !DIRECT_BANK_CONTEXT.contains(&field.name.as_str()) {
+                    parts.make_mut()[i % 4] = Value::Time;
+                }
+            }
+        }
+        args[0] = Value::parts(zero_context);
+        let (_, zero_state) = evaluate(&module, function, &args, 0, false, None, None, false);
+        zero_state.arguments.iter().skip(2).any(Value::time)
+    };
     // The generated bridge constructs Lighting before calling the authored hook.
     // Inspect that resolved callee. An unread argument cannot influence even
     // opaque helper calls, image coordinates, or a data-dependent branch.
@@ -2098,7 +2487,7 @@ pub(super) fn program_input_facts(wgsl: &str, entry: &str, abi: &Abi, lit: Optio
         // Identify Lighting by the resolved type of the last argument.
         let Some((index, argument)) = hook.arguments.iter().enumerate().next_back() else { return false };
         if !module.types[argument.ty].name.as_deref().is_some_and(|s| s.starts_with("Lighting_")) { return false; }
-        let Ok(info) = naga::valid::Validator::new(naga::valid::ValidationFlags::empty(), naga::valid::Capabilities::all()).validate(&module) else { return false };
+        let Ok(info) = naga::valid::Validator::new(naga::valid::ValidationFlags::empty(), naga::valid::Capabilities::all()).validate(module) else { return false };
         hook.expressions.iter().all(|(h, e)| !matches!(e, E::FunctionArgument(i) if *i as usize == index) || info[handle][h].ref_count == 0)
     });
     // Start at the authored hook: the generated bridge always initializes all
@@ -2110,7 +2499,7 @@ pub(super) fn program_input_facts(wgsl: &str, entry: &str, abi: &Abi, lit: Optio
     while let Some(handle) = pending.pop() {
         if !visited.insert(handle.index()) { continue; }
         let callee = &module.functions[handle];
-        if reads_struct_field(&module, callee, "Lighting_", |name| name.starts_with("direct_direction_"))? {
+        if reads_struct_field(module, callee, "Lighting_", |name| name.starts_with("direct_direction_"))? {
             reads_direction = true;
             break;
         }
@@ -2122,10 +2511,12 @@ pub(super) fn program_input_facts(wgsl: &str, entry: &str, abi: &Abi, lit: Optio
 /// A program's closure-effect probe (`Program::effects`), parsed once. Its
 /// inputs are decoded from material words exactly as in the renderer's
 /// wrappers, so evaluating it with an instance's words needs no Slang run.
+#[derive(Debug)]
 pub struct EffectProbe {
     module: naga::Module,
     entry: usize,
     lit: bool,
+    unbounded_spectral: std::sync::OnceLock<SpectralRequirement>,
 }
 /// Earliest point where a material can require a wavelength.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2141,7 +2532,7 @@ impl EffectProbe {
         let module = naga::front::wgsl::parse_str(&source)
             .map_err(|e| anyhow::anyhow!(e.emit_to_string(&source)))?;
         let entry = module.entry_points.iter().position(|entry| entry.name == "vork_entry").context("closure effect probe entry missing")?;
-        Ok(Self { module, entry, lit })
+        Ok(Self { module, entry, lit, unbounded_spectral: std::sync::OnceLock::new() })
     }
     /// Follow a single image binding through the surface opacity expression.
     pub fn coverage_reads_word(&self, offset: u32) -> bool {
@@ -2161,7 +2552,7 @@ impl EffectProbe {
             &[], 0, false, Some(words.into()), Some(live), true);
         let channel = |i| state.effects.get(&(registry::EFFECT_EMISSION_RGB as usize + i))
             .and_then(interval::guide_upper).unwrap_or(1.);
-        let guide = (0.2126*channel(0) + 0.7152*channel(1) + 0.0722*channel(2)) * channel(3);
+        let guide = vork_scene::v2::luminance_rec709([channel(0), channel(1), channel(2)]) * channel(3);
         if guide > 0. && guide.is_finite() { guide } else { 1. }
     }
 
@@ -2189,6 +2580,44 @@ impl EffectProbe {
         let lit = self.lit;
         let (_, state) = evaluate(&self.module, &self.module.entry_points[self.entry].function, &[], 0, false, Some(words.into()), None, false);
         let active = |index| state.effects.get(&index) != Some(&Value::Number(0.));
+        let emission = active(registry::EFFECT_SURFACE_EMISSION as usize);
+        let constant_emission = if lit || [1, 5, 11, 12].into_iter().any(active) {None} else {
+            let channel = |i: usize| match state.effects.get(&(registry::EFFECT_EMISSION_RGB as usize+i)) {
+                Some(Value::Number(n)) if n.is_finite() && *n>=0. => Some(*n as f32),
+                _ => None,
+            };
+            (|| { let strength=channel(3)?; Some([channel(0)?*strength,channel(1)?*strength,channel(2)?*strength]) })()
+                .filter(|rgb| rgb.iter().all(|v| v.is_finite()))
+                .or_else(|| {
+                    if !emission { return None; }
+                    // Prove zero dependence on shading context, resources, time, or wavelength
+                    // before enclosing pure-math constant emission (e.g. blackbody(5000.0)).
+                    let (_, dep) = evaluate(&self.module, &self.module.entry_points[self.entry].function, &[], 0, true, Some(words.into()), None, false);
+                    if !(0..4).all(|i| dep.effects.get(&(registry::EFFECT_EMISSION_RGB as usize+i)).is_some_and(Value::independent)) {
+                        return None;
+                    }
+                    let (_, certified) = evaluate(&self.module, &self.module.entry_points[self.entry].function, &[], 0, false, Some(words.into()), None, true);
+                    let tight = |i: usize| {
+                        let (lo, hi) = interval::bounds(certified.effects.get(&(registry::EFFECT_EMISSION_RGB as usize+i))?)?;
+                        (lo >= 0. && hi.is_finite() && (hi - lo) <= 1e-3 * hi.max(1.)).then_some((0.5 * (lo + hi)) as f32)
+                    };
+                    let strength = tight(3)?;
+                    let rgb = [tight(0)? * strength, tight(1)? * strength, tight(2)? * strength];
+                    rgb.iter().all(|v| v.is_finite()).then_some(rgb)
+                })
+        };
+        let (no_front_emission, no_back_emission) = if emission && constant_emission.is_none() && !lit {
+            let entry = &self.module.entry_points[self.entry].function;
+            let em_slot = registry::EFFECT_SURFACE_EMISSION as usize;
+            let (_, front) = evaluate_front_facing(&self.module, entry, Some(words.into()), true);
+            let (_, back) = evaluate_front_facing(&self.module, entry, Some(words.into()), false);
+            (
+                front.effects.get(&em_slot) == Some(&Value::Number(0.)),
+                back.effects.get(&em_slot) == Some(&Value::Number(0.)),
+            )
+        } else {
+            (false, false)
+        };
         ProgramCapabilities {
             dependencies: ProgramDependencies::default(),
             hair: active(5),
@@ -2199,6 +2628,7 @@ impl EffectProbe {
             transmission: active(2),
             anisotropy: active(7) || active(9),
             zero_surface_transmission_depth: !active(registry::EFFECT_SURFACE_TRANSMISSION_DEPTH as usize),
+            zero_surface_base_weight: !active(registry::EFFECT_SURFACE_BASE_WEIGHT as usize),
             zero_surface_metal: !active(registry::EFFECT_SURFACE_METAL as usize),
             coat_anisotropy: active(registry::EFFECT_SURFACE_COAT_ANISOTROPY as usize) || active(registry::EFFECT_LIT_COAT_ANISOTROPY as usize),
             film: active(8) || active(10),
@@ -2214,15 +2644,10 @@ impl EffectProbe {
                 _ => None,
             },
             lit,
-            emission: active(registry::EFFECT_SURFACE_EMISSION as usize),
-            constant_emission: if lit || [1, 3, 5, 11, 12].into_iter().any(active) {None} else {
-                let channel = |i: usize| match state.effects.get(&(registry::EFFECT_EMISSION_RGB as usize+i)) {
-                    Some(Value::Number(n)) if n.is_finite() && *n>=0. => Some(*n as f32),
-                    _ => None,
-                };
-                (|| { let strength=channel(3)?; Some([channel(0)?*strength,channel(1)?*strength,channel(2)?*strength]) })()
-                    .filter(|rgb| rgb.iter().all(|v| v.is_finite()))
-            },
+            emission,
+            constant_emission,
+            no_front_emission,
+            no_back_emission,
             displacement: false,
             lit_reflects: lit && active(4),
             lit_ignores_rgb: false,
@@ -2232,7 +2657,7 @@ impl EffectProbe {
     /// Preserve output dependencies without interpreting selected-lobe arrays.
     /// Every closure contributes dispersion and wavelength summaries; weights
     /// contribute wavelength dependencies too.
-    pub fn spectral_requirement(&self, words:&[Option<u32>]) -> SpectralRequirement {
+    fn spectral_requirement_eval(&self, words: &[Option<u32>]) -> SpectralRequirement {
         let live=Some(Live {volume_guide:false,emission_guide:false,unit_alpha_words:None,texels:false,wavelength:true,query_bounds:false});
         let (_,state)=evaluate(&self.module,&self.module.entry_points[self.entry].function,&[],0,false,Some(words.into()),live,false);
         if state.effects.contains_key(&usize::MAX)
@@ -2245,6 +2670,13 @@ impl EffectProbe {
         } else {
             SpectralRequirement::Rgb
         }
+    }
+    pub fn spectral_requirement(&self, words:&[Option<u32>]) -> SpectralRequirement {
+        let unbounded = *self.unbounded_spectral.get_or_init(|| self.spectral_requirement_eval(&[]));
+        if unbounded == SpectralRequirement::Rgb || words.is_empty() {
+            return unbounded;
+        }
+        self.spectral_requirement_eval(words)
     }
     /// Whether coverage (geometry opacity) can change between frames on an
     /// object that does not move, with material words `words` as in
@@ -2316,12 +2748,12 @@ mod tests {
 
     #[test]
     fn camera_calibration_evaluator_reports_unresolved_outputs() {
-        use Value::{Integer, Number, Parts, Unknown};
+        use Value::{Integer, Number, Unknown};
         for (certificate, status, invalid_value, message) in [
             (Unknown, Unknown, Unknown, "status = Unknown, expected a known CameraCalibrationStatus"),
             (Unknown, Integer(1), Unknown, "invalid_value = Unknown for status Lens, expected a numeric value"),
             (Unknown, Integer(0), Unknown, "screen.x = Unknown, expected a finite numeric value"),
-            (Parts(vec![Parts(vec![Number(f64::INFINITY)])]), Integer(0), Unknown,
+            (Value::parts(vec![Value::parts(vec![Number(f64::INFINITY)])]), Integer(0), Unknown,
                 "screen.x = inf, expected a finite value"),
         ] {
             let err = decode_camera_calibration(&certificate, &status, &invalid_value).unwrap_err();
@@ -2356,10 +2788,10 @@ mod tests {
 
     #[test]
     fn vector_lanes_select_preserves_mask_dependencies() {
-        let mask = Value::Parts(vec![Value::Time, Value::Bool(true), Value::Bool(false)]);
-        let a = Value::Parts(vec![Value::Number(1.); 3]);
-        let b = Value::Parts(vec![Value::Number(0.); 3]);
-        assert_eq!(mask.select(a, b, false), Value::Parts(vec![Value::Time, Value::Number(1.), Value::Number(0.)]));
+        let mask = Value::parts(vec![Value::Time, Value::Bool(true), Value::Bool(false)]);
+        let a = Value::parts(vec![Value::Number(1.); 3]);
+        let b = Value::parts(vec![Value::Number(0.); 3]);
+        assert_eq!(mask.select(a, b, false), Value::parts(vec![Value::Time, Value::Number(1.), Value::Number(0.)]));
     }
 
     #[test]
@@ -2376,7 +2808,7 @@ mod tests {
             let module = naga::front::wgsl::parse_str(&source)?;
             let (_, function) = module.functions.iter().next().unwrap();
             for (i, value) in expected.into_iter().enumerate() {
-                let args = vec![Value::Parts(vec![Value::Number(1.), Value::Number(2.), Value::Number(3.)]),
+                let args = vec![Value::parts(vec![Value::Number(1.), Value::Number(2.), Value::Number(3.)]),
                     Value::Number(4.), Value::Number(5.), Value::Integer(i as i64)];
                 let result = evaluate(&module, function, &args, 0, false, None, None, false);
                 assert_eq!(result.0, Value::Number(value), "{constructor}[{i}]");
@@ -2398,7 +2830,7 @@ mod tests {
             .find(|(_, function)| function.name.as_deref() == Some("test")).unwrap();
         let args = [Value::Number(4.), Value::Number(5.)];
         let (value, _) = evaluate(&module, function, &args, 0, false, None, None, false);
-        assert_eq!(value, Value::Parts(args.to_vec()));
+        assert_eq!(value, Value::parts(args.to_vec()));
         Ok(())
     }
 
@@ -2460,7 +2892,7 @@ mod tests {
 
     #[test]
     fn signed_zero_component_joins() {
-        let parts = |x| Value::Parts(vec![Value::Number(x), Value::Number(1.)]);
+        let parts = |x| Value::parts(vec![Value::Number(x), Value::Number(1.)]);
         for (a, b) in [(0., -0.), (-0., 0.)] {
             let merged = parts(a).merge(&parts(b));
             let Value::NumberRange(lo, hi) = merged.part(0) else { panic!("expected both signs"); };
@@ -2677,6 +3109,246 @@ mod tests {
             let wgsl = format!("fn helper(a:array<vec4<f32>,1>)->vec4<f32>{{return {value};}} fn surface(a:array<vec4<f32>,1>,base:u32,r:ptr<function,array<vec4<f32>,1>>){{(*r)[0]=helper(a);}}");
             let d = program_dependencies(&wgsl, "surface", &abi)?;
             assert_eq!((d.time,d.camera,d.object_transforms,d.attributes,d.images), (time,camera,transforms,attributes,images), "{value}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hit_reconstruction_dependency_distinguishes_direct_bank_from_geometry_fields() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        for (expr, expected) in [
+            ("float3(0.5)", false),
+            ("ctx.POSITION", false),
+            ("ctx.NORMAL + ctx.incoming + ctx.rest_position + ctx.sample_spread", false),
+            ("float3(ctx.time, ctx.wavelength, ctx.front_facing ? 1. : 0.)", false),
+            ("float3(float(ctx.object_id), float(ctx.instance_index), 0.)", false),
+            ("float3(ctx.TEXCOORD_0, 0.)", true),
+            ("float3(ctx.TEXCOORD_1, 0.)", true),
+            ("ctx.TANGENT", true),
+            ("ctx.true_normal", true),
+            ("ctx.unperturbed_normal", true),
+            ("ctx.COLOR_0.rgb", true),
+            ("float3(float(ctx.primitive_id), 0., 0.)", true),
+            ("float3(ctx.tangent_sign, ctx.has_tangent ? 1. : 0., 0.)", true),
+            ("ctx.position_dx", true),
+            ("float3(ctx.duv_dx[0], 0.)", true),
+        ] {
+            let source = format!(
+                "import vork;\nstruct Inputs {{ float unused = 0.; }};\nClosure surface(ShadingContext ctx, Inputs inputs) {{ Closure c = {{}}; c.base_color = {expr}; return c; }}"
+            );
+            let program = Compiler::discover().compile_surface(&abi, &source, Path::new("hit_recon.slang"), "hitrecon")?;
+            assert_eq!(program.capabilities.dependencies.hit_reconstruction, expected, "{expr}");
+        }
+        // An AOV reading TEXCOORD_0 still requires hit reconstruction even when surface() only reads POSITION.
+        let aov_uv = "import vork;\nstruct Inputs { Aov mask; };\nClosure surface(ShadingContext ctx, Inputs inputs) { Closure c = {}; c.base_color = ctx.POSITION; return c; }\nvoid aov(ShadingContext ctx, Inputs inputs, inout AovOutputs output) { write_aov(output, inputs.mask, float3(ctx.TEXCOORD_0, 0.)); }";
+        let aov_uv_program = Compiler::discover().compile_surface(&abi, aov_uv, Path::new("hit_recon_aov_uv.slang"), "hitrecon")?;
+        assert!(aov_uv_program.capabilities.dependencies.hit_reconstruction);
+        // An AOV reading only direct-bank fields preserves hit_reconstruction == false.
+        let aov_pos = "import vork;\nstruct Inputs { Aov mask; };\nClosure surface(ShadingContext ctx, Inputs inputs) { Closure c = {}; c.base_color = ctx.POSITION; return c; }\nvoid aov(ShadingContext ctx, Inputs inputs, inout AovOutputs output) { write_aov(output, inputs.mask, ctx.NORMAL); }";
+        let aov_pos_program = Compiler::discover().compile_surface(&abi, aov_pos, Path::new("hit_recon_aov_pos.slang"), "hitrecon")?;
+        assert!(!aov_pos_program.capabilities.dependencies.hit_reconstruction);
+        // Blend materials select lobes dynamically through vork_lobe (s.lobes[pick]); dynamic
+        // array loads must preserve hit_reconstruction and time dependencies from any lobe.
+        for (body, expected_hit, expected_time) in [
+            ("Closure a = {}; a.base_color = ctx.POSITION; Closure b = {}; b.base_color = ctx.NORMAL; return blend(a, b, 0.5);", false, false),
+            ("Closure a = {}; a.base_color = float3(0.5); Closure b = {}; b.base_color = float3(ctx.TEXCOORD_0, 0.); return blend(a, b, 0.5);", true, false),
+            ("Closure a = {}; a.base_color = float3(0.5); Closure b = {}; b.geometry_normal = ctx.TANGENT; return blend(a, b, 0.5);", true, false),
+            ("Closure a = {}; a.base_color = float3(0.5); Closure b = {}; b.base_color = sample(inputs.tex, ctx.TEXCOORD_0, ctx).rgb; return blend(a, b, 0.5);", true, false),
+            ("Closure a = {}; a.base_color = float3(0.5); Closure b = {}; b.base_color = float3(ctx.time); return blend(a, b, 0.5);", false, true),
+        ] {
+            let source = format!(
+                "import vork;\nstruct Inputs {{ Image tex; }};\nBlend surface(ShadingContext ctx, Inputs inputs) {{ {body} }}"
+            );
+            let program = Compiler::discover().compile_surface(&abi, &source, Path::new("hit_recon_blend.slang"), "hitrecon")?;
+            assert_eq!(program.capabilities.dependencies.hit_reconstruction, expected_hit, "hit_reconstruction: {body}");
+            assert_eq!(program.capabilities.dependencies.time, expected_time, "time: {body}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_array_stores_and_inout_preserve_index_dependencies() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let helpers = "
+            struct Holder { float slots[2]; float keep; };
+            void set_one(inout float x) { x = 1.0; }
+            float peek(inout float x) { return x; }
+        ";
+        for (selector, expected_hit, expected_time) in [
+            ("uint(ctx.POSITION.x > 0.5)", false, false),
+            ("uint(ctx.TEXCOORD_0.x > 0.5)", true, false),
+            ("uint(ctx.time > 0.5)", false, true),
+        ] {
+            for (label, body, check_keep) in [
+                (
+                    "direct store",
+                    format!("float slots[2] = {{0.0, 0.0}}; uint idx = {selector}; slots[idx] = 1.0; Closure c = {{}}; c.base_color = float3(slots[0]); return c;"),
+                    false,
+                ),
+                (
+                    "inout writeback",
+                    format!("float slots[2] = {{0.0, 0.0}}; uint idx = {selector}; set_one(slots[idx]); Closure c = {{}}; c.base_color = float3(slots[0]); return c;"),
+                    false,
+                ),
+                (
+                    "inout read",
+                    format!("float slots[2] = {{0.0, 1.0}}; uint idx = {selector}; float v = peek(slots[idx]); Closure c = {{}}; c.base_color = float3(v); return c;"),
+                    false,
+                ),
+                (
+                    "nested array store",
+                    format!("Holder h = {{{{0.0, 0.0}}, 0.5}}; uint idx = {selector}; h.slots[idx] = 1.0; Closure c = {{}}; c.base_color = float3(h.slots[0]); return c;"),
+                    false,
+                ),
+                (
+                    "nested sibling untouched",
+                    format!("Holder h = {{{{0.0, 0.0}}, 0.5}}; uint idx = {selector}; h.slots[idx] = 1.0; Closure c = {{}}; c.base_color = float3(h.keep); return c;"),
+                    true,
+                ),
+                (
+                    "vector lane store",
+                    format!("float4 v = float4(0.0); uint idx = {selector}; v[idx] = 1.0; Closure c = {{}}; c.base_color = float3(v.x); return c;"),
+                    false,
+                ),
+            ] {
+                let source = format!(
+                    "import vork;\nstruct Inputs {{ float unused = 0.; }};\n{helpers}\nClosure surface(ShadingContext ctx, Inputs inputs) {{ {body} }}"
+                );
+                let program = Compiler::discover().compile_surface(&abi, &source, Path::new("dyn_store.slang"), "dynstore")?;
+                let want_hit = if check_keep { false } else { expected_hit };
+                let want_time = if check_keep { false } else { expected_time };
+                assert_eq!(program.capabilities.dependencies.hit_reconstruction, want_hit, "hit_reconstruction ({label}, {selector})");
+                assert_eq!(program.capabilities.dependencies.time, want_time, "time ({label}, {selector})");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_index_dependencies_survive_wgsl_stores_calls_and_spatial_checks() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: vec![Field::new("time", Type::Float, None)], closure: vec![] };
+        // Direct dynamic store with constant RHS and fixed-index read.
+        let store_wgsl = "
+            fn surface(a:array<vec4<f32>,1>, base:u32, r:ptr<function,array<vec4<f32>,1>>) {
+                var slots = array<f32, 2>(0., 0.);
+                let idx = u32(a[0].x);
+                slots[idx] = 1.;
+                (*r)[0] = vec4<f32>(slots[0]);
+            }";
+        assert!(program_dependencies(store_wgsl, "surface", &abi)?.time);
+        // Indexed inout helper writeback with constant RHS and fixed-index read.
+        let inout_write_wgsl = "
+            fn set_one(x: ptr<function, f32>) { *x = 1.; }
+            fn surface(a:array<vec4<f32>,1>, base:u32, r:ptr<function,array<vec4<f32>,1>>) {
+                var slots = array<f32, 2>(0., 0.);
+                let idx = u32(a[0].x);
+                set_one(&slots[idx]);
+                (*r)[0] = vec4<f32>(slots[0]);
+            }";
+        assert!(program_dependencies(inout_write_wgsl, "surface", &abi)?.time);
+        // Indexed pointer read through a helper that does not write back.
+        let inout_read_wgsl = "
+            fn peek(x: ptr<function, f32>) -> f32 { return *x; }
+            fn surface(a:array<vec4<f32>,1>, base:u32, r:ptr<function,array<vec4<f32>,1>>) {
+                var slots = array<f32, 2>(0., 1.);
+                let idx = u32(a[0].x);
+                (*r)[0] = vec4<f32>(peek(&slots[idx]));
+            }";
+        assert!(program_dependencies(inout_read_wgsl, "surface", &abi)?.time);
+        // Dynamic store to vork_effects with a Time index preserves Value::Time on usize::MAX.
+        let effects_wgsl = "
+            @group(9) @binding(0) var<storage, read_write> vork_effects: array<f32>;
+            fn probe(t: f32) {
+                let idx = u32(t);
+                vork_effects[idx] = 1.;
+            }";
+        let module = naga::front::wgsl::parse_str(effects_wgsl)?;
+        let (_, func) = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("probe")).unwrap();
+        let (_, state) = evaluate(&module, func, &[Value::Time], 0, false, None, None, false);
+        assert_eq!(state.effects.get(&usize::MAX), Some(&Value::Time));
+        // Spatial invariance: dynamic index store & inout writeback on a fixed-prefix
+        // Independent aggregate must drop independence.
+        let spatial_store_wgsl = "
+            struct Holder { slots: array<f32, 2>, keep: f32 };
+            fn make_indep(base: u32) -> Holder {
+                var h: Holder;
+                h.slots = array<f32, 2>(f32(vork_material_word(base)), f32(vork_material_word(base + 1u)));
+                h.keep = 1.;
+                return h;
+            }
+            fn set_one(x: ptr<function, f32>) { *x = 1.; }
+            fn peek(x: ptr<function, f32>) -> f32 { return *x; }
+            fn env_store(origin:vec3<f32>, direction:vec3<f32>, time:f32, base:u32, result:ptr<function,array<vec4<f32>,2>>) {
+                var h = make_indep(base);
+                let idx = u32(direction.x);
+                h.slots[idx] = 1.;
+                (*result)[1] = vec4<f32>(h.slots[0]);
+            }
+            fn env_inout_write(origin:vec3<f32>, direction:vec3<f32>, time:f32, base:u32, result:ptr<function,array<vec4<f32>,2>>) {
+                var h = make_indep(base);
+                let idx = u32(direction.x);
+                set_one(&h.slots[idx]);
+                (*result)[1] = vec4<f32>(h.slots[0]);
+            }
+            fn env_inout_read(origin:vec3<f32>, direction:vec3<f32>, time:f32, base:u32, result:ptr<function,array<vec4<f32>,2>>) {
+                var h = make_indep(base);
+                let idx = u32(direction.x);
+                (*result)[1] = vec4<f32>(peek(&h.slots[idx]));
+            }
+            fn env_collapsed_field_store(origin:vec3<f32>, direction:vec3<f32>, time:f32, base:u32, result:ptr<function,array<vec4<f32>,2>>) {
+                var h: Holder;
+                if base == 0u { h = make_indep(base); } else { h = make_indep(base + 2u); }
+                let idx = u32(direction.x);
+                h.slots[idx] = 1.;
+                (*result)[1] = vec4<f32>(h.slots[0]);
+            }";
+        for entry in ["env_store", "env_inout_write", "env_inout_read", "env_collapsed_field_store"] {
+            assert!(!environment_constant_camera(spatial_store_wgsl, entry, true)?, "{entry}");
+        }
+        // When an aggregate is collapsed to Value::Independent, fixed-prefix writes with a
+        // spatially dependent index or RHS drop independence; independent updates preserve it.
+        let collapsed_wgsl = "
+            struct Holder { slots: array<f32, 2>, keep: f32 };
+            fn set_one(x: ptr<function, f32>) { *x = 1.; }
+            fn peek(x: ptr<function, f32>) -> f32 { return *x; }
+            fn dyn_store(h_in: Holder, p: vec3<f32>) -> f32 {
+                var h = h_in;
+                let idx = u32(p.x);
+                h.slots[idx] = 1.;
+                return h.slots[0];
+            }
+            fn field_store(h_in: Holder, p: vec3<f32>) -> f32 {
+                var h = h_in;
+                h.slots[0] = p.x;
+                return h.slots[0];
+            }
+            fn dyn_inout_write(h_in: Holder, p: vec3<f32>) -> f32 {
+                var h = h_in;
+                let idx = u32(p.x);
+                set_one(&h.slots[idx]);
+                return h.slots[0];
+            }
+            fn dyn_inout_read(h_in: Holder, p: vec3<f32>) -> f32 {
+                var h = h_in;
+                let idx = u32(p.x);
+                return peek(&h.slots[idx]);
+            }
+            fn indep_store(h_in: Holder, p: vec3<f32>) -> f32 {
+                var h = h_in;
+                h.slots[0] = 1.;
+                return h.slots[0];
+            }";
+        let collapsed_module = naga::front::wgsl::parse_str(collapsed_wgsl)?;
+        for (name, expected_independent) in [
+            ("dyn_store", false),
+            ("field_store", false),
+            ("dyn_inout_write", false),
+            ("dyn_inout_read", false),
+            ("indep_store", true),
+        ] {
+            let (_, func) = collapsed_module.functions.iter().find(|(_, f)| f.name.as_deref() == Some(name)).unwrap();
+            let (val, _) = evaluate(&collapsed_module, func, &[Value::Independent, Value::Position], 0, true, None, None, false);
+            assert_eq!(val.independent(), expected_independent, "collapsed {name}: {val:?}");
         }
         Ok(())
     }
@@ -2932,6 +3604,82 @@ mod tests {
             let program = compiler.compile_surface(&abi, &source, Path::new("emission.slang"), "emission")?;
             assert_eq!(program.capabilities.constant_emission, expected, "{body}");
         }
+        // Pure-math constant emission such as blackbody(5000.0) folds via tight interval enclosure.
+        let blackbody_source = "import std.color; struct Inputs {float emission_luminance;}; Closure surface(ShadingContext ctx, Inputs i) {
+            Closure c={}; c.base_weight=0.; c.specular_weight=0.; c.emission_color=blackbody(5000.0); c.emission_luminance=i.emission_luminance; return c;
+        }";
+        let blackbody_prog = compiler.compile_surface(&abi, blackbody_source, Path::new("bb.slang"), "bb")?;
+        let bb_caps = instance_capabilities(&blackbody_prog, serde_json::json!({"emission_luminance": 2.0}), &[])?;
+        let rgb = bb_caps.constant_emission.expect("constant blackbody(5000.0) emission must fold");
+        assert!(rgb[0] > 2.3 && rgb[1] > 1.9 && rgb[2] > 1.5 && rgb.iter().all(|v| v.is_finite()), "unexpected blackbody(5000.0)*2 rgb: {rgb:?}");
+        // Even a tiny position-dependent perturbation must never fold to constant_emission.
+        let varying_source = "struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) {
+            Closure c={}; c.emission_color=float3(0.5 + 1e-5 * sin(ctx.POSITION.x)); c.emission_luminance=1.0; return c;
+        }";
+        let varying_prog = compiler.compile_surface(&abi, varying_source, Path::new("vary.slang"), "vary")?;
+        assert!(varying_prog.capabilities.constant_emission.is_none(), "position-dependent emission must not fold");
+        // Opaque Blend with constant lobe emission and weights folds to the weighted emission sum.
+        let blend_const_source = "import vork; struct Inputs { float3 emission_color; float emission_luminance; };
+        Blend surface(ShadingContext ctx, Inputs i) {
+            Closure d={}; d.base_color=float3(0.5); d.geometry_opacity=1.;
+            Closure e={}; e.base_weight=0.; e.specular_weight=0.; e.geometry_opacity=1.; e.emission_color=i.emission_color; e.emission_luminance=i.emission_luminance;
+            Closure g={}; g.base_weight=0.; g.specular_weight=1.; g.geometry_opacity=1.;
+            return blend(blend(d, e, 0.4), g, 0.5);
+        }";
+        let blend_const_prog = compiler.compile_surface(&abi, blend_const_source, Path::new("blend_const.slang"), "blendconst")?;
+        let blend_caps = instance_capabilities(&blend_const_prog, serde_json::json!({"emission_color": [1.0, 0.5, 0.25], "emission_luminance": 10.0}), &[])?;
+        let brgb = blend_caps.constant_emission.expect("opaque constant-emission Blend must fold");
+        assert!((brgb[0] - 2.0).abs() < 1e-5 && (brgb[1] - 1.0).abs() < 1e-5 && (brgb[2] - 0.5).abs() < 1e-5, "unexpected blend rgb: {brgb:?}");
+        // One-sided transparent sky portal Blend: never folds to constant, proves front dark / back emitting,
+        // and proves zero-footprint hit_reconstruction is false even though sample(image, computed_uv, ctx) reads duv_dx/dy.
+        let portal_source = "import vork; struct Inputs { Image sky; float emission_luminance; };
+        Blend surface(ShadingContext ctx, Inputs i) {
+            Closure t={}; t.base_weight=0.; t.specular_weight=0.; t.geometry_opacity=0.;
+            float3 r=reflect(-ctx.incoming, ctx.NORMAL);
+            Closure e={}; e.base_weight=0.; e.specular_weight=0.; e.geometry_opacity=1.;
+            e.emission_color=sample(i.sky, float2(r.x, r.y), ctx).rgb;
+            e.emission_luminance=i.emission_luminance;
+            return blend(t, e, ctx.front_facing ? 0. : 1.);
+        }";
+        let portal_prog = compiler.compile_surface(&abi, portal_source, Path::new("portal.slang"), "portal")?;
+        let portal_caps = instance_capabilities(&portal_prog, serde_json::json!({"emission_luminance": 20.0}), &[])?;
+        assert!(portal_caps.emission && portal_caps.constant_emission.is_none());
+        assert!(portal_caps.no_front_emission && !portal_caps.no_back_emission, "portal side flags: front={} back={}", portal_caps.no_front_emission, portal_caps.no_back_emission);
+        // A program whose only non-direct-bank reads are footprint differentials (`sample(sky, computed_uv, ctx)`)
+        // still has zero_footprint_hit_reconstruction == false, while reading UV keeps it true.
+        let sky_closure_source = "import vork; struct Inputs { Image sky; float emission_luminance; };
+        Closure surface(ShadingContext ctx, Inputs i) {
+            float3 r=reflect(-ctx.incoming, ctx.NORMAL);
+            Closure e={}; e.base_weight=0.; e.specular_weight=0.; e.geometry_opacity=1.;
+            e.emission_color=sample(i.sky, float2(r.x, r.y), ctx).rgb;
+            e.emission_luminance=i.emission_luminance;
+            return e;
+        }";
+        let sky_closure_prog = compiler.compile_surface(&abi, sky_closure_source, Path::new("sky_closure.slang"), "skyclosure")?;
+        assert!(sky_closure_prog.capabilities.dependencies.hit_reconstruction, "sample(sky, uv, ctx) reads footprint duv_dx/dy");
+        assert!(!sky_closure_prog.capabilities.dependencies.zero_footprint_hit_reconstruction, "zero-footprint sky emitter does not need hit_triangle");
+        assert!(!portal_prog.capabilities.dependencies.zero_footprint_hit_reconstruction, "zero-footprint portal does not need hit_triangle");
+        let uv_closure_source = "import vork; struct Inputs { Image sky; };
+        Closure surface(ShadingContext ctx, Inputs i) {
+            Closure e={}; e.base_weight=0.; e.specular_weight=0.; e.geometry_opacity=1.;
+            e.emission_color=sample(i.sky, ctx.TEXCOORD_0, ctx).rgb;
+            e.emission_luminance=1.;
+            return e;
+        }";
+        let uv_closure_prog = compiler.compile_surface(&abi, uv_closure_source, Path::new("uv_closure.slang"), "uvclosure")?;
+        assert!(uv_closure_prog.capabilities.dependencies.zero_footprint_hit_reconstruction, "UV read requires hit_triangle even at zero footprint");
+        // Constant color_ramp in HSV mode (e.g. Fishy Cat blender_material_10) folds to constant_emission.
+        let ramp_source = "import std.color; struct Inputs { float emission_luminance; };
+        Closure surface(ShadingContext ctx, Inputs i) {
+            RampStop stops[3]={{0.0,float4(0.3169131278991699,0.046966299414634705,0.04514886811375618,1.0)},{0.5289855599403381,float4(1.0,0.8394504189491272,0.343284010887146,1.0)},{1.0,float4(0.3399347960948944,0.5018078684806824,0.518939733505249,1.0)}};
+            Closure c={}; c.base_weight=0.; c.specular_weight=0.;
+            c.emission_color=color_ramp(0.5,stops,RampInterpolation::Linear,RampColorMode::HSV,HueInterpolation::CW).rgb;
+            c.emission_luminance=i.emission_luminance; return c;
+        }";
+        let ramp_prog = compiler.compile_surface(&abi, ramp_source, Path::new("ramp.slang"), "ramp")?;
+        let ramp_caps = instance_capabilities(&ramp_prog, serde_json::json!({"emission_luminance": 2.0}), &[])?;
+        let rrgb = ramp_caps.constant_emission.expect("constant HSV color_ramp must fold");
+        assert!(rrgb[0] > 1.8 && rrgb[1] > 1.0 && rrgb[2] > 0.5 && rrgb.iter().all(|v| v.is_finite()), "unexpected ramp rgb: {rrgb:?}");
         Ok(())
     }
     #[test]
@@ -3011,7 +3759,10 @@ mod tests {
             ("float t=0.;", "i.t", "1.", serde_json::json!({"t":1e-45}), (true, false)),
             ("float t=0.;", "i.t-3.4028235e38", "1.", serde_json::json!({"t":3.4028235e38}), (false, false)),
             ("float t=0.;", "i.t*1e7-1.", "1.", serde_json::json!({"t":1e-7}), (true, false)),
-            ("float t=0.;", "max(i.t,0.)", "1.", serde_json::json!({}), (true, false)),
+            // Exact normal-f32 max folds; subnormal operands and unmodeled transcendentals stay conservative.
+            ("float t=0.;", "max(i.t,0.)", "1.", serde_json::json!({}), (false, false)),
+            ("float t=0.;", "max(i.t,0.)", "1.", serde_json::json!({"t":1e-45}), (true, false)),
+            ("float t=0.;", "sin(i.t)", "1.", serde_json::json!({}), (true, false)),
             ("float t=0.;", "ctx.POSITION.x>0.?i.t:0.", "1.", serde_json::json!({}), (false, false)),
             // 0 times a runtime value that may be infinite is NaN there: no
             // defined shading, not coverage (effects.rs, Binary Multiply).
@@ -3332,8 +4083,8 @@ fn camera_clock_outputs(
     let mut args = vec![Value::Unknown; function.arguments.len()];
     let mut context = vec![Value::Unknown; fields];
     context[clock] = Value::Time;
-    args[0] = Value::Parts(context);
-    args[output] = Value::Parts(vec![Value::Parts(vec![Value::Number(0.); 4]); count]);
+    args[0] = Value::parts(context);
+    args[output] = Value::parts(vec![Value::parts(vec![Value::Number(0.); 4]); count]);
     let (_, mut state) = evaluate(module, function, &args, 0, false, None, None, false);
     Ok(state.arguments.split_off(output))
 }
@@ -3379,7 +4130,7 @@ pub(super) fn camera_needs_spectral(module: &naga::Module, camera: Option<&str>,
         let (_, function) = module.functions.iter().find(|(_, f)| f.name.as_deref()==Some(entry))
             .context("camera stage bridge missing")?;
         let (_, state) = evaluate(module,function,&[context,Value::Integer(0),
-            Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);count])],0,false,Some(words.clone()),None,false);
+            Value::parts(vec![Value::parts(vec![Value::Number(0.);4]);count])],0,false,Some(words.clone()),None,false);
         Ok(state.arguments[2].clone())
     };
     if let Some(entry)=camera {
@@ -3388,7 +4139,7 @@ pub(super) fn camera_needs_spectral(module: &naga::Module, camera: Option<&str>,
         if result.part(0).part(3)!=Value::Number(1.) {return Ok(true);}
     }
     if let Some(entry)=sensor {
-        let context=Value::Parts(vec![Value::Unknown,Value::Time,Value::Unknown,Value::Unknown]);
+        let context=Value::parts(vec![Value::Unknown,Value::Time,Value::Unknown,Value::Unknown]);
         if output(entry,context,1)?.time() {return Ok(true);}
     }
     Ok(false)
@@ -3403,10 +4154,18 @@ pub(super) fn scalar_argument_spectral(module: &naga::Module, entry: &str, wavel
 }
 
 /// What the unit alone proves about a solid crossing, for every input value.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundaryFacts {
     NoSolid,
-    Optical([u32; registry::OPTICAL_WORDS]),
+    /// A solid dielectric whose constant non-unit bulk IOR, unit specular weight
+    /// and zero dispersion cannot pass a straight null connection even when
+    /// absorption color/depth or transmission weight vary.
+    OpaqueSolid,
+    Optical {
+        words: [u32; registry::OPTICAL_WORDS],
+        /// Whether `matched_interior_surface` holds for every covered point.
+        matched_surface: Option<bool>,
+    },
 }
 
 impl Program {
@@ -3469,9 +4228,20 @@ impl Program {
     /// Optical fields proven invariant with all material inputs and the
     /// shading context unknown. Other fields may vary at every hit.
     pub fn constant_boundary(&self, abi: &Abi) -> Option<BoundaryFacts> {
+        self.constant_boundary_words(abi, &[])
+    }
+
+    /// Optical fields proven invariant for one material's static input words
+    /// with the shading context unknown.
+    pub fn constant_boundary_for(&self, abi: &Abi, words: &[u32]) -> Option<BoundaryFacts> {
+        let words = words.iter().copied().map(Some).collect::<Vec<_>>();
+        self.constant_boundary_words(abi, &words)
+    }
+
+    fn constant_boundary_words(&self, abi: &Abi, words: &[Option<u32>]) -> Option<BoundaryFacts> {
         let c = &self.capabilities;
         if !c.transmission || c.hair || c.lobes || c.lit || self.aov.is_some() {return None;}
-        let output = self.packed_surface_answer(abi, &[], false)?;
+        let output = self.packed_surface_answer(abi, words, false)?;
         let slots = super::slots(&abi.closure);
         let number = |i: usize| match output.part(i / 4).part(i % 4) {
             Value::Number(n) if (n as f32).is_finite() => Some(n as f32),
@@ -3483,15 +4253,43 @@ impl Program {
         if thin.is_some_and(|v| v != 0.) || transmission.is_some_and(|v| v <= 0.) {
             return Some(BoundaryFacts::NoSolid);
         }
-        if thin? != 0. || transmission? <= 0. { return None; }
-        registry::pack_optical(|name, channel| {
-            let (i, _, _) = slots.iter().filter(|(_, f, _)| f.name == name).nth(channel)?;
-            number(*i)
-        }).map(BoundaryFacts::Optical)
+        if thin? != 0. { return None; }
+        if transmission.is_some_and(|v| v > 0.) {
+            if let Some(words) = registry::pack_optical(|name, channel| {
+                let (i, _, _) = slots.iter().filter(|(_, f, _)| f.name == name).nth(channel)?;
+                number(*i)
+            }) {
+                let tint_one = f32::from_bits(words[registry::OPTICAL_TRANSMISSION_DEPTH as usize]) > 0.
+                    || (0..3).all(|k| f32::from_bits(words[registry::OPTICAL_TRANSMISSION_COLOR as usize + k]) == 1.);
+                let checks = [
+                    Some(tint_one),
+                    field("geometry_opacity").map(|v| v == 1.),
+                    transmission.map(|v| v == 1.),
+                    field("base_metalness").map(|v| v == 0.),
+                    field("coat_weight").map(|v| v == 0.),
+                    field("fuzz_weight").map(|v| v == 0.),
+                    field("thin_film_weight").map(|v| v == 0.),
+                ];
+                let matched_surface = if checks.iter().any(|c| *c == Some(false)) {
+                    Some(false)
+                } else if checks.iter().all(|c| *c == Some(true)) {
+                    Some(true)
+                } else {
+                    None
+                };
+                return Some(BoundaryFacts::Optical { words, matched_surface });
+            }
+        }
+        let ior = field("specular_ior")?;
+        let weight = field("specular_weight")?;
+        let dispersion = field("transmission_dispersion_scale")?;
+        (ior > 0. && ior != 1. && weight == 1. && dispersion == 0.)
+            .then_some(BoundaryFacts::OpaqueSolid)
     }
 
     fn packed_surface_answer(&self, abi: &Abi, words: &[Option<u32>], bound_position: bool) -> Option<Value> {
-        let (module, source_start) = super::validated_program_source(&self.wgsl, abi).ok()?;
+        let parsed = self.parsed_wgsl_source(abi).ok()?;
+        let (module, source_start) = &*parsed;
         let (_, entry) = module.functions.iter().find(|(_,f)| f.name.as_deref() == Some(&self.surface))?;
         if entry.arguments.len() != 3 { return None; }
         // External shader services are signatures in the validation module.
@@ -3503,8 +4301,8 @@ impl Program {
             if !visited.insert(handle.index()) { continue; }
             let f = &module.functions[handle];
             let name = f.name.as_deref()?;
-            if name == MATERIAL_WORD || (bound_position && (name == SAMPLE_IMAGE || unknown_shading_service(name))) { continue; }
-            if module.functions.get_span(handle).to_range()?.start < source_start { return None; }
+            if name == MATERIAL_WORD || name == SAMPLE_IMAGE || unknown_shading_service(name) { continue; }
+            if module.functions.get_span(handle).to_range()?.start < *source_start { return None; }
             calls(&f.body, &mut pending);
         }
         let count = abi.closure_vec4s();
@@ -3514,11 +4312,11 @@ impl Program {
             for (i, field, _) in super::slots(&abi.context) {
                 if field.name == "POSITION" { lanes[i] = Value::NumberRange(-limit, limit); }
             }
-            Value::Parts(lanes.chunks_exact(4).map(|v| Value::Parts(v.to_vec())).collect())
+            Value::Parts(lanes.chunks_exact(4).map(|v| Value::parts(v.to_vec())).collect())
         } else { Value::Unknown };
         let args = [context, Value::Integer(0),
-            Value::Parts(vec![Value::Parts(vec![Value::Unknown; 4]); count])];
-        let (_, state) = evaluate_mode(&module, entry, &args, 0, false, Some(words.into()),
+            Value::parts(vec![Value::parts(vec![Value::Unknown; 4]); count])];
+        let (_, state) = evaluate_mode(module, entry, &args, 0, false, Some(words.into()),
             None, true, true, None, None, None, false, None);
         Some(state.arguments[2].clone())
     }
@@ -3549,7 +4347,7 @@ fn calibration_args(aspect: Value, focus: Value, time: Value, base: Value) -> [V
         Time => time.clone(),
         Base => base.clone(),
         Certificate => Value::Parts(CAMERA_CALIBRATION_FIELDS.iter()
-            .map(|fields| Value::Parts(vec![Value::Number(0.); fields.len()])).collect()),
+            .map(|fields| Value::parts(vec![Value::Number(0.); fields.len()])).collect()),
         Status | InvalidValue => Value::Unknown,
     })
 }
@@ -3604,7 +4402,7 @@ pub(super) fn camera_aperture_possible(module: &naga::Module, entry: &str, words
 
 pub(super) fn camera_unit_weight(module: &naga::Module, entry: &str, words: &[Option<u32>]) -> Result<bool> {
     let function=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry)).context("camera stage bridge missing")?.1;
-    let (_,state)=evaluate(module,function,&[Value::Unknown,Value::Integer(0),Value::Parts(vec![Value::Parts(vec![Value::Number(0.);4]);3])],0,false,Some(words.into()),None,false);
+    let (_,state)=evaluate(module,function,&[Value::Unknown,Value::Integer(0),Value::parts(vec![Value::parts(vec![Value::Number(0.);4]);3])],0,false,Some(words.into()),None,false);
     Ok((0..3).all(|c|state.arguments[2].part(2).part(c)==Value::Number(1.)))
 }
 
@@ -3658,6 +4456,323 @@ mod volume_tests {
         let source="import blender.volume; struct Inputs {}; MediumCoefficients medium(MediumContext c,Inputs i){MediumPoint p={};return principled_volume(p);}";
         let (stages,_)=Compiler::discover().stages(&abi,source,Path::new("production-volume.slang"))?;
         assert!(stages.contains("medium"));
+        Ok(())
+    }
+
+    #[test]
+    fn solid_refractive_boundary_proof_ignores_varying_absorption_color() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let compiler = Compiler::discover();
+        let compile = |name: &str, body: &str| -> Result<Option<BoundaryFacts>> {
+            let source = format!(
+                "struct Inputs {{ float3 base_color; }}; Closure surface(ShadingContext ctx, Inputs inputs) {{ Closure c = {{}}; {body} return c; }}"
+            );
+            let program = compiler.compile_surface(&abi, &source, Path::new(name), "boundarytest")?;
+            Ok(program.constant_boundary(&abi))
+        };
+        assert_eq!(
+            compile("opaque_solid.slang", "c.geometry_opacity=1.; c.geometry_thin_walled=false; c.transmission_weight=0.95; c.specular_ior=1.45; c.specular_weight=1.; c.transmission_color=sqrt(max(inputs.base_color, float3(0.)));")?,
+            Some(BoundaryFacts::OpaqueSolid)
+        );
+        assert!(matches!(
+            compile("constant_optical.slang", "c.geometry_opacity=1.; c.geometry_thin_walled=false; c.transmission_weight=1.; c.specular_ior=1.5; c.specular_weight=1.; c.transmission_color=float3(1.);")?,
+            Some(BoundaryFacts::Optical { .. })
+        ));
+        assert_eq!(
+            compile("unit_ior.slang", "c.geometry_opacity=1.; c.geometry_thin_walled=false; c.transmission_weight=1.; c.specular_ior=1.; c.specular_weight=1.; c.transmission_color=sqrt(max(inputs.base_color, float3(0.)));")?,
+            None
+        );
+        assert_eq!(
+            compile("weighted_spec.slang", "c.geometry_opacity=1.; c.geometry_thin_walled=false; c.transmission_weight=1.; c.specular_ior=1.45; c.specular_weight=0.5; c.transmission_color=sqrt(max(inputs.base_color, float3(0.)));")?,
+            None
+        );
+        assert_eq!(
+            compile("dispersive.slang", "c.geometry_opacity=1.; c.geometry_thin_walled=false; c.transmission_weight=1.; c.specular_ior=1.45; c.specular_weight=1.; c.transmission_dispersion_scale=0.5; c.transmission_color=sqrt(max(inputs.base_color, float3(0.)));")?,
+            None
+        );
+        assert_eq!(
+            compile("thin_sheet.slang", "c.geometry_opacity=1.; c.geometry_thin_walled=true; c.transmission_weight=1.; c.specular_ior=1.45; c.specular_weight=1.;")?,
+            Some(BoundaryFacts::NoSolid)
+        );
+        // Textured thin-walled sheets (e.g. camera filter cards) and bumped glass
+        // with constant optical parameters must still prove NoSolid / Optical.
+        let tex_thin = compiler.compile_surface(
+            &abi,
+            "import vork; struct Inputs { Image tint; Attribute<float2> uv; }; Closure surface(ShadingContext ctx, Inputs inputs) { Closure c = {}; let u = read_attribute(inputs.uv, ctx); c.base_color = sample(inputs.tint, u.value, ctx).rgb; c.geometry_thin_walled = true; c.transmission_weight = 1.; return c; }",
+            Path::new("textured_thin.slang"),
+            "boundarytest",
+        )?;
+        assert_eq!(tex_thin.constant_boundary(&abi), Some(BoundaryFacts::NoSolid));
+        let bumped_glass = compiler.compile_surface(
+            &abi,
+            "import vork; struct Inputs { Image bump_tex; Attribute<float2> uv; }; Closure surface(ShadingContext ctx, Inputs inputs) { Closure c = {}; let u = read_attribute(inputs.uv, ctx); let h = sample(inputs.bump_tex, u.value, ctx).x; c.geometry_normal = normalize(ctx.NORMAL + float3(h, 0., 0.)); c.geometry_thin_walled = false; c.transmission_weight = 1.; c.specular_ior = 1.45; c.specular_weight = 1.; c.transmission_color = float3(1.); return c; }",
+            Path::new("bumped_glass.slang"),
+            "boundarytest",
+        )?;
+        assert!(matches!(bumped_glass.constant_boundary(&abi), Some(BoundaryFacts::Optical { matched_surface: Some(true), .. })));
+        // Static material inputs prove Optical when transmission_color derives from base_color.
+        let param_glass = compiler.compile_surface(
+            &abi,
+            "struct Inputs { float3 base_color; }; Closure surface(ShadingContext ctx, Inputs inputs) { Closure c = {}; c.geometry_opacity=1.; c.geometry_thin_walled=false; c.transmission_weight=1.; c.specular_ior=1.5; c.specular_weight=1.; c.transmission_color=sqrt(max(inputs.base_color, float3(0.))); return c; }",
+            Path::new("param_glass.slang"),
+            "boundarytest",
+        )?;
+        let words = [1.0f32.to_bits(), 0.25f32.to_bits(), 0.5f32.to_bits()];
+        assert!(matches!(param_glass.constant_boundary_for(&abi, &words), Some(BoundaryFacts::Optical { matched_surface: Some(false), .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn surface_grid_effects_skip_sparse_pnanovdb_walk() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let compiler = Compiler::discover();
+        let source = "import vork; import std.grid; struct Inputs { VectorGrid field; }; Closure surface(ShadingContext c, Inputs i) { return unlit(sample_grid(i.field, float3(0))); }";
+        let program = compiler.compile_surface(&abi, source, Path::new("grid-surface.slang"), "gridsurf")?;
+        let words = program.inputs.effect_words(&BTreeMap::from([("field".into(), serde_json::json!({"grid": "field"}))]), &BTreeSet::new())?;
+        let probe = program.effect_probe()?;
+        let caps = probe.capabilities(&words);
+        assert!(caps.emission && caps.constant_emission.is_none());
+        assert!(!caps.opacity);
+        assert!(!program.capabilities.dependencies.time);
+        assert!(!program.capabilities.dependencies.hit_reconstruction);
+        assert_eq!(probe.emission_guide(&words), 1.);
+        assert!(!probe.coverage_varies(&words, false) && !probe.coverage_varies(&words, true));
+        assert_eq!(probe.spectral_requirement(&words), SpectralRequirement::Rgb);
+
+        // Time- and wavelength-dependent lookup coordinates still propagate.
+        let varying_source = "import vork; import std.grid; struct Inputs { VectorGrid field; }; Closure surface(ShadingContext c, Inputs i) { return unlit(sample_grid(i.field, float3(c.time, c.wavelength, 0.))); }";
+        let varying = compiler.compile_surface(&abi, varying_source, Path::new("grid-surface-varying.slang"), "gridsurfvar")?;
+        let varying_words = varying.inputs.effect_words(&BTreeMap::from([("field".into(), serde_json::json!({"grid": "field"}))]), &BTreeSet::new())?;
+        let varying_probe = varying.effect_probe()?;
+        assert!(varying.capabilities.dependencies.time);
+        assert_eq!(varying_probe.spectral_requirement(&varying_words), SpectralRequirement::Camera);
+
+        // Opacity driven by a grid stays conservative (upper bound 1, live coverage),
+        // while a grid read in base_color does not taint unrelated opacity proofs.
+        let opacity_source = "import vork; import std.grid; import std.texture; struct Inputs { FloatGrid field; Image mask; float alpha; }; Closure surface(ShadingContext c, Inputs i) { Closure out = {}; out.base_color = float3(sample_grid(i.field, float3(0))); out.geometry_opacity = i.alpha * texture_sample(i.mask, texture_footprint(c.TEXCOORD_0, c.duv_dx[0], c.duv_dy[0], c), c).a; return out; }";
+        let opacity = compiler.compile_surface(&abi, opacity_source, Path::new("grid-surface-opacity.slang"), "gridsurfop")?;
+        let opacity_probe = opacity.effect_probe()?;
+        let mask_field = opacity.inputs.fields.iter().find(|f| f.name == "mask").unwrap();
+        let grid_field = opacity.inputs.fields.iter().find(|f| f.name == "field").unwrap();
+        assert!(opacity_probe.coverage_reads_word(mask_field.offset as u32));
+        assert!(!opacity_probe.coverage_reads_word(grid_field.offset as u32));
+        let opacity_words = opacity.inputs.effect_words(&BTreeMap::from([
+            ("field".into(), serde_json::json!({"grid": "field"})),
+            ("mask".into(), serde_json::json!({"image": "mask"})),
+            ("alpha".into(), serde_json::json!(0.5)),
+        ]), &BTreeSet::new())?;
+        let bound = opacity_probe.coverage_upper_bound(&opacity_words, &[mask_field.offset]);
+        assert!(bound >= 0.5 && bound < 0.501, "{bound}");
+        assert!(!opacity_probe.coverage_varies(&opacity_words, false));
+
+        let grid_opacity_source = "import vork; import std.grid; struct Inputs { FloatGrid field; }; Closure surface(ShadingContext c, Inputs i) { Closure out = {}; out.geometry_opacity = sample_grid(i.field, float3(0)); return out; }";
+        let grid_opacity = compiler.compile_surface(&abi, grid_opacity_source, Path::new("grid-opacity.slang"), "gridop")?;
+        let grid_opacity_words = grid_opacity.inputs.effect_words(&BTreeMap::from([("field".into(), serde_json::json!({"grid": "field"}))]), &BTreeSet::new())?;
+        let grid_opacity_probe = grid_opacity.effect_probe()?;
+        assert!(grid_opacity_probe.capabilities(&grid_opacity_words).opacity);
+        assert_eq!(grid_opacity_probe.coverage_upper_bound(&grid_opacity_words, &[]), 1.);
+        assert!(grid_opacity_probe.coverage_varies(&grid_opacity_words, false));
+        Ok(())
+    }
+
+    #[test]
+    fn grid_endpoint_short_circuit_handles_pointer_headers_and_word_probes() -> Result<()> {
+        // Synthetic body whose sparse path has an unbounded loop: if evaluation
+        // ever entered the body, certified/query_bounds would record a failure.
+        let wgsl = format!(
+            "fn {MATERIAL_WORD}(i: u32) -> u32 {{ return i; }}
+             fn vork_grid_endpoint_0(slot: u32, pos: vec3<f32>, ty: u32) -> vec3<f32> {{
+                 var x = pos.x;
+                 loop {{ if x > 1e30 {{ break; }} x = x + 1.0; }}
+                 return vec3<f32>(x);
+             }}
+             fn entry(p: vec3<f32>, t: f32, base: u32, world: vec3<f32>) -> vec3<f32> {{
+                 let slot = {MATERIAL_WORD}(base);
+                 return vork_grid_endpoint_0(slot, p, 1u);
+             }}"
+        );
+        let module = naga::front::wgsl::parse_str(&wgsl)?;
+        let entry = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("entry")).unwrap().1;
+
+        // WordAddresses probe fails closed (None) on dynamic grid payload reads.
+        let words_probe = resource_reads(&module, entry, &[Value::Unknown, Value::Unknown, Value::Integer(0), Value::Unknown], ResourceProbe::WordAddresses);
+        assert_eq!(words_probe, None);
+
+        // Certified evaluation resolves SPARSE_GRID_POINTER_TAG -> dense header range.
+        let words: Vec<Option<u32>> = vec![
+            Some(1),                                // base[0] -> pointer record at slot 1
+            Some(registry::SPARSE_GRID_POINTER_TAG),// slot 1: pointer tag
+            Some(2),                                // slot 2: relative offset +2 -> slot 3
+            Some(u32::MAX), Some(2), Some(2), Some(2), Some(0.25f32.to_bits()), Some(1.5f32.to_bits()),
+        ];
+        let (value, state) = evaluate(&module, entry, &[Value::parts(vec![Value::NumberRange(-1., 1.); 3]), Value::NumberRange(0., 1.), Value::Integer(0), Value::Position], 0, false, Some(words.into()), None, true);
+        assert!(state.proof_failures.lock().unwrap().is_empty());
+        assert_eq!(value, Value::parts(vec![Value::NumberRange(0., 1.5); 3]));
+
+        // Non-dense header in certified mode returns Unknown without entering the body.
+        let sparse_words: Vec<Option<u32>> = vec![Some(1), Some(128)];
+        let (value, state) = evaluate(&module, entry, &[Value::parts(vec![Value::NumberRange(-1., 1.); 3]), Value::NumberRange(0., 1.), Value::Integer(0), Value::Position], 0, false, Some(sparse_words.into()), None, true);
+        assert!(state.proof_failures.lock().unwrap().is_empty());
+        assert_eq!(value, Value::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn switch_fall_through_preserves_exact_and_merged_paths() -> Result<()> {
+        // WGSL grouped labels (`case 0, 1, 2:`) lower to consecutive
+        // `fall_through: true` empty cases followed by a `fall_through: false` body.
+        let wgsl = "
+            fn grouped(sel: i32) -> i32 {
+                var out: i32 = 0;
+                switch (sel) {
+                    case 0, 1, 2: {
+                        out = 10;
+                        if (sel == 1) { out = 20; }
+                        if (sel == 2) { out = 30; }
+                    }
+                    case 3: { out = 40; }
+                    default: { out = 50; }
+                }
+                return out;
+            }
+        ";
+        let module = naga::front::wgsl::parse_str(wgsl)?;
+        let grouped = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("grouped")).unwrap().1;
+        for (sel, expected) in [(0, 10), (1, 20), (2, 30), (3, 40), (99, 50)] {
+            let (value, _) = evaluate(&module, grouped, &[Value::Integer(sel)], 0, false, None, None, false);
+            assert_eq!(value, Value::Integer(expected), "sel={sel}");
+        }
+        let live = Some(Live { volume_guide: false, emission_guide: false, unit_alpha_words: None, texels: false, wavelength: true, query_bounds: false });
+        let (dynamic, _) = evaluate(&module, grouped, &[Value::Unknown], 0, false, None, live.clone(), false);
+        assert_eq!(dynamic, Value::IntegerRange(10, 50));
+        assert!(!dynamic.time());
+
+        // Hand-build non-empty `fall_through: true` cases (including `break`
+        // and conditional `break` stopping fall-through) and a switch without `Default`.
+        let mut custom = naga::Module::default();
+        let i32_ty = custom.types.insert(naga::Type { name: None, inner: naga::TypeInner::Scalar(naga::Scalar::I32) }, naga::Span::UNDEFINED);
+        let bool_ty = custom.types.insert(naga::Type { name: None, inner: naga::TypeInner::Scalar(naga::Scalar::BOOL) }, naga::Span::UNDEFINED);
+
+        let build_fallthrough_fn = |with_default: bool, break_on_cond: bool| -> naga::Function {
+            let mut f = naga::Function {
+                name: Some("ft".into()),
+                arguments: vec![
+                    naga::FunctionArgument { name: Some("sel".into()), ty: i32_ty, binding: None },
+                    naga::FunctionArgument { name: Some("stop".into()), ty: bool_ty, binding: None },
+                ],
+                result: Some(naga::FunctionResult { ty: i32_ty, binding: None }),
+                ..Default::default()
+            };
+            let local = f.local_variables.append(naga::LocalVariable { name: Some("x".into()), ty: i32_ty, init: None }, naga::Span::UNDEFINED);
+            let sel_expr = f.expressions.append(E::FunctionArgument(0), naga::Span::UNDEFINED);
+            let stop_expr = f.expressions.append(E::FunctionArgument(1), naga::Span::UNDEFINED);
+            let x_ptr = f.expressions.append(E::LocalVariable(local), naga::Span::UNDEFINED);
+            let c1 = f.expressions.append(E::Literal(naga::Literal::I32(1)), naga::Span::UNDEFINED);
+            let c10 = f.expressions.append(E::Literal(naga::Literal::I32(10)), naga::Span::UNDEFINED);
+            let load_x = f.expressions.append(E::Load { pointer: x_ptr }, naga::Span::UNDEFINED);
+            let add_10 = f.expressions.append(E::Binary { op: naga::BinaryOperator::Add, left: load_x, right: c10 }, naga::Span::UNDEFINED);
+            let load_final = f.expressions.append(E::Load { pointer: x_ptr }, naga::Span::UNDEFINED);
+
+            let mut case0_body = naga::Block::new();
+            case0_body.push(S::Store { pointer: x_ptr, value: c1 }, naga::Span::UNDEFINED);
+            if break_on_cond {
+                let mut accept = naga::Block::new();
+                accept.push(S::Break, naga::Span::UNDEFINED);
+                case0_body.push(S::If { condition: stop_expr, accept, reject: naga::Block::new() }, naga::Span::UNDEFINED);
+            }
+            let mut case1_body = naga::Block::new();
+            case1_body.push(S::Emit(naga::Range::new_from_bounds(load_x, add_10)), naga::Span::UNDEFINED);
+            case1_body.push(S::Store { pointer: x_ptr, value: add_10 }, naga::Span::UNDEFINED);
+
+            let mut cases = vec![
+                naga::SwitchCase { value: naga::SwitchValue::I32(0), body: case0_body, fall_through: true },
+                naga::SwitchCase { value: naga::SwitchValue::I32(1), body: case1_body, fall_through: false },
+            ];
+            if with_default {
+                cases.push(naga::SwitchCase { value: naga::SwitchValue::Default, body: naga::Block::new(), fall_through: false });
+            }
+            f.body.push(S::Switch { selector: sel_expr, cases }, naga::Span::UNDEFINED);
+            f.body.push(S::Emit(naga::Range::new_from_bounds(load_final, load_final)), naga::Span::UNDEFINED);
+            f.body.push(S::Return { value: Some(load_final) }, naga::Span::UNDEFINED);
+            f
+        };
+
+        let ft_default = build_fallthrough_fn(true, false);
+        assert_eq!(evaluate(&custom, &ft_default, &[Value::Integer(0), Value::Bool(false)], 0, false, None, None, false).0, Value::Integer(11));
+        assert_eq!(evaluate(&custom, &ft_default, &[Value::Integer(1), Value::Bool(false)], 0, false, None, None, false).0, Value::Integer(10));
+        assert_eq!(evaluate(&custom, &ft_default, &[Value::Integer(9), Value::Bool(false)], 0, false, None, None, false).0, Value::Integer(0));
+        assert_eq!(evaluate(&custom, &ft_default, &[Value::Unknown, Value::Bool(false)], 0, false, None, None, false).0, Value::IntegerRange(0, 11));
+
+        let ft_cond_break = build_fallthrough_fn(true, true);
+        assert_eq!(evaluate(&custom, &ft_cond_break, &[Value::Integer(0), Value::Bool(true)], 0, false, None, None, false).0, Value::Integer(1));
+        assert_eq!(evaluate(&custom, &ft_cond_break, &[Value::Integer(0), Value::Bool(false)], 0, false, None, None, false).0, Value::Integer(11));
+        // Unknown conditional break vs fall-through still fails closed conservatively.
+        assert_eq!(evaluate(&custom, &ft_cond_break, &[Value::Integer(0), Value::Unknown], 0, false, None, live, false).0, Value::Time);
+
+        let ft_no_default = build_fallthrough_fn(false, false);
+        assert_eq!(evaluate(&custom, &ft_no_default, &[Value::Integer(9), Value::Bool(false)], 0, false, None, None, false).0, Value::Integer(0));
+        assert_eq!(evaluate(&custom, &ft_no_default, &[Value::Unknown, Value::Bool(false)], 0, false, None, None, false).0, Value::IntegerRange(0, 11));
+        Ok(())
+    }
+
+    #[test]
+    fn std_color_mix_grouped_modes_stay_rgb_and_preserve_effects() -> Result<()> {
+        let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: openpbr_fields() };
+        let compiler = Compiler::discover();
+        for mode in ["Hue", "Saturation", "Color", "Value", "Overlay", "Mix"] {
+            let source = format!(
+                "import std.color; import vork;
+                 struct Inputs {{ float3 a = float3(0.5); float3 b = float3(0.2); }};
+                 Closure surface(ShadingContext ctx, Inputs inp) {{
+                     Closure c = {{}};
+                     c.base_color = mix(inp.a, inp.b, 0.5, BlendMode.{mode}, true, false);
+                     c.geometry_opacity = 0.5;
+                     return c;
+                 }}"
+            );
+            let program = compiler.compile_surface(&abi, &source, Path::new("mix_mode.slang"), "mixmode")?;
+            let words = program.inputs.effect_words(&BTreeMap::new(), &BTreeSet::new())?;
+            let probe = program.effect_probe()?;
+            assert_eq!(probe.spectral_requirement(&[]), SpectralRequirement::Rgb, "unbounded mode={mode}");
+            assert_eq!(probe.spectral_requirement(&words), SpectralRequirement::Rgb, "bound mode={mode}");
+            let caps = probe.capabilities(&words);
+            assert!(!caps.emission && !caps.transmission && caps.opacity, "caps mode={mode}: {caps:?}");
+            let bound = probe.coverage_upper_bound(&words, &[]);
+            assert!((bound - 0.5).abs() < 1e-4, "coverage_upper_bound mode={mode}: {bound}");
+            assert!(!probe.coverage_varies(&words, false), "coverage_varies mode={mode}");
+        }
+
+        // Dynamic BlendMode input also evaluates through the grouped switch without bailing out.
+        let dynamic_source = "
+            import std.color; import vork;
+            struct Inputs { float3 a = float3(0.5); float3 b = float3(0.2); int mode = 17; };
+            Closure surface(ShadingContext ctx, Inputs inp) {
+                Closure c = {};
+                c.base_color = mix(inp.a, inp.b, 0.5, BlendMode(inp.mode), true, false);
+                c.geometry_opacity = 0.5;
+                return c;
+            }";
+        let dynamic = compiler.compile_surface(&abi, dynamic_source, Path::new("mix_dynamic.slang"), "mixdyn")?;
+        let dynamic_words = dynamic.inputs.effect_words(&BTreeMap::new(), &BTreeSet::new())?;
+        let dynamic_probe = dynamic.effect_probe()?;
+        assert_eq!(dynamic_probe.spectral_requirement(&[]), SpectralRequirement::Rgb);
+        assert_eq!(dynamic_probe.spectral_requirement(&dynamic_words), SpectralRequirement::Rgb);
+        let dynamic_bound = dynamic_probe.coverage_upper_bound(&dynamic_words, &[]);
+        assert!((dynamic_bound - 0.5).abs() < 1e-4, "{dynamic_bound}");
+        assert!(!dynamic_probe.coverage_varies(&dynamic_words, false));
+
+        // Actual wavelength dependence flowing through BlendMode.Color is still detected.
+        let spectral_source = "
+            import std.color; import vork;
+            struct Inputs { float3 b = float3(0.2); };
+            Closure surface(ShadingContext ctx, Inputs inp) {
+                Closure c = {};
+                c.base_color = mix(float3(ctx.wavelength), inp.b, 0.5, BlendMode.Color, true, false);
+                return c;
+            }";
+        let spectral = compiler.compile_surface(&abi, spectral_source, Path::new("mix_spectral.slang"), "mixspec")?;
+        let spectral_words = spectral.inputs.effect_words(&BTreeMap::new(), &BTreeSet::new())?;
+        assert_eq!(spectral.effect_probe()?.spectral_requirement(&spectral_words), SpectralRequirement::Camera);
         Ok(())
     }
 }

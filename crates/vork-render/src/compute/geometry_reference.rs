@@ -3,6 +3,9 @@
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Words per geometry reference header row in `vork_reference_words`.
+pub(crate) const HEADER_WORDS: usize = 28;
+
 /// Dynamic portion of a reference row, following its four geometry words.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -13,29 +16,6 @@ pub(crate) struct ColliderFrame {
 }
 const _: () = assert!(size_of::<ColliderFrame>() == 64);
 
-/// The installed geometry reference needs a draw for each bound node.
-pub(crate) fn validate_rigid_colliders(scene: &vork_scene::v2::Scene) -> Result<()> {
-    use vork_scene::v2::NodeKind;
-    let mut nodes = BTreeSet::new();
-    scene.visit_space_nodes(|node, _| {
-        if matches!(node.kind, NodeKind::Mesh { .. }) {
-            nodes.insert(node.name.as_str());
-        }
-    });
-    for record in scene.simulation.iter().flat_map(|sim| &sim.solvers) {
-        if record.library != "sim/rigid" {
-            continue;
-        }
-        for collider in record.options.get("collider").and_then(serde_json::Value::as_array)
-            .into_iter().flatten()
-        {
-            let name = collider["node"].as_str().context("bind each collider to a mesh node")?;
-            ensure!(nodes.contains(name), "collider node {name:?}: name a mesh node");
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn names(scene: &vork_scene::v2::Scene) -> BTreeSet<String> {
     scene.compute_materials()
         .flat_map(|(_, material, _)| targets(material))
@@ -44,9 +24,10 @@ pub(crate) fn names(scene: &vork_scene::v2::Scene) -> BTreeSet<String> {
 }
 
 pub(crate) fn targets(material: &vork_scene::v2::Material) -> impl Iterator<Item = &String> {
-    material.inputs.values().filter_map(|input| match input {
-        vork_scene::v2::Input::Geometry(binding) => Some(&binding.geometry),
-        _ => None,
+    material.inputs.values().flat_map(|input| match input {
+        vork_scene::v2::Input::Geometry(binding) => std::slice::from_ref(&binding.geometry),
+        vork_scene::v2::Input::Geometries(binding) => binding.geometries.as_slice(),
+        _ => &[],
     })
 }
 pub(crate) fn handle(scene: &vork_scene::v2::Scene, name: &str) -> Result<u32> {
@@ -216,10 +197,12 @@ pub(crate) fn validate_dependencies(
         );
         let targets = programs.iter().map(|name| &scene.materials[name])
             .flat_map(|material| material.inputs.values())
-            .filter_map(|input| match input {
-                vork_scene::v2::Input::Geometry(binding) => Some(binding.geometry.clone()),
-                _ => None,
+            .flat_map(|input| match input {
+                vork_scene::v2::Input::Geometry(binding) => std::slice::from_ref(&binding.geometry),
+                vork_scene::v2::Input::Geometries(binding) => binding.geometries.as_slice(),
+                _ => &[],
             })
+            .cloned()
             .collect();
         graph.insert(node.node.name.clone(), targets);
     }
@@ -259,17 +242,18 @@ pub(crate) fn header(binding: u32, count_record: usize, endpoint: Option<u32>) -
     let stride = DeformedVertex::WORDS;
     let normal = DeformedVertex::NORMAL_WORD;
     let residual_word = 4 + std::mem::offset_of!(ColliderFrame, translation_residual) / 4;
+    let header_words = HEADER_WORDS;
     let mut header = format!(
         r#"
 [[vk::binding({binding},0)]] StructuredBuffer<uint> vork_reference_words;
-uint _vork_geometry_word(Geometry g,uint offset) {{if(vork_slot(g)>=vork_binding_record({count_record}u).x) return 0u; return vork_reference_words[vork_slot(g)*24u+offset];}}
+uint _vork_geometry_word(Geometry g,uint offset) {{if(vork_slot(g)>=vork_binding_record({count_record}u).x) return 0u; return vork_reference_words[vork_slot(g)*{header_words}u+offset];}}
 uint geometry_vertex_count(Geometry g) {{return _vork_geometry_word(g,0u);}}
 uint geometry_object_id(Geometry g) {{return _vork_geometry_word(g,20u);}}
 uint geometry_source_vertex_load(Geometry g,uint i) {{return i<geometry_vertex_count(g) ? i : 0xffffffffu;}}
 uint geometry_triangle_count(Geometry g) {{return _vork_geometry_word(g,1u);}}
 float3 _vork_geometry_position(StructuredBuffer<uint> words,Geometry g,uint i) {{
     if(vork_slot(g)>=vork_binding_record({count_record}u).x) return float3(0.);
-    let row=vork_slot(g)*24u;
+    let row=vork_slot(g)*{header_words}u;
     if(i>=words[row]) return float3(0.);
     let at=words[row+2u]+i*{stride}u;
     return asfloat(uint3(words[at],words[at+1u],words[at+2u]));
@@ -281,6 +265,48 @@ float3 _vork_decode_rest_position(uint3 words) {{
         case wgsl: __intrinsic_asm "vork_decode_rest_position($0)";
         default: return asfloat(words);
     }}
+}}
+float _vork_decode_surface_area(uint word) {{
+    __target_switch {{
+        case wgsl: __intrinsic_asm "vork_decode_surface_area($0)";
+        default: return asfloat(word);
+    }}
+}}
+uint _vork_geometry_cdf_pick(uint base,uint count,float total,float u) {{
+    float target=u*total;
+    bool strict=target<total;
+    uint lo=0u;
+    uint hi=count-1u;
+    while(lo<hi) {{
+        uint mid=lo+((hi-lo)>>1u);
+        float v=_vork_decode_surface_area(vork_reference_words[base+mid]);
+        if(strict ? (v<=target) : (v<total)) lo=mid+1u;
+        else hi=mid;
+    }}
+    return lo;
+}}
+bool _vork_geometry_sample_area_face(Geometry g,float3 u,out uint face) {{
+    uint faces=geometry_triangle_count(g);
+    uint face_base=_vork_geometry_word(g,24u);
+    uint block_base=_vork_geometry_word(g,25u);
+    uint super_base=_vork_geometry_word(g,26u);
+    if(faces==0u || face_base==0u || block_base==0u || super_base==0u) {{face=0u; return false;}}
+    uint blocks=((faces-1u)>>8u)+1u;
+    uint supers=((blocks-1u)>>8u)+1u;
+    float total=_vork_decode_surface_area(vork_reference_words[super_base+supers-1u]);
+    if(!(total>0.) || !isfinite(total)) {{face=0u; return false;}}
+    uint s=_vork_geometry_cdf_pick(super_base,supers,total,u.x);
+    uint block_start=s<<8u;
+    uint block_count=min(256u,blocks-block_start);
+    float block_total=_vork_decode_surface_area(vork_reference_words[block_base+block_start+block_count-1u]);
+    if(!(block_total>0.) || !isfinite(block_total)) {{face=0u; return false;}}
+    uint b=block_start+_vork_geometry_cdf_pick(block_base+block_start,block_count,block_total,u.y);
+    uint face_start=b<<8u;
+    uint face_count=min(256u,faces-face_start);
+    float face_total=_vork_decode_surface_area(vork_reference_words[face_base+face_start+face_count-1u]);
+    if(!(face_total>0.) || !isfinite(face_total)) {{face=0u; return false;}}
+    face=face_start+_vork_geometry_cdf_pick(face_base+face_start,face_count,face_total,u.z);
+    return true;
 }}
 float3 geometry_rest_position(Geometry g,uint i) {{
     if(i>=geometry_vertex_count(g) || _vork_geometry_word(g,23u)==0u) return float3(0.);
@@ -308,7 +334,7 @@ float3 geometry_skin_point(Geometry g,uint joint,float3 p) {{
 }}
 float3 _vork_geometry_matrix_column(StructuredBuffer<uint> words,Geometry g,uint column) {{
     if(vork_slot(g)>=vork_binding_record({count_record}u).x) return float3(0.);
-    let at=vork_slot(g)*24u+4u+column*3u;
+    let at=vork_slot(g)*{header_words}u+4u+column*3u;
     return asfloat(uint3(words[at],words[at+1u],words[at+2u]));
 }}
 float3 _vork_geometry_direction_to_world(StructuredBuffer<uint> words,Geometry g,float3 direction) {{
@@ -348,6 +374,16 @@ float3 _vork_geometry_tick_end_direction(Geometry g,float3 direction) {{
     header
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AreaTable {
+    pub faces: u32,
+    pub blocks: u32,
+    pub supers: u32,
+    pub face_word: u32,
+    pub block_word: u32,
+    pub super_word: u32,
+}
+
 pub(crate) struct Reference {
     pub object: u32,
     pub root: install::MeshRoot,
@@ -355,6 +391,7 @@ pub(crate) struct Reference {
     pub vertex_word: u32,
     pub palette_word: u32,
     pub count: u32,
+    pub area: Option<AreaTable>,
 }
 pub(crate) struct Table {
     pub buffer: wgpu::Buffer,
@@ -424,13 +461,14 @@ impl Table {
         draws: &[install::Draw],
         active: &BTreeSet<String>,
         rest_targets: &BTreeSet<String>,
+        area_targets: &BTreeSet<String>,
     ) -> Result<Option<Self>> {
         validate_dependencies(scene, nodes)?;
         let names = names(scene);
         if active.is_empty() {
             return Ok(None);
         }
-        let mut words = vec![0; names.len() * 24];
+        let mut words = vec![0; names.len() * HEADER_WORDS];
         let mut references = Vec::new();
         let mut static_vertices = BTreeMap::new();
         let mut topology = BTreeMap::new();
@@ -510,13 +548,13 @@ impl Table {
                 topology.insert(geometry, range);
                 range
             };
-            words[index * 24..index * 24 + 4].copy_from_slice(&[
+            words[index * HEADER_WORDS..index * HEADER_WORDS + 4].copy_from_slice(&[
                 count,
                 triangle_count,
                 vertex_word,
                 triangle_word,
             ]);
-            words[index * 24 + 20] = object;
+            words[index * HEADER_WORDS + 20] = object;
             for material in scene.materials.values().filter(|m| matches!(m.inputs.get("body"), Some(vork_scene::v2::Input::Geometry(g)) if g.geometry == *name)) {
                 let Some(program) = scene.programs.get(&material.program) else { continue };
                 if program.source.as_deref() == Some(vork_std::SURFACE_CURVES_PROGRAM) {
@@ -536,13 +574,29 @@ impl Table {
                         *entry.insert(offset)
                     }
                 };
-                words[index * 24 + 23] = offset;
+                words[index * HEADER_WORDS + 23] = offset;
             }
+            let area = if area_targets.contains(name) && triangle_count > 0 {
+                let blocks = triangle_count.div_ceil(256);
+                let supers = blocks.div_ceil(256);
+                let face_word = u32::try_from(words.len())?;
+                words.resize(words.len().checked_add(triangle_count as usize).context("surface area CDF exceeds addressable words")?, 0);
+                let block_word = u32::try_from(words.len())?;
+                words.resize(words.len().checked_add(blocks as usize).context("surface area block CDF exceeds addressable words")?, 0);
+                let super_word = u32::try_from(words.len())?;
+                words.resize(words.len().checked_add(supers as usize).context("surface area superblock CDF exceeds addressable words")?, 0);
+                words[index * HEADER_WORDS + 24] = face_word;
+                words[index * HEADER_WORDS + 25] = block_word;
+                words[index * HEADER_WORDS + 26] = super_word;
+                Some(AreaTable { faces: triangle_count, blocks, supers, face_word, block_word, super_word })
+            } else {
+                None
+            };
             let palette_word = u32::try_from(words.len())?;
             let joints = skin.as_ref().map_or(0, |s| s.joints.len());
             validate_skin_curve_bindings(scene, decoded, name, joints)?;
-            words[index * 24 + 21] = u32::try_from(joints)?;
-            words[index * 24 + 22] = palette_word;
+            words[index * HEADER_WORDS + 21] = u32::try_from(joints)?;
+            words[index * HEADER_WORDS + 22] = palette_word;
             for _ in 0..joints {
                 words.extend(Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
             }
@@ -553,6 +607,7 @@ impl Table {
                 slot: index,
                 vertex_word,
                 count,
+                area,
             });
         }
         let bytes = words.len() as u64 * 4;
@@ -570,7 +625,7 @@ impl Table {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         );
         references.sort_by(|a, b| a.root.time_offset.total_cmp(&b.root.time_offset));
-        let headers = words[..names.len() * 24].to_vec();
+        let headers = words[..names.len() * HEADER_WORDS].to_vec();
         Ok(Some(Self { buffer, references, headers, content }))
     }
 }

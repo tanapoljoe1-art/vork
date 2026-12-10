@@ -39,7 +39,6 @@ const SHARED_EXECUTOR_FILES: &[&str] = &[
     "src/targets.rs",
     "src/rt.rs",
     "src/object_abi.rs",
-    "src/rigid_publication.rs",
 ];
 
 pub(crate) fn hash_executor(root: &Path, hash: &mut blake3::Hasher) {

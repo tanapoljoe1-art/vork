@@ -1,15 +1,17 @@
-// backdrop-adjust — (native-only; hand-authored, no TS-renderer twin).
+// backdrop-adjust — hand-authored backdrop adjustment pass.
 //
-// The adjustment backdrop kinds (docs/design/adjustment-layers.md): Photoshop's adjustment layers as a backdrop
-// effect on a fill-less layer. One pass over a backdrop split's copied region (moda-engine backdrop/exec.rs,
-// `BackdropOp::Adjust`), then the ordinary backdrop composite (the layer's outline, opacity, blend and mask).
+// Adjustment backdrop kinds (levels, curves, brightness/contrast, hue/saturation,
+// colour balance, vibrance, invert, desaturate, gradient map, channel mixer): one
+// pass over a backdrop split's copied region (moda-engine backdrop/exec.rs,
+// `BackdropOp::Adjust`), then the ordinary backdrop composite (outline, opacity,
+// blend and mask).
 //
-// It mirrors moda-paint's point kernels (native/crates/moda-paint/src/filter/point.rs) on the same 8-bit gamma
-// values, so a live adjustment equals the destructive one (`paint.adjust`):
-//   - the separable kinds (levels, curves, brightness / contrast, invert) read the lookup tables moda-color builds
-//     for both (row 0 of `uLut`), indexed by the exact 8-bit value: byte-identical;
-//   - desaturate, gradient map (row 1 of `uLut`) and the channel mixer are integer maths: byte-identical;
-//   - hue / saturation, colour balance and vibrance are the same float formulas in f32: within ±1.
+// Operates on 8-bit gamma values using the deterministic tables in `moda-color`:
+//   - the separable kinds (levels, curves, brightness / contrast, invert) read
+//     the lookup tables built by `moda-color` (row 0 of `uLut`), indexed by the
+//     exact 8-bit value;
+//   - desaturate, gradient map (row 1 of `uLut`) and the channel mixer use integer maths;
+//   - hue / saturation, colour balance and vibrance evaluate the float formulas in f32.
 // Colour is straight: the premultiplied sample is divided by alpha (exact for opaque pixels), adjusted, and
 // premultiplied again; alpha is kept and transparent pixels are left alone.
 
@@ -101,7 +103,7 @@ fn hslToRgb(h: f32, s: f32, l: f32) -> vec3<f32> {
   return vec3<f32>(hueChannel(p, q, h + 1.0 / 3.0), hueChannel(p, q, h), hueChannel(p, q, h - 1.0 / 3.0));
 }
 
-// The 8-bit value moda-paint would store for a 0..1 float: floor(v · 255 + 0.5), clamped.
+// The 8-bit encoded value for a 0..1 float: floor(v · 255 + 0.5), clamped.
 fn store8(v: vec3<f32>) -> vec3<u32> {
   return vec3<u32>(clamp(floor(v * 255.0 + 0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
 }
@@ -204,7 +206,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   if (src.a <= 0.0) {
     return vec4<f32>(0.0);
   }
-  // Straight 8-bit colour, as moda-paint's kernels see it.
+  // Straight 8-bit colour for adjustment evaluation.
   let c = vec3<u32>(clamp(floor(src.rgb / src.a * 255.0 + 0.5), vec3<f32>(0.0), vec3<f32>(255.0)));
   let o = adjust(c);
   return vec4<f32>(vec3<f32>(o) / 255.0 * src.a, src.a);

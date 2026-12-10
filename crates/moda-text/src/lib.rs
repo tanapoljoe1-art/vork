@@ -3,10 +3,10 @@
 //!
 //! ```text
 //! htmlContent
-//!   └─ parse (html5ever, parser.ts semantics)                 parser.rs
-//!       └─ runs + emoji split (parserRuns.ts/emoji.ts)        runs.rs / emoji.rs
-//!           └─ variant snapping (resolveRunVariant.ts)        runs.rs / catalog.rs
-//!               └─ greedy wrap (layout.ts)                    wrap.rs / measure.rs
+//!   └─ parse (html5ever)                                      parser.rs
+//!       └─ runs + emoji split                                 runs.rs / emoji.rs
+//!           └─ variant snapping                               runs.rs / catalog.rs
+//!               └─ greedy wrap                                wrap.rs / measure.rs
 //!                   └─ baselines/lists/bullets/positions      line_metrics.rs / positioning.rs
 //!                       └─ per-node layout + glyph outlines   vector/
 //! ```
@@ -45,8 +45,6 @@ pub mod paragraph_direction;
 pub mod paragraph_format;
 pub mod paragraph_layout;
 pub mod parser;
-/// Moved to the `moda-plain-text` crate (moda-motion needs it without the text engine); re-exported here.
-pub use moda_plain_text as plain_text;
 pub mod positioning;
 pub mod ruby;
 pub mod run_fill;

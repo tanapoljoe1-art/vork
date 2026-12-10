@@ -1,4 +1,4 @@
-//! A layer's filled outline as flat contours, in its own coordinates, for extrusion (motion-model.md §12.6 phase 2).
+//! A layer's filled outline as flat contours, in its own coordinates, for extrusion.
 //!
 //! Shapes (rectangles with their corner radii, ellipses with their arcs, polygons, stars and paths) come from the renderer's own path builders; text from the vector text engine's glyph outlines, a fill
 //! per colour run; a group or frame is its children's outlines through their transforms, each in its own colour.

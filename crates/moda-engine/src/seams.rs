@@ -1,19 +1,7 @@
-//! seams.rs — the cross-track interface contract of moda-engine.
+//! seams.rs — the cross-module render IR and GPU instance ABI types of `moda-engine`.
 //!
-//! ============================================================================
-//! FROZEN AT M1 EXIT (DECISION.md tripwire #5; PLAN.md §0 rule 4).
-//!
-//! Changes after M1 require a recorded interface-change note and sign-off from
-//! all in-flight track owners (M2 tess, M3a text, M3b paint, M3c assets,
-//! M3d effects, M3e backdrop, M3f shader runtime). Read SEAMS.md (same dir)
-//! for the prose contract; this file is the compilable version of it.
-//! ============================================================================
-//!
-//! Normative sources are cited per type. "Production" = the TS WebGPU renderer
-//! under `renderers/webgpu/` at repo root; manifest = the M0a extraction
-//! manifest (`moda_shaders::manifest()`), which is the ONLY authority for
-//! blend/depth state, packing offsets and pinned constants — never hand-code
-//! those (DECISION §1.3, S10).
+//! The shader manifest (`moda_shaders::manifest()`) is the single authority for
+//! blend/depth state, packing offsets, and pinned constants.
 
 use bytemuck::{Pod, Zeroable};
 
@@ -24,17 +12,14 @@ use bytemuck::{Pod, Zeroable};
 /// Mask bind group index for path-solid / path-gradient pipelines
 /// (`manifest.pinned_constants.mask_bind_group_index.default`).
 pub const MASK_BIND_GROUP_INDEX: u32 = 2;
-/// Mask bind group index for pattern / image-backed procedural pipelines
-/// (`manifest.pinned_constants.mask_bind_group_index.image_backed`).
-pub const MASK_BIND_GROUP_INDEX_IMAGE_BACKED: u32 = 3;
 
-/// Fractional z bumps (render-semantics.md §1.4). The render z-counter is
-/// integer per leaf; these offsets place secondary items inside a bucket gap.
-/// shape/connector text: `WebGPUShapeSystem.renderShapeText(z + 0.5)`.
+/// Fractional z bumps. The render z-counter is integer per leaf; these offsets
+/// place secondary items inside a bucket gap.
+/// Shape/connector text offset.
 pub const SHAPE_TEXT_Z_OFFSET: f64 = 0.5;
-/// arrowhead paths (`WebGPUShapeSystem.ts:942`).
+/// Arrowhead path offset.
 pub const ARROWHEAD_Z_OFFSET: f64 = 0.25;
-/// inner-shadow quads (`WebGPUPathRenderer.ts INNER_SHADOW_Z_OFFSET`).
+/// Inner-shadow quad offset.
 pub const INNER_SHADOW_Z_OFFSET: f64 = 0.5;
 
 // ---------------------------------------------------------------------------
@@ -45,30 +30,28 @@ pub const INNER_SHADOW_Z_OFFSET: f64 = 0.5;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct PaintInstance {
-    /// offset 0 floats — column-major model matrix (`affineToMatrix4x4`,
-    /// `core/scene/affineTransform.ts:123-125`).
+    /// offset 0 floats — column-major model matrix.
     pub model_matrix: [f32; 16],
     /// offset 16 floats — fill rgba, straight (non-premultiplied); alpha
-    /// already multiplied by node opacity (`WebGPUPathRenderer.ts:1480`).
+    /// already multiplied by node opacity.
     pub fill_color: [f32; 4],
     /// offset 20 floats — stroke rgba, straight; alpha × node opacity.
     pub stroke_color: [f32; 4],
-    /// offset 24 floats — [vertexOffset, vertexCount, strokeWidth, depth]
-    /// (`WebGPUPathRenderer.ts:1482`); depth from `depth::linear_depth`.
+    /// offset 24 floats — `[vertexOffset, vertexCount, strokeWidth, depth]`;
+    /// depth from `depth::linear_depth`.
     pub path_info: [f32; 4],
-    /// offset 28 floats — tessellated geometry bounds [x, y, w, h] in node-
-    /// local space, INCLUDING stroke (`WebGPUPathRenderer.ts:1707-1713`).
+    /// offset 28 floats — tessellated geometry bounds `[x, y, w, h]` in
+    /// node-local space, including stroke.
     pub bounds: [f32; 4],
-    /// offset 32 floats — page clip rect [x, y, w, h] in canvas space;
-    /// `INFINITE_CLIP` for floating nodes (`renderers/webgpu/utils/
-    /// transientOrigin.ts:4-9` — sentinel 9_999_999).
+    /// offset 32 floats — page clip rect `[x, y, w, h]` in canvas space;
+    /// `INFINITE_CLIP` for floating nodes (sentinel `9_999_999`).
     pub page_clip_bounds: [f32; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<PaintInstance>() == 144);
 
-/// The paint and clipping portion of the `PathData` instance of the path-solid pipeline (WGSL struct in
-/// `wgsl/path-solid.wgsl`; packing `WebGPUPathRenderer.ts:1471-1485`).
+/// The paint and clipping portion of the `PathData` instance of the path-solid
+/// pipeline (WGSL struct in `wgsl/path-solid.wgsl`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct SolidPathInstance {
@@ -84,15 +67,13 @@ pub struct SolidPathInstance {
 const _: () = assert!(core::mem::size_of::<SolidPathInstance>() == 64);
 
 /// The 112-byte `PageInstance` of the page-fill/page-stroke pipelines
-/// (WGSL struct in `wgsl/page-fill.wgsl`; packing
-/// `WebGPUPageSystem.ts:425-447, 460-479`).
+/// (WGSL struct in `wgsl/page-fill.wgsl`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct PageInstance {
     /// fill: [w,0.., 0,h.., .., x,y,0,1]; stroke: identity.
     pub model_matrix: [f32; 16],
-    /// rgb from the page fill/stroke, ALPHA ALWAYS 1.0 (copy the bug:
-    /// `WebGPUPageSystem.ts:427-430` ignores fill alpha).
+    /// RGB from the page fill/stroke; alpha is always `1.0` (page fill alpha is ignored).
     pub color: [f32; 4],
     /// [pageX, pageY, pageWidth, pageHeight] canvas space.
     pub dimensions: [f32; 4],
@@ -103,12 +84,7 @@ pub struct PageInstance {
 const _: () = assert!(core::mem::size_of::<PageInstance>() == 112);
 
 /// The 160-byte `RectangleShadowData` instance of the path-shadow pipeline
-/// (WGSL struct in `wgsl/path-shadow.wgsl`; packing
-/// `WebGPUPathShadowRenderer.prepareShadowInstanceData`,
-/// `WebGPUPathShadowRenderer.ts:92-171`). M3d interface-change note (see
-/// SEAMS.md change log): `DrawItem::Shadow` carries THIS struct, not the
-/// 672-byte `PaintInstance` — the production shadow pipeline's storage stride
-/// is 160 bytes and M1's `PaintInstance` placeholder was never consumed.
+/// (WGSL struct in `wgsl/path-shadow.wgsl`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct ShadowInstance {
@@ -117,17 +93,15 @@ pub struct ShadowInstance {
     /// where paintedStroke = `paint::painted_stroke_width` (0 with
     /// no stroke paint route; an alpha-0 stroke string is still a route).
     pub model_matrix: [f32; 16],
-    /// rgb from the effect's color (parse-fail → black); a = effect opacity ×
-    /// node.opacity (the parsed color's own alpha is DISCARDED — copy the
-    /// bug, `WebGPUPathShadowRenderer.ts:162`).
+    /// RGB from the effect's color (parse-fail → black); alpha = parsed color
+    /// alpha × effect opacity × `node.opacity`.
     pub shadow_color: [f32; 4],
     /// [silhouetteWidth, silhouetteHeight, blurRadius, depth]. Drop shadows
     /// expand by the FULL PAINTED stroke width (`painted_stroke_width`);
     /// inner shadows ignore the stroke.
     pub shape_data: [f32; 4],
-    /// [tl, tr, br, bl] — RAW node radii (`WebGPUShapeUtils.
-    /// normalizeCornerRadii`: NO clamp, missing entries → 0); ellipse
-    /// sentinel: [radiusX(+paintedStroke/2 for drop), radiusY(+paintedStroke/2), 0, −1].
+    /// `[tl, tr, br, bl]` — raw node radii (no clamp, missing entries → 0);
+    /// ellipse sentinel: `[radiusX(+paintedStroke/2 for drop), radiusY(+paintedStroke/2), 0, −1]`.
     pub corner_radii: [f32; 4],
     /// [x, y, showBehindNode, opaqueSdfCoversShadow] — world-space offset (drop)
     /// / in-SDF inset offset (inner, CSS inset convention).
@@ -140,7 +114,7 @@ pub struct ShadowInstance {
 
 const _: () = assert!(core::mem::size_of::<ShadowInstance>() == 160);
 
-/// `INFINITE_CLIP` clone (`renderers/webgpu/utils/transientOrigin.ts:4-9`).
+/// Unbounded clip sentinel rect used for unclipped / floating nodes.
 pub const INFINITE_CLIP_SENTINEL: f32 = 9_999_999.0;
 pub const INFINITE_CLIP: [f32; 4] = [
     -INFINITE_CLIP_SENTINEL,
@@ -150,23 +124,21 @@ pub const INFINITE_CLIP: [f32; 4] = [
 ];
 
 // ---------------------------------------------------------------------------
-// Geometry seam (filled by M2's tess port; placeholder in tess/ until then)
+// Geometry seam
 // ---------------------------------------------------------------------------
 
-/// Tessellated fill+stroke geometry for one path node — the output contract of
-/// `tess::tessellate_combined` (production `WebGPUPathTessellator.
-/// tessellateCombined`). Vertex stream layout (PLAN M1 / render-semantics
-/// §3.2): one combined position stream `[x0,y0, x1,y1, ...]` (node-local
-/// units) with a parallel per-vertex type stream (0.0 = fill, 1.0 = stroke).
-/// Fill vertices come first, then stroke vertices.
+/// Tessellated fill+stroke geometry for one path node — the output of
+/// `tess::tessellate_combined`. Vertex stream layout: one combined position
+/// stream `[x0,y0, x1,y1, ...]` (node-local units) with a parallel per-vertex
+/// type stream (`0.0` = fill, `1.0` = stroke). Fill vertices come first, then
+/// stroke vertices.
 #[derive(Clone, Default, PartialEq)]
 pub struct TessellatedGeometry {
     pub positions: Vec<f32>,
     pub vertex_types: Vec<f32>,
     pub vertex_count: u32,
-    /// Node-local bounds of fill ∪ stroke geometry (includes the stroke,
-    /// `WebGPUPathRenderer.ts:1707-1713`). Gradients span the path's own
-    /// bounds instead (`paint::gradient_box`).
+    /// Node-local bounds of fill ∪ stroke geometry (includes the stroke).
+    /// Gradients span the path's own bounds instead (`paint::gradient_box`).
     pub bounds: [f32; 4],
     /// `Some(reason)` when the fill was refused fail-closed (a non-finite
     /// coordinate, or lyon erroring/aborting at the vertex cap) and the stream
@@ -215,8 +187,7 @@ impl std::fmt::Debug for TessellatedGeometry {
 // Mask seam (M3d fills; consumed by every pipeline bind)
 // ---------------------------------------------------------------------------
 
-/// A rendered R8 coverage mask and how to bind/sample it
-/// (render-semantics §4.6; `WebGPUPathRenderer.bindMaskGroup`).
+/// A rendered R8 coverage mask and how to bind/sample it.
 ///
 /// Binding contract: group index `MASK_BIND_GROUP_INDEX` (or
 /// `_IMAGE_BACKED` for pattern/image-backed pipelines) with entries
@@ -225,8 +196,7 @@ impl std::fmt::Debug for TessellatedGeometry {
 /// (size 24 B, allocate 32). When no mask: bind the shared inactive group
 /// (maskActive = 0, 1×1 white texture). Fragment contract:
 /// `uv = (worldPos − origin) × invSize`; outside [0,1] → discard;
-/// `alpha ×= mask.r` (LINEAR sample). Masked content is ALWAYS
-/// transparent-phase (`WebGPUPathRenderer.ts:634-645`).
+/// `alpha ×= mask.r` (LINEAR sample). Masked content is ALWAYS transparent-phase.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskRef {
     /// Key into the frame's mask-texture table (built in a pre-pass) —
@@ -235,12 +205,10 @@ pub struct MaskRef {
 
 }
 
-/// M3d interface-change note (SEAMS.md change log): the GPU-free description
-/// of one mask owner's r8unorm coverage texture, carried on
-/// `CoveragePlan::masks` so the wgpu executor (and a future CPU backend) can
-/// build coverage in a pre-pass (`WebGPUMaskRenderer.getOrCreateMask` /
-/// `renderCoverage`). The texture spans the mask node's canvas AABB; its
-/// resolution is chosen by the executor from the frame's canvas→pixel scale
+/// GPU-free description of one mask owner's `r8unorm` coverage texture, carried
+/// on `CoveragePlan::masks` so the executor can build coverage in a pre-pass.
+/// The texture spans the mask node's canvas AABB; its resolution is chosen by
+/// the executor from the frame's canvas→pixel scale
 /// (`effects::mask::coverage_placement`).
 #[derive(Clone, PartialEq)]
 pub struct MaskPlan {
@@ -277,11 +245,8 @@ pub struct MaskPlan {
     pub mode: u32,
     /// Image or rendered-layer source (modes 2 and 3).
     pub image: Option<MaskImage>,
-    /// Text source (mode 1 only) — M4d interface-change note: the
-    /// Degraded-tier raster standing in for the browser's Canvas2D
-    /// standalone texture (`WebGPUMaskRenderer.renderCoverage` text mode;
-    /// `getStandaloneTextureForMask`). Coverage = sampled `.a` at
-    /// world-UV (worldPos − text_origin) / raster logical size.
+    /// Text source (mode 1 only): the rasterized text texture whose alpha
+    /// provides coverage at world-UV `(worldPos − text_origin) / logical_size`.
     pub text: Option<MaskText>,
     /// Nearest ancestor mask (index into `CoveragePlan::masks`) composed in
     /// during coverage rendering — always a smaller index (built first).
@@ -378,8 +343,7 @@ pub enum MaskPaint {
     Source { opacity: f32 },
 }
 
-/// Decoded image-alpha source + pattern placement for a mode-2 mask
-/// (`WebGPUMaskRenderer.computeImagePlacement`).
+/// Decoded image-alpha source and pattern placement for a mode-2 mask.
 #[derive(Clone, PartialEq)]
 pub struct MaskImage {
     /// Straight (non-premultiplied) RGBA8 — only `.a` is sampled.
@@ -485,13 +449,12 @@ impl std::fmt::Debug for MaskImage {
     }
 }
 
-/// Text-alpha source for a mode-1 mask (M4d). The raster is the Degraded
-/// tier's qualityScale-2 RGBA of the mask-source richtext node; its
-/// `logical_w/h` are the texture's CSS-px size (`textMaskInfo.logicalSize`).
-/// NOTE the production quirk: the coverage quad is `(0,0,logicalSize)` at
-/// the node affine with `textOrigin` = node canvas position — richtext
-/// `verticalAlign` does NOT move the mask silhouette (top-left anchored),
-/// unlike the display quad's alignment offsets (`transforms.ts:96-101`).
+/// Text-alpha source for a mode-1 mask. The raster is the Degraded-tier
+/// `qualityScale = 2` RGBA of the mask-source richtext node; its `logical_w/h`
+/// are the texture's CSS-px size. The coverage quad is `(0, 0, logical_w, logical_h)`
+/// at the node affine with `origin_canvas` = node canvas position — richtext
+/// `verticalAlign` does not shift the mask silhouette (top-left anchored),
+/// unlike the display quad's alignment offsets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaskText {
     pub raster: std::sync::Arc<moda_text::degraded::DegradedRaster>,
@@ -503,12 +466,10 @@ pub struct MaskText {
 // Text seam (M3a produces, engine text_draw.rs consumes)
 // ---------------------------------------------------------------------------
 
-/// M3a Gate 2 (interface-change note in SEAMS.md change log): the ordered
-/// draw-op stream types are DEFINED in `moda_text::ops` (the producer crate)
-/// and re-exported here so the seam stays importable from `seams::`.
-/// `TextOp` = node-local `[x,y,u,v]` vertices + u32 triangle indices + the
-/// per-draw uniforms (color / opacity / blur / stroke); pipelines are the
-/// extracted `text-decoration` / `text-emoji` modules (manifest descriptors).
+/// Ordered text draw-op stream types defined in `moda_text::ops` and
+/// re-exported here. `TextOp` holds node-local `[x, y, u, v]` vertices, `u32`
+/// triangle indices, and per-draw uniforms (color / opacity / blur / stroke);
+/// pipelines are the `text-decoration` and `text-emoji` modules.
 pub use moda_text::ops::{TextGradientUniforms, TextOp, TextOpPipeline};
 
 /// vork: the batch is moda-text-draw's, where the text GPU side is ported (without the `mask` and `fill_shader`
@@ -532,9 +493,8 @@ pub use moda_text_draw::seams::DegradedQuad;
 // Backdrop seam (M3e fills; the pass-split hook lives in frame.rs)
 // ---------------------------------------------------------------------------
 
-/// One backdrop effect operation (render-semantics §4.7; params already
-/// converted to TARGET PIXELS with the production clamps: blur ≤ 200,
-/// pixelate ≤ 400, dither cell ≤ 256 — `WebGPURenderOrchestrator.ts:1317-1400`).
+/// One backdrop effect operation (params already converted to target pixels
+/// with clamps: blur ≤ 200, pixelate ≤ 400, dither cell ≤ 256).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackdropOp {
     /// A background blur: uniform at `radius_px`, or progressive when `ramp`
@@ -549,14 +509,13 @@ pub enum BackdropOp {
     },
     Dither {
         cell_px: f32,
-        /// 0 = threshold, 1 = bayer-4x4, 2 = floyd-steinberg, 3 = atkinson
-        /// (`ditherPatternToRendererMode`, `WebGPURenderOrchestrator.ts:73-81`).
-        /// Diffusion patterns (>= 2) degrade to Bayer at execute time when the
-        /// grid exceeds `MAX_DIFFUSION_DITHER_CELLS` (`resolveDitherRenderPattern`).
+        /// 0 = threshold, 1 = bayer-4x4, 2 = floyd-steinberg, 3 = atkinson.
+        /// Diffusion patterns (`>= 2`) degrade to Bayer at execute time when
+        /// the grid exceeds `MAX_DIFFUSION_DITHER_CELLS`.
         pattern: u32,
-        /// Clamped [-100, 100] (`WebGPURenderOrchestrator.ts:1357`).
+        /// Clamped to `[-100, 100]`.
         brightness: f32,
-        /// Clamped [0, 200] (`WebGPURenderOrchestrator.ts:1358`).
+        /// Clamped to `[0, 200]`.
         contrast: f32,
     },
     Glass {
@@ -577,7 +536,7 @@ pub enum BackdropOp {
     /// composite. Several backdrops on one node are several splits in a row,
     /// each copying what the one before composited.
     Filter(Box<BackdropFilter>),
-    /// An adjustment kind (adjustment-layers.md: levels, curves, …, channel-mixer): one `backdrop-adjust` pass over
+    /// An adjustment kind (levels, curves, …, channel-mixer): one `backdrop-adjust` pass over
     /// the copied region with moda-color's tables, then the ordinary composite.
     Adjust(Box<BackdropAdjust>),
     /// Blend split (`backdrop::blend`): save `region_px` of the target (the
@@ -663,32 +622,25 @@ pub const STACK_FADE_MODE: u32 = 16;
 ///   4. begins a new pass with loadOp: Load on color AND depth, and continues
 ///      the remaining draw items.
 ///
-/// Pages containing any active backdrop effect render with sample_count = 1
-/// and opaque white clear; `transparent` and `exclude` are unsupported there
-/// (`WebGPUExportCoordinator.ts:786-795`, `WebGPURenderer.ts:2548-2552`).
+/// Pages containing any active backdrop effect render with `sample_count = 1`
+/// and opaque white clear; `transparent` and `exclude` are unsupported there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackdropSplit {
     pub node_id: String,
     pub op: BackdropOp,
-    /// Quantized sampling region in target pixels [x, y, w, h]
-    /// (visible rect ∩ clip, expanded per-effect, floor/ceil quantized —
-    /// `compositeShapeBackdropBlur`, BackdropBlurRenderer:520-585).
+    /// Quantized sampling region in target pixels `[x, y, w, h]`
+    /// (visible rect ∩ clip, expanded per-effect, floor/ceil quantized).
     pub region_px: [u32; 4],
     /// Coverage source for the composite alpha: analytic rect/ellipse SDF or
     /// the node's tessellated geometry (star/polygon/path).
     pub coverage: CoverageSource,
-    /// M3e (interface-change note, see SEAMS.md change log): the production
-    /// composite/refraction shaders need the rotated AABB, the visible rect
-    /// (scissor), and the local frame — all in TARGET PIXELS
-    /// (`runRefractionPass`/`runCompositePass` uniforms, BackdropBlurRenderer
-    /// :1751-2118). Full rotated node AABB [x, y, w, h] in target px
-    /// (pre-clip; may extend off-target).
+    /// Full rotated node AABB `[x, y, w, h]` in target px (pre-clip; may extend
+    /// off-target), used by the composite and refraction passes.
     pub node_rect_px: [f32; 4],
-    /// nodeRect ∩ effective clip ∩ target — the composite scissor rect
-    /// (`visibleNodeRect`).
+    /// `node_rect ∩ effective_clip ∩ target` — the composite scissor rect.
     pub visible_rect_px: [f32; 4],
     /// Absolute rotation in radians (canvas-space Y-down, `atan2(b, a)` of
-    /// the canvas affine — `WebGPURenderOrchestrator.ts:1253-1262`).
+    /// the canvas affine).
     pub rotation_rad: f32,
     /// +1, or −1 for mirrored orthogonal frames (det < 0).
     pub local_frame_y_sign: f32,
@@ -704,18 +656,14 @@ pub struct BackdropSplit {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoverageSource {
-    /// Analytic rounded-rect SDF. M3e note: `radii` are per-corner
-    /// [tl, tr, br, bl] in TARGET PIXELS, already `× effectiveScale` and
-    /// clamped to the local half-extent (`WebGPURenderOrchestrator.ts:
-    /// 1410-1419`). `size` = 2 × `local_half_size_px` (kept for CPU-backend
-    /// consumers).
+    /// Analytic rounded-rect SDF. `radii` are per-corner `[tl, tr, br, bl]` in
+    /// target pixels, scaled by `effective_scale` and clamped to the local
+    /// half-extent. `size = 2 × local_half_size_px`.
     Rect { size: [f32; 2], radii: [f32; 4] },
     /// Analytic ellipse SDF (`size` = 2 × `local_half_size_px`, target px).
     Ellipse { size: [f32; 2] },
-    /// Tessellated coverage mask. M3e note: `positions` are fill triangles in
-    /// TARGET-PIXEL space (the production `buildCoverageVerticesTargetPx`
-    /// projects local → canvas → target px before rasterizing the mask;
-    /// node-local was M1's guess). `vertex_types`/`bounds` unused here.
+    /// Tessellated coverage mask: `positions` are fill triangles projected into
+    /// target-pixel space (`vertex_types`/`bounds` unused here).
     Geometry(TessellatedGeometry),
 }
 
@@ -735,10 +683,9 @@ pub struct ProgramBody {
     pub bounds: [f32; 4],
 }
 
-/// M3b interface-change note (SEAMS.md change log): `Gradient` and `Pattern`
-/// carry their packed WGSL instance payloads and the decoded pattern texture. Payloads are GPU-free, so `CoveragePlan` remains
-/// consumable by a CPU backend. `instance.path_info[0..2]`
-/// (vertexOffset/vertexCount) are executor-time values fixed up at upload.
+/// `Gradient` and `Pattern` carry their packed WGSL instance payloads and the
+/// decoded pattern texture (GPU-free so `CoveragePlan` stays backend-agnostic).
+/// `instance.path_info[0..2]` (`vertexOffset`/`vertexCount`) are fixed up at upload.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BodyPaint {
     Instances {
@@ -763,14 +710,12 @@ pub enum BodyPaint {
 
 /// One item in the per-page draw stream, in render-z order.
 ///
-/// RENDER-Z RULE (binding for every track): z is a SEPARATE counter from the
-/// display list's `PaintItem.z_index`. It increments by exactly 1 per
-/// *rendered leaf* in display-list order — groups consume NO z
-/// (`renderNode.ts:32-34`), skipped mask-source nodes consume NO z
-/// (`WebGPUShapeSystem.shouldSkipRender` early-returns before the increment),
-/// containers consume 1 even when they draw nothing, richtext consumes 1 even
-/// when text is skipped, blend nodes consume z per expanded intermediate.
-/// Fractional bumps: shape/connector text +0.5, arrowheads +0.25,
+/// RENDER-Z RULE: z is a separate counter from the display list's
+/// `PaintItem.z_index`. It increments by exactly 1 per *rendered leaf* in
+/// display-list order — groups consume NO z, skipped mask-source nodes consume
+/// NO z, containers consume 1 even when they draw nothing, richtext consumes 1
+/// even when text is skipped, and blend nodes consume z per expanded
+/// intermediate. Fractional bumps: shape/connector text +0.5, arrowheads +0.25,
 /// inner-shadow quads +0.5. Depth = `depth::linear_depth(z)`.
 #[derive(Debug, Clone)]
 pub enum DrawItem {
@@ -807,8 +752,7 @@ pub enum DrawItem {
     Shadow {
         node_id: String,
         z: f64,
-        /// 9-tap multiSample falloff params, SDF silhouette etc. — packed by
-        /// M3d per `WebGPUPathShadowRenderer.prepareShadowInstanceData`.
+        /// Packed SDF shadow parameters (`effects::shadow`).
         instance: Box<ShadowInstance>,
         inner: bool,
     },
@@ -843,16 +787,14 @@ pub enum DrawItem {
         instance: Box<crate::paint::shape_sdf::ShapeGradientSdfInstance>,
         stops: moda_scene::paint::GradientStops,
     },
-    /// Layer blur (SEAMS.md change log; additive, native-only — no TS
-    /// counterpart): the node's own draw items are diverted into `group` and
-    /// replaced in the main stream by this single composite. A PRE-pass (before
-    /// the main scene pass — the mask-atlas slot, NOT a backdrop-style mid-pass
-    /// split) renders the group's items into a padded offscreen texture
-    /// (transparent clear, sample_count 1), runs the shared separable-Gaussian
-    /// blur over it, and the main pass draws the blurred texture as one
-    /// premultiplied quad here, in the transparent phase at the body's z. The
-    /// item consumes NO extra render-z (it takes the diverted body's z), so
-    /// plans without a layer blur are byte-identical to before the feature.
+    /// Layer blur / layer filter composite: the node's own draw items are
+    /// diverted into `group` and replaced in the main stream by this single
+    /// composite. A pre-pass (before the main scene pass — the mask-atlas slot,
+    /// not a backdrop-style mid-pass split) renders the group's items into a
+    /// padded offscreen texture (transparent clear, `sample_count = 1`), runs
+    /// the filter chain over it, and the main pass draws the filtered texture
+    /// as one premultiplied quad here, in the transparent phase at the body's
+    /// z. Consumes no extra render-z.
     LayerBlurComposite {
         node_id: String,
         /// The diverted body's z (shadow/inner/text offsets ride inside the
@@ -1020,9 +962,9 @@ pub struct CaptureRaster {
     pub phase: [f64; 2],
 }
 
-/// The layer filters over one capture, in CAPTURE pixels, run in a fixed
+/// The layer filters over one capture, in capture pixels, run in a fixed
 /// order: filter shadows, texture, blur, every noise in list order, then
-/// feather (the TS `effect.ts` doc). Identity mask captures may have none.
+/// feather. Identity mask captures may have none.
 #[derive(Clone, PartialEq, Default)]
 pub struct LayerFilters {
     pub(crate) physical_tile: bool,
@@ -1247,24 +1189,22 @@ pub struct NoiseFilter {
 pub enum Phase {
     /// Depth-write ON, drawn first in submission order (compare: less).
     Opaque,
-    /// Depth-write OFF, grouped by integer z bucket ascending; within a
-    /// bucket: shadows → SDF solid bodies → SDF gradient bodies → paths →
-    /// text (`WebGPUTransparentGroupingUtils.groupByZIndexWithOrdering` +
-    /// `WebGPUPathRenderer.renderTransparentItemsWithText`).
+    /// Depth-write OFF, grouped by z bucket ascending; within a bucket:
+    /// shadows → SDF solid bodies → SDF gradient bodies → paths → text.
     Transparent,
 }
 
-/// A node's blend mode (`nodes.ts` `BLEND_MODES`).
+/// A node's blend mode.
 ///
-/// `normal`, `multiply` and `screen` are fixed-function blend states (manifest
-/// `blend_modes`; `WebGPUBlendModeRenderer.ts:30-101`): `screen` (one,
-/// one-minus-src) is exact, and `multiply` is exact over an opaque backdrop with
-/// the engine's corrected dst factor (see `frame.rs` `pipeline`). Every other
-/// mode reads the backdrop per pixel, which no blend state can express: those
-/// bodies draw inside an exact blend split (`backdrop::blend`) with the `Normal`
-/// pipeline. [`BlendMode::fixed_function`] is only the fallback for a node that
-/// can't take the split (region renders): overlay keeps its manifest state
-/// (`src-alpha` over), the modes added later draw plain source-over.
+/// `normal`, `multiply`, and `screen` are fixed-function blend states (from the
+/// shader manifest's `blend_modes`): `screen` (`one`, `one-minus-src`) is exact,
+/// and `multiply` is exact over an opaque backdrop with the engine's corrected
+/// dst factor (see `frame.rs`). Every other mode reads the backdrop per pixel,
+/// which no blend state can express: those bodies draw inside an exact blend
+/// split (`backdrop::blend`) with the `Normal` pipeline.
+/// [`BlendMode::fixed_function`] is only the fallback for a node that cannot
+/// take the split (region renders): `overlay` keeps its manifest state
+/// (`src-alpha` over), and the remaining modes draw plain source-over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlendMode {
     Normal,
@@ -1287,10 +1227,10 @@ pub enum BlendMode {
     LinearBurn,
     /// Figma's LINEAR_DODGE (CSS `plus-lighter`): B = min(1, Cb + Cs).
     LinearDodge,
-    /// Overprint preview (the editor's View ▸ Overprint Preview, `core/rendering/overprintPreview.ts`): not a
-    /// document blend mode (not in [`BlendMode::ALL`]); the live canvas feed marks an overprinting layer with it.
-    /// B composites Cs over Cb as process inks: each through the naive CMYK conversion, every ink Cs leaves at 0 %
-    /// taken from Cb (PDF overprint mode 1), back to RGB.
+    /// Overprint preview: not a document blend mode (not in [`BlendMode::ALL`]);
+    /// the live canvas feed marks an overprinting layer with it. B composites
+    /// Cs over Cb as process inks: each through the naive CMYK conversion, every
+    /// ink Cs leaves at 0 % taken from Cb (PDF overprint mode 1), back to RGB.
     Overprint,
 }
 
@@ -1344,8 +1284,7 @@ impl BlendMode {
     }
 
     /// The blend split's shader mode id (`backdrop::blend`), or `None` for the
-    /// modes drawn with a fixed-function state. 3 = overlay matches the
-    /// `BlendMode` enum in `renderers/webgpu/constants/blendModes.ts`.
+    /// modes drawn with a fixed-function state (`3` = overlay).
     pub fn split_id(self) -> Option<u32> {
         match self {
             BlendMode::Normal | BlendMode::Multiply | BlendMode::Screen => None,
@@ -1408,8 +1347,7 @@ impl BlendMode {
         self.fixed_function().node_value()
     }
 
-    /// `core/rendering/displayList.ts` semantics: an unknown string (or
-    /// 'normal'/missing) is Normal.
+    /// Parse a blend mode string; unknown, missing, or `"normal"` returns `Normal`.
     pub fn from_node_value(v: Option<&str>) -> BlendMode {
         if v == Some(BlendMode::Overprint.node_value()) {
             return BlendMode::Overprint;
@@ -1423,11 +1361,8 @@ impl BlendMode {
 // CoveragePlan — the renderer-agnostic IR (Proposal B §3.9 contingency seam)
 // ---------------------------------------------------------------------------
 
-/// The B-contingency seam (DECISION §1.7): a GPU-free description of one
-/// page's paint, sufficient for a CPU coverage rasterizer (tiny-skia /
-/// vello_cpu) to be slotted behind the same ingest/text/harness without
-/// re-architecting. The wgpu executor consumes `Vec<DrawItem>` built FROM
-/// this plan's items; a phase-2 CPU backend would consume the plan directly.
+/// GPU-free description of one page's paint, consumed by the wgpu executor
+/// (or a CPU coverage rasterizer).
 ///
 /// Invariants the CPU backend may rely on:
 ///   - items sorted by (phase==Opaque first as a depth optimization is NOT
@@ -1460,9 +1395,8 @@ pub struct CoveragePlan {
     /// Present only after retained output changes its slot count. Indices remain stable; this column
     /// supplies painter order without moving unrelated output or reseeding its addresses.
     pub(crate) item_order: Option<crate::plan_items::ItemOrder>,
-    /// M3d interface-change note (SEAMS.md change log; additive): per-owner
-    /// mask coverage plans, indexed by `MaskRef::mask_id`. Ancestor masks
-    /// always precede descendants. Empty when the page has no mask owners.
+    /// Per-owner mask coverage plans, indexed by `MaskRef::mask_id`. Ancestor
+    /// masks always precede descendants. Empty when the page has no mask owners.
     pub masks: std::sync::Arc<Vec<MaskPlan>>,
     /// Live-viewport: when `Some`, the wgpu executor
     /// projects the whole plan with this editor camera (N visible pages under
@@ -1484,7 +1418,7 @@ pub struct CoveragePlan {
 impl DrawItem {
     pub(crate) fn picture_key(&self) -> Option<&str> {
         match self {
-            Self::Body { paint: BodyPaint::Pattern(p), .. } => p.texture.image.external.as_ref().map(|s| s.key.as_str()),
+            Self::Body { paint: BodyPaint::Pattern(p), .. } => p.texture.image.external.as_ref().map(|s| s.key()),
             _ => None,
         }
     }
@@ -1606,12 +1540,10 @@ pub fn region_band(origin: u32, step: u32, full: u32) -> (u32, u32) {
     (band, len.min(full - band))
 }
 
-/// Live-viewport: the editor camera that projects a multi-page
-/// `CoveragePlan` into the visible viewport. Mirrors
-/// `createViewProjectionMatrix(cameraX, cameraY, zoom, viewportW, viewportH)`
-/// (`WebGPUCoordinateUtils.ts`): a canvas-absolute point `(X, Y)` lands at
-/// device pixel `((X − cameraX) × zoom × dpr, (Y − cameraY) × zoom × dpr)`,
-/// where `dpr = width_px / viewport_w`. `viewport_w/h` are LOGICAL (CSS) px;
+/// Live-viewport camera that projects a multi-page `CoveragePlan` into the
+/// visible viewport: a canvas-absolute point `(X, Y)` lands at device pixel
+/// `((X − camera_x) × zoom × dpr, (Y − camera_y) × zoom × dpr)`, where
+/// `dpr = width_px / viewport_w`. `viewport_w/h` are logical (CSS) px;
 /// the device-pixel scale comes solely from the `width_px/height_px` target.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CameraFrameView {
@@ -1668,7 +1600,7 @@ mod tests {
         }
         assert_eq!(BlendMode::from_node_value(Some("bogus")), BlendMode::Normal);
         assert_eq!(BlendMode::from_node_value(None), BlendMode::Normal);
-        // The S10/DECISION catch: overlay is NOT normal.
+        // Overlay uses `src-alpha` blending, distinct from `normal`.
         assert_eq!(m.blend_modes["overlay"].color.src_factor, "src-alpha");
     }
 }

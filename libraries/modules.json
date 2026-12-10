@@ -1,0 +1,96 @@
+{
+  "std": {
+    "modules": [
+      { "name": "openpbr_core" },
+      { "name": "texture" },
+      { "name": "normal_filter" },
+      { "name": "hair", "material": true },
+      { "name": "hair_bsdf" },
+      { "name": "ground", "material": true },
+      { "name": "soil", "material": true },
+      { "name": "stone", "material": true },
+      { "name": "terrain", "material": true },
+      { "name": "terrain_core" },
+      { "name": "terrain_scan" },
+      { "name": "height_fog", "material": true },
+      { "name": "camera", "material": true },
+      { "name": "sky", "material": true },
+      { "name": "environment_image", "material": true },
+      { "name": "grid" },
+      { "name": "pnanovdb" },
+      { "name": "color" },
+      { "name": "white_balance" },
+      { "name": "bloom", "material": true },
+      { "name": "procedurals" },
+      { "name": "vector" },
+      { "name": "agx", "material": true, "exposure_input": "exposure" },
+      { "name": "agx_destination" },
+      { "name": "standard", "material": true, "exposure_input": "exposure" },
+      { "name": "view" },
+      { "name": "gaussian_math" },
+      { "name": "gaussian", "material": true }
+    ]
+  },
+  "geo": {
+    "modules": []
+  },
+  "sim": {
+    "root": "sim",
+    "modules": [
+      { "name": "sparse/grid" },
+      { "name": "sparse/cut_face" },
+      { "name": "sparse/collider_queries" },
+      { "name": "smoke/grid" },
+      { "name": "smoke/noise" },
+      { "name": "smoke/velocity" },
+      { "name": "smoke/advect" },
+      { "name": "smoke/sources" },
+      { "name": "smoke/sphere" },
+      { "name": "smoke/surface_inflow" },
+      { "name": "smoke/forces" },
+      { "name": "smoke/divergence" },
+      { "name": "smoke/pressure" },
+      { "name": "smoke/project" },
+      { "name": "soft/hinge" },
+      { "name": "soft/body_contacts" },
+      { "name": "soft/body_contact_geometry" },
+      { "name": "soft/body_memberships" },
+      { "name": "soft/self" },
+      { "name": "soft/self_geometry" },
+      { "name": "soft/closest" },
+      { "name": "soft/volume" },
+      { "name": "soft/iso_constraint" },
+      { "name": "soft/membrane" },
+      { "name": "soft/contact" },
+      { "name": "soft/contact_constraint" },
+      { "name": "soft/rate" }
+    ]
+  },
+  "blender": {
+    "modules": [
+      { "name": "nodes" },
+      { "name": "volume" },
+      { "name": "white_balance" },
+      { "name": "texture_coordinate" },
+      { "name": "color" },
+      { "name": "vector" },
+      { "name": "procedurals" },
+      { "name": "filmic", "material": true, "exposure_input": "exposure" },
+      { "name": "display_lut" }
+    ]
+  },
+  "fluid": {
+    "dir": "sim/fluid",
+    "modules": [
+      { "name": "config" },
+      { "name": "solver" },
+      { "name": "surface" },
+      { "name": "whitewater" },
+      { "name": "film" },
+      { "name": "particles" },
+      { "name": "volume" },
+      { "name": "reconstruction" },
+      { "name": "entry" }
+    ]
+  }
+}

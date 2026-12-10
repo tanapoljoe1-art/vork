@@ -19,7 +19,8 @@ pub(crate) struct EmissionTile {
 pub(crate) fn tile_distribution(
     tiles: impl IntoIterator<Item = EmissionTile>,
 ) -> Result<Vec<[u32; 2]>> {
-    let mut sums = Vec::new();
+    let tiles = tiles.into_iter();
+    let mut sums = Vec::with_capacity(tiles.size_hint().0.min(1 << 16));
     let mut total = 0.0;
     for tile in tiles {
         ensure!(
@@ -58,13 +59,19 @@ pub(crate) fn tile_distribution(
         .collect())
 }
 
-/// Visit a dense publication in tile address order. The producer receives
-/// its address and half-open cell range, in local grid coordinates.
-pub(crate) fn dense_tile_distribution(
+pub(crate) struct DenseTile {
+    pub address: u32,
+    pub origin: [u32; 3],
+    pub end: [u32; 3],
+    pub cells: u32,
+}
+
+/// Enumerate a dense publication's tiles in address order without packing a CDF.
+/// Each tile carries its address, half-open local cell range, and cell count.
+pub(crate) fn dense_tile_specs(
     dims: [u32; 3],
     width: u32,
-    mut bound: impl FnMut(u32, [u32; 3], [u32; 3]) -> Result<f32>,
-) -> Result<Vec<[u32; 2]>> {
+) -> Result<impl ExactSizeIterator<Item = DenseTile>> {
     ensure!(
         width > 0 && dims.iter().all(|&n| n > 0),
         "invalid dense emission grid dimensions"
@@ -74,8 +81,11 @@ pub(crate) fn dense_tile_distribution(
         .into_iter()
         .try_fold(1u32, u32::checked_mul)
         .ok_or_else(|| anyhow::anyhow!("volume emission tile count overflow"))?;
-    let mut tiles = Vec::with_capacity(tile_count as usize);
-    for address in 0..tile_count {
+    dims.map(|n| n.min(width))
+        .into_iter()
+        .try_fold(1u32, u32::checked_mul)
+        .ok_or_else(|| anyhow::anyhow!("volume emission tile size overflow"))?;
+    Ok((0..tile_count).map(move |address| {
         let origin = [
             address % counts[0],
             address / counts[0] % counts[1],
@@ -83,18 +93,14 @@ pub(crate) fn dense_tile_distribution(
         ]
         .map(|n| n * width);
         let end: [u32; 3] = std::array::from_fn(|i| origin[i].saturating_add(width).min(dims[i]));
-        let extent: [u32; 3] = std::array::from_fn(|i| end[i] - origin[i]);
-        let cells = extent
-            .into_iter()
-            .try_fold(1u32, u32::checked_mul)
-            .ok_or_else(|| anyhow::anyhow!("volume emission tile size overflow"))?;
-        tiles.push(EmissionTile {
+        let cells = (end[0] - origin[0]) * (end[1] - origin[1]) * (end[2] - origin[2]);
+        DenseTile {
             address,
+            origin,
+            end,
             cells,
-            bound: bound(address, origin, end)?,
-        });
-    }
-    tile_distribution(tiles)
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -158,10 +164,14 @@ mod tests {
     fn dark_partial_corner_is_reachable_and_has_reverse_density() -> Result<()> {
         let dims = [57; 3];
         let width = tile_width(dims);
-        let records = dense_tile_distribution(dims, width, |_, origin, _| {
-            let lower_endpoint = if origin == [56; 3] { 0. } else { 1. };
-            Ok(lower_endpoint + 0.001)
-        })?;
+        let records = tile_distribution(dense_tile_specs(dims, width)?.map(|tile| {
+            let lower_endpoint = if tile.origin == [56; 3] { 0. } else { 1. };
+            EmissionTile {
+                address: tile.address,
+                cells: tile.cells,
+                bound: lower_endpoint + 0.001,
+            }
+        }))?;
         let words = [records.len() as u32, 57, 57, 57, width]
             .into_iter()
             .chain(records.into_iter().flatten())
@@ -240,12 +250,30 @@ export uint medium_word(uint index) { return words[index]; }
 
     #[test]
     fn partial_edge_tile_has_smaller_volume() -> Result<()> {
-        let cdf = dense_tile_distribution([5, 1, 1], 2, |_, lo, _| {
-            Ok(if lo[0] >= 2 { 1. } else { 0. })
-        })?;
+        let cdf = tile_distribution(dense_tile_specs([5, 1, 1], 2)?.map(|tile| EmissionTile {
+            address: tile.address,
+            cells: tile.cells,
+            bound: if tile.origin[0] >= 2 { 1. } else { 0. },
+        }))?;
         assert_eq!([cdf[0][0], cdf[1][0]], [1, 2]);
         assert!((f32::from_bits(cdf[0][1]) - 2. / 3.).abs() <= 0.5 / 8388608.);
         assert_eq!(f32::from_bits(cdf[1][1]), 1.);
+        Ok(())
+    }
+    #[test]
+    fn dense_tile_specs_enumerate_geometry_and_reject_invalid_grids() -> Result<()> {
+        let specs = dense_tile_specs([5, 3, 1], 2)?.collect::<Vec<_>>();
+        assert_eq!(specs.len(), 6);
+        assert_eq!(specs[0].address, 0);
+        assert_eq!((specs[0].origin, specs[0].end, specs[0].cells), ([0, 0, 0], [2, 2, 1], 4));
+        assert_eq!(specs[2].address, 2);
+        assert_eq!((specs[2].origin, specs[2].end, specs[2].cells), ([4, 0, 0], [5, 2, 1], 2));
+        assert_eq!(specs[5].address, 5);
+        assert_eq!((specs[5].origin, specs[5].end, specs[5].cells), ([4, 2, 0], [5, 3, 1], 1));
+        assert!(dense_tile_specs([5, 0, 1], 2).is_err());
+        assert!(dense_tile_specs([5, 1, 1], 0).is_err());
+        assert!(dense_tile_specs([u32::MAX, u32::MAX, 1], 1).is_err());
+        assert!(dense_tile_specs([u32::MAX, u32::MAX, 1], u32::MAX).is_err());
         Ok(())
     }
     #[test]

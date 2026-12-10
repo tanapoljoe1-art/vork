@@ -1,4 +1,4 @@
-scatter(scene, name, geometry, instance, density, distance_min=0, seed=0, density_mask=None, rotation=None, scale=None, scale_mask=None)
+scatter(scene, name, geometry, instance=None, density=None, volume_count=None, distance_min=0, seed=0, density_mask=None, rotation=None, scale=None, scale_mask=None)
 Sample triangle faces of geometry in their authored coordinates and place copies of the prototype at each point.
 Supply named geometry with POSITION and optional index buffers. With --scene, relative buffer files resolve from the scene directory. With an inline scene, they resolve from the working directory. Positions and distance_min are in metres.
 Density is the expected number of points per square metre. Minimum spacing reduces realized density. Seed selects the repeatable sample.
@@ -24,3 +24,5 @@ The CLI emits a scene fragment. SDK calls add its resources to scene and return 
 Pass - as the argument to read JSON from stdin.
 Large buffers are written to content-named binary sidecars in the working directory.
 Use --output FILE to write the JSON reply and its sidecar beside FILE.
+
+Supply volume_count and seed to sample that many uniform mesh-space points inside a closed mesh (omit instance and density). The CLI returns {"points": [[x, y, z], ...]} and SDK calls return the point list.

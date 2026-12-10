@@ -160,7 +160,7 @@ def simulate(name, geometry, nodes, colliders, bodies, seconds, work, hz=240):
     scene = {"version": 2, "render": {"resolution": [16, 16]},
              "nodes": [{"type": "camera", "name": "camera", "translation": [0, 1, 2]}] + nodes,
              "geometry": {"piece": PIECE, **geometry}}
-    options = {"name": "rig", "dt": f"1/{hz}", "body": bodies, "collider": colliders}
+    options = {"name": "rig", "dt": 1 / hz, "body": bodies, "collider": colliders}
     scene = json.loads(subprocess.check_output([VORK, "sim", "rigid", "-"],
                                                input=json.dumps({"scene": scene, "options": options}).encode(),
                                                cwd=work))["scene"]

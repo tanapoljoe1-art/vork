@@ -409,6 +409,10 @@ pub enum NodeKind {
         illuminates: Option<Vec<String>>,
         #[schemars(extend("x-source" = "vork (explicit contract/technique choice)", "x-help-path" = "light.shadowed_by", "x-help" = "light-link-tag[]|null; casters with any tag; null=all; []=none"))]
         shadowed_by: Option<Vec<String>>,
+        /// Source light group name for `lightgroup:NAME` passes on `std/path`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("x-source" = "Blender Light.lightgroup", "x-help-path" = "light.lightgroup", "x-help" = "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); omit for lightgroup:ungrouped"))]
+        lightgroup: Option<String>,
     },
     /// 2D canvas only (END-STATE-API §7, text): CSS's names for the properties of text; the origin
     /// is the top-left of the text box; the glyph outlines take SVG's fill, stroke and stroke-width.
@@ -558,7 +562,7 @@ pub struct Transform {
     pub translation: [f32; 3],
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "authored_rotation")]
     #[schemars(with = "Rotation", extend("default" = [0., 0., 0., 1.]))]
-    #[schemars(extend("x-source" = "glTF 2.0 (quaternion); Blender XYZ Euler", "x-help-path" = "node.rotation", "x-help" = "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)"))]
+    #[schemars(extend("x-source" = "glTF 2.0 (quaternion); Blender XYZ Euler", "x-help-path" = "node.rotation", "x-help" = "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)"))]
     // Preserve omission so targets can reject even an authored identity.
     pub rotation: Option<[f32; 4]>,
     #[schemars(extend("x-source" = "glTF 2.0", "x-help-path" = "node.scale", "x-help" = "[x,y,z]; any zero world-scale component hides geometry, including children"))]
@@ -577,6 +581,17 @@ pub enum Rotation {
     },
 }
 impl Rotation {
+    /// Error text when an authored rotation is neither `[x,y,z,w]` nor `{"euler": [x,y,z]}`.
+    pub const FORMAT_ERROR: &'static str =
+        "rotation must be [x,y,z,w] (unit quaternion) or {\"euler\": [x,y,z]} (radians, X then Y then Z)";
+
+    /// Parse an authored rotation (`[x,y,z,w]` or `{"euler": [x,y,z]}`) into an XYZW quaternion.
+    pub fn parse<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[f32; 4], D::Error> {
+        Self::deserialize(deserializer)
+            .map(Self::quaternion)
+            .map_err(|_| serde::de::Error::custom(Self::FORMAT_ERROR))
+    }
+
     /// XYZW quaternion; Euler XYZ is R = Rz * Ry * Rx.
     pub fn quaternion(self) -> [f32; 4] {
         match self {
@@ -597,8 +612,7 @@ impl Default for Transform {
     }
 }
 fn authored_rotation<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<[f32; 4]>, D::Error> {
-    Rotation::deserialize(deserializer).map(|r| Some(r.quaternion())).map_err(|_| serde::de::Error::custom(
-        "rotation must be [x,y,z,w] (unit quaternion) or {\"euler\": [x,y,z]} (radians, X then Y then Z)"))
+    Rotation::parse(deserializer).map(Some)
 }
 impl Transform {
     pub fn resolved_rotation(&self) -> [f32; 4] {

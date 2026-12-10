@@ -6,6 +6,21 @@ from .._engine import run_engine as _run_engine
 from .._assembly import assemble as _assemble
 
 
+def ocean(scene, name, *, size, resolution, wind_speed, wind_direction=0, choppiness=1, depth=200, seed=0, time_offset=0):
+    """Animate a seeded JONSWAP/TMA finite-depth wind spectrum on the scene clock with two GPU Fourier transforms.
+
+        geo.ocean(scene, "sea", size=128, resolution=128, wind_speed=12)
+    """
+    argument = dict(name=name, size=size, resolution=resolution, wind_speed=wind_speed, wind_direction=wind_direction, choppiness=choppiness, depth=depth, seed=seed, time_offset=time_offset)
+    command = ['geo', 'ocean', '-', '--inline']
+    argument['scene'] = {'version': scene.get('version'),
+                         'nodes': [] if isinstance(scene.get('nodes'), list) else None}
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip())
+    return _assemble(scene, name, _json.loads(result.stdout))
+
+
 def terrain(scene, name, *, height, spacing, origin=(0, 0), noise=None, erode=None, strata=None, cliffs=None, height_mask=None, slope_mask=None):
     """Bake a rectangular grid with optional erosion, rock beds and cliff refinement.
 
@@ -15,7 +30,7 @@ def terrain(scene, name, *, height, spacing, origin=(0, 0), noise=None, erode=No
     command = ['geo', 'terrain', '-', '--inline']
     argument['scene'] = {'version': scene.get('version'),
                          'nodes': [] if isinstance(scene.get('nodes'), list) else None}
-    result = _run_engine(command, input=_json.dumps(argument), text=True, capture_output=True)
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.strip())
     return _assemble(scene, name, _json.loads(result.stdout))
@@ -36,7 +51,7 @@ def boolean(scene, name, *, operation, inputs, scene_path=None):
         argument['scene'] = scene
     else:
         command.extend(['--scene', scene_path])
-    result = _run_engine(command, input=_json.dumps(argument), text=True, capture_output=True)
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.strip())
     return _assemble(scene, name, _json.loads(result.stdout))
@@ -57,13 +72,36 @@ def bevel(scene, name, *, input, width, segments=1, angle=_pi / 6, scene_path=No
         argument['scene'] = scene
     else:
         command.extend(['--scene', scene_path])
-    result = _run_engine(command, input=_json.dumps(argument), text=True, capture_output=True)
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.strip())
     return _assemble(scene, name, _json.loads(result.stdout))
 
 
-def scatter(scene, name, *, geometry, instance, density, distance_min=0, seed=0, density_mask=None, rotation=None, scale=None, scale_mask=None, scene_path=None):
+def fracture(scene, name, *, input, sites, seed=0, materials=None, interior_material=None, noise=None, scene_path=None):
+    """Cut a closed mesh into Voronoi pieces.
+
+    With box defined in scene:
+        geo.fracture(scene, "brick", input="box", sites=[[-0.25, 0, 0], [0.25, 0, 0]])
+
+    Pass scene_path from write_scene to read operands from that snapshot. The
+    snapshot must contain their current definitions. Results are added to scene.
+    """
+    argument = dict(name=name, input=input, sites=sites, seed=seed, materials=materials, interior_material=interior_material, noise=noise)
+    command = ['geo', 'fracture', '-', '--inline']
+    if scene_path is None:
+        argument['scene'] = scene
+    else:
+        command.extend(['--scene', scene_path])
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip())
+    fragment = _json.loads(result.stdout)
+    pieces, adjacency = fragment.pop('pieces'), fragment.pop('adjacency')
+    return dict(_assemble(scene, name, fragment), pieces=pieces, adjacency=adjacency)
+
+
+def scatter(scene, name, *, geometry, instance=None, density=None, volume_count=None, distance_min=0, seed=0, density_mask=None, rotation=None, scale=None, scale_mask=None, scene_path=None):
     """Sample triangle faces of geometry in their authored coordinates and place copies of the prototype at each point.
 
     With ground, box, p, mask defined in scene:
@@ -72,13 +110,20 @@ def scatter(scene, name, *, geometry, instance, density, distance_min=0, seed=0,
     Pass scene_path from write_scene to read operands from that snapshot. The
     snapshot must contain their current definitions. Results are added to scene.
     """
-    argument = dict(name=name, geometry=geometry, instance=instance, density=density, distance_min=distance_min, seed=seed, density_mask=density_mask, rotation=rotation, scale=scale, scale_mask=scale_mask)
+    argument = dict(name=name, geometry=geometry, instance=instance, density=density, volume_count=volume_count, distance_min=distance_min, seed=seed, density_mask=density_mask, rotation=rotation, scale=scale, scale_mask=scale_mask)
+    if volume_count is None:
+        del argument['volume_count']
+    else:
+        argument = {k: v for k, v in argument.items() if v is not None and (k != 'distance_min' or v != 0)}
     command = ['geo', 'scatter', '-', '--inline']
     if scene_path is None:
         argument['scene'] = scene
     else:
         command.extend(['--scene', scene_path])
-    result = _run_engine(command, input=_json.dumps(argument), text=True, capture_output=True)
+    result = _run_engine(command, input=_json.dumps(argument, allow_nan=False), text=True, capture_output=True)
     if result.returncode:
         raise ValueError(result.stderr.strip())
-    return _assemble(scene, name, _json.loads(result.stdout))
+    fragment = _json.loads(result.stdout)
+    if volume_count is not None:
+        return fragment['points']
+    return _assemble(scene, name, fragment)

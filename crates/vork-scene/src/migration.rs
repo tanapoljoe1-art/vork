@@ -3,7 +3,17 @@
 
 /// Removed/renamed spelling and its exact message template.
 pub const REFUSALS: &[(&str, &str)] = &[
-    ("smoke", "Use sim/smoke. Port smoke_source injection to source, a full smoke update to modifier, and smoke_force to force."),
+    ("smoke", "Use sim/smoke. Port smoke_source injection to sources, a full smoke update to modifier, and smoke_force to force."),
+    ("sim/smoke.source", "options.source was removed; use options.sources (a list of sphere sources or {\"program\": \"...\"}); see vork help sim/smoke"),
+    ("sim/smoke.radius", "options.radius was removed; set radius on each sphere entry in options.sources; see vork help sim/smoke"),
+    ("sim/smoke.turbulence", "options.turbulence was removed; use options.shaping.turbulence ({swirl_size, amplitude, threshold_field, threshold}); see vork help sim/smoke"),
+    ("sim/smoke.buoyancy_scale", "options.buoyancy_scale was renamed to options.buoyancy; see vork help sim/smoke"),
+    ("sim/smoke.extinction", "options.extinction was moved to options.look.extinction; see vork help sim/smoke"),
+    ("sim/smoke.emission", "options.emission was moved to options.look.emission; see vork help sim/smoke"),
+    ("sim/smoke.coolingRate", "options.coolingRate was renamed to options.cooling_rate; see vork help sim/smoke"),
+    ("sim/smoke.burnRate", "options.burnRate was renamed to options.burn_rate; see vork help sim/smoke"),
+    ("sim/smoke.domain.origin", "options.domain.origin was removed; use options.domain: {center, size, voxel_size}; see vork help sim/smoke"),
+    ("sim/smoke.domain.resolution", "options.domain.resolution was removed; use options.domain: {center, size, voxel_size}; see vork help sim/smoke"),
     ("instances.attributes.id", "instances.attributes.id was removed; use instances.ids for instance identity; see vork help upgrade"),
     ("curve.catmull_rom", "curve basis catmull_rom was renamed to centripetal; see vork help upgrade"),
     ("profile./fps", "profile fps was removed; use render.fps or --set fps; see vork help upgrade"),

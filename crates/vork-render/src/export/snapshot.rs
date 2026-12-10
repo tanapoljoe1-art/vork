@@ -70,7 +70,7 @@ impl Prototype {
                 rebase(index, views)?;
             } else {
                 let (bytes, _) = crate::materials::encoded_image(&image, &data, path.parent())?;
-                let mime = image::guess_format(&bytes)?.to_mime_type();
+                let mime = vork_std::hdr::guess_format(&bytes)?.to_mime_type();
                 w.input_hash.update(&bytes);
                 entry.as_object_mut().unwrap().remove("uri");
                 entry["mimeType"] = mime.into();

@@ -306,7 +306,7 @@ pub(crate) fn validate_selection(scene: &v2::Scene, base: &Path, name: &str) -> 
 pub(crate) fn validate_selection_in(scene: &v2::Scene, base: &Path, name: &str,
     files: &crate::asset_revision::SourceFiles) -> Result<()> {
     use crate::failure::{FailureKind, scene as scene_error};
-    anyhow::ensure!(!scene.is_canvas(), anyhow::anyhow!("--set camera requires a 3D view").context(FailureKind::Usage));
+    anyhow::ensure!(!scene.is_canvas(), anyhow::anyhow!("--set camera requires a 3D view").context(FailureKind::Requires3dScene));
 
     let mut nodes = Vec::new();
     let mut pending: Vec<_> = scene.nodes.iter().rev().collect();
@@ -452,12 +452,7 @@ fn collect_cameras(scene: &v2::Scene) -> Vec<(usize, &v2::Node, Placement)> {
 
 fn compile_camera(r: &Renderer, abi: &vork_slang::Abi, source: &str, origin: &Path)
     -> Result<(std::sync::Arc<vork_slang::CameraProgram>, vork_slang::InputIdentity)> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"camera-optics-v4");
-    hash.update(abi.cache_identity()?.as_bytes());
-    hash.update(source.as_bytes());
-    hash.update(origin.to_string_lossy().as_bytes());
-    let key = hash.finalize();
+    let key = programs::stage_key(b"camera-optics-v4", &[], abi, source, origin)?;
     let compiler = vork_slang::Compiler::discover();
     let identity = programs::program_identity(&r.disk_cache, &compiler, abi, source, origin)?;
     let program = programs::cached(r, key, &compiler.with_identity(&identity), abi, source, origin,
@@ -477,11 +472,14 @@ fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode]
         let default: v2::Material=serde_json::from_value(serde_json::json!({"program":"std/camera"}))?;
         let material=name.as_ref().map_or(&default,|name|&scene.materials[name]);
         let name=name.clone().unwrap_or_default();
-        let (source,origin)=if let Some(source)=vork_slang::module_source(&material.program) {
-            (source.to_owned(),PathBuf::from(format!("{}.slang",material.program)))
-        } else {programs::program_source(base,&material.program,scene.programs.get(&material.program).context("unknown camera program")?)?};
+        let (source, origin, _) = programs::resolve_program_source(scene, base, &material.program, "camera")?;
         let (program, install_identity) = compile_camera(r, &abi, &source, &origin)?;
-        let words=camera_words(&program, Some(material))?;
+        let session_view = n.node.is_session_view();
+        let input_error = |error: anyhow::Error| {
+            if session_view { error.context("view").context(crate::failure::FailureKind::InvalidView) }
+            else { error }
+        };
+        let words=camera_words(&program, Some(material)).map_err(input_error)?;
         let varying=program.inputs.varying_words(&words,dynamic.get(&name).unwrap_or(&BTreeSet::new()));
         let spectral=program.needs_spectral(&abi,&varying)?;
         let unit_weight=program.unit_weight(&abi,&varying)?;
@@ -512,7 +510,7 @@ fn install_with_analysis(r: &Renderer, scene: &v2::Scene, nodes: &mut [EvalNode]
         for &[w,h] in &views[&n.node.name] {
             let aspect = w as f32/h as f32;
             let state = n.camera.as_ref().unwrap();
-            let (certificate, fallback) = state.projection(aspect)?;
+            let (certificate, fallback) = state.projection(aspect).map_err(input_error)?;
             analyze(n, &placement, &instance, &varying, aspect, certificate.is_some() && !fallback, non_rgb_unit_rays)?;
         }
         result.push(instance);
@@ -738,7 +736,7 @@ pub(crate) fn spectral_requirements(r: &Renderer, scene: &v2::Scene, base: &Path
     let names: Vec<_> = bindings.iter().cloned().collect();
     // Keep nested results in key order: speculative workers must not change
     // serial error precedence or the first positive spectral proof.
-    let analyzed = programs::parallel_map_with_limit(&names, 4, |name| Ok((|| -> Result<vork_slang::SpectralRequirement> {
+    let analyzed = programs::parallel_map(&names, |name| Ok((|| -> Result<vork_slang::SpectralRequirement> {
         let medium=stages.get(name).is_none_or(|s|s.medium);
         let surface=stages.get(name).is_some_and(|s|s.surface);
         let material=&scene.materials[name];
@@ -750,19 +748,18 @@ pub(crate) fn spectral_requirements(r: &Renderer, scene: &v2::Scene, base: &Path
         let compiler = surface_source.compiler(scene, &vork_slang::Compiler::discover())?;
         let (source, origin) = surface_source.source(scene, base)?;
         if medium {
-            let mut hash=blake3::Hasher::new();hash.update(b"spectral-surface-v1");hash.update(abi.cache_identity()?.as_bytes());hash.update(source.as_bytes());hash.update(origin.to_string_lossy().as_bytes());
-            let tag=hash.finalize().to_hex();
-            let mut medium_key=hash.clone();medium_key.update(b"medium");
-            let program=programs::cached(r,medium_key.finalize(),&vork_slang::Compiler::discover(),
-            &abi, &source, &origin,
-                |compiler|compiler.compile_medium(&abi,&source,&origin,&tag[..12]))?;
+            let key = programs::stage_key(b"spectral-surface-v1", b"medium", &abi, &source, &origin)?;
+            let tag = key.to_hex();
+            let program = programs::cached(r, key, &vork_slang::Compiler::discover(),
+                &abi, &source, &origin,
+                |compiler| compiler.compile_medium(&abi, &source, &origin, &tag[..12]))?;
             let values=material.inputs.iter().map(|(k,v)|Ok((k.clone(),serde_json::to_value(v)?))).collect::<Result<BTreeMap<_,_>>>()?;
             if program.needs_spectral(&abi,&program.inputs.effect_words(&values,&varying)?)? {return Ok(Camera);}
             if !surface {return Ok(Rgb);}
         }
-        let program=programs::compile(r,&compiler,&abi,&source,&origin)?;
+        let program=programs::compile_shared(r,&compiler,&abi,&source,&origin)?;
         let values=programs::input_values(material)?;
-        Ok(program.effect_probe()?.spectral_requirement(&program.inputs.effect_words(&values,&varying)?))
+        Ok(program.effect_probe_shared()?.spectral_requirement(&program.inputs.effect_words(&values,&varying)?))
     })()))?;
     names.into_iter().zip(analyzed).filter_map(|(name, spectral)| spectral.map(|yes| (yes != Rgb).then_some((name,yes))).transpose()).collect()
 }
@@ -1391,7 +1388,7 @@ mod calibration_validation_tests {
         let mut settings = profile.resolve(&Default::default())?;
         settings.approximate_path_looks = false;
         let strict = crate::load_with_settings(&path, settings, None)?;
-        let mut renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
+        let renderer = pollster::block_on(Renderer::create(DeviceNeeds::ALL, crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false })))?;
         let installed = renderer.install(strict, folder.path())?;
         let err = check_samples(&installed).unwrap_err();
         assert!(format!("{err:#}").contains(
@@ -1491,7 +1488,7 @@ mod origin_tests {
         use glam::Vec3;
         let lo = Vec3::new(3.4, 3.4, -0.1);
         let hi = Vec3::new(3.6, 3.6, 0.);
-        let solid = PathSolid { lo, hi, row: 0, contact_bounds: (lo, hi), shadow_bounds: None, rest_bounds: Some((lo, hi)) };
+        let solid = PathSolid { lo, hi, row: 0, contact_bounds: (lo, hi), surface_clearance: None, shadow_bounds: None, rest_bounds: Some((lo, hi)), error_bound: 0.0 };
         let origin = Vec3::new(3.5, 3.5, -0.01);
         assert!(origin.cmpge(lo).all() && origin.cmple(hi).all());
         for (support, exterior) in [(1.5, true), (4., false)] {

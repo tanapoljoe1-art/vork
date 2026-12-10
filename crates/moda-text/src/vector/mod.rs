@@ -1,13 +1,9 @@
-//! The vector text engine's layout lane (`--text-engine vector`).
+//! Vector text layout, shaping, outline extraction, and draw-op generation.
 //!
-//! Numbers-before-pixels port of the browser's vector engine
-//! (`renderers/webgpu/text/vector/**`, landed 2026-06-09 behind
-//! `?text=vector`): the SHARED rich-text layout core (already ported for
-//! MSDF) driven by a kerned, ligature-aware measurer over opentype.js-exact
-//! shaping (`otjs.rs`), plus the CJK wrap segmenter and coverage-split
-//! fallback (`cjk.rs`), the measurer/store (`measure.rs`), and the per-node
-//! dump (`node_layout.rs`) that Gate 1 compares against
-//! `fixtures/oracle-vector/*/linebox.json` at 1e-3 px.
+//! Drives the shared rich-text layout core with a kerned, ligature-aware
+//! measurer (`measure.rs`) over `otjs.rs` / HarfBuzz (`hb.rs`), CJK/SEA wrap
+//! segmentation (`cjk.rs`), per-script fallback (`script_fallback.rs`), and
+//! per-node layout/ops (`node_layout.rs`, `ops.rs`).
 
 pub mod alternates;
 pub mod cjk;

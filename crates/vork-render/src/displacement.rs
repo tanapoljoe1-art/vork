@@ -267,6 +267,9 @@ impl Pipeline {
             } else {
                 (constants::DEFORM_GROUP, 1, 1)
             };
+            let math_mode = wgpu::ShaderMathMode::from_safe(
+                vork_slang::metal_source::requests_safe_math(&args),
+            );
             let shader = if metal {
                 native::module(
                     &r.device,
@@ -274,6 +277,7 @@ impl Pipeline {
                     None,
                     Some(&String::from_utf8(code)?),
                     threads,
+                    math_mode,
                 )
             } else {
                 native::module(
@@ -282,6 +286,7 @@ impl Pipeline {
                     Some(&code),
                     None,
                     threads,
+                    wgpu::ShaderMathMode::Fast,
                 )
             };
             crate::setup_audit::scene_dependent(&r.device, &shader);

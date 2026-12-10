@@ -1,17 +1,15 @@
-//! homography.rs — port of `core/scene/projectiveTransform.ts` (M3b).
+//! homography.rs — 2D projective transforms (homographies) and distort matrices.
 //!
-//! Convention (TS header comment):
+//! Convention:
 //!   x' = (h11*x + h12*y + h13) / (h31*x + h32*y + h33)
 //!   y' = (h21*x + h22*y + h23) / (h31*x + h32*y + h33)
 //!
-//! The renderer-side pieces of the port: quad helpers (`getDefaultQuad`,
-//! `isValidConvexQuad`), the DLT (`cornersToHomography` with its pivoting
-//! Gauss-Jordan solver — parity-pinned by the tests below), point application,
-//! composition/inversion, and the stored-`distort`-matrix validation /
-//! local-transform helpers (`DistortMatrix` in
-//! `core/scene/projectiveTransform.ts`). All math in f64 like the JS.
+//! Includes quad validation helpers (`default_quad`, `is_valid_convex_quad`),
+//! 4-point DLT (`corners_to_homography` via Gauss-Jordan with partial pivoting),
+//! point application, composition, inversion, and stored-`distort`-matrix
+//! validation and local-transform helpers (`DistortMatrix`). All math runs in f64.
 
-/// `EPSILON = 1e-10` (`core/scene/projectiveTransform.ts:17`).
+/// Singularity and collinearity threshold (`1e-10`).
 const EPSILON: f64 = 1e-10;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,7 +34,7 @@ pub struct ProjectiveTransform {
     pub h33: f64,
 }
 
-/// `getDefaultQuad` (`projectiveTransform.ts:33-40`).
+/// Construct the axis-aligned rectangle quad `[(0,0), (w,0), (w,h), (0,h)]`.
 pub fn default_quad(width: f64, height: f64) -> Quad {
     [
         Point2D { x: 0.0, y: 0.0 },
@@ -53,7 +51,7 @@ fn is_finite_point(p: &Point2D) -> bool {
     p.x.is_finite() && p.y.is_finite()
 }
 
-/// `cross(a, b, c)` (`projectiveTransform.ts:68-74`).
+/// 2D cross product `(b - a) × (c - b)`.
 fn cross(a: &Point2D, b: &Point2D, c: &Point2D) -> f64 {
     let ab_x = b.x - a.x;
     let ab_y = b.y - a.y;
@@ -62,7 +60,7 @@ fn cross(a: &Point2D, b: &Point2D, c: &Point2D) -> f64 {
     ab_x * bc_y - ab_y * bc_x
 }
 
-/// `signedArea` (`projectiveTransform.ts:76-84`).
+/// Signed shoelace area of a 4-point quad.
 fn signed_area(points: &Quad) -> f64 {
     let mut area = 0.0;
     for i in 0..points.len() {
@@ -73,7 +71,8 @@ fn signed_area(points: &Quad) -> f64 {
     area / 2.0
 }
 
-/// `isValidConvexQuad` (`projectiveTransform.ts:85-103`).
+/// Returns true if all 4 vertices are finite, have non-degenerate area, and
+/// turn consistently in the same direction (strictly convex).
 pub fn is_valid_convex_quad(points: &Quad) -> bool {
     if !points.iter().all(is_finite_point) {
         return false;
@@ -101,8 +100,8 @@ pub fn is_valid_convex_quad(points: &Quad) -> bool {
     true
 }
 
-/// `solveLinearSystem` (`projectiveTransform.ts:139-178`): Gauss-Jordan with
-/// partial pivoting, exact port (including the < EPSILON pivot/factor skips).
+/// Solve an 8×8 linear system via Gauss-Jordan elimination with partial
+/// pivoting (pivots or elimination factors `< EPSILON` are treated as zero).
 fn solve_linear_system(matrix: &[[f64; 8]; 8], vector: &[f64; 8]) -> Option<[f64; 8]> {
     let size = 8usize;
     let mut augmented = [[0.0f64; 9]; 8];
@@ -155,8 +154,7 @@ fn solve_linear_system(matrix: &[[f64; 8]; 8], vector: &[f64; 8]) -> Option<[f64
     Some(solution)
 }
 
-/// `cornersToHomography(source, destination)` (`projectiveTransform.ts:181-204`).
-/// Maps `source[i]` → `destination[i]`; `h33` fixed to 1.
+/// Solve the 3×3 homography mapping `source[i]` → `destination[i]` with `h33 = 1`.
 pub fn corners_to_homography(source: &Quad, destination: &Quad) -> Option<ProjectiveTransform> {
     if !is_valid_convex_quad(source) || !is_valid_convex_quad(destination) {
         return None;
@@ -188,7 +186,8 @@ pub fn corners_to_homography(source: &Quad, destination: &Quad) -> Option<Projec
     })
 }
 
-/// `applyProjectiveToPoint` (`projectiveTransform.ts`).
+/// Apply a projective transform to a 2D point, returning `None` if the point or
+/// result is non-finite or the denominator magnitude is `< EPSILON`.
 pub fn apply_projective_to_point(p: Point2D, t: &ProjectiveTransform) -> Option<Point2D> {
     if !is_finite_point(&p) {
         return None;
@@ -205,7 +204,7 @@ pub fn apply_projective_to_point(p: Point2D, t: &ProjectiveTransform) -> Option<
     Some(Point2D { x, y })
 }
 
-/// `composeProjective(a, b)` — apply `b` first, then `a` (`projectiveTransform.ts`).
+/// Compose two projective transforms: apply `b` first, then `a`.
 pub fn compose_projective(a: &ProjectiveTransform, b: &ProjectiveTransform) -> ProjectiveTransform {
     ProjectiveTransform {
         h11: a.h11 * b.h11 + a.h12 * b.h21 + a.h13 * b.h31,
@@ -220,7 +219,7 @@ pub fn compose_projective(a: &ProjectiveTransform, b: &ProjectiveTransform) -> P
     }
 }
 
-/// `invertProjective` (`projectiveTransform.ts`): adjugate / determinant.
+/// Invert a projective transform via adjugate / determinant.
 pub fn invert_projective(t: &ProjectiveTransform) -> Option<ProjectiveTransform> {
     let c11 = t.h22 * t.h33 - t.h23 * t.h32;
     let c12 = -(t.h21 * t.h33 - t.h23 * t.h31);
@@ -264,15 +263,15 @@ pub fn invert_projective(t: &ProjectiveTransform) -> Option<ProjectiveTransform>
     all_finite.then_some(inverse)
 }
 
-/// Stored node distortion: row-major 3×3 homography over the node's NORMALIZED
-/// unit square (`DistortMatrix` in `projectiveTransform.ts`).
+/// Stored node distortion: row-major 3×3 homography over the node's normalized
+/// unit square.
 pub type DistortMatrix = [f64; 9];
 
-/// `IDENTITY_DISTORT_MATRIX` (`projectiveTransform.ts`).
+/// Identity 3×3 distort matrix.
 pub const IDENTITY_DISTORT_MATRIX: DistortMatrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-/// `areDistortMatricesApproximatelyEqual` (`projectiveTransform.ts`, default
-/// epsilon 1e-9).
+/// Element-wise approximate equality for two distort matrices within `epsilon`
+/// (standard tolerance: `1e-9`).
 pub fn are_distort_matrices_approximately_equal(
     a: &DistortMatrix,
     b: &DistortMatrix,
@@ -283,7 +282,7 @@ pub fn are_distort_matrices_approximately_equal(
         .all(|(x, y)| (x - y).abs() <= epsilon)
 }
 
-/// `matrixToProjective` (`projectiveTransform.ts`).
+/// Unpack a row-major `DistortMatrix` into a `ProjectiveTransform`.
 pub fn matrix_to_projective(m: &DistortMatrix) -> ProjectiveTransform {
     ProjectiveTransform {
         h11: m[0],
@@ -298,12 +297,11 @@ pub fn matrix_to_projective(m: &DistortMatrix) -> ProjectiveTransform {
     }
 }
 
-/// `isValidDistortMatrix` (`projectiveTransform.ts`): finite, invertible (the
-/// full `invertProjective` gate — determinant AND every inverse entry finite,
-/// exactly like the TS), positive projective denominator at every unit-square
-/// corner, and a non-degenerate convex image of the unit square. A mirror /
-/// reflection is INTENTIONALLY accepted (free-distort may legitimately
-/// reflect); gestures that must not reflect enforce that in their own baker.
+/// Validate a stored `DistortMatrix`: all entries finite, invertible via
+/// `invert_projective` (determinant and every inverse entry finite), positive
+/// projective denominator (`> EPSILON`) at every unit-square corner, and a
+/// non-degenerate convex image of the unit square. A mirror / reflection is
+/// intentionally accepted (free-distort may legitimately reflect).
 pub fn is_valid_distort_matrix(m: &DistortMatrix) -> bool {
     if !m.iter().all(|v| v.is_finite()) {
         return false;
@@ -327,10 +325,9 @@ pub fn is_valid_distort_matrix(m: &DistortMatrix) -> bool {
     is_valid_convex_quad(&corners)
 }
 
-/// `getUnitDistortLocalTransform` (`projectiveTransform.ts`): the node-local-px
-/// homography scale(w, h) ∘ H ∘ scale(1/w, 1/h) for a stored normalized matrix.
-/// Requires finite positive dims exactly like the TS (`Infinity > 0` is true in
-/// Rust too, so the finite checks are load-bearing).
+/// Convert a normalized unit-square distort matrix into node-local pixel space:
+/// `scale(w, h) ∘ H ∘ scale(1/w, 1/h)`. Requires finite positive dimensions
+/// (`Infinity > 0` is true, so the finite checks are load-bearing).
 pub fn unit_distort_local_transform(
     m: &DistortMatrix,
     width: f64,
@@ -394,8 +391,7 @@ mod tests {
             Point2D { x: 0.0, y: 290.0 },
         ];
         let source = default_quad(480.0, 320.0);
-        // inverseHomography = cornersToHomography(destination, source)
-        // (`shapeToPathNodeUtils.ts:236`).
+        // Inverse homography maps destination corners back to source corners.
         let inv = corners_to_homography(&dest, &source).unwrap();
         for (d, s) in dest.iter().zip(source.iter()) {
             let mapped = apply(*d, &inv).unwrap();
@@ -426,9 +422,7 @@ mod tests {
         assert!(!is_valid_convex_quad(&concave));
     }
 
-    // Distort-matrix parity — pins the SAME acceptance set as the TS
-    // suite (tests/vitest/scene/projectiveTransform.test.ts, "distort matrix
-    // helpers"): a matrix the TS reader warps must warp natively and vice versa.
+    // Distort-matrix validation acceptance and rejection cases.
 
     const IDENTITY_MATRIX: DistortMatrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
@@ -475,8 +469,7 @@ mod tests {
 
     #[test]
     fn unit_distort_local_transform_guards_dims_like_ts() {
-        // `Infinity > 0.0` is true in Rust too — the finite guard is load-bearing
-        // (getUnitDistortLocalTransform, projectiveTransform.ts).
+        // `Infinity > 0.0` is true in Rust — the finite guard is load-bearing.
         for (w, h) in [
             (f64::INFINITY, 80.0),
             (100.0, f64::INFINITY),
@@ -494,8 +487,8 @@ mod tests {
     #[test]
     fn unit_distort_local_transform_is_resize_invariant() {
         // A normalized matrix applied over two reference boxes maps the SAME
-        // relative point to proportionally scaled outputs (decision #2: the warp
-        // scales with the box).
+        // relative point to proportionally scaled outputs (the warp scales with
+        // the box).
         let m: DistortMatrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.3, 0.1, 1.0];
         let small = unit_distort_local_transform(&m, 100.0, 80.0).unwrap();
         let doubled = unit_distort_local_transform(&m, 200.0, 160.0).unwrap();

@@ -308,7 +308,7 @@ pub(crate) fn admit_camera(
     } else if local_lights!=0 {4} else {0};
     let plan=|spatial:bool| -> Result<_> {
         let lights=if spatial {s.lights.nodes.len() as u32} else {0};
-        let stride=indirect_words+if spatial {vork_slang::registry::CAMERA_INCIDENT_WORDS+2*lights} else {0};
+        let stride=indirect_words+if spatial {vork_slang::registry::CAMERA_INCIDENT_WORDS+vork_slang::registry::CAMERA_INCIDENT_LIGHT_WORDS*lights} else {0};
         let halo=if !spatial {0} else if shape.reflections {REFLECTION_GATHER_RADIUS.max(incident_halo)} else {incident_halo};
         // With one opaque visibility batch all keys remain in the full-frame
         // texture. Unfiltered ray reflections consume only the current
@@ -614,7 +614,7 @@ const _: () = {
 const AMBIENT_BINDING: u32 = 14;
 /// Camera group 4, in dense descriptor order. Composition appends its ambient
 /// output so the shorter layout keeps the same Vulkan and Metal slot numbering.
-pub(crate) fn camera_entries(composition_samples: Option<u32>) -> Vec<wgpu::BindGroupLayoutEntry> {
+pub(crate) fn camera_entries(composition: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
     let compute = wgpu::ShaderStages::COMPUTE;
     let mut entries = vec![
         wgpu::BindGroupLayoutEntry {
@@ -649,13 +649,13 @@ pub(crate) fn camera_entries(composition_samples: Option<u32>) -> Vec<wgpu::Bind
     entries.push(wgpu::BindGroupLayoutEntry {binding:11,visibility:compute,ty:wgpu::BindingType::StorageTexture {access:wgpu::StorageTextureAccess::WriteOnly,format:REFRACTION_FORMAT,view_dimension:wgpu::TextureViewDimension::D2},count:None});
     entries.push(pipelines::buffer_entry(12, compute, wgpu::BufferBindingType::Storage {read_only:false}));
     entries.push(pipelines::buffer_entry(13, compute, wgpu::BufferBindingType::Storage {read_only:true}));
-    if let Some(samples) = composition_samples {
+    if composition {
         entries.push(wgpu::BindGroupLayoutEntry {
             binding: AMBIENT_BINDING,
             visibility: compute,
             ty: wgpu::BindingType::StorageTexture {
                 access: wgpu::StorageTextureAccess::WriteOnly,
-                format: pipelines::resolved_ambient_format(samples),
+                format: pipelines::resolved_ambient_format(1),
                 view_dimension: wgpu::TextureViewDimension::D2,
             },
             count: None,
@@ -705,29 +705,73 @@ struct CameraAlternatives {
     choices: pipelines::KernelChoices,
     groups: pipelines::ComputeGroups,
     generic: Option<&'static native::Compiled>,
+    provisional_fallback: Option<&'static native::Compiled>,
+    provisional_skip: bool,
 }
 
 impl CameraAlternatives {
-    fn declare(p: &CachedPipelines, requested: pipelines::ProgramKernel) -> Self {
+    fn declare(p: &CachedPipelines, requested: pipelines::ProgramKernel, provisional_shaders: bool) -> Self {
+        let generic = p.shader.camera_generic(requested);
+        let provisional_fallback = provisional_shaders
+            .then(|| p.shader.camera_provisional_fallback(requested))
+            .flatten();
+        let provisional_skip = provisional_shaders
+            && matches!(
+                requested,
+                pipelines::ProgramKernel::Decoupled {
+                    stage: ShadeStage::Occupancy | ShadeStage::PrepareProgram(_),
+                    ..
+                }
+            );
         Self {
             choices: requested.choices(),
             groups: p.compute_groups(requested),
-            generic: p.shader.camera_generic(requested),
+            generic,
+            provisional_fallback,
+            provisional_skip,
         }
     }
 
     fn select(self, r: &Renderer, p: &CachedPipelines, captured: &pipelines::KernelInputs,
         mode: &pipelines::VariantCompile) -> Result<CameraRecipe> {
-        let (kernel, generic) = p.select_kernel(r, self.choices, &self.groups, captured, mode, |kernel, known| {
-            let generic = if let Some(shader) = self.generic {
-                let recipe = pipelines::ComputePipeline::shipped(r, shader, self.groups.clone());
+        let (kernel, generic, provisional) = p.select_kernel(r, self.choices, &self.groups, captured, mode, |kernel, known| {
+            let (generic, provisional) = if let Some(shader) = self.generic {
+                let recipe = pipelines::ComputePipeline::shipped_for_stage(
+                    r,
+                    shader,
+                    self.groups.clone(),
+                    vork_slang::compile_memory::DriverStage::Camera,
+                );
                 let generic_ready = r.compiler.is_known(&recipe.key(true)?);
                 let exact_ready = p.camera_slot(kernel).get().is_some() || (generic_ready && known(kernel));
-                mode.defer(exact_ready, generic_ready).then_some(shader)
-            } else { None };
-            Ok::<_, anyhow::Error>((kernel, generic))
+                if mode.defer(exact_ready, generic_ready) {
+                    (Some(shader), false)
+                } else if let Some(fallback) = self.provisional_fallback {
+                    let exact_ready = p.camera_slot(kernel).get().is_some() || known(kernel);
+                    if !exact_ready && !r.check_only() {
+                        (Some(fallback), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                }
+            } else if let Some(shader) = self.provisional_fallback {
+                let exact_ready = p.camera_slot(kernel).get().is_some() || known(kernel);
+                if !exact_ready && !r.check_only() {
+                    (Some(shader), true)
+                } else {
+                    (None, false)
+                }
+            } else if self.provisional_skip {
+                let exact_ready = p.camera_slot(kernel).get().is_some() || known(kernel);
+                (None, !exact_ready && !r.check_only())
+            } else {
+                (None, false)
+            };
+            Ok::<_, anyhow::Error>((kernel, generic, provisional))
         })?;
-        Ok(CameraRecipe { kernel, groups: self.groups, generic })
+        Ok(CameraRecipe { kernel, groups: self.groups, generic, provisional })
     }
 }
 
@@ -735,6 +779,7 @@ struct CameraRecipe {
     kernel: pipelines::ProgramKernel,
     groups: pipelines::ComputeGroups,
     generic: Option<&'static native::Compiled>,
+    provisional: bool,
 }
 
 impl CameraRecipe {
@@ -752,11 +797,28 @@ impl CameraRecipe {
 
     fn evaluate(&self, r: &Renderer, p: &std::sync::Arc<CachedPipelines>, mode: &pipelines::VariantCompile) -> Result<EvaluationPipeline> {
         let layout = p.compute_layout_for(&r.device, self.kernel, &self.groups, "decoupled shade");
+        let slot = p.camera_slot(self.kernel);
+        if self.provisional {
+            let fallback = self.generic
+                .map(|shader| p.provisional_camera_pipeline(r, shader, &self.groups, &layout))
+                .transpose()?;
+            let p = p.clone();
+            let kernel = self.kernel;
+            let groups = self.groups.clone();
+            return r.compiler.install_provisional(mode, slot, fallback, move |compiler| {
+                p.compute_pipeline_for(kernel, groups)
+                    .build(compiler, &layout, &kernel.camera_label().expect("camera label"), None)
+            });
+        }
         let fallback = self.generic.map(|shader| {
-            pipelines::ComputePipeline::shipped(r, shader, self.groups.clone())
+            pipelines::ComputePipeline::shipped_for_stage(
+                r,
+                shader,
+                self.groups.clone(),
+                vork_slang::compile_memory::DriverStage::Camera,
+            )
                 .build(&r.compiler, &layout, shader.name, None)
         }).transpose()?;
-        let slot = p.camera_slot(self.kernel);
         let p = p.clone();
         let kernel = self.kernel;
         let groups = self.groups.clone();
@@ -785,18 +847,18 @@ struct CameraWarmEntry<'a> {
 fn camera_recipes(device_rays: bool, startup: bool) -> impl Iterator<Item = (
     &'static native::Compiled, Vec<Option<Vec<wgpu::BindGroupLayoutEntry>>>,
 )> {
-    native::CAMERAS.iter().filter_map(move |&(msaa, ray, stage, shader)| {
+    native::CAMERAS.iter().filter_map(move |&(ray, stage, shader)| {
         let rays = ray != 0;
-        if rays && !device_rays || startup && (rays != device_rays || msaa != 0 ||
-            !matches!(stage, "classify_opaque" | "scatter_opaque" | "prefix" |
-                "combine_opaque_unfiltered" | "combine_opaque_color" | "combine_environment" |
-                "combine_environment_unfiltered" | crate::camera_native::SCALAR_COVERAGE_ENTRY)) {
+        if rays && !device_rays || startup && (rays != device_rays ||
+            !matches!(stage, "classify" | "classify_opaque" | "scatter" | "scatter_opaque" | "prefix" |
+                "combine_unfiltered" | "combine_opaque" | "combine_opaque_unfiltered" |
+                "combine_opaque_color" | "combine_environment_unfiltered" |
+                crate::camera_native::SCALAR_COVERAGE_ENTRY |
+                crate::camera_native::PREPARED_OPAQUE_SCALAR_COVERAGE_ENTRY)) {
             return None;
         }
-        let composition_samples = crate::camera_native::composition_entry(stage).then_some(
-            if msaa == 0 { 1 } else { crate::constants::RASTER_MSAA_SAMPLES },
-        );
-        Some((shader, pipelines::camera_groups(pipelines::material_entries(rays), rays, false, composition_samples)))
+        let composition = crate::camera_native::composition_entry(stage);
+        Some((shader, pipelines::camera_groups(pipelines::material_entries(rays), rays, false, composition)))
     })
 }
 
@@ -812,6 +874,24 @@ pub(crate) struct CameraWarmup<'a> {
     entries: Vec<CameraWarmEntry<'a>>,
 }
 
+fn camera_warm_priority(label: &str) -> u8 {
+    if label.ends_with(crate::camera_native::SCALAR_COVERAGE_ENTRY) {
+        0
+    } else if label.ends_with("_combine_environment")
+        || label.ends_with("_combine_environment_unfiltered")
+        || label.ends_with("_combine")
+        || label.ends_with("_combine_unfiltered")
+    {
+        1
+    } else if label.ends_with("_classify") {
+        2
+    } else if label.ends_with("_combine_opaque") || label.ends_with("_combine_opaque_unfiltered") {
+        3
+    } else {
+        4
+    }
+}
+
 impl<'a> CameraWarmup<'a> {
     pub(crate) fn plan(r: &'a Renderer, tier: SetupTier) -> Result<Self> {
         let startup = matches!(tier, SetupTier::Common);
@@ -819,27 +899,33 @@ impl<'a> CameraWarmup<'a> {
         let mut entries = Vec::new();
         let mut planned = std::collections::HashSet::new();
         for (shader, groups) in camera_recipes(device_rays, startup) {
-            let pipeline = pipelines::ComputePipeline::shipped(r, shader, groups);
+            let pipeline = pipelines::ComputePipeline::shipped_for_stage(
+                r,
+                shader,
+                groups,
+                vork_slang::compile_memory::DriverStage::Camera,
+            );
             let key = pipeline.key(true)?;
             if planned.insert(key) {
                 entries.push(CameraWarmEntry { label: shader.name, key, pipeline });
             }
         }
+        // Start the slowest camera pipelines first so they do not become a late solo tail.
+        entries.sort_by_key(|entry| camera_warm_priority(entry.label));
         Ok(Self { renderer: r, entries })
     }
 
     pub(crate) fn execute(self) -> Result<()> {
         let r = self.renderer;
-        std::thread::scope(|scope| {
-            let jobs: Vec<_> = self.entries.into_iter().map(|entry| scope.spawn(move || {
-                if !r.compiler.is_known(&entry.key) {
-                    let layout = entry.pipeline.layout(&r.device, "decoupled shade", &[]);
-                    entry.pipeline.build(&r.compiler, &layout, entry.label, None)?;
-                }
-                Ok(())
-            })).collect();
-            jobs.into_iter().try_for_each(pipelines::join)
-        })
+        let workers = crate::programs::preparation_workers().min(self.entries.len()).max(1);
+        crate::programs::parallel_map_with_limit(&self.entries, workers, |entry| {
+            if !r.compiler.is_known(&entry.key) {
+                let layout = entry.pipeline.layout(&r.device, "decoupled shade", &[]);
+                entry.pipeline.build(&r.compiler, &layout, entry.label, None)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 }
 
@@ -854,6 +940,7 @@ pub(crate) struct Install {
     pub(crate) evaluation_words: u32,
     composition_flags: u32,
     pub(crate) materials: u32,
+    prepared_layouts: std::collections::HashMap<u32, [u32; 4]>,
     evaluation_budget: [Vec<crate::raster_budget::Budget>; 2],
     compose_budget: [crate::raster_budget::Budget; 2],
     draw_table: wgpu::Buffer,
@@ -863,13 +950,22 @@ pub(crate) struct Install {
 }
 
 #[derive(Clone)]
+struct BinEvaluation {
+    bin: u32,
+    opaque: bool,
+    pipeline: EvaluationPipeline,
+    prepare: Option<(EvaluationPipeline, u32)>,
+    provisional_fallback: Option<wgpu::ComputePipeline>,
+}
+
+#[derive(Clone)]
 struct ShadePipelines {
-    occupancy: Option<wgpu::ComputePipeline>,
+    occupancy: Option<EvaluationPipeline>,
     boundaries: u32,
     indirect:Option<wgpu::ComputePipeline>,
-    compose: wgpu::ComputePipeline,
+    compose: EvaluationPipeline,
     classification: Option<Vec<wgpu::ComputePipeline>>,
-    evaluate: Vec<(u32,EvaluationPipeline)>,
+    evaluate: Vec<BinEvaluation>,
 }
 
 /// Visibility offsets and merge budgets belong to a view's resolution and samples.
@@ -959,6 +1055,15 @@ impl RasterGeometry {
 }
 /// Camera compilation decisions, made before pipeline-registry lookup and
 /// consumed unchanged by installation.
+#[derive(Clone, Copy)]
+struct PreparedBinPlan {
+    bin: u32,
+    opaque: bool,
+    shade_stage: ShadeStage,
+    transfer_layout: [u32; 4],
+    chunk_groups: u32,
+}
+
 #[derive(Clone)]
 pub(crate) struct KernelPlan {
     pub(crate) kernels:Vec<pipelines::ProgramKernel>,
@@ -970,13 +1075,31 @@ pub(crate) struct KernelPlan {
     camera_probe_work:bool,
     needs_classification:bool,
     evaluators: Vec<(ShadeStage, Vec<u32>)>,
+    prepared_bins: Vec<PreparedBinPlan>,
+    pub(crate) program_bins: std::collections::HashMap<u32, u32>,
 }
 fn camera_stage_features(stage:ShadeStage,features:crate::forward_variant::FeatureMask)->crate::forward_variant::FeatureMask {
     use crate::forward_variant::{FEATURE_TRANSMISSION,FEATURE_SOLID_TRANSMISSION};
     match stage {
-        ShadeStage::EvaluateOpaque=>features & !(FEATURE_TRANSMISSION|FEATURE_SOLID_TRANSMISSION),
+        ShadeStage::EvaluateOpaque|ShadeStage::EvaluatePreparedOpaque=>features & !(FEATURE_TRANSMISSION|FEATURE_SOLID_TRANSMISSION),
+        ShadeStage::PrepareProgram(_)=>0,
         _=>features,
     }
+}
+
+/// Prepared camera evaluation writes every lobe into a fixed-stride transfer
+/// buffer before shading. Unbounded dynamic blends (`None`) and static blends
+/// whose single-workgroup footprint exceeds `TRANSFER_CAPACITY_VEC4S` must
+/// stay on `EvaluateProgram` so lobes are never truncated or written out of
+/// bounds.
+fn prepared_camera_lobes(max_lobes: Option<u32>, record_vec4s: u32, aov_slots: u32) -> Option<u32> {
+    let max_lobes = max_lobes?.max(1);
+    let eval_vec4s = u64::from(max_lobes)
+        .checked_mul(u64::from(record_vec4s))?
+        .checked_add(u64::from(aov_slots))?;
+    (eval_vec4s.checked_mul(u64::from(CAMERA_BIN_GROUP_WIDTH))?
+        <= u64::from(crate::camera_native::TRANSFER_CAPACITY_VEC4S))
+        .then_some(max_lobes)
 }
 
 impl KernelPlan {
@@ -1007,15 +1130,25 @@ impl KernelPlan {
         let per_sample=draws.iter().any(|d|d.implicit.is_some()) || !table_only(material_count) || plan.transparent || plan.screen_refraction || records.iter().any(|r|
             r.tag[2]&(constants::FLAG_VERTEX_ALPHA|vork_slang::registry::FLAG_SAMPLE_MATERIAL)!=0 || (r.inputs[opacity]&constants::MATERIAL_TAP_INDEX_MASK)!=0);
         let evaluation_words=evaluation_words(features,plan.transparent,plan.effects.subsurface,render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness),render.aovs.len() as u32);
+        let mut program_kinds = std::collections::HashMap::new();
+        for material in materials {
+            let kind = program_kinds.entry(material.program).or_insert(Some(material.transparent));
+            if *kind != Some(material.transparent) { *kind = None; }
+        }
         let kernel = |stage| {
-            let features=camera_stage_features(stage,features);
+            let opaque_program = matches!(stage, ShadeStage::EvaluateProgram(id) if program_kinds.get(&id) == Some(&Some(false)));
+            let features=if opaque_program {
+                features & !(crate::forward_variant::FEATURE_TRANSMISSION|crate::forward_variant::FEATURE_SOLID_TRANSMISSION)
+            } else {
+                camera_stage_features(stage,features)
+            };
             let features=features | if stage==ShadeStage::Compose && plan.screen_refraction && plan.effects.subsurface {crate::forward_variant::FEATURE_RECEIVER_DIFFUSION} else {0};
             // Only transport evaluators and the containment prepass need the
             // installed active-set capacity. Opaque/classify/compose stages keep
             // their existing zero-transport kernels and generic fallbacks.
             let boundaries = match stage {
-                ShadeStage::Evaluate | ShadeStage::Occupancy => boundary_capacity,
-                ShadeStage::EvaluateProgram(id) if !lit_programs.contains(&id) => boundary_capacity,
+                ShadeStage::Evaluate | ShadeStage::Occupancy | ShadeStage::EvaluatePrepared => boundary_capacity,
+                ShadeStage::EvaluateProgram(id) if !opaque_program && !lit_programs.contains(&id) => boundary_capacity,
                 _ => 0,
             };
             crate::pipelines::ProgramKernel::Decoupled {stage,features,subsurface:render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness),emitter_profiles,boundaries}
@@ -1044,28 +1177,95 @@ impl KernelPlan {
         } else if let Some(native) = programs.and_then(|p| p.native.clone()).filter(|_| !scene.ray_refraction && !tags.is_empty()) {
             Some((native, tags))
         } else { None };
-        let mut program_kinds = std::collections::HashMap::new();
-        for material in materials {
-            let kind = program_kinds.entry(material.program).or_insert(Some(material.transparent));
-            if *kind != Some(material.transparent) { *kind = None; }
-        }
+        let has_opaque_table = bins.contains_key(&(material_count - 1));
+        let has_transparent_table = bins.contains_key(&0);
+        let record_vec4s = (crate::programs::abi().closure_vec4s() + 1) as u32;
+        let prepared_lobes = |tag: u32| -> Option<u32> {
+            if scene.field_controls || scene.software_raster
+                || lit_programs.contains(&tag)
+                || ((scene.ray_refraction || plan.screen_refraction) && program_kinds[&tag] != Some(false))
+            {
+                return None;
+            }
+            let programs = programs.filter(|p| p.native.is_some() && !p.program_requires_trace(tag))?;
+            let aov_slots = if programs.program_has_aov(tag) { scene.aov_count as u32 } else { 0 };
+            prepared_camera_lobes(programs.program_blend_lobes(tag), record_vec4s, aov_slots)
+        };
         let mut groups = std::collections::HashMap::new();
         let mut evaluators: Vec<(ShadeStage, Vec<u32>)> = Vec::new();
+        let mut prepared_bins: Vec<PreparedBinPlan> = Vec::new();
+        let mut prepared_shades: Vec<ShadeStage> = Vec::new();
         for (bin, transparent) in bins {
             let stage = if bin == material_count - 1 { ShadeStage::EvaluateOpaque }
                 else if bin == 0 { ShadeStage::Evaluate } else { ShadeStage::EvaluateProgram(bin) };
             let caster_subset = casters.as_ref().filter(|_| !transparent || !scene.ray_refraction);
-            if let (ShadeStage::EvaluateProgram(tag), Some(programs)) = (stage, programs.filter(|_| scene.ray_refraction)) {
+            if let ShadeStage::EvaluateProgram(tag) = stage && let Some(max_lobes) = prepared_lobes(tag) {
+                let programs = programs.expect("authored camera programs");
+                let unit = std::sync::Arc::new(programs.camera_eval_unit(tag, scene.aov_count)?);
+                let prep_stage = ShadeStage::PrepareProgram(tag);
+                let prep = scene.camera_consumers.entry(prep_stage).or_default();
+                prep.primary = Some(unit);
+                prep.eval_uses_attributes = programs.program_uses_attributes(tag);
+                let shade_stage = if program_kinds[&tag] == Some(false) {
+                    if has_opaque_table && caster_subset.is_some() {
+                        scene.camera_consumers.entry(ShadeStage::EvaluateOpaque).or_default().prepared_hybrid = true;
+                        ShadeStage::EvaluateOpaque
+                    } else {
+                        let consumer = scene.camera_consumers.entry(ShadeStage::EvaluatePreparedOpaque).or_default();
+                        consumer.primary_transparent = Some(false);
+                        if consumer.casters.is_none() {
+                            consumer.casters = caster_subset.map(|(source, _)| source.clone());
+                        }
+                        ShadeStage::EvaluatePreparedOpaque
+                    }
+                } else if program_kinds[&tag] == Some(true) && has_transparent_table && (caster_subset.is_some() || scene.ray_refraction) {
+                    scene.camera_consumers.entry(ShadeStage::Evaluate).or_default().prepared_hybrid = true;
+                    ShadeStage::Evaluate
+                } else {
+                    let consumer = scene.camera_consumers.entry(ShadeStage::EvaluatePrepared).or_default();
+                    let kind = program_kinds[&tag];
+                    if !prepared_shades.contains(&ShadeStage::EvaluatePrepared) {
+                        consumer.primary_transparent = kind;
+                    } else if consumer.primary_transparent != kind {
+                        consumer.primary_transparent = None;
+                    }
+                    if consumer.casters.is_none() {
+                        consumer.casters = caster_subset.map(|(source, _)| source.clone());
+                    }
+                    ShadeStage::EvaluatePrepared
+                };
+                if !prepared_shades.contains(&shade_stage) {
+                    prepared_shades.push(shade_stage);
+                }
+                if max_lobes > 1 {
+                    scene.camera_consumers.entry(shade_stage).or_default().prepared_lobes = true;
+                }
+                if programs.camera_group_facts(tag).0 {
+                    scene.camera_consumers.entry(shade_stage).or_default().prepared_hair = true;
+                }
+                let aov_slots = if programs.program_has_aov(tag) { scene.aov_count as u32 } else { 0 };
+                let flags = 1u32 | (u32::from(programs.has_physical_hair()) << 1);
+                let eval_vec4s = max_lobes * record_vec4s + aov_slots;
+                let chunk_groups = (crate::camera_native::TRANSFER_CAPACITY_VEC4S / eval_vec4s / CAMERA_BIN_GROUP_WIDTH).max(1);
+                let chunk_evals = chunk_groups.saturating_mul(CAMERA_BIN_GROUP_WIDTH);
+                prepared_bins.push(PreparedBinPlan {
+                    bin,
+                    opaque: program_kinds[&tag] == Some(false),
+                    shade_stage,
+                    transfer_layout: [max_lobes, record_vec4s, aov_slots | (flags << 16), chunk_evals],
+                    chunk_groups,
+                });
+                continue;
+            }
+            if let (ShadeStage::EvaluateProgram(tag), Some(programs)) = (stage, programs.filter(|p| p.native.is_some())) {
+                let (hair, has_aov) = programs.camera_group_facts(tag);
                 let caps = programs.native.as_ref().expect("authored camera programs").camera[tag as usize - 1].capabilities;
                 let mut family = kernel(stage);
                 if let pipelines::ProgramKernel::Decoupled { stage, .. } = &mut family {
                     *stage = ShadeStage::EvaluateProgram(0);
                 }
-                // Secondary transport already imports either the full scene or the
-                // caster set. A primary outside that set is an additional consumer:
-                // sharing it with another bin would undo the reachability prune.
-                let reach = caster_subset.map(|(_, tags)| (tags, (!tags.contains(&tag)).then_some(tag)));
-                let key = (family, reach, caps, program_kinds[&tag]);
+                let reach = caster_subset.map(|(_, tags)| tags);
+                let key = (family, reach, caps, hair, has_aov, program_kinds[&tag]);
                 let index = *groups.entry(key).or_insert(evaluators.len());
                 if index < evaluators.len() {
                     evaluators[index].1.push(bin);
@@ -1079,8 +1279,13 @@ impl KernelPlan {
             consumer.casters = caster_subset.map(|(source, _)| source.clone());
             evaluators.push((stage, vec![bin]));
         }
+        let mut program_bins = std::collections::HashMap::new();
         for (stage, bins) in &evaluators {
             if bins.len() > 1 {
+                let rep = bins[0];
+                for &bin in bins {
+                    program_bins.insert(bin, rep);
+                }
                 let mut primary = programs.expect("authored bins").camera_subset(&bins.iter().copied().collect(), scene.aov_count)?;
                 primary.primary_modules();
                 scene.camera_consumers.get_mut(stage).unwrap().primary = Some(std::sync::Arc::new(primary));
@@ -1090,14 +1295,22 @@ impl KernelPlan {
         // to build, and a retained install can need classification later.
         let mut stages=vec![ShadeStage::Compose, if implicit_slots {ShadeStage::Index} else {ShadeStage::Classify}, ShadeStage::Prefix];
         if !implicit_slots {stages.push(ShadeStage::Scatter);}
-        stages.extend(evaluators.iter().map(|(stage, _)| *stage));
+        for (stage, _) in &evaluators {
+            if !stages.contains(stage) { stages.push(*stage); }
+        }
+        for stage in &prepared_shades {
+            if !stages.contains(stage) { stages.push(*stage); }
+        }
+        for prepared in &prepared_bins {
+            stages.push(ShadeStage::PrepareProgram(prepared.bin));
+        }
         if boundary_capacity>0 {stages.push(ShadeStage::Occupancy);}
         // Screen GI reads the capture only at rejected endpoints. The camera
         // connection stage evaluates full materials at secondary intersections.
         let camera_probe_work=plan.effects.probes && !plan.effects.ray_indirect;
         if camera_probe_work {stages.push(ShadeStage::Indirect);}
         let kernels=stages.into_iter().map(kernel).collect();
-        Ok(Self {kernels,features,material_count,per_sample,evaluation_words,implicit_slots,camera_probe_work,needs_classification,evaluators})
+        Ok(Self {kernels,features,material_count,per_sample,evaluation_words,implicit_slots,camera_probe_work,needs_classification,evaluators,prepared_bins,program_bins})
     }
 }
 
@@ -1108,9 +1321,9 @@ pub(crate) struct CameraRecipes {
 
 impl CameraRecipes {
     pub(crate) fn declare(r: &Renderer, p: &CachedPipelines, plan: &KernelPlan, captured: &pipelines::KernelInputs,
-        variants: &pipelines::VariantCompile) -> Result<Self> {
+        variants: &pipelines::VariantCompile, provisional_shaders: bool) -> Result<Self> {
         let recipes = crate::programs::parallel_map(&plan.kernels, |&kernel| {
-            CameraAlternatives::declare(p, kernel).select(r, p, captured, variants)
+            CameraAlternatives::declare(p, kernel, provisional_shaders).select(r, p, captured, variants)
         })?;
         let mut draws: std::collections::HashMap<_, _> = plan.kernels.iter().zip(recipes)
             .map(|(kernel, recipe)| {
@@ -1127,39 +1340,113 @@ impl CameraRecipes {
 }
 
 impl Install {
-    pub(crate) fn variants_ready(&self)->bool {self.shades.evaluate.iter().all(|(_,p)|p.ready())}
-    pub(crate) fn deferred_variants(&self)->usize {self.shades.evaluate.iter().map(|(_,p)|p).filter(|p|p.deferred()).count()}
+    pub(crate) fn variants_ready(&self)->bool {
+        self.shades.compose.ready()
+            && self.shades.evaluate.iter().all(|e| {
+                e.pipeline.ready() && e.prepare.as_ref().is_none_or(|(p, _)| p.ready())
+            })
+            && self.shades.occupancy.as_ref().is_none_or(pipelines::Drawn::ready)
+    }
+    pub(crate) fn deferred_variants(&self)->usize {
+        usize::from(self.shades.compose.deferred())
+            + self.shades.evaluate.iter().filter(|e|e.pipeline.deferred()).count()
+            + self.shades.evaluate.iter().filter(|e| e.prepare.as_ref().is_some_and(|(p, _)| p.deferred())).count()
+            + usize::from(self.shades.occupancy.as_ref().is_some_and(pipelines::Drawn::deferred))
+    }
 
     pub(crate) fn new(r: &Renderer, pipelines: &std::sync::Arc<crate::pipelines::CachedPipelines>, draws: &[install::Draw], plan: &crate::plan::ScenePlan, render: &vork_scene::Render, ray_refraction: bool, boundary_capacity:u32, variants:&pipelines::VariantCompile, kernel_plan:&KernelPlan, recipes: CameraRecipes) -> Result<Self> {
         use crate::forward_variant::{FEATURE_CAMERA_RECEIVERS,FEATURE_REFLECTIONS,FEATURE_INDIRECT_CONTROLS};
         let KernelPlan { features, material_count, per_sample, evaluation_words,
-            implicit_slots, camera_probe_work, needs_classification, evaluators, .. } = kernel_plan;
+            implicit_slots, camera_probe_work, needs_classification, evaluators, prepared_bins, .. } = kernel_plan;
         let CameraRecipes { draws: recipes, classification: classification_recipes } = recipes;
         let compile = |stage| recipes[&stage].build(&r.compiler, pipelines, &r.device);
         if *camera_probe_work && r.adapter_info.backend != wgpu::Backend::Metal { indirect_arguments_pipeline(r); }
         let RasterGeometry {draw_table,buffers,object_draws}=RasterGeometry::new(r,draws,plan)?;
+        let mut unique_shade_stages: Vec<ShadeStage> = Vec::new();
+        for (stage, _) in evaluators {
+            if !unique_shade_stages.contains(stage) { unique_shade_stages.push(*stage); }
+        }
+        for prepared in prepared_bins {
+            if !unique_shade_stages.contains(&prepared.shade_stage) { unique_shade_stages.push(prepared.shade_stage); }
+        }
+        let work_count = unique_shade_stages.len() + prepared_bins.len();
         let cursor=std::sync::atomic::AtomicUsize::new(0);
         let shades=std::thread::scope(|scope| {
-            let compose=scope.spawn(||compile(ShadeStage::Compose));
+            let compose=scope.spawn(||recipes[&ShadeStage::Compose].evaluate(r, pipelines, variants));
             let classify = needs_classification.then(|| scope.spawn(|| classification(r, pipelines, &classification_recipes)));
-            let jobs:Vec<_>=(0..evaluators.len().min(std::thread::available_parallelism().map_or(1,usize::from))).map(|_|scope.spawn(|| {
-                let mut results=Vec::new();
+            let jobs:Vec<_>=(0..work_count.min(std::thread::available_parallelism().map_or(1,usize::from))).map(|_|scope.spawn(|| {
+                let mut shade_results: Vec<(ShadeStage, EvaluationPipeline)> = Vec::new();
+                let mut prep_results: Vec<(u32, EvaluationPipeline)> = Vec::new();
                 loop {
                     let index=cursor.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                    let Some((stage, bins)) = evaluators.get(index) else { break };
-                    let pipeline = recipes[stage].evaluate(r, pipelines, variants)?;
-                    results.extend(bins.iter().map(|&bin| (bin, pipeline.clone())));
+                    if index < unique_shade_stages.len() {
+                        let stage = unique_shade_stages[index];
+                        let pipeline = recipes[&stage].evaluate(r, pipelines, variants)?;
+                        shade_results.push((stage, pipeline));
+                    } else if let Some(prepared) = prepared_bins.get(index - unique_shade_stages.len()) {
+                        let pipeline = recipes[&ShadeStage::PrepareProgram(prepared.bin)].evaluate(r, pipelines, variants)?;
+                        prep_results.push((prepared.bin, pipeline));
+                    } else {
+                        break;
+                    }
                 }
-                anyhow::Ok(results)
+                anyhow::Ok((shade_results, prep_results))
             })).collect();
-            let mut evaluate: Vec<_> = jobs.into_iter().map(pipelines::join).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
-            evaluate.sort_by_key(|(bin, _)| *bin);
+            let mut shade_map: std::collections::HashMap<ShadeStage, EvaluationPipeline> = std::collections::HashMap::new();
+            let mut prep_map: std::collections::HashMap<u32, EvaluationPipeline> = std::collections::HashMap::new();
+            for job in jobs {
+                let (s, p) = pipelines::join(job)?;
+                shade_map.extend(s);
+                prep_map.extend(p);
+            }
+            let mut prepared_fallbacks: std::collections::HashMap<ShadeStage, wgpu::ComputePipeline> = std::collections::HashMap::new();
+            let mut evaluate: Vec<BinEvaluation> = Vec::with_capacity(evaluators.len() + prepared_bins.len());
+            for (stage, bins) in evaluators {
+                evaluate.push(BinEvaluation {
+                    bin: bins[0],
+                    opaque: *stage == ShadeStage::EvaluateOpaque,
+                    pipeline: shade_map[stage].clone(),
+                    prepare: None,
+                    provisional_fallback: None,
+                });
+            }
+            for prepared in prepared_bins {
+                let prep = prep_map.remove(&prepared.bin).expect("prepared pipeline");
+                let provisional_fallback = if prep.pending() {
+                    if let Some(existing) = prepared_fallbacks.get(&prepared.shade_stage) {
+                        Some(existing.clone())
+                    } else if let Some(shade_recipe) = recipes.get(&prepared.shade_stage)
+                        && let Some(shader) = pipelines.shader.camera_provisional_fallback(shade_recipe.kernel)
+                    {
+                        let layout = pipelines.compute_layout_for(&r.device, shade_recipe.kernel, &shade_recipe.groups, "decoupled shade");
+                        let fallback = pipelines.provisional_camera_pipeline(r, shader, &shade_recipe.groups, &layout)?;
+                        prepared_fallbacks.insert(prepared.shade_stage, fallback.clone());
+                        Some(fallback)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                evaluate.push(BinEvaluation {
+                    bin: prepared.bin,
+                    opaque: prepared.opaque,
+                    pipeline: shade_map[&prepared.shade_stage].clone(),
+                    prepare: Some((prep, prepared.chunk_groups)),
+                    provisional_fallback,
+                });
+            }
+            evaluate.sort_by_key(|e| e.bin);
             let compose = pipelines::join(compose)?;
             let classification=classify.map(pipelines::join).transpose()?;
-            let occupancy=(boundary_capacity>0).then(||compile(ShadeStage::Occupancy)).transpose()?;
+            let occupancy=(boundary_capacity>0).then(||recipes[&ShadeStage::Occupancy].evaluate(r, pipelines, variants)).transpose()?;
             let indirect=camera_probe_work.then(||compile(ShadeStage::Indirect)).transpose()?;
             anyhow::Ok(ShadePipelines {occupancy,boundaries:boundary_capacity,indirect,compose,evaluate,classification})
         })?;
+        let prepared_layouts: std::collections::HashMap<u32, [u32; 4]> = prepared_bins
+            .iter()
+            .map(|p| (p.bin, p.transfer_layout))
+            .collect();
         let composition_flags= (u32::from(*camera_probe_work)*vork_slang::registry::CAMERA_PROBE_WORK) | (u32::from(features & crate::forward_variant::FEATURE_LIT!=0)*vork_slang::registry::CAMERA_PROBE_LIT) | (u32::from(*implicit_slots)*CAMERA_IMPLICIT_SLOTS) | (u32::from(render.settings.integrator.subsurface_method()==Some(vork_scene::v2::SubsurfaceMethod::Thickness))<<5) | (u32::from(ray_refraction)<<4) | u32::from(features & FEATURE_CAMERA_RECEIVERS != 0)
             | (u32::from(features & FEATURE_REFLECTIONS != 0)<<1)
             | (u32::from(features & FEATURE_INDIRECT_CONTROLS != 0)<<2)
@@ -1167,6 +1454,7 @@ impl Install {
         Ok(Self {
             mesh_corners: mesh_corners(draws),
             shades, classification_recipes, per_sample: *per_sample, evaluation_words: *evaluation_words, composition_flags, materials: *material_count,
+            prepared_layouts,
             evaluation_budget: std::array::from_fn(|_| (0..*material_count).map(|_| Default::default()).collect()),
             compose_budget: Default::default(),
             draw_table, object_draws, buffers,
@@ -1189,6 +1477,27 @@ impl Install {
     pub(crate) fn set_visibility_budget(&mut self, r: &Renderer, pipelines: &CachedPipelines, samples: u32) -> Result<()> {
         if samples > 1 && self.shades.classification.is_none() {
             self.shades.classification = Some(classification(r, pipelines, &self.classification_recipes)?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pending_shaders(&self) -> usize {
+        usize::from(self.shades.compose.pending())
+            + self.shades.evaluate.iter().filter(|e| e.pipeline.pending()).count()
+            + self.shades.evaluate.iter().filter(|e| e.prepare.as_ref().is_some_and(|(p, _)| p.pending())).count()
+            + usize::from(self.shades.occupancy.as_ref().is_some_and(|pipeline| pipeline.pending()))
+    }
+
+    pub(crate) fn check_deferred_shaders(&self) -> Result<()> {
+        self.shades.compose.check()?;
+        for evaluate in &self.shades.evaluate {
+            evaluate.pipeline.check()?;
+            if let Some((prep, _)) = &evaluate.prepare {
+                prep.check()?;
+            }
+        }
+        if let Some(pipeline) = &self.shades.occupancy {
+            pipeline.check()?;
         }
         Ok(())
     }
@@ -1310,9 +1619,6 @@ impl Fragments {
         let mut demands = s.reservations.fragment_regions;
         demands[0] = demands[0].max(s.reservations.transparent_fragments);
         let (regions, bytes) = fragment_storage([w,h], heads_per_pixel, &demands, preferred, limit)?;
-        if s.plan.transparent && std::env::var_os("VORK_PROBE_COST_SCENE").is_some() {
-            let _ = writeln!(std::io::stderr(), "camera transparent fragments: bytes={bytes} budget={preferred} regions={} extent={w}x{h}",regions.len());
-        }
         let buffer = gpu_memory::buffer(d, &wgpu::BufferDescriptor {
             label: Some("transparent fragments"),
             size: bytes,
@@ -1404,11 +1710,12 @@ pub(crate) struct View {
     /// Each pass's transparent fragments, drawn after its opaque keys; empty without transparency.
     transparent_passes: Vec<wgpu::RenderBundle>,
     merge_pipeline: wgpu::ComputePipeline,
-    shade_pipeline: wgpu::ComputePipeline,
+    shade_pipeline: EvaluationPipeline,
     evaluation: ShadePipelines,
     evaluation_bins: wgpu::Buffer,
     evaluation_counts: Option<wgpu::Buffer>,
     evaluation_args: Option<wgpu::Buffer>,
+    surface_transfer: wgpu::Buffer,
     material_count: u32,
     config_stride:u32,
     transport_parts:u32,
@@ -1428,6 +1735,9 @@ pub(crate) struct View {
     pub(crate) lighting_resolved: bool,
     pub(crate) packet_reflections: std::sync::OnceLock<Vec<crate::raster_budget::Work>>,
     evaluation_groups:u32,
+    expected_evaluation_groups: u32,
+    max_band_compose_groups: u32,
+    is_metal: bool,
     ray_refraction: bool,
     max_camera_stripes: u32,
     evaluation_budget: [Vec<crate::raster_budget::Budget>; 2],
@@ -1784,16 +2094,14 @@ impl View {
             std::array::from_fn(|_| (0..installed.materials).map(|_| Default::default()).collect())
         };
         let ray_refraction = s.plan.transparent && installed.composition_flags & 16 != 0;
-        let cold_ms = crate::raster_budget::camera_evaluation_cold_ms(samples, ray_refraction);
         let expected_groups = evaluation_groups_estimate(
             evaluation_capacity.div_ceil(CAMERA_BIN_GROUP_WIDTH), w.div_ceil(TILE)*max_work_rows.div_ceil(TILE),
             samples, ray_refraction,
         );
-        // Reserve the synchronous readback only for a view that predicts a
-        // split. Its upload mode stays fixed for the life of this recording.
-        let evaluation_counts = (!direct && evaluation.evaluate.iter().any(|(material, _)| {
-            evaluation_budget.iter().any(|phase| expected_groups > phase[*material as usize].groups(cold_ms))
-        })).then(|| gpu_memory::buffer(d, &wgpu::BufferDescriptor {
+        // Allocate the tiny bin-header readback buffer for every classified view
+        // so live bin counts remain available if a later frame learns a material
+        // needs splitting or live pacing without rebuilding the view.
+        let evaluation_counts = (!direct).then(|| gpu_memory::buffer(d, &wgpu::BufferDescriptor {
             label: Some("camera live material counts"), size: u64::from(installed.materials) * CAMERA_BIN_BYTES,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
@@ -1827,8 +2135,6 @@ impl View {
         let split=installed.composition_flags&vork_slang::registry::CAMERA_PROBE_LIT==0;
         let sampled_capacity=if !split {0} else if installed.per_sample || samples==1 {evaluation_capacity} else {centroid_capacity};
         let sampled_block=vork_slang::registry::CAMERA_INDIRECT_SAMPLE_BLOCK;
-        #[cfg(test)]
-        if std::env::var_os("VORK_PROBE_COST_SCENE").is_some() {diagnostic!("camera indirect layout: per_sample={} transparent={} evaluation_capacity={evaluation_capacity} centroid_capacity={centroid_capacity} sampled_capacity={sampled_capacity} bands={bands} work_words={work_words}",installed.per_sample,s.plan.transparent);}
         let indirect_dispatch=if camera_probe_work && r.adapter_info.backend!=wgpu::Backend::Metal {
             let centroids=centroid_capacity.div_ceil(vork_slang::registry::CAMERA_INDIRECT_BLOCK);
             let blocks=centroids+sampled_capacity.div_ceil(sampled_block);
@@ -1878,6 +2184,11 @@ impl View {
         let stripes_by_size=1 << (max_config_bytes/u64::from(config_bytes)).ilog2();
         let max_camera_stripes = evaluation_groups.max(compose_groups)
             .max(1).next_power_of_two().min(stripes_by_size);
+        // Only opaque draw slots publish a screen transmission receiver.
+        let empty_receivers = s.render.settings.integrator.raster()
+            .is_some_and(|r| r.refraction == vork_scene::Refraction::Screen)
+            && s.plan.draws.iter().all(|draw| draw.transparent);
+        let refraction_flags = u32::from(empty_receivers) * vork_slang::registry::CAMERA_EMPTY_REFRACTION_RECEIVERS;
         let mut configs=vec![0u8;config_bytes as usize];
         let mut composite_configs=if screen {vec![0u8;configs.len()]} else {Vec::new()};
         for (band,material) in (0..bands).flat_map(|band|(0..installed.materials).map(move |material|(band,material))) {
@@ -1889,7 +2200,7 @@ impl View {
                 diffusion:u32::from(s.plan.effects.subsurface), aovs:s.render.aovs.len() as u32,
                 capacity:page_capacity, words:installed.evaluation_words,
                 ray_shadows:u32::from(s.pipelines.ray_shadows), lit:u32::from(!screen), screen:u32::from(screen),
-                flags:installed.composition_flags | (u32::from(spatial_incident)*vork_slang::registry::CAMERA_SPATIAL_INCIDENT) | (u32::from(spatial_incident && hemisphere)*vork_slang::registry::CAMERA_SLOT_HEMISPHERE), transparent:u32::from(s.plan.transparent),
+                flags:installed.composition_flags | refraction_flags | (u32::from(spatial_incident)*vork_slang::registry::CAMERA_SPATIAL_INCIDENT) | (u32::from(spatial_incident && hemisphere)*vork_slang::registry::CAMERA_SLOT_HEMISPHERE), transparent:u32::from(s.plan.transparent),
                 transmittance_offset:u32::try_from(slot_records*metadata_words(samples))?,
                 fibre_light_count:if s.fibre.is_some() {s.light_plan.nodes.len() as u32} else {0},
                 band:work.start,
@@ -1898,6 +2209,13 @@ impl View {
                 transport_parts, transport_part:0, packet_pixels:if packets {storage_pixels as u32} else {0}, packet_first_pixel:if packets {u32::try_from(u64::from(work.start)*u64::from(w))?} else {0}, evaluation_first:0, evaluation_group_stride:1,
                 spatial_lights, indirect_words, band_end:work.end, local_lights,
                 packet_core_rows:[core.start,core.end,targets.coverage.as_ref().map_or(0,|c|c.header),0],
+                transfer_layout: installed.prepared_layouts.get(&material).copied().map_or(
+                    [1, (crate::programs::abi().closure_vec4s() + 1) as u32, 0, 1],
+                    |mut l| {
+                        l[3] = l[3].min(evaluation_capacity.max(1));
+                        l
+                    },
+                ),
 
             };
             for part in 0..transport_parts {
@@ -1947,7 +2265,21 @@ impl View {
         let read_words=[&slots,&installed.draw_table,&installed.object_draws,environment_images].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
         let write_words=[&reflection_guides,&subsurface_records,&evaluation_metadata,&evaluation_bins,&evaluation_allocator,&composition_order,&composition_weights].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
         let reflection_fields=crate::passes::reflections::record_fields(&reflection_records,reflection_field_bytes,reflection_fields_per_buffer);
-        let write_vectors=[&targets.aov_values,&refraction_receivers].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
+        let transfer_bytes = if installed.prepared_layouts.is_empty() {
+            16
+        } else {
+            let max_vec4s = installed.prepared_layouts.values()
+                .map(|l| {
+                    let planes = u64::from(l[0]) * u64::from(l[1]) + u64::from(l[2] & 0xffff);
+                    let stride = u64::from(l[3].min(evaluation_capacity.max(1)));
+                    planes.saturating_mul(stride)
+                })
+                .max()
+                .unwrap_or(1);
+            max_vec4s.min(u64::from(crate::camera_native::TRANSFER_CAPACITY_VEC4S)).max(1) * 16
+        };
+        let surface_transfer = s.transients.buffer(d, "camera surface transfer", transfer_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST);
+        let write_vectors=[&targets.aov_values,&refraction_receivers,&surface_transfer].map(|buffer|wgpu::BufferBinding {buffer,offset:0,size:None});
         let hits=d.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("camera geometry and evaluations"),layout:&camera_geometry_layout(d),entries:&[
             entry(0,wgpu::BindingResource::BufferArray(&geometry_bindings)),entry(1,wgpu::BindingResource::BufferArray(&page_bindings)),
             entry(2,wgpu::BindingResource::BufferArray(&read_words)),entry(3,wgpu::BindingResource::BufferArray(&write_words)),entry(4,wgpu::BindingResource::BufferArray(&write_vectors)),entry(5,wgpu::BindingResource::BufferArray(&reflection_fields))]});
@@ -1968,10 +2300,10 @@ impl View {
                 entry(8, wgpu::BindingResource::Sampler(&refraction_sampler)),
                 entry(9, wgpu::BindingResource::TextureView(&batch)),
         ];
-        let composition_layout = shade_pipeline.get_bind_group_layout(4);
+        let composition_layout = shade_pipeline.current(true).get_bind_group_layout(4);
         let evaluation_layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera evaluation"),
-            entries: &camera_entries(None),
+            entries: &camera_entries(false),
         });
         let configs = DispatchConfigs::new(d, "camera dispatch data", evaluation_layout.clone(), composition_layout.clone(),
             [&shared[..], &[entry(7,wgpu::BindingResource::TextureView(&unused)),entry(11,wgpu::BindingResource::TextureView(&level_zero))]].concat(),
@@ -1989,9 +2321,12 @@ impl View {
             studio_visibility_controls,
             lighting_resolved:spatial_incident || emission_only,spatial_lighting:spatial_incident,packets,packet_reflections:Default::default(),
             capacity_feedback: shader_errors.context("camera capacity diagnostics")?.clone(),
-            evaluation, evaluation_bins, evaluation_counts, evaluation_args, evaluation_allocator, indirect_dispatch, indirect_offsets, material_count:installed.materials, config_stride, transport_parts, bands, band_rows, packet_halo,
+            evaluation, evaluation_bins, evaluation_counts, evaluation_args, surface_transfer, evaluation_allocator, indirect_dispatch, indirect_offsets, material_count:installed.materials, config_stride, transport_parts, bands, band_rows, packet_halo,
             packet_storage_pixels:if packets {u32::try_from(storage_pixels)?} else {0},
-            evaluation_groups,ray_refraction,max_camera_stripes,
+            evaluation_groups,expected_evaluation_groups: expected_groups,
+            max_band_compose_groups: w.div_ceil(TILE) * max_work_rows.div_ceil(TILE),
+            is_metal: r.adapter_info.backend == wgpu::Backend::Metal,
+            ray_refraction,max_camera_stripes,
             evaluation_budget,
             compose_budget: if retain_budget { installed.compose_budget.clone() } else { Default::default() },
             subsurface_records, refraction_source: (screen && s.plan.effects.subsurface).then(||level_zero.clone()), direct_keys, receivers, normals, stride: sampling.stride, keys, depth, slots, reflection_records, reflection_field_bytes, reflection_fields_per_buffer, reflection_guides, listed, overflow, fragments, passes, transparent_passes, merge_pipeline, shade_pipeline, merge,
@@ -2227,6 +2562,7 @@ fn live_counts(
     let (send, receive) = std::sync::mpsc::channel();
     read.map_async(wgpu::MapMode::Read, .., move |status| { let _ = send.send(status); });
     r.wait(submission)?;
+    segments.clear_metal_in_flight();
     receive.recv()??;
     let mapped = read.get_mapped_range(..);
     let words: &[u32] = bytemuck::cast_slice(&mapped);
@@ -2239,7 +2575,43 @@ fn live_counts(
 }
 
 pub(crate) fn reads_live_counts(v: &View) -> bool {
-    v.evaluation_counts.is_some()
+    use crate::raster_budget as budget;
+    let phases = if v.refraction.is_some() { 2 } else { 1 };
+    let cold_ms = budget::camera_evaluation_cold_ms(v.samples(), v.ray_refraction);
+    let eval_needs_streaming = v.evaluation.evaluate.iter().any(|e| {
+        let cap_split = e.prepare.as_ref().is_some_and(|(_, cap)| v.expected_evaluation_groups > *cap);
+        v.evaluation_budget[..phases].iter().enumerate().any(|(phase_idx, phase)| {
+            if phase_idx == 1 && e.opaque {
+                return false;
+            }
+            let b = &phase[e.bin as usize];
+            let predicted_split = v.expected_evaluation_groups > b.groups(cold_ms) || cap_split;
+            if !v.is_metal {
+                return v.evaluation_counts.is_some() && predicted_split;
+            }
+            let cold_unmeasured = !b.measured()
+                && !b.observed_empty()
+                && v.expected_evaluation_groups > budget::COLD_CAMERA_UNSPLIT_GROUPS;
+            let over_metal_target = b.measured()
+                && b.unit_ms(cold_ms) * f64::from(v.expected_evaluation_groups) * f64::from(v.transport_parts)
+                    > budget::DISPATCH_TARGET_MS;
+            predicted_split || v.ray_refraction || cold_unmeasured || over_metal_target
+        })
+    });
+    if eval_needs_streaming {
+        return true;
+    }
+    if !v.is_metal {
+        return false;
+    }
+    let compose_cold_ms = budget::camera_cold_ms(v.samples());
+    v.compose_budget[..phases].iter().any(|b| {
+        let cold_unmeasured = !b.measured()
+            && v.max_band_compose_groups > budget::COLD_CAMERA_UNSPLIT_GROUPS;
+        let over_metal_target = b.measured()
+            && b.unit_ms(compose_cold_ms) * f64::from(v.max_band_compose_groups) > budget::DISPATCH_TARGET_MS;
+        cold_unmeasured || over_metal_target
+    })
 }
 
 fn evaluation_groups_estimate(capacity: u32, tiles: u32, samples: u32, ray_refraction: bool) -> u32 {
@@ -2281,7 +2653,7 @@ fn evaluate(encoder:&mut wgpu::CommandEncoder,v:&View,configs:&DispatchConfigs,q
             encoder.copy_buffer_to_buffer(&v.evaluation_bins, 0, args, 0, u64::from(v.material_count) * CAMERA_BIN_BYTES);
         }
     }
-    if let Some(pipeline)=p.occupancy.as_ref().filter(|_|composite || v.refraction.is_none()) {
+    if let Some(pipeline)=p.occupancy.as_ref().and_then(|d|d.try_current(specialized)).filter(|_|composite || v.refraction.is_none()) {
         let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("camera dielectric occupancy"),timestamp_writes:None});
         pass.set_pipeline(pipeline);bind_camera(&mut pass,v,own,base);
         pass.dispatch_workgroups(v.extent[0].div_ceil(TILE),tile_rows,1);
@@ -2291,92 +2663,274 @@ fn evaluate(encoder:&mut wgpu::CommandEncoder,v:&View,configs:&DispatchConfigs,q
     let estimate = evaluation_groups_estimate(
         v.evaluation_groups, v.extent[0].div_ceil(TILE)*tile_rows, v.samples(), v.ray_refraction,
     );
-    let evaluations = || p.evaluate.iter().filter(|(material, _)| !composite || *material != v.material_count - 1);
-    let predicted_split = evaluations().any(|(material, _)| estimate > budgets[*material as usize].groups(cold_ms));
-    let live_groups = if predicted_split { live_counts(r, v, encoder, segments)? } else { None };
-    let count_base = (!direct && live_groups.is_none() && evaluations().next().is_some()).then(|| {
-        measurements.snapshot_counts(&r.device, encoder, &v.evaluation_bins, u64::from(v.material_count) * CAMERA_BIN_BYTES, v.bands)
-    });
-    let measured_groups = |material: u32, first, groups| match count_base {
-        Some(base) => budget::DispatchGroups::CameraBin { word: base + camera_bin_count_word(material as usize), first, length: groups },
-        None => budget::DispatchGroups::Known(groups),
+    let evaluations = || p.evaluate.iter().filter(|e| !composite || !e.opaque);
+    let has_prepared = evaluations().any(|e| e.prepare.is_some());
+    let is_metal = r.adapter_info.backend == wgpu::Backend::Metal;
+    let unit_ms_for = |material: u32, segs: &crate::command_finish::Segments| {
+        segs.effective_budget_rate(&budgets[material as usize]).unwrap_or(cold_ms)
     };
+    let predicted_split = evaluations().any(|e| {
+        estimate > budget::Budget::groups_for_rate(unit_ms_for(e.bin, segments))
+            || e.prepare.as_ref().is_some_and(|(_, cap)| estimate > *cap)
+    });
+    let pass_ms = evaluations().map(|e| unit_ms_for(e.bin, segments))
+        .fold(0.0, f64::max) * f64::from(estimate) * f64::from(v.transport_parts);
+    let all_measured = evaluations().all(|e| {
+        segments.effective_budget_rate(&budgets[e.bin as usize]).is_some()
+    });
+    let needs_cold_calibration = is_metal
+        && estimate > budget::COLD_CAMERA_UNSPLIT_GROUPS
+        && evaluations().any(|e| {
+            let b = &budgets[e.bin as usize];
+            segments.effective_budget_rate(b).is_none() && !segments.is_budget_observed_empty(b)
+        });
+    let pace_threshold = if is_metal { budget::DISPATCH_TARGET_MS } else { budget::TARGET_MS };
+    let use_pacer = segments.streaming()
+        && evaluations().next().is_some()
+        && (predicted_split || v.ray_refraction || pass_ms > pace_threshold || needs_cold_calibration);
+    if std::env::var_os("VORK_TRACE_RASTER_DISPATCHES").is_some()
+        || std::env::var_os("VORK_METAL_SUBMISSION_TRACE").is_some()
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "raster work: evaluate camera material bins paced={use_pacer} all_measured={all_measured} predicted_split={predicted_split} cold_cal={needs_cold_calibration} streaming={} estimate={estimate} pass_ms={pass_ms:.3}",
+            segments.streaming(),
+        );
+    }
     let shade_queries = queries.filter(|_| v.bands == 1);
     if let Some(q) = shade_queries { timing::boundary(r, encoder, q, timing::query(SHADE_SPAN)); }
     let label = "evaluate camera material bins";
-    let dispatch = |pass: &mut wgpu::ComputePass<'_>, own: &wgpu::BindGroup, block, pipeline: &crate::pipelines::Drawn<wgpu::ComputePipeline>,
-                    material, groups: u32, whole| {
+    let dispatch_raw = |pass: &mut wgpu::ComputePass<'_>, own: &wgpu::BindGroup, block, pipeline: &wgpu::ComputePipeline,
+                        material, groups: u32, whole| {
         bind_camera(pass, v, own, block);
-        pass.set_pipeline(pipeline.current(specialized));
+        pass.set_pipeline(pipeline);
         if let Some(args) = v.evaluation_args.as_ref().filter(|_| whole) {
             pass.dispatch_workgroups_indirect(args, u64::from(material) * CAMERA_BIN_BYTES);
         } else {
             pass.dispatch_workgroups(groups.min(CAMERA_BIN_DISPATCH_LIMIT), groups.div_ceil(CAMERA_BIN_DISPATCH_LIMIT), 1);
         }
     };
-    // A Metal compute pass is a native command buffer. Even when individual
-    // refraction launches fit, their combined transport parts can time out.
-    // Classified records are partitioned among the bins. Charge the
-    // combined pass at the slowest material rate for each transport part.
-    let pass_ms = evaluations().map(|(material, _)| budgets[*material as usize].unit_ms(cold_ms))
-        .fold(0.0, f64::max) * f64::from(estimate) * f64::from(v.transport_parts);
-    if !predicted_split && pass_ms <= budget::TARGET_MS && !v.ray_refraction
-        && budget::inside_pass(&r.device) && evaluations().next().is_some() {
-        segments.admit(r, encoder, pass_ms);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
-        for part in 0..v.transport_parts {
-            for (material, pipeline) in evaluations() {
-                if part > 0 && *material == v.material_count - 1 { continue; }
-                let writes = measurements.writes_with_groups(
-                    r, &budgets[*material as usize], measured_groups(*material, 0, v.evaluation_groups),
-                );
-                if let Some(writes) = &writes { budget::begin_dispatch(&mut pass, writes); }
-                let offset = base+(part*v.bands*v.material_count+material)*v.config_stride;
-                dispatch(&mut pass, own, offset, pipeline, *material, v.evaluation_groups, true);
-                if let Some(writes) = &writes { budget::end_dispatch(&mut pass, writes); }
+    let dispatch = |pass: &mut wgpu::ComputePass<'_>, own: &wgpu::BindGroup, block, pipeline: &crate::pipelines::Drawn<wgpu::ComputePipeline>,
+                    material, groups: u32, whole| {
+        dispatch_raw(pass, own, block, pipeline.current(specialized), material, groups, whole);
+    };
+    if use_pacer {
+        let live_groups = if !direct { live_counts(r, v, encoder, segments)? } else { None };
+        let mut drained_preceding = live_groups.is_some();
+        let pacer_cold_ms = budget::camera_evaluation_pacer_cold_ms(v.samples(), v.ray_refraction);
+        for e in evaluations() {
+            let material = e.bin;
+            let opaque = e.opaque;
+            let total = live_groups.as_ref().map_or(v.evaluation_groups, |groups| groups[material as usize]);
+            if total == 0 {
+                segments
+                    .raster_feedback
+                    .get_or_insert_with(budget::Feedback::default)
+                    .observe_empty(&budgets[material as usize]);
+                continue;
             }
+            let mat_budget = &budgets[material as usize];
+            let effective_rate = segments.effective_budget_rate(mat_budget);
+            let chunk_cap = e.prepare.as_ref().map_or(u32::MAX, |(_, cap)| *cap);
+            let max_groups = total.min(chunk_cap).min(CAMERA_BIN_DISPATCH_LIMIT);
+            let parts = if opaque { 1 } else { v.transport_parts };
+            let policy = budget::PacerPolicy::new_with_rate(
+                effective_rate,
+                pacer_cold_ms,
+                budget::PACED_CHUNK_TARGET_MS,
+                parts,
+                max_groups.saturating_mul(parts),
+                true,
+            );
+            let mut pacer = budget::LivePacer::new(label, policy);
+            let mut first = 0u32;
+            while first < total {
+                let limit = (pacer.chunk_groups() / parts).max(1).min(chunk_cap).min(CAMERA_BIN_DISPATCH_LIMIT);
+                let groups = (total - first).min(limit);
+                let work_units = groups * parts;
+                let chunk_est_ms = f64::from(work_units) * pacer.estimate_rate();
+                let dlabel = format!("{label} mat={material} first={first} groups={groups}");
+                pacer.make_room(r, chunk_est_ms)?;
+                if !drained_preceding {
+                    pacer.flush_initial(r, encoder, segments, &dlabel)?;
+                    drained_preceding = true;
+                }
+                let prep_ready = e.prepare.as_ref().map(|(prep, _)| prep.try_current(specialized));
+                let use_fallback = prep_ready.is_some_and(|p| p.is_none());
+                if let Some(Some(prep)) = prep_ready {
+                    let block0 = base + material * v.config_stride;
+                    let range0 = (first != 0).then(|| configs.range(&r.device, block0, first));
+                    let (bind0, offset0) = range0.as_ref().map_or((own, block0), |binding| (binding, 0));
+                    let mut prep_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("prepare camera material bin"), timestamp_writes: None,
+                    });
+                    dispatch_raw(&mut prep_pass, bind0, offset0, prep, material, groups, false);
+                } else if use_fallback && e.provisional_fallback.is_none() {
+                    encoder.clear_buffer(&v.surface_transfer, 0, None);
+                }
+                for part in 0..parts {
+                    let block = base + (part*v.bands*v.material_count+material)*v.config_stride;
+                    let range = (first != 0).then(|| configs.range(&r.device, block, first));
+                    let (bind, offset) = range.as_ref().map_or((own, block), |binding| (binding, 0));
+                    let writes = measurements.writes_span_only(r);
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some(label), timestamp_writes: writes,
+                        });
+                        if use_fallback && let Some(fallback) = &e.provisional_fallback {
+                            dispatch_raw(&mut pass, bind, offset, fallback, material, groups, false);
+                        } else {
+                            dispatch(&mut pass, bind, offset, &e.pipeline, material, groups, false);
+                        }
+                    }
+                }
+                first += groups;
+                let next_label = if first < total {
+                    format!("{label} mat={material} first={first}")
+                } else {
+                    format!("after {label}")
+                };
+                pacer.submit_batch(r, encoder, segments, groups * parts, chunk_est_ms, &next_label);
+            }
+            pacer.finish(r, mat_budget, segments)?;
+            drained_preceding = true;
         }
     } else {
-        for (material, pipeline) in evaluations() {
-            let opaque = *material == v.material_count - 1;
-            let total = live_groups.as_ref().map_or(v.evaluation_groups, |groups| groups[*material as usize]);
-            if total == 0 { continue; }
-            let budget = &budgets[*material as usize];
-            let expected = live_groups.as_ref().map_or(estimate, |_| total);
-            let mut rate = budget.unit_ms(cold_ms);
-            let mut limit = budget.groups(cold_ms);
-            let mut probe = None;
-            let calibrate = !budget.measured() && expected > limit && segments.streaming()
-                && (direct || live_groups.is_some());
-            let parts = if opaque { 1 } else { v.transport_parts };
-            for part in 0..parts {
-                let block = base + (part*v.bands*v.material_count+material)*v.config_stride;
+        let live_groups = if predicted_split { live_counts(r, v, encoder, segments)? } else { None };
+        // Inline compute-pass timestamps insert a pipeline-draining counter sample
+        // between every material bin on Metal (~1.3-1.6 ms per bin). Once every
+        // bin is measured, time the combined pass once at its pass boundaries.
+        let combine_without_inline_timestamps = !predicted_split && pass_ms <= budget::TARGET_MS
+            && !v.ray_refraction && all_measured && evaluations().next().is_some();
+        let combine_with_inline_timestamps = !combine_without_inline_timestamps && !has_prepared
+            && !predicted_split && pass_ms <= budget::TARGET_MS && !v.ray_refraction
+            && !is_metal
+            && budget::inside_pass(&r.device) && evaluations().next().is_some();
+        let count_base = (!direct && live_groups.is_none() && !combine_without_inline_timestamps && evaluations().next().is_some()).then(|| {
+            measurements.snapshot_counts(&r.device, encoder, &v.evaluation_bins, u64::from(v.material_count) * CAMERA_BIN_BYTES, v.bands)
+        });
+        let measured_groups = |material: u32, first, groups| match count_base {
+            Some(base) => budget::DispatchGroups::CameraBin { word: base + camera_bin_count_word(material as usize), first, length: groups },
+            None => budget::DispatchGroups::Known(groups),
+        };
+        // A Metal compute pass is a native command buffer. Even when individual
+        // refraction launches fit, their combined transport parts can time out.
+        // Classified records are partitioned among the bins. Charge the
+        // combined pass at the slowest material rate for each transport part.
+        if combine_without_inline_timestamps && !has_prepared {
+            segments.admit(r, encoder, pass_ms);
+            let pass_budgets: Vec<_> = evaluations().map(|e| budgets[e.bin as usize].clone()).collect();
+            let writes = measurements.writes_combined(r, pass_budgets);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: writes });
+            for part in 0..v.transport_parts {
+                for e in evaluations() {
+                    if part > 0 && e.opaque { continue; }
+                    let offset = base+(part*v.bands*v.material_count+e.bin)*v.config_stride;
+                    dispatch(&mut pass, own, offset, &e.pipeline, e.bin, v.evaluation_groups, true);
+                }
+            }
+        } else if combine_without_inline_timestamps && has_prepared {
+            segments.admit(r, encoder, pass_ms);
+            for e in evaluations() {
+                let parts = if e.opaque { 1 } else { v.transport_parts };
+                let prep_ready = e.prepare.as_ref().map(|(prep, _)| prep.try_current(specialized));
+                let use_fallback = prep_ready.is_some_and(|p| p.is_none());
+                if let Some(Some(prep)) = prep_ready {
+                    let offset0 = base + e.bin * v.config_stride;
+                    let mut prep_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("prepare camera material bin"), timestamp_writes: None,
+                    });
+                    dispatch_raw(&mut prep_pass, own, offset0, prep, e.bin, v.evaluation_groups, true);
+                } else if use_fallback && e.provisional_fallback.is_none() {
+                    encoder.clear_buffer(&v.surface_transfer, 0, None);
+                }
+                for part in 0..parts {
+                    let offset = base+(part*v.bands*v.material_count+e.bin)*v.config_stride;
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+                    if use_fallback && let Some(fallback) = &e.provisional_fallback {
+                        dispatch_raw(&mut pass, own, offset, fallback, e.bin, v.evaluation_groups, true);
+                    } else {
+                        dispatch(&mut pass, own, offset, &e.pipeline, e.bin, v.evaluation_groups, true);
+                    }
+                }
+            }
+        } else if combine_with_inline_timestamps {
+            segments.admit(r, encoder, pass_ms);
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
+            for part in 0..v.transport_parts {
+                for e in evaluations() {
+                    if part > 0 && e.opaque { continue; }
+                    let writes = measurements.writes_with_groups(
+                        r, &budgets[e.bin as usize], measured_groups(e.bin, 0, v.evaluation_groups),
+                    );
+                    if let Some(writes) = &writes { budget::begin_dispatch(&mut pass, writes); }
+                    let offset = base+(part*v.bands*v.material_count+e.bin)*v.config_stride;
+                    dispatch(&mut pass, own, offset, &e.pipeline, e.bin, v.evaluation_groups, true);
+                    if let Some(writes) = &writes { budget::end_dispatch(&mut pass, writes); }
+                }
+            }
+        } else {
+            for e in evaluations() {
+                let material = e.bin;
+                let opaque = e.opaque;
+                let total = live_groups.as_ref().map_or(v.evaluation_groups, |groups| groups[material as usize]);
+                if total == 0 { continue; }
+                let budget = &budgets[material as usize];
+                let expected = live_groups.as_ref().map_or(estimate, |_| total);
+                let mut rate = unit_ms_for(material, segments);
+                let chunk_cap = e.prepare.as_ref().map_or(u32::MAX, |(_, cap)| *cap);
+                let mut limit = budget::Budget::groups_for_rate(rate).min(chunk_cap);
+                let mut probe = None;
+                let calibrate = segments.effective_budget_rate(budget).is_none() && expected > limit && segments.streaming()
+                    && (direct || live_groups.is_some());
+                let parts = if opaque { 1 } else { v.transport_parts };
                 let mut first = 0;
                 while first < total {
                     let whole = first == 0 && expected <= limit;
                     // A partial two-dimensional dispatch would round up its last row.
                     let groups = if whole { total } else { (total-first).min(limit).min(CAMERA_BIN_DISPATCH_LIMIT) };
-                    let range = (first != 0).then(|| configs.range(&r.device, block, first));
-                    let (bind, offset) = range.as_ref().map_or((own, block), |binding| (binding, 0));
-                    segments.admit(r, encoder, rate * f64::from(groups.min(expected)));
-                    let measured = if calibrate {
-                        budget::DispatchGroups::Pilot { groups, last: first + groups == total }
-                    } else { measured_groups(*material, first, groups) };
-                    let writes = measurements.writes_with_groups(r, budget, measured);
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some(label), timestamp_writes: writes.clone(),
-                    });
-                    dispatch(&mut pass, bind, offset, pipeline, *material, groups, whole);
-                    drop(pass);
-                    first += groups;
-                    if calibrate && first < total && let Some(writes) = writes {
-                        let pilot = probe.get_or_insert_with(|| budget::Probe::new(r));
-                        if let Some(ms) = pilot.elapsed(r, encoder, segments, &writes)? {
-                            rate = ms / f64::from(groups);
-                            // Grow gradually as the pilot covers more of the material.
-                            limit = ((budget::TARGET_MS / rate) as u32).clamp(1, groups.saturating_mul(4));
+                    let prep_ready = e.prepare.as_ref().map(|(prep, _)| prep.try_current(specialized));
+                    let use_fallback = prep_ready.is_some_and(|p| p.is_none());
+                    if let Some(Some(prep)) = prep_ready {
+                        let block0 = base + material * v.config_stride;
+                        let range0 = (first != 0).then(|| configs.range(&r.device, block0, first));
+                        let (bind0, offset0) = range0.as_ref().map_or((own, block0), |binding| (binding, 0));
+                        let mut prep_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("prepare camera material bin"), timestamp_writes: None,
+                        });
+                        dispatch_raw(&mut prep_pass, bind0, offset0, prep, material, groups, whole);
+                    } else if use_fallback && e.provisional_fallback.is_none() {
+                        encoder.clear_buffer(&v.surface_transfer, 0, None);
+                    }
+                    for part in 0..parts {
+                        let block = base + (part*v.bands*v.material_count+material)*v.config_stride;
+                        let range = (first != 0).then(|| configs.range(&r.device, block, first));
+                        let (bind, offset) = range.as_ref().map_or((own, block), |binding| (binding, 0));
+                        segments.admit_labeled(r, encoder, rate * f64::from(groups.min(expected)), Some(&format!("{label} mat={material} part={part} first={first} groups={groups}")));
+                        let measured = if calibrate {
+                            budget::DispatchGroups::Pilot { groups, last: first + groups == total }
+                        } else { measured_groups(material, first, groups) };
+                        let writes = measurements.writes_with_groups(r, budget, measured);
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some(label), timestamp_writes: writes.clone(),
+                        });
+                        if use_fallback && let Some(fallback) = &e.provisional_fallback {
+                            dispatch_raw(&mut pass, bind, offset, fallback, material, groups, whole);
+                        } else {
+                            dispatch(&mut pass, bind, offset, &e.pipeline, material, groups, whole);
+                        }
+                        drop(pass);
+                        if calibrate && part == 0 && first + groups < total && let Some(writes) = writes {
+                            let pilot = probe.get_or_insert_with(|| budget::Probe::new(r));
+                            if let Some(ms) = pilot.elapsed(r, encoder, segments, &writes)? {
+                                rate = ms / f64::from(groups);
+                                // Grow gradually as the pilot covers more of the material.
+                                limit = ((budget::TARGET_MS / rate) as u32).clamp(1, groups.saturating_mul(4)).min(chunk_cap);
+                            }
                         }
                     }
+                    first += groups;
                 }
             }
         }
@@ -2421,11 +2975,47 @@ fn compose(
     stage: Option<CompositionSpan>, label: &'static str,
     index: u32, composite: bool, r: &Renderer, segments: &mut crate::command_finish::Segments,
     measurements: &mut crate::raster_budget::Measurements,
-) {
+) -> Result<()> {
+    use crate::raster_budget as budget;
     let (base, tile_rows) = band(v, index);
     let cols = v.extent[0].div_ceil(TILE);
-    let budget = &v.compose_budget[usize::from(composite)];
-    let stripes = budget.stripes(cols*tile_rows, v.max_camera_stripes, crate::raster_budget::camera_cold_ms(v.samples())).min(tile_rows.next_power_of_two());
+    let total_groups = cols * tile_rows;
+    let comp_budget = &v.compose_budget[usize::from(composite)];
+    let cold_ms = budget::camera_cold_ms(v.samples());
+    let effective_rate = segments.effective_budget_rate(comp_budget);
+    let measured = effective_rate.is_some();
+    let unit_ms = effective_rate.unwrap_or(cold_ms);
+    let est_ms = unit_ms * f64::from(total_groups);
+    let is_metal = r.adapter_info.backend == wgpu::Backend::Metal;
+    let use_pacer = segments.streaming()
+        && (est_ms > budget::TARGET_MS
+            || (is_metal
+                && ((!measured && total_groups > budget::COLD_CAMERA_UNSPLIT_GROUPS)
+                    || est_ms > budget::DISPATCH_TARGET_MS)));
+    let max_stripes = v.max_camera_stripes.min(tile_rows.next_power_of_two());
+    let stripes = if use_pacer {
+        if measured {
+            budget::Budget::stripes_for_rate(total_groups, max_stripes, unit_ms, budget::PACED_CHUNK_TARGET_MS)
+        } else {
+            let cold_stripes = total_groups
+                .div_ceil(budget::COLD_COMPOSE_STRIPE_GROUPS)
+                .max(1)
+                .next_power_of_two();
+            let est_stripes = comp_budget.stripes(total_groups, max_stripes, cold_ms);
+            cold_stripes.max(est_stripes).min(max_stripes)
+        }
+    } else {
+        budget::Budget::stripes_for_rate(total_groups, max_stripes, unit_ms, budget::TARGET_MS)
+    };
+    if std::env::var_os("VORK_TRACE_RASTER_DISPATCHES").is_some()
+        || std::env::var_os("VORK_METAL_SUBMISSION_TRACE").is_some()
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "raster work: {label} paced={use_pacer} measured={measured} stripes={stripes} groups={total_groups} unit_ms={unit_ms:.6} est_ms={est_ms:.3}",
+        );
+    }
     let stride = v.transport_parts*v.bands*v.material_count*v.config_stride;
     let timestamps = stage.and_then(|stage| {
         if index == 0 {
@@ -2438,19 +3028,55 @@ fn compose(
     }
     let active = stripes.min(tile_rows);
     let own = configs.bind(&r.device, stripes);
-    for stripe in 0..active {
-        let rows = (tile_rows-stripe).div_ceil(stripes);
-        segments.admit(r, encoder, budget.unit_ms(crate::raster_budget::camera_cold_ms(v.samples())) * f64::from(cols * rows));
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some(label), timestamp_writes: measurements.writes(r, budget, cols*rows),
-        });
-        pass.set_pipeline(&v.shade_pipeline);
-        bind_camera(&mut pass, v, own, stripe*stride+base);
-        pass.dispatch_workgroups(cols, rows, 1);
+    if use_pacer {
+        let policy = budget::PacerPolicy::new_with_rate(
+            effective_rate,
+            cold_ms,
+            budget::PACED_CHUNK_TARGET_MS,
+            1,
+            total_groups.max(1),
+            true,
+        );
+        let mut pacer = budget::LivePacer::new(label, policy);
+        for stripe in 0..active {
+            let rows = (tile_rows - stripe).div_ceil(stripes);
+            let groups = cols * rows;
+            let stripe_est_ms = f64::from(groups) * pacer.estimate_rate();
+            let dlabel = format!("{label} band={index} stripe={stripe}/{active} groups={cols}x{rows}");
+            pacer.make_room(r, stripe_est_ms)?;
+            pacer.flush_initial(r, encoder, segments, &dlabel)?;
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some(label), timestamp_writes: measurements.writes_span_only(r),
+                });
+                pass.set_pipeline(v.shade_pipeline.current(true));
+                bind_camera(&mut pass, v, own, stripe * stride + base);
+                pass.dispatch_workgroups(cols, rows, 1);
+            }
+            let next_label = if stripe + 1 < active {
+                format!("{label} band={index} stripe={}/{active}", stripe + 1)
+            } else {
+                format!("after {label}")
+            };
+            pacer.submit_batch(r, encoder, segments, groups, stripe_est_ms, &next_label);
+        }
+        pacer.finish(r, comp_budget, segments)?;
+    } else {
+        for stripe in 0..active {
+            let rows = (tile_rows-stripe).div_ceil(stripes);
+            segments.admit_labeled(r, encoder, unit_ms * f64::from(cols * rows), Some(&format!("{label} band={index} stripe={stripe}/{active} groups={cols}x{rows}")));
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label), timestamp_writes: measurements.writes(r, comp_budget, cols*rows),
+            });
+            pass.set_pipeline(v.shade_pipeline.current(true));
+            bind_camera(&mut pass, v, own, stripe*stride+base);
+            pass.dispatch_workgroups(cols, rows, 1);
+        }
     }
     if let Some(writes) = &timestamps {
         if let Some(end) = writes.end_of_pass_write_index { timing::boundary(r, encoder, writes.query_set, end); }
     }
+    Ok(())
 }
 
 /// Publish shortage feedback in queue order before material evaluation, without
@@ -2486,14 +3112,17 @@ pub(crate) fn shade(encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewSta
         })
     };
     for index in 0..v.bands {
+        if f.stop_still.as_ref().is_some_and(|flag| flag.requested()) { break; }
         if v.packets {visibility_packet(encoder,f,r,segments,index)?;}
         let queries=if v.packets {None} else {Some(&f.queries)};
         evaluate(encoder,v,&v.configs,queries,false,index,!f.variants_pending(),r,segments,&mut evaluations)?;
-        compose(encoder,f,v,&v.configs,composition_span,"decoupled shade",index,false,r,segments,&mut compositions);
-        if v.packets {
+        compose(encoder,f,v,&v.configs,composition_span,"decoupled shade",index,false,r,segments,&mut compositions)?;
+        if v.packets && !f.realtime.skip_reflections {
             if let Some(reflections)=v.packet_reflections.get() {
-                reflections[index as usize].encode(r, encoder, segments, "hardware reflections", !f.variants_pending());
+                reflections[index as usize].encode(r, encoder, segments, "hardware reflections", !f.variants_pending())?;
             }
+            capacity_feedback(encoder,v);
+        } else if v.packets {
             capacity_feedback(encoder,v);
         }
     }
@@ -2517,8 +3146,9 @@ pub(crate) fn refraction(encoder: &mut wgpu::CommandEncoder, f: &crate::view::Vi
     let mut compositions = crate::raster_budget::Measurements::new("refraction composition");
     let composition_span = Some(CompositionSpan { name: "refraction", begins_here: refraction.mips.is_empty() });
     for index in 0..v.bands {
+        if f.stop_still.as_ref().is_some_and(|flag| flag.requested()) { break; }
         evaluate(encoder,v,&refraction.configs,None,true,index,!f.variants_pending(),r,segments,&mut evaluations)?;
-        compose(encoder,f,v,&refraction.configs,composition_span,"refraction composite",index,true,r,segments,&mut compositions);
+        compose(encoder,f,v,&refraction.configs,composition_span,"refraction composite",index,true,r,segments,&mut compositions)?;
     }
     evaluations.finish(r, encoder, segments);
     compositions.finish(r, encoder, segments);
@@ -2543,10 +3173,16 @@ mod tests {
         let rays = renderer.device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
 
         assert_eq!(renderer.compiler.created(), created);
-        assert_eq!(startup.entries.len(), 7 + usize::from(rays));
-        assert!(startup.entries.iter().any(|entry| entry.label.ends_with("_combine_environment")));
+        assert!(startup.entries.iter().any(|entry| entry.label.ends_with("_classify")));
+        assert!(startup.entries.iter().any(|entry| entry.label.ends_with("_scatter")));
+        assert!(!startup.entries.iter().any(|entry| entry.label.ends_with("_combine")));
+        assert!(startup.entries.iter().any(|entry| entry.label.ends_with("_combine_unfiltered")));
+        assert!(startup.entries.iter().any(|entry| entry.label.ends_with("_combine_opaque")));
+        assert!(!startup.entries.iter().any(|entry| entry.label.ends_with("_combine_environment")));
         assert!(startup.entries.iter().any(|entry| entry.label.ends_with("_combine_environment_unfiltered")));
         assert_eq!(startup.entries.iter().any(|entry| entry.label.ends_with("_evaluate_opaque_scalar_coverage")), rays);
+        assert!(!startup.entries.iter().any(|entry| entry.label.ends_with("_evaluate_scalar_coverage")));
+        assert!(!startup.entries.iter().any(|entry| entry.label.ends_with("_evaluate_transmissive")));
         assert_eq!(exhaustive.entries.len(), keys.len());
         assert!(startup.entries.iter().all(|entry| keys.contains(&entry.key)));
         Ok(())
@@ -3967,6 +4603,18 @@ mod transport_feature_tests {
         // bit cannot accidentally prune their possible solid receivers.
         let generic=camera_stage_features(ShadeStage::EvaluateProgram(1),0);
         assert_eq!(variant_capabilities(generic,false,false,false).into_iter().find(|(name,_)|*name=="has_solid_transmission").unwrap().1,Capability::Bool(true));
+    }
+
+    #[test]
+    fn prepared_camera_lobes_rejects_unbounded_and_oversized_blends() {
+        let record_vec4s = (crate::programs::abi().closure_vec4s() + 1) as u32;
+        assert_eq!(prepared_camera_lobes(None, record_vec4s, 0), None);
+        assert_eq!(prepared_camera_lobes(Some(1), record_vec4s, 0), Some(1));
+        assert_eq!(prepared_camera_lobes(Some(8), record_vec4s, 4), Some(8));
+        let max_fitting = crate::camera_native::TRANSFER_CAPACITY_VEC4S / CAMERA_BIN_GROUP_WIDTH / record_vec4s;
+        assert_eq!(prepared_camera_lobes(Some(max_fitting), record_vec4s, 0), Some(max_fitting));
+        assert_eq!(prepared_camera_lobes(Some(max_fitting + 1), record_vec4s, 0), None);
+        assert_eq!(prepared_camera_lobes(Some(u32::MAX), record_vec4s, 0), None);
     }
 }
 

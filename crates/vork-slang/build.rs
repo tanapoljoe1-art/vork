@@ -3,6 +3,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VORK_BUILD_REAL_SLANGC");
     println!("cargo:rerun-if-changed=../../dist/macos-minimum.txt");
     println!("cargo:rerun-if-changed=src/filesystem.cpp");
+    println!("cargo:rerun-if-changed=src/inproc_session.cpp");
+    println!("cargo:rerun-if-changed=src/slang_bridge.hpp");
     println!("cargo:rerun-if-changed=src/checked_imports.hpp");
     // The build-only cache proxy must not change header paths in the shipped
     // companion's debug information. Compile against the original toolchain.
@@ -74,7 +76,7 @@ fn main() {
             .arg("-std=c++17")
             .arg("-O2")
             .arg("-I")
-            .arg(include)
+            .arg(&include)
             .arg("-I")
             .arg(generated)
             .arg("src/filesystem.cpp")
@@ -90,6 +92,29 @@ fn main() {
             command.arg("-municode");
         }
     }
+    // Build the in-process checked-session static library with the exact same headers.
+    let mut inproc = cc::Build::new();
+    inproc
+        .cpp(true)
+        .file("src/inproc_session.cpp")
+        .include(&include)
+        .include(generated);
+    if tool.is_like_msvc() {
+        inproc.flag("/std:c++17").flag("/EHsc");
+    } else {
+        inproc.flag("-std=c++17").opt_level(2);
+        if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
+            inproc.flag(format!(
+                "-mmacosx-version-min={}",
+                include_str!("../../dist/macos-minimum.txt").trim()
+            ));
+        }
+    }
+    inproc.compile("vork_slang_inproc");
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
+        println!("cargo:rustc-link-lib=dl");
+    }
+
     assert!(
         command
             .status()
@@ -99,12 +124,8 @@ fn main() {
     );
     // Cargo does not install non-Rust executables. Publish the adapter beside
     // the profile's binaries; release packaging includes this companion.
-    let companion = output
-        .parent()
-        .unwrap()
-        .ancestors()
-        .nth(3)
-        .unwrap()
+    let companion = cargo_profile_dir(output.parent().unwrap())
+        .expect("Cargo profile directory for OUT_DIR")
         .join(output.file_name().unwrap());
     let temporary = companion.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::copy(&output, &temporary).expect("copy Slang adapter");
@@ -124,4 +145,15 @@ fn main() {
     if std::env::var("VORK_PRIVATE_TESTS").as_deref() == Ok("1") {
         println!("cargo:rustc-cfg=vork_private_tests");
     }
+}
+
+fn cargo_profile_dir(out_dir: &std::path::Path) -> Option<&std::path::Path> {
+    // Legacy Cargo uses <profile>/build/<crate>-<hash>/out;
+    // nightly Cargo uses <profile>/build/<crate>/<hash>/out.
+    [2, 3].into_iter().find_map(|depth| {
+        let build = out_dir.ancestors().nth(depth)?;
+        (build.file_name() == Some(std::ffi::OsStr::new("build")))
+            .then(|| build.parent())
+            .flatten()
+    })
 }

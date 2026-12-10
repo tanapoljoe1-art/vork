@@ -31,6 +31,54 @@ pub(crate) fn refusal(material: &str, shader: &str) -> String {
 /// tracing about as many wasted steps through the medium: warn.
 const LOOSE_FACTOR: f32 = 100.;
 
+/// Match the shader's base and hard tracking proposal allowances in
+/// `spatial_majorant.slang`.
+const TRACKING_BASE_PROPOSALS: f64 = 448.;
+const TRACKING_MAX_PROPOSALS: f64 = 4096.;
+
+/// Warn upfront when a carrier's worst-case majorant optical depth exceeds the
+/// tracking allowance before GPU sampling begins.
+pub(crate) fn warn_if_high_optical_depth(
+    material: &str,
+    shader: &str,
+    bounds: (Vec3, Vec3),
+    world: Option<(Vec3, Vec3)>,
+    majorant: f32,
+    cells: Option<&[u32]>,
+) {
+    let (lo, hi) = world.unwrap_or(bounds);
+    let diagonal = (hi - lo).length();
+    if !(majorant > 0. && majorant.is_finite() && diagonal > 0. && diagonal.is_finite()) {
+        return;
+    }
+    let optical_depth = f64::from(majorant) * f64::from(diagonal);
+    let threshold = if cells.is_some() { TRACKING_MAX_PROPOSALS } else { TRACKING_BASE_PROPOSALS };
+    if optical_depth > threshold {
+        use vork_slang::progress::significant;
+        let depth_display = if optical_depth <= f64::from(f32::MAX) {
+            significant(optical_depth as f32)
+        } else {
+            format!("{optical_depth:.2e}")
+        };
+        warnings::dropped_once(
+            "medium_tracking_work",
+            serde_json::json!({
+                "material": material,
+                "program": shader,
+                "majorant": majorant,
+                "diagonal": diagonal,
+                "optical_depth": optical_depth,
+            }),
+            format!(
+                "medium shader {shader:?} on material {material:?}: carrier diagonal ({} m) x extinction bound ({} /m) = {depth_display} optical depth, exceeding the tracking allowance ({}); empty or loose rays may refuse the frame. Reduce extinction, tighten material.extinction_majorant, or shorten the carrier.",
+                significant(diagonal),
+                significant(majorant),
+                threshold as u32,
+            ),
+        );
+    }
+}
+
 /// Compare a proven majorant with the extinction sampled inside its domain.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn warn_if_loose(
@@ -45,6 +93,7 @@ pub(crate) fn warn_if_loose(
     majorant: f32,
     cells: Option<&[u32]>,
 ) {
+    warn_if_high_optical_depth(material, shader, bounds, world, majorant, cells);
     let Ok(samples) = program.extinction_samples(&programs::abi(), words, ranges,
         std::array::from_fn(|i| [bounds.0[i], bounds.1[i]]), world.map(|(lo, hi)| std::array::from_fn(|i| [lo[i], hi[i]])), times)
     else { return };
@@ -132,5 +181,37 @@ mod refusal_tests {
     fn refusal_names_the_declared_bound_with_an_example() {
         let text = super::refusal("shaft", "shaft_dust");
         assert_eq!(text, r#"medium shader "shaft_dust": vork cannot prove an upper bound on its extinction; declare one with material.extinction_majorant on material "shaft", at least the largest absorption + scattering per world metre (any channel) the shader returns inside its carrier, for example "shaft": {"program": "shaft_dust", "extinction_majorant": 1.0, "inputs": {...}}; frames where the shader exceeds it are refused (vork help fog). The proof stopped at"#);
+    }
+
+    #[test]
+    fn high_optical_depth_warns_upfront_when_above_tracking_allowance() {
+        use glam::Vec3;
+        let dummy_cells = [0u32; 1];
+        // Normal thick fire domain (tau ~ 180) and spatial-majorant haze (tau ~ 1800) stay quiet.
+        {
+            let collector = crate::warnings::Collector::default();
+            let _scope = collector.enter();
+            super::warn_if_high_optical_depth("fire", "fire", (Vec3::ZERO, Vec3::new(12.8, 20.8, 12.8)), None, 6.53, None);
+            super::warn_if_high_optical_depth("haze", "haze", (Vec3::splat(-100.), Vec3::splat(100.)), None, 5.19, Some(&dummy_cells));
+            assert!(collector.snapshot().is_empty());
+        }
+        // Loose un-subdivided carrier (tau ~ 600 > 448) warns upfront.
+        {
+            let collector = crate::warnings::Collector::default();
+            let _scope = collector.enter();
+            super::warn_if_high_optical_depth("mist", "mist", (Vec3::ZERO, Vec3::new(0.1, 0.1, 1.0)), None, 600., None);
+            let warnings: Vec<_> = collector.snapshot().into_iter().filter(|w| w.code == "medium_tracking_work").collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].requested["material"], "mist");
+        }
+        // Extreme extinction even with spatial cells (tau > 4096) warns upfront.
+        {
+            let collector = crate::warnings::Collector::default();
+            let _scope = collector.enter();
+            super::warn_if_high_optical_depth("smoke", "smoke", (Vec3::ZERO, Vec3::splat(8.)), None, 1e4, Some(&dummy_cells));
+            let warnings: Vec<_> = collector.snapshot().into_iter().filter(|w| w.code == "medium_tracking_work").collect();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert_eq!(warnings[0].requested["material"], "smoke");
+        }
     }
 }

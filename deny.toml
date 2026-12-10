@@ -66,3 +66,13 @@ allow = ["MPL-2.0"]
 [[licenses.exceptions]]
 name = "cssparser-color"
 allow = ["MPL-2.0"]
+
+# Permissive Independent JPEG Group licence for mozjpeg / libjpeg-turbo baseline encoding.
+# scripts/generate-notice includes its complete upstream notices.
+[[licenses.exceptions]]
+name = "mozjpeg"
+allow = ["IJG"]
+
+[[licenses.exceptions]]
+name = "mozjpeg-sys"
+allow = ["IJG"]

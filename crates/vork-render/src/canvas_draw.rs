@@ -1036,7 +1036,7 @@ pub(super) struct BitmapImages {
 impl BitmapImages {
     fn frame(&self, image: &moda_engine::paint::DecodedImage) -> Result<Arc<moda_assets::ImageFrame>> {
         self.publications.brush(image, self.working, || if let Some(external) = &image.external {
-            let texture = external.texture.as_ref().context("missing published glyph brush texture")?;
+            let texture = external.texture().context("missing published glyph brush texture")?;
             self.paint_device.as_ref().context("missing canvas movie device")?.publish(
                 crate::footage::movie_upload::PaintPixels::Canvas(texture), Some(v2::WorkingColorSpace::Srgb), self.working, true)
         } else {
@@ -3127,18 +3127,6 @@ fn effect_list(ops: &[FilterOp], linear: glam::DMat2) -> Vec<Value> {
     out
 }
 
-/// The worlds' pictures of one frame, put in Moda's asset store as GPU captures under their `src` keys (the
-/// previous frame's leave it).
-pub(crate) fn install_captures(captures: &[(String, [u32; 2], u64)]) {
-    let prefix = format!("{}gpu/", moda_engine::effects::PIXEL_SINK_SRC_PREFIX);
-    let mut store = moda_assets::engine_seam::installed().map(|installed| (*installed).clone()).unwrap_or_default();
-    store.clear_prefixed(&prefix);
-    for (src, [width, height], upload_id) in captures {
-        store.insert_external(src.clone(), moda_assets::ExternalImageMeta { width: *width, height: *height, scale_factor: (1., 1.), upload_id: *upload_id });
-    }
-    moda_assets::engine_seam::install_store(std::sync::Arc::new(store));
-}
-
 /// Every image the paths paint, read and decoded once into Moda's asset store (`moda_assets::engine_seam`),
 /// which Moda's frame walk reads them from. A paint's `src` is the store's key: a path, or the path's natural
 /// key when the paint takes decoded texels at their source size.
@@ -3551,13 +3539,11 @@ fn options(page: &Page) -> moda_engine::RenderOptions {
 /// every decoded image is in, and the working encoding (`moda_engine::working_color`), with the pinned matrices
 /// and the sRGB transfer (`WorkingColorSpace::conversion`).
 pub(crate) fn working_color(working: v2::WorkingColorSpace) -> Option<moda_engine::working_color::WorkingColor> {
-    use moda_engine::working_color::{Conversion, WorkingColor};
     let srgb = v2::WorkingColorSpace::Srgb;
-    let conversion = |from: v2::WorkingColorSpace, to: v2::WorkingColorSpace| {
-        let (decode, matrix, encode) = from.conversion(to).steps();
-        Conversion { decode, matrix: matrix.map(|matrix| matrix.to_cols_array_2d()), encode }
-    };
-    (working != srgb).then(|| WorkingColor { from_srgb: conversion(srgb, working), to_srgb: conversion(working, srgb) })
+    (working != srgb).then(|| moda_engine::working_color::WorkingColor {
+        from_srgb: srgb.conversion(working),
+        to_srgb: working.conversion(srgb),
+    })
 }
 
 /// Moda's engine on vork's device.

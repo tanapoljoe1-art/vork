@@ -195,21 +195,31 @@ impl CpuScene {
             .with_context(|| format!("ask: unknown numeric buffer {name:?}"))
     }
 
-    fn displacement(&self, material: &str) -> Result<()> {
+    fn displacement(&self, name: &str) -> Result<()> {
         let material = self
             .scene
             .materials
-            .get(material)
+            .get(name)
             .context("unknown mesh material")?;
         if material.implementation() == vork_scene::v2::MaterialImplementation::OpenPbr {
             return Ok(());
         }
         let binding = programs::SurfaceSource::material(material);
-        let compiler = binding.compiler(&self.scene, &vork_slang::Compiler::discover())?;
-        let (source, origin) = binding.source(&self.scene, &self.base)?;
-        let (stages, _) = compiler.stages(&programs::abi(), &source, &origin)?;
+        let key = binding.key();
+        // Program declarations belong to the open revision and are independent of pose.
+        let mut stages = self.displacement_stages.borrow_mut();
+        let displaces = if let Some(&known) = stages.get(&key) {
+            known
+        } else {
+            let compiler = binding.compiler(&self.scene, &vork_slang::Compiler::discover())?;
+            let (source, origin) = binding.source(&self.scene, &self.base)?;
+            let (exports, _) = compiler.stages(&programs::abi(), &source, &origin)?;
+            let displaces = exports.contains("displace");
+            stages.insert(key, displaces);
+            displaces
+        };
         ensure!(
-            !stages.contains("displace"),
+            !displaces,
             "not built yet: this answer needs the GPU program {:?}",
             material.program
         );
@@ -636,13 +646,8 @@ impl CpuScene {
         Ok(bounds)
     }
 
-    pub fn camera(
-        &self,
-        pose: &Pose,
-        name: Option<&str>,
-        time: f32,
-    ) -> Result<(Mat4, Mat4, [[f32; 4]; 4])> {
-        let camera = if let Some(name) = name.or(pose.render.camera.as_deref()) {
+    fn camera_index(&self, pose: &Pose, name: Option<&str>, caller: &str) -> Result<usize> {
+        Ok(if let Some(name) = name.or(pose.render.camera.as_deref()) {
             self.node(name)?
         } else {
             let authored: Vec<_> = pose
@@ -656,7 +661,11 @@ impl CpuScene {
                 .collect();
             ensure!(
                 authored.len() <= 1,
-                "ask: select a camera with render.camera or camera"
+                if caller == "screen" {
+                    "ask: select a camera with render.camera or camera"
+                } else {
+                    "ask: select a camera with render.camera"
+                }
             );
             authored
                 .first()
@@ -666,8 +675,77 @@ impl CpuScene {
                         .iter()
                         .position(|n| matches!(n.node.kind, NodeKind::Camera { .. }))
                 })
-                .context("ask: screen requires a camera")?
+                .with_context(|| format!("ask: {caller} requires a camera"))?
+        })
+    }
+
+    fn active_camera(&self, pose: &Pose) -> Result<usize> {
+        let index = self.camera_index(pose, None, "view")?;
+        ensure!(
+            matches!(pose.nodes[index].node.kind, NodeKind::Camera { .. }),
+            "ask: selected node must be a camera"
+        );
+        ensure!(
+            !self.animation.absent(&pose.samples, index),
+            "ask: camera {:?} is absent (active)",
+            pose.nodes[index].node.name
+        );
+        Ok(index)
+    }
+
+    pub fn camera_target(&self, pose: &Pose) -> Result<serde_json::Value> {
+        let index = self.active_camera(pose)?;
+        let target = self.targets.target_world(
+            index,
+            &pose.worlds,
+            &pose.nodes[index].node,
+            |target| self.animation.absent(&pose.samples, target),
+        )?;
+        Ok(match target {
+            Some(point) => {
+                ensure!(
+                    point.is_finite(),
+                    "ask: camera target is not finite; correct the target or its animation"
+                );
+                serde_json::json!(point.to_array())
+            }
+            None => serde_json::Value::Null,
+        })
+    }
+
+    pub fn camera_view(&self, pose: &Pose) -> Result<serde_json::Value> {
+        let index = self.active_camera(pose)?;
+        let NodeKind::Camera { material, focus_object } = &pose.nodes[index].node.kind else {
+            unreachable!("active_camera checks NodeKind::Camera")
         };
+        let default: v2::Material = serde_json::from_value(serde_json::json!({"program":"std/camera"}))?;
+        let optics = material.as_ref().map_or(&default, |name| &pose.materials[name]);
+        ensure!(optics.program == "std/camera", "ask: view requires a std/camera program");
+        let mut view = serde_json::Map::new();
+        for (name, value) in self.input_defaults(material.as_deref().unwrap_or("~view-default"), optics)? {
+            if let Some(value) = value { view.insert(name, value); }
+        }
+        for (name, value) in &optics.inputs {
+            view.insert(name.clone(), serde_json::to_value(value)?);
+        }
+        if let Some(target) = focus_object {
+            let focus = crate::targets::focus_distance(pose.worlds[index], pose.worlds[self.node(target)?]);
+            view.insert("focus_distance".into(), focus.into());
+        }
+        let camera = crate::values::node_view(index, &pose.nodes, &pose.worlds)?;
+        let rotation = glam::Quat::from_mat4(&camera).conjugate().normalize();
+        view.insert("rotation".into(), serde_json::json!(rotation.to_array()));
+        view.insert("translation".into(), serde_json::json!(pose.worlds[index].w_axis.truncate().to_array()));
+        Ok(view.into())
+    }
+
+    pub fn camera(
+        &self,
+        pose: &Pose,
+        name: Option<&str>,
+        time: f32,
+    ) -> Result<(Mat4, Mat4, [[f32; 4]; 4])> {
+        let camera = self.camera_index(pose, name, "screen")?;
         let NodeKind::Camera {
             material,
             focus_object,
@@ -770,5 +848,161 @@ fn offset_instances_share_one_rest_cage() -> Result<()> {
     CAGE_BUILDS.set(0);
     super::scene(scene, std::path::Path::new("."), &json!([{"node":"strip","read":"bounds"}]))?;
     assert_eq!(CAGE_BUILDS.get(), 1);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn camera_target_tracks_nodes_animated_points_cuts_and_unaimed_cameras() -> Result<()> {
+    use serde_json::json;
+    let vec3 = |v: &serde_json::Value| -> [f32; 3] {
+        let a = v.as_array().expect("expected [x, y, z]");
+        assert_eq!(a.len(), 3);
+        [
+            a[0].as_f64().unwrap() as f32,
+            a[1].as_f64().unwrap() as f32,
+            a[2].as_f64().unwrap() as f32,
+        ]
+    };
+
+    // 1. Unnamed camera under an animated rig aimed at a moving child node,
+    // batched with {"view":"camera"} in one pose evaluation.
+    let unnamed = vork_scene::Scene::from_json(&serde_json::to_vec(&json!({
+        "version": 2,
+        "render": {"resolution": [160, 90], "duration": 2},
+        "nodes": [
+            {
+                "type": "node", "name": "target_parent", "translation": [1, 0, 0],
+                "children": [{"type": "node", "name": "subject", "translation": [0, 2, -1]}]
+            },
+            {
+                "type": "node", "name": "rig", "translation": [0, 1, 5],
+                "children": [{"type": "camera", "target": "subject", "rotation": {"euler": [0, 0, 0.2]}}]
+            }
+        ],
+        "animation": [{"tracks": [
+            {"path": ["nodes", "target_parent", "translation"], "keys": [[0, [1, 0, 0]], [1, [3, 2, 4]]]},
+            {"path": ["nodes", "rig", "translation"], "keys": [[0, [0, 1, 5]], [1, [2, 1, 5]]]}
+        ]}]
+    }))?)?;
+    super::evaluation::CPU_POSES.set(0);
+    let answers = super::scene(
+        unnamed,
+        std::path::Path::new("."),
+        &json!([
+            {"view": "camera", "at": 0.5},
+            {"view": "camera", "read": "target", "at": 0.5}
+        ]),
+    )?;
+    assert_eq!(super::evaluation::CPU_POSES.get(), 1, "batched view + target must share one pose");
+    assert!(answers[0].get("target").is_none(), "camera view stays 1:1 with render.view");
+    assert!(Vec3::from_array(vec3(&answers[1])).abs_diff_eq(Vec3::new(2., 3., 1.), 1e-4));
+
+    // 2. Camera cuts across animated point target, node target, and unaimed camera.
+    let cuts = vork_scene::Scene::from_json(&serde_json::to_vec(&json!({
+        "version": 2,
+        "render": {"resolution": [160, 90], "duration": 3, "camera": "pt_cam"},
+        "nodes": [
+            {"type": "node", "name": "pivot", "translation": [-2, 0.5, 3]},
+            {"type": "camera", "name": "pt_cam", "translation": [0, 1, 5], "target": [0, 0, 0]},
+            {"type": "camera", "name": "node_cam", "translation": [0, 2, 6], "target": "pivot"},
+            {"type": "camera", "name": "free_cam", "translation": [0, 2, 6]}
+        ],
+        "animation": [{"tracks": [
+            {"path": ["nodes", "pt_cam", "target"], "keys": [[0, [0, 0, 0]], [1, [4, 2, -2]]]},
+            {"path": ["render", "camera"], "keys": [[0, "pt_cam"], [1, "node_cam"], [2, "free_cam"]]}
+        ]}]
+    }))?)?;
+    let answers = super::scene(
+        cuts,
+        std::path::Path::new("."),
+        &json!([{"view": "camera", "read": "target", "at": [0.5, 1.5, 2.5]}]),
+    )?;
+    let list = answers[0].as_array().expect("list of targets");
+    assert_eq!(list.len(), 3);
+    assert!(Vec3::from_array(vec3(&list[0])).abs_diff_eq(Vec3::new(2., 1., -1.), 1e-4));
+    assert!(Vec3::from_array(vec3(&list[1])).abs_diff_eq(Vec3::new(-2., 0.5, 3.), 1e-4));
+    assert_eq!(list[2], serde_json::Value::Null);
+
+    // 3. Non-std/camera program still answers target without invoking Slang.
+    let custom = vork_scene::Scene::from_json(&serde_json::to_vec(&json!({
+        "version": 2,
+        "render": {"resolution": [160, 90], "duration": 1},
+        "programs": {"broken_cam": {"source": "not valid slang;"}},
+        "materials": {"lens": {"program": "broken_cam", "inputs": {"k": 1.0}}},
+        "nodes": [{"type": "camera", "name": "cam", "translation": [0, 1, 5], "target": [1, 2, 3], "material": "lens"}]
+    }))?)?;
+    let target = super::scene(custom.clone(), std::path::Path::new("."), &json!([{"view": "camera", "read": "target"}]))?;
+    assert!(Vec3::from_array(vec3(&target[0])).abs_diff_eq(Vec3::new(1., 2., 3.), 1e-4));
+    let view_err = super::scene(custom, std::path::Path::new("."), &json!([{"view": "camera"}])).unwrap_err();
+    assert!(view_err.to_string().contains("std/camera"), "{view_err:#}");
+
+    // 4. Absent active camera refuses cleanly; unknown view read refuses cleanly.
+    let absent = vork_scene::Scene::from_json(&serde_json::to_vec(&json!({
+        "version": 2,
+        "render": {"resolution": [160, 90], "duration": 2},
+        "nodes": [{"type": "camera", "name": "cam", "translation": [0, 1, 5], "target": [0, 0, 0]}],
+        "animation": [{"tracks": [{"path": ["nodes", "cam", "active"], "keys": [[0, true], [1, false]]}]}]
+    }))?)?;
+    let err = super::scene(absent.clone(), std::path::Path::new("."), &json!([{"view": "camera", "read": "target", "at": 1.5}])).unwrap_err();
+    assert!(err.to_string().contains("absent (active)"), "{err:#}");
+    let bad_read = super::scene(absent, std::path::Path::new("."), &json!([{"view": "camera", "read": "focal_length"}])).unwrap_err();
+    assert!(bad_read.to_string().contains("view has no requested property"), "{bad_read:#}");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn missing_and_ambiguous_camera_errors_name_the_asking_query() -> Result<()> {
+    use serde_json::json;
+    let base = std::path::Path::new(".");
+
+    let geometry = json!({
+        "tri": {"attributes": {"POSITION": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]}}}
+    });
+    let no_camera_bytes = serde_json::to_vec(&json!({
+        "version": 2,
+        "render": {"resolution": [64, 48]},
+        "geometry": geometry,
+        "nodes": [{"type": "mesh", "name": "box", "geometry": "tri"}]
+    }))?;
+    let no_camera = vork_scene::Scene::from_json_for_export(&no_camera_bytes, &no_camera_bytes, None)?;
+    for question in [
+        json!([{"view": "camera"}]),
+        json!([{"view": "camera", "read": "target"}]),
+    ] {
+        let err = super::scene(no_camera.clone(), base, &question).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ask: view requires a camera"), "{msg}");
+        assert!(!msg.contains("screen"), "{msg}");
+    }
+    let screen_err = super::scene(no_camera, base, &json!([{"node": "box", "read": "screen"}])).unwrap_err();
+    assert!(format!("{screen_err:#}").contains("ask: screen requires a camera"), "{screen_err:#}");
+
+    let two_cameras_bytes = serde_json::to_vec(&json!({
+        "version": 2,
+        "render": {"resolution": [64, 48]},
+        "geometry": geometry,
+        "nodes": [
+            {"type": "mesh", "name": "box", "geometry": "tri"},
+            {"type": "camera", "name": "cam_a", "translation": [0, 0, 5]},
+            {"type": "camera", "name": "cam_b", "translation": [5, 0, 0]}
+        ]
+    }))?;
+    let two_cameras = vork_scene::Scene::from_json_for_export(&two_cameras_bytes, &two_cameras_bytes, None)?;
+    for question in [
+        json!([{"view": "camera"}]),
+        json!([{"view": "camera", "read": "target"}]),
+    ] {
+        let err = super::scene(two_cameras.clone(), base, &question).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("ask: select a camera with render.camera"), "{msg}");
+        assert!(!msg.contains("or camera"), "{msg}");
+    }
+    let screen_err = super::scene(two_cameras, base, &json!([{"node": "box", "read": "screen"}])).unwrap_err();
+    assert!(
+        format!("{screen_err:#}").contains("ask: select a camera with render.camera or camera"),
+        "{screen_err:#}"
+    );
     Ok(())
 }

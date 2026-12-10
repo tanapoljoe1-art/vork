@@ -5,15 +5,19 @@ pub(crate) const HASH: &str = "fn row_hash(value:u32)->u32 {var x=value;x^=x>>16
 // A spurious weak exchange leaves the immutable source available to both
 // duplicate validation and lookup. No invocation has to wait for the writer.
 pub(crate) fn claim(table: &str, base: u64, slots: u64, live: &str, existing_id: &str, duplicate: &str) -> String {
-    let mask = slots - 1;
-    let incomplete = base + slots;
-    format!("var slot=row_hash(id)&{mask}u;
-        for(var probe=0u;probe<{slots}u;probe++) {{
-            let claim=atomicCompareExchangeWeak(&{table}[{base}u+slot],0u,row+1u);
+    claim_at(table, &format!("{base}u"), &format!("{slots}u"), live, existing_id, duplicate)
+}
+
+pub(crate) fn claim_at(table: &str, base: &str, slots: &str, live: &str, existing_id: &str, duplicate: &str) -> String {
+    let mask = format!("({slots}-1u)");
+    let incomplete = format!("({base}+{slots})");
+    format!("var slot=row_hash(id)&{mask};
+        for(var probe=0u;probe<{slots};probe++) {{
+            let claim=atomicCompareExchangeWeak(&{table}[{base}+slot],0u,row+1u);
             if(claim.exchanged) {{break;}}
             let entry=claim.old_value;
             if(entry==0u) {{
-                atomicOr(&{table}[{incomplete}u],1u);
+                atomicOr(&{table}[{incomplete}],1u);
                 for(var other=0u;other<{live};other++) {{
                     let entry=other+1u;
                     if(other!=row && {existing_id}==id) {{{duplicate} break;}}
@@ -21,21 +25,25 @@ pub(crate) fn claim(table: &str, base: u64, slots: u64, live: &str, existing_id:
                 break;
             }}
             if({existing_id}==id) {{{duplicate} break;}}
-            slot=(slot+1u)&{mask}u;
+            slot=(slot+1u)&{mask};
         }}")
 }
 
 pub(crate) fn lookup(table: &str, base: u64, slots: u64, live: &str, existing_id: &str, found: &str) -> String {
-    let mask = slots - 1;
-    let incomplete = base + slots;
-    format!("var slot=row_hash(id)&{mask}u;
+    lookup_at(table, &format!("{base}u"), &format!("{slots}u"), live, existing_id, found)
+}
+
+pub(crate) fn lookup_at(table: &str, base: &str, slots: &str, live: &str, existing_id: &str, found: &str) -> String {
+    let mask = format!("({slots}-1u)");
+    let incomplete = format!("({base}+{slots})");
+    format!("var slot=row_hash(id)&{mask};
         var entry=0u;
-        for(var probe=0u;probe<{slots}u;probe++) {{
-            entry=atomicLoad(&{table}[{base}u+slot]);
+        for(var probe=0u;probe<{slots};probe++) {{
+            entry=atomicLoad(&{table}[{base}+slot]);
             if(entry==0u || {existing_id}==id) {{break;}}
-            slot=(slot+1u)&{mask}u;
+            slot=(slot+1u)&{mask};
         }}
-        if(entry==0u && atomicLoad(&{table}[{incomplete}u])!=0u) {{
+        if(entry==0u && atomicLoad(&{table}[{incomplete}])!=0u) {{
             for(var other=0u;other<{live};other++) {{
                 entry=other+1u;
                 if({existing_id}==id) {{break;}}

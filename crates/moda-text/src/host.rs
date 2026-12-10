@@ -1,9 +1,9 @@
-//! TextHost — the font/asset host: vendored catalog + families index + the MANIFEST snapshot the vector lane's
-//! font store and the degraded tier read, plus the Noto emoji SVGs (`EmojiTextureManager.ts`), rasterized and
-//! cached here.
+//! TextHost — the font/asset host: catalog, families index, and the MANIFEST
+//! snapshot read by the vector lane's font store and the degraded tier, plus
+//! Noto emoji SVGs, rasterized and cached here.
 //!
-//! On wasm32 the JS glue installs the font files as an in-memory overlay (`install_vfs`); natively they come from a
-//! fonts dir (`fixtures/oracle/fonts` layout).
+//! On wasm32 the host installs the font files as an in-memory overlay
+//! (`install_vfs`); natively they come from a fonts directory.
 
 use crate::catalog::Catalog;
 use crate::lru::ByteLruCache;
@@ -13,10 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 // ---------------------------------------------------------------------------
-// WASM-EDITOR PROTOTYPE (research/wasm-editor/SPIKE-wasm-render.md): in-memory
-// file overlay. On wasm32 there is no filesystem; the JS glue fetches font
-// assets (catalog.json / MANIFEST.json / families-index.json / metrics /
-// TTFs / atlas PNGs / emoji SVGs) and installs them as a path→bytes map.
+// In-memory file overlay for wasm32 (where there is no filesystem): the host
+// installs font assets (catalog.json / MANIFEST.json / families-index.json /
+// metrics / TTFs / atlas PNGs / emoji SVGs) as a path→bytes map.
 // Installs MERGE (new keys added, existing keys overwritten) so the editor
 // can feed fonts per-canvas on demand — mid-session font changes re-ingest
 // the delta and re-load the TextHost. Every fs read below checks the overlay
@@ -202,9 +201,8 @@ pub struct TextHost {
     emoji_dir: PathBuf,
     ambient: Option<crate::degraded::FontInputs>,
     canvas_engine: OnceLock<Arc<crate::degraded::DegradedEngine>>,
-    /// decoded emoji cache: cluster → premultiplied RgbaImage (the browser
-    /// uploads premultiplied — `copyExternalImageSafe(premultipliedAlpha:
-    /// true)`; resvg/tiny-skia output is premultiplied already). Byte-capped
+    /// Decoded emoji cache: cluster → premultiplied `RgbaImage` (resvg/tiny-skia
+    /// output is premultiplied already). Byte-capped
     /// LRU; `None` (missing-SVG placeholder) is charged ~0 bytes so it stays
     /// cached cheaply.
     emoji_cache: Mutex<ByteLruCache<String, Option<std::sync::Arc<RgbaImage>>>>,
@@ -302,8 +300,8 @@ impl TextHost {
     /// built over a different dir misses every url and silently degrades the
     /// whole document to the degraded tier.
     ///
-    /// Lenient: an un-vendored catalog TTF falls back per node (browser parity
-    /// with a not-yet-loaded font), never a panic.
+    /// Lenient: an unavailable catalog TTF falls back per node rather than
+    /// panicking.
     pub fn vector_font_store_lenient(&self) -> crate::vector::VectorFontStore {
         let mut store = crate::vector::VectorFontStore::from_files(&self.root, self.vector_files.clone(), true);
         store.vfs_lease = self.vfs_lease.clone();
@@ -342,16 +340,13 @@ impl TextHost {
     }
 
     /// Rasterize (and cache) one emoji cluster from its Noto SVG at intrinsic
-    /// size (Chromium rasterizes the blob at intrinsic size; Noto SVGs have a
-    /// 128×128 viewBox). PREMULTIPLIED rgba, matching the browser's
-    /// `premultipliedAlpha: true` texture upload. None = the browser's 1×1
-    /// transparent failure placeholder.
+    /// size (Noto SVGs have a 128×128 viewBox), returning premultiplied RGBA
+    /// or `None` when the SVG is missing.
     ///
-    /// SVG source order: the vendored loose `emoji/` dir (also the wasm VFS,
-    /// where the browser feeds per-cluster SVGs) FIRST, then the installed
-    /// [`install_emoji_bytes_provider`] provider — the native bundled full Noto
-    /// pack. Without the provider (e.g. wasm) only the loose dir/VFS is
-    /// consulted, so behavior there is unchanged.
+    /// SVG source order: the loose `emoji/` directory (or wasm VFS) first,
+    /// then the installed [`install_emoji_bytes_provider`] provider — the
+    /// native bundled full Noto pack. Without the provider (e.g. wasm) only
+    /// the loose dir/VFS is consulted.
     pub fn emoji_rgba(&self, cluster: &str) -> Option<std::sync::Arc<RgbaImage>> {
         if let Some(cached) = self.emoji_cache.lock().unwrap().get(cluster) {
             return cached;
@@ -374,10 +369,9 @@ impl TextHost {
     }
 }
 
-/// `emojiClusterToNotoUrl` filename part (`utils/msdf/emoji.ts:72-80`):
-/// codepoints joined by `_`, VS15/VS16 stripped, lowercase hex zero-padded to at
-/// least 4 digits (Noto convention — e.g. `emoji_u00a9.svg`, `emoji_u0031_20e3.svg`;
-/// unpadded bases below 0x1000 404 on the CDN).
+/// Convert an emoji cluster to its Noto SVG filename: codepoints joined by `_`,
+/// VS15/VS16 stripped, lowercase hex zero-padded to at least 4 digits (Noto
+/// convention — e.g. `emoji_u00a9.svg`, `emoji_u0031_20e3.svg`).
 pub fn emoji_cluster_to_noto_filename(cluster: &str) -> String {
     let hex: Vec<String> = cluster
         .chars()
@@ -402,7 +396,7 @@ fn rasterize_svg_bytes(data: &[u8]) -> Option<RgbaImage> {
         resvg::tiny_skia::Transform::identity(),
         &mut pixmap.as_mut(),
     );
-    // tiny-skia stores premultiplied RGBA — exactly what the browser uploads.
+    // tiny-skia stores premultiplied RGBA.
     Some(RgbaImage {
         width: w,
         height: h,

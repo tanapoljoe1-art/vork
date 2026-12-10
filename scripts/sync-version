@@ -7,21 +7,30 @@ import re
 import os
 import tomllib
 
-from release_version import STABLE_PATTERN, pep440
+from release_version import STABLE_PATTERN, is_dev_version, pep440
+from runtime_platform import FLOORS
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--check', action='store_true')
+p.add_argument('--require-dev', action='store_true',
+               help='require Cargo workspace.package.version to be a -dev version (X.Y.Z-dev)')
 p.add_argument('--tag', help='require this release tag to equal v<workspace version>')
+p.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1],
+               help='product source checkout (defaults to this repository)')
 a = p.parse_args()
-root = Path(__file__).resolve().parents[1]
+root = a.source.resolve()
 workspace = tomllib.loads((root / 'Cargo.toml').read_text())['workspace']
 version = workspace['package']['version']
 policy = json.loads((root / 'dist/release.json').read_text())
 windows_fallback = policy.get('windows_fallback_version', '')
+macos_major = int((root / 'dist/macos-minimum.txt').read_text().strip().split('.')[0])
+glibc_major, glibc_minor = FLOORS['linux-x64']
 try:
     python_version = pep440(version)
 except ValueError as error:
     p.error(str(error))
+if a.require_dev and not is_dev_version(version):
+    p.error(f'main workspace version {version!r} must be a -dev version (X.Y.Z-dev)')
 if a.tag is not None and a.tag != 'v' + version:
     p.error(f'tag {a.tag!r} does not match Cargo version v{version}')
 if 'windows_fallback_version' in policy and (not isinstance(windows_fallback, str) or
@@ -51,6 +60,11 @@ for name, pattern, replacement in [
      r'("\$id": "https://raw\.githubusercontent\.com/voyager-so/vork/v)[^/]+(/packages/ts/scene\.schema\.json")',
      rf'\g<1>{version}\g<2>'),
     ('install.sh', r'version=\$\{VERSION:-[^}]+\}', 'version=${VERSION:-' + version + '}'),
+    ('install.sh', r'(a\[1\] ~ /\^\[0-9\]\+\$/ && a\[1\]>=)\d+', rf'\g<1>{macos_major}'),
+    ('install.sh', r'(Requires Apple Silicon macOS )\d+(\+)', rf'\g<1>{macos_major}\g<2>'),
+    ('install.sh', r'(a\[1\]>)\d+( \|\| \(a\[1\]==)\d+( && a\[2\]>=)\d+(\))',
+     rf'\g<1>{glibc_major}\g<2>{glibc_major}\g<3>{glibc_minor}\g<4>'),
+    ('install.sh', r'(Requires glibc )\d+\.\d+(\+)', rf'\g<1>{glibc_major}.{glibc_minor}\g<2>'),
     ('install.ps1', r"(\$version = .* else \{ ')[^']+(' \})", r'\g<1>' + version + r'\g<2>'),
     ('install.ps1', r"(?m)^\$windowsFallback = '[^']*'$", f"$windowsFallback = '{windows_fallback}'"),
     ('packages/python/pyproject.toml', r'(?m)^version = "[^"]+"', f'version = "{python_version}"'),

@@ -892,9 +892,9 @@ impl Export {
                 false,
             );
         }
-        let soft_visuals = crate::admit_solvers(&scene, base)?.soft_visuals;
+        let simulated_visuals = crate::admit_solvers(&scene, base)?.simulated_visuals;
         if let Some(index) = root
-            && !soft_visuals.contains_key(&nodes[index].node.name)
+            && !simulated_visuals.contains_key(&nodes[index].node.name)
             && matches!(nodes[index].node.kind, NodeKind::Asset { .. })
             && (!nodes[index].node.rig.is_empty()
                 || scene
@@ -1114,7 +1114,8 @@ impl Export {
                             .as_ref()
                             .is_some_and(|s| s.render_levels > 0)
                         || source.face_vertex_counts.is_some()
-                        || computed_geometry::dynamic(&scene, source);
+                        || computed_geometry::dynamic(&scene, source)
+                        || simulated_visuals.get(&n.name).is_some_and(|v| v.contains_key(""));
                     if movie_material {
                         w.issue("material_parameter", &address, "movie texture", "refused; glTF needs a still texture",
                             "freeze the movie to a still PNG before exporting", true);
@@ -1337,7 +1338,7 @@ impl Export {
                         }
                     }
                 }
-                NodeKind::Asset { .. } if soft_visuals.contains_key(&n.name) => w.issue(
+                NodeKind::Asset { .. } if simulated_visuals.contains_key(&n.name) => w.issue(
                     "imported_asset",
                     &address,
                     "simulated imported surface",

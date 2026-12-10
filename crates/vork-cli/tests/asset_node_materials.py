@@ -7,10 +7,9 @@ import subprocess
 import sys
 import tempfile
 
-from PIL import Image, ImageChops, ImageStat
-
-
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packages/python"))
+from png_pixels import count_channel_margin, count_dominant_channel, read_png, rgb_channel_rms, write_rgb_png
 from vork import Session
 
 
@@ -72,8 +71,7 @@ def main(root):
         picture = path.with_suffix(".png")
         subprocess.run([os.environ.get("VORK_BIN", "vork"), "render", str(path), "--out", str(picture),
                         "--profile", "std/path", "--set", "samples=4", "--set", "seed=42", "--set", "denoise=false"], check=True)
-        with Image.open(picture) as image:
-            return image.convert("RGB")
+        return read_png(picture)
 
     # Two placements reuse one file. Both use the same mesh twice within each placement.
     local = render("local", "shared.gltf", [
@@ -84,19 +82,14 @@ def main(root):
         {"materials": {"Paint": "Green", "CapPaint": "Blue"}},
         {"materials": {"Paint": "Red", "CapPaint": "Green"}},
     ])
-    channels = reference.split()
-    for i, channel in enumerate(channels):
-        other = ImageChops.lighter(channels[(i + 1) % 3], channels[(i + 2) % 3])
-        dominant = ImageChops.subtract(channel, other).histogram()
-        assert sum(dominant[31:]) > 20, "the reference must show each finish"
-    delta = ImageStat.Stat(ImageChops.difference(local, reference))
-    assert max(delta.rms) < 1, f"effective materials differ (RGB RMS {delta.rms})"
+    for i in range(3):
+        assert count_dominant_channel(reference, i, 31) > 20, "the reference must show each finish"
+    rms = rgb_channel_rms(local, reference)
+    assert max(rms) < 1, f"effective materials differ (RGB RMS {rms})"
 
     # The file finish samples UV2, which must occupy a packed channel. An inline replacement samples UV0 on its sibling.
     uv_source = json.loads((root / "shared.gltf").read_text())
-    texture = Image.new("RGB", (2, 1))
-    texture.putdata([(255, 0, 0), (0, 255, 0)])
-    texture.save(root / "swatch.png")
+    write_rgb_png(root / "swatch.png", 2, 1, [(255, 0, 0), (0, 255, 0)])
     uv_source.update(images=[{"uri": "swatch.png"}], textures=[{"source": 0}])
     uv_source["materials"] = [{"emissiveFactor": [1, 1, 1], "emissiveTexture": {"index": 0, "texCoord": 2}}]
     uv_source["buffers"][0] = {"uri": "uv.bin", "byteLength": 84}
@@ -116,10 +109,10 @@ def main(root):
     uv_source["nodes"][1]["mesh"] = 1
     (root / "uv-explicit.gltf").write_text(json.dumps(uv_source))
     uv_reference = render("uv-reference", "uv-explicit.gltf", uv_bindings)
-    assert max(ImageStat.Stat(ImageChops.difference(uv_local, uv_reference)).rms) < 1
-    red, green, _ = uv_local.split()
+    assert max(rgb_channel_rms(uv_local, uv_reference)) < 1
+    red, green, _ = uv_local.rgb_channels()
     for first, second in [(red, green), (green, red)]:
-        assert sum(ImageChops.subtract(first, second).histogram()[31:]) > 20
+        assert count_channel_margin(first, second, 31) > 20
 
     # FBX model IDs are source addresses, while the imported node array is dense.
     (root / "shared.fbx").write_text("""; FBX 7.4.0 project file
@@ -157,7 +150,7 @@ Connections: {
         {"materials": {"*": "Green"}, "nodes": {"#91": {"materials": {"*": "Blue"}}}},
         {"materials": {"*": "Green"}, "nodes": {"#73": {"materials": {"*": "Red"}}}},
     ])
-    assert max(ImageStat.Stat(ImageChops.difference(fbx, reference)).rms) < 1
+    assert max(rgb_channel_rms(fbx, reference)) < 1
 
     # Reopen the very same placement, then compare the result with a fresh render.
     scene = json.loads((root / "local.json").read_text())
@@ -181,13 +174,13 @@ Connections: {
     with Session() as worker:
         worker.open(scene, base=str(root))
         worker.render(str(root / "fresh.png"), **settings)
-    fresh = Image.open(root / "fresh.png").convert("RGB")
-    with Image.open(root / "edited.png") as edited:
-        assert max(ImageStat.Stat(ImageChops.difference(edited.convert("RGB"), fresh)).rms) < 1
-    before = Image.open(root / "before.png").convert("RGB")
-    restored = Image.open(root / "restored.png").convert("RGB")
-    assert max(ImageStat.Stat(ImageChops.difference(before, restored)).rms) < 1
-    assert max(ImageStat.Stat(ImageChops.difference(before, fresh)).rms) > 2
+    fresh = read_png(root / "fresh.png")
+    edited = read_png(root / "edited.png")
+    assert max(rgb_channel_rms(edited, fresh)) < 1
+    before = read_png(root / "before.png")
+    restored = read_png(root / "restored.png")
+    assert max(rgb_channel_rms(before, restored)) < 1
+    assert max(rgb_channel_rms(before, fresh)) > 2
 
 
 if __name__ == "__main__":

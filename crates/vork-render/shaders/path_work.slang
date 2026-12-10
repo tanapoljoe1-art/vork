@@ -40,15 +40,14 @@ void store_work_vector(RWStructuredBuffer<uint> pool, uint column_start, uint sl
         pool[at+component] = asuint(value[component]);
 }
 
-// One 16-bit count per interaction class, in two 32-bit pool columns.
+// One 8-bit count per interaction class (max bounces <= 255), in one 32-bit pool column.
 uint4 load_work_depths(RWStructuredBuffer<uint> pool,uint capacity,uint slot) {
-    uint first=pool[work_column(PathColumn.TotalDiffuseDepth,capacity,slot)];
-    uint second=pool[work_column(PathColumn.GlossyTransmissionDepth,capacity,slot)];
-    return uint4(first&0xffffu,first>>16u,second&0xffffu,second>>16u);
+    uint packed=pool[work_column(PathColumn.BounceDepths,capacity,slot)];
+    return uint4(packed&0xffu,(packed>>8u)&0xffu,(packed>>16u)&0xffu,packed>>24u);
 }
 void store_work_depths(RWStructuredBuffer<uint> pool,uint capacity,uint slot,uint4 depths) {
-    pool[work_column(PathColumn.TotalDiffuseDepth,capacity,slot)]=depths.x|(depths.y<<16u);
-    pool[work_column(PathColumn.GlossyTransmissionDepth,capacity,slot)]=depths.z|(depths.w<<16u);
+    uint4 d=min(depths,uint4(255u));
+    pool[work_column(PathColumn.BounceDepths,capacity,slot)]=d.x|(d.y<<8u)|(d.z<<16u)|(d.w<<24u);
 }
 void store_work_transport(RWStructuredBuffer<uint> pool, uint capacity, PathWorkItem work) {
     let slot = work.ordinal;
@@ -100,10 +99,17 @@ struct PathWorkAdmission {
             if(environment_weight) for(uint k=0u;k<3u;++k) pool[medium_word(MediumColumn.EnvironmentWeight+k,slot)]=asuint(1.);
         }
     }
-    void enqueue(RWStructuredBuffer<uint> pool,uint slot,bool solid) {
+    void enqueue(RWStructuredBuffer<uint> pool,uint slot,bool solid,uint boundary_grid=0u) {
         uint first=0u;
         let count=WaveActiveCountBits(true);
-        if(WaveIsFirstLane()) InterlockedAdd(pool[header+(solid ? PATH_QUEUE_CAMERA_BOUNDARY : PATH_QUEUE_CLOSEST)],count,first);
+        if(WaveIsFirstLane()) {
+            InterlockedAdd(pool[header+(solid ? PATH_QUEUE_CAMERA_BOUNDARY : PATH_QUEUE_CLOSEST)],count,first);
+            if(solid && boundary_grid!=0u) {
+                uint groups=((first+count+PATH_BUILTIN_SURFACE_WIDTH-1u)/PATH_BUILTIN_SURFACE_WIDTH)
+                    -((first+PATH_BUILTIN_SURFACE_WIDTH-1u)/PATH_BUILTIN_SURFACE_WIDTH);
+                if(groups>0u) InterlockedAdd(pool[boundary_grid],groups);
+            }
+        }
 #ifdef VORK_METAL
         let lane=WavePrefixSum(1u);
 #else

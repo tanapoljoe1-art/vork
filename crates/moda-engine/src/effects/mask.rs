@@ -1,15 +1,7 @@
-//! effects/mask.rs — group/container clip masks. M3d.
-//!
-//! Faithful port of:
-//! - `renderers/webgpu/rendering/systems/WebGPUMaskRenderer.ts`
-//!   (`getOrCreateMask` :538-716, `renderCoverage` :724-1171,
-//!   `getImageMaskSrc` :314-324, `computeImagePlacement` :362-389)
-//! - `renderers/webgpu/utils/MaskContextUtils.ts`
-//!   (`getAncestorMaskOwnerIds` :25-44, `getActiveMaskContextForNode`
-//!   :51-101, `computeEffectivePageClip` :113-174)
+//! effects/mask.rs — group/container clip masks.
 //!
 //! Coverage resolution: a mask's coverage texture is rendered at the frame's
-//! canvas→pixel scale (the export scale, or the editor camera's zoom × dpr),
+//! canvas→pixel scale,
 //! quantised up to a power of two so zooming re-renders a mask only when it
 //! crosses a power of two and panning never does, and capped by the device's
 //! texture limit. Native coverage cores read feather halos. The coverage draw is 4× MSAA
@@ -21,23 +13,19 @@
 //! - Q-21: image-alpha clipping only for fillable mask shapes with
 //!   `fillPriority: 'pattern'` + `fillPatternRepeat: 'no-repeat'`, no
 //!   corner-pin perspective; containers/tiling/loading/failed → geometry.
-//! - Masked content is ALWAYS transparent-phase
-//!   (`WebGPUPathRenderer.ts:634-645`).
+//! - Masked content is ALWAYS transparent-phase.
 //! - The effective page clip additionally intersects ancestor RECTANGLE
 //!   group-mask AABBs and container AABBs (coarse hint; exact clipping is
 //!   the R8 sample). An empty intersection leaves the plain page clip in
-//!   place (production: `computeEffectivePageClip` returns null → no
-//!   override).
+//!   place (`effective_page_clip` returns `None` → no override).
 //!
-//! M4 note: image sources currently decode vendored `data:` URIs inline;
-//! remote URLs fall back to geometry coverage until moda-assets (M3c) is
-//! wired through integration.
+//! Image sources decode `data:` URIs inline and delegate external/preloaded
+//! bindings to `moda-assets`; missing images fall back to geometry coverage.
 
 use std::io::Write as _;
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Context, Result};
-use base64::Engine as _;
 use moda_scene::types::RawNode;
 use moda_scene::{transform, Scene};
 
@@ -1454,9 +1442,8 @@ fn node_canvas_aabb(scene: &Scene, node: &RawNode) -> Option<(f64, f64, f64, f64
     if node.node_type() != "richtext" {
         if let Some(d) = crate::paint::node_distort(node) {
             // Map each warped local corner through the affine, THEN take the
-            // AABB — identical to TS getNodeDistortCanvasBounds (and
-            // backdrop/plan.rs). AABB-then-affine would over-approximate
-            // under rotation.
+            // AABB (matching `backdrop/plan.rs`). Taking the local AABB first
+            // and transforming it would over-approximate under rotation.
             let apply = |x: f64, y: f64| {
                 (
                     affine.a * x + affine.c * y + affine.e,
@@ -1577,12 +1564,11 @@ fn mask_geometry_positions_inner(node: &RawNode, scene: Option<&Scene>) -> MaskG
 
     let w = node.f64("width").unwrap_or(0.0);
     let h = node.f64("height").unwrap_or(0.0);
-    // Line masks tessellate per PART, mirroring `tessellateLineForMask`
-    // (WebGPUMaskRenderer.ts:503-525): no arrows → the integrated line path
-    // (`convertLineToPathNode`); ANY arrow → body + arrowhead paths, all
+    // Line masks tessellate per part: no arrows → the integrated line path
+    // (`convertLineToPathNode`); any arrow → body + arrowhead paths, all
     // positions concatenated. Each part carries its own strokeWidth/cap/join
     // (arrow fills tessellate with strokeWidth 0); strokeAlign defaults to
-    // center like the converted PathNode (`pathNode.strokeAlign ?? 'center'`).
+    // center.
     if node.node_type() == "line" {
         use tess::line_to_path as ltp;
         let mut spec = ltp::LineSpec::from_json(|k| node.json_field(k));
@@ -1730,7 +1716,7 @@ fn mask_reads_store_image(node: &RawNode) -> bool {
         let sp::Paint::Image(image) = paint else { return false };
         image.src.as_deref().is_some_and(|src| !src.starts_with("data:")
             && !src.starts_with(PIXEL_SINK_SRC_PREFIX)
-            && moda_assets::engine_seam::resolve_streaming(src).is_some())
+            && moda_assets::engine_seam::resolve_loaded(src).is_some())
     };
     sp::node_fills(node).iter().any(|f| sp::evaluates(&f.paint, f.visible, f.opacity) && stored(&f.paint))
         || sp::node_strokes(node).iter().any(|s| sp::evaluates(&s.paint, s.visible, s.opacity) && s.width > 0. && stored(&s.paint))
@@ -1978,17 +1964,10 @@ fn positions_local_box(positions: &[f32]) -> [f32; 4] {
 
 /// `getImageMaskSrc` + `computeImagePlacement` + decode, for an alpha or
 /// luminance mask's topmost image fill (E7.18: a vector mask ignores the
-/// image). Only `data:` URIs decode natively in M3d; anything else masks as
-/// an opaque fill over the geometry (production behavior for not-yet-loaded
-/// textures).
-///
-/// MIRRORED IN TWO PLACES — update them together when this gate changes:
-/// - `WebGPUMaskRenderer.getImageMaskSrc`
-///   (renderers/webgpu/rendering/systems/WebGPUMaskRenderer.ts), the fallback
-///   renderer. It diverges deliberately on distort: it falls back for
-///   `rectangle` only, where this falls back for any distort-capable type.
-/// - `getClipMaskImageAlphaFallback` (core/scene/clipMaskImageAlpha.ts), the
-///   authoring-time mirror that warns an agent when a mask will silently clip
+/// image). Decodes `data:` URIs inline and resolves preloaded assets through
+/// `moda-assets`; unresolved textures mask as an opaque fill over the geometry.
+/// Distort-capable nodes fall back to geometric coverage rather than sampling
+/// the unwarped image mask.
 ///   by geometry instead of by image alpha. It follows THIS gate's distort
 ///   rule, since this is the primary engine.
 /// The src scheme of a pixel sink's image (an image the pixel graph hands back to the stack through the installed
@@ -2010,9 +1989,10 @@ fn image_mask_source(node: &RawNode, image: &moda_scene::paint::ImagePaint) -> O
     if crate::paint::node_distort(node).is_some() {
         return None;
     }
-    // A pixel sink's image (`moda-cli` graph_pixels puts a sink back as an image rectangle the size of its domain,
-    // #1702): its pixels are in the installed asset store, and a layer clipped to it, or masked by it, follows its
-    // drawn alpha (a blurred base clips softly), not the rectangle.
+    // A pixel sink's image (an image rectangle the size of its domain): its
+    // pixels are in the installed asset store, and a layer clipped to or masked
+    // by it follows its drawn alpha (e.g. a blurred base clips softly), not the
+    // bounding rectangle.
     if src.starts_with(PIXEL_SINK_SRC_PREFIX) {
         let publication = crate::external_texture::published_asset(src);
         let frame_slot = publication.is_some();
@@ -2023,7 +2003,9 @@ fn image_mask_source(node: &RawNode, image: &moda_scene::paint::ImagePaint) -> O
         // Its pixels on the heap, or (a 3D unit kept on the GPU) its registered texture.
         let (rgba, surface) = match resolved.pixels {
             moda_assets::engine_seam::ResolvedPixels::Heap(rgba) => (rgba, None),
-            _ if frame_slot || crate::external_texture::capture_texture(src).is_some() => (Default::default(), Some(src.to_string())),
+            moda_assets::engine_seam::ResolvedPixels::Capture { .. }
+                if frame_slot || crate::external_texture::capture_texture(src).is_some() =>
+                (Default::default(), Some(src.to_string())),
             _ => return None,
         };
         let (w, h) = (resolved.width, resolved.height);
@@ -2071,15 +2053,7 @@ fn image_mask_source(node: &RawNode, image: &moda_scene::paint::ImagePaint) -> O
 }
 
 fn decode_data_uri(src: &str) -> Result<(Vec<u8>, u32, u32)> {
-    let rest = src
-        .strip_prefix("data:")
-        .ok_or_else(|| anyhow!("not a data URI"))?;
-    let (_, payload) = rest
-        .split_once(";base64,")
-        .ok_or_else(|| anyhow!("not base64 data URI"))?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload.trim())
-        .context("base64 decode")?;
+    let (_, bytes) = moda_assets::source::decode_data_uri(src)?;
     let img = image::load_from_memory(&bytes).context("image decode")?;
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
@@ -2111,11 +2085,9 @@ fn text_mask_source(scene: &Scene, node: &RawNode, vector_masks: bool) -> Result
     // clears it the same way): the Degraded raster now draws `fill_override`, so the fallback below clears it too.
     spec.fill_override = None;
     if spec.html.is_empty() {
-        // MIRRORED at authoring time: `getClipMaskTextCoverageCaveat`
-        // (core/scene/clipMaskImageAlpha.ts) warns agents that this case
-        // full-quads and that non-empty blank markup ("<p></p>") instead
-        // rasterizes to zero coverage and hides the children — move that
-        // mirror with any change to this gate.
+        // Empty HTML falls back to geometry/full-quad coverage, whereas
+        // non-empty blank markup (e.g. "<p></p>") rasterizes to zero coverage
+        // and hides the masked children.
         return Ok(None); // no content → geometry/full-quad coverage
     }
     #[cfg(test)]
@@ -2159,39 +2131,19 @@ fn vector_text_mask_raster(
     let (logical_w, logical_h) = degraded.canvas_logical_size(spec);
     match moda_text::vector::render_mask_raster(spec, logical_w, logical_h, &store, &host.catalog) {
         Ok(r) => Some(r),
-        Err(reason) => {
-            // Same reporting seam as the visible-text vector declines
-            // (`try_build_vector_batch`) — resource-report event, not stderr,
-            // so the live wasm editor doesn't log on every plan rebuild.
-            moda_assets::report::record(moda_assets::report::RuntimeEvent::FontFallbackClass {
-                node_id: spec.node_id.clone(),
-                reason: format!("mask-vector→degraded: {reason}"),
-                // The mask lane's declines are a single bucket: `reason` here is
-                // free text (it forwards the vector decision's interpolated
-                // reason), and the mask silhouette tier is not what the
-                // vector-vs-MSDF share measures.
-                cause: "mask-vector→degraded".to_string(),
-                families: Vec::new(),
-            });
-            None
-        }
+        Err(_) => None,
     }
 }
 
-/// `computeEffectivePageClip` (`MaskContextUtils.ts:113-174`): plain page
-/// clip ∩ AABBs of ancestor RECTANGLE group-mask nodes ∩ container bounds.
+/// Intersect the plain page clip with the AABBs of ancestor RECTANGLE
+/// group-mask nodes and clipping container bounds.
 ///
-/// Empty intersection → production returns **null** (`intersectRect`
-/// returning null short-circuits the walk, :147-149/:167-168) and the
-/// CONSUMERS diverge — Q-113:
-/// - shape/line bodies set no `_pageClipBoundsOverride` and keep the plain
-///   page clip (`WebGPUShapeSystem.ts:720-721` `if (clip) …`); the R8 mask
-///   they sample still produces the exact (empty) coverage;
-/// - richtext draws NOTHING — vector `WebGPUTextSystem.ts:663-665`
-///   (`if (!effectiveClip) return true`) and MSDF `:883-886`
-///   (`if (!effectiveClip) return`), text never samples the R8 mask.
-///
-/// `None` here = production's null; callers pick their own fallback.
+/// An empty intersection short-circuits the walk and returns `None`; callers
+/// handle `None` differently:
+/// - shape/line bodies keep the plain page clip; the R8 mask they sample still
+///   produces the exact (empty) coverage;
+/// - richtext draws nothing when the effective clip is empty (text does not
+///   sample the R8 mask).
 pub fn effective_page_clip(scene: &Scene, node_id: &str, base: [f32; 4]) -> Option<[f32; 4]> {
     effective_page_clip_until(scene, node_id, base, None)
 }
@@ -2398,43 +2350,25 @@ pub fn clip_rounded_rect_until(scene: &Scene, node_id: &str, stop: Option<&str>)
 /// node's OWN canvas AABB, but ONLY for a node carrying a truthy
 /// `clipTextToBounds`.
 ///
-/// Richtext is otherwise deliberately NOT clipped to its own rect (the standing
-/// invariant restated at `WebGPUTextSystem.ts:974-979`, and in
-/// `build_richtext_item`'s doc) — overflowing text is a designed affordance on a
-/// free-standing text node. Table CELLS are the exception: a cell's text must not
-/// bleed into its neighbours, so `expand_table_node` sets the flag on every
+/// Richtext is otherwise deliberately NOT clipped to its own rect (see
+/// `build_richtext_item`'s doc) — overflowing text is a designed affordance on
+/// a free-standing text node. Table CELLS are the exception: a cell's text must
+/// not bleed into its neighbours, so `expand_table_node` sets the flag on every
 /// cell's richtext content node and the renderer clips there.
 ///
-/// No flag ⇒ `Some(clip)` verbatim. That is the byte-exactness contract: every
-/// doc predating the field walks through this untouched, so the render plan is
-/// bit-identical (proven by the `mutation_replay` gate).
+/// No flag ⇒ `Some(clip)` verbatim.
 ///
-/// The TS fallback renderer carries the mirrored change (same PR):
-/// `applyNodeTextBoundsClip` (`MaskContextUtils.ts:137`), applied at BOTH
-/// `WebGPUTextSystem.ts` clip sites — the vector arm `:740-747` and the MSDF arm
-/// `:980-985`. Both already early-return on a null clip, so `None` needs no new
-/// consumer there either.
+/// Note on rotation: the clip is an axis-aligned box, so it is loose under
+/// rotation — a rotated cell clips to the AABB of its rotated box, not the box
+/// itself, and glyphs can still show in the corner slack. This matches
+/// container `clipContent` and group rect masks in `effective_page_clip` above
+/// (which take `node_canvas_aabb` too). Tight rotated clipping would need the
+/// R8 coverage-mask path, which the text pipelines do not bind.
 ///
-/// RESIDUAL 1 (documented, accepted): the clip is an AXIS-ALIGNED box, so it is
-/// LOOSE under rotation — a rotated cell clips to the AABB of its rotated box,
-/// not the box itself, and glyphs can still show in the corner slack. This is
-/// exactly the pre-existing behavior of container `clipContent` and group rect
-/// masks in `effective_page_clip` above (which take `node_canvas_aabb` too), and
-/// the TS helper's own note calls the AABB "a coarse axis-aligned clip rect …
-/// an optimization, not a correctness mechanism". Tight rotated clipping would
-/// need the R8 coverage-mask path, which the MSDF/vector text pipelines do not
-/// bind.
-///
-/// RESIDUAL 2 (unreachable today, so deliberately NOT worked around): TS reads
-/// the box from `scene.getNodeBoundsCanvas`, which differs from
-/// `node_canvas_aabb` on two axes that a table cell never exercises —
-/// (a) DISTORT: `getNodeDistortCanvasBounds` applies to any node type, while
-/// `node_canvas_aabb` deliberately keeps richtext UNWARPED (its mask coverage is
-/// the unwarped Degraded raster); (b) OUTSIDE STROKE:
-/// `expandBoundsForOutsideStroke` grows the TS box, `node_canvas_aabb` does not.
+/// Note on distort / outside stroke: `node_canvas_aabb` deliberately keeps
+/// richtext unwarped and does not expand for outside strokes;
 /// `expand_table_node` sets neither `distort` nor a stroke on a cell's content
-/// node, so a flagged node with either is not reachable through the feature. A
-/// future flag consumer that CAN carry them has to reconcile the two.
+/// node.
 pub fn clip_to_node_box(scene: &Scene, node: &RawNode, clip: [f32; 4]) -> Option<[f32; 4]> {
     if !node.truthy("clipTextToBounds") {
         return Some(clip);
@@ -2452,8 +2386,8 @@ pub fn clip_to_node_box(scene: &Scene, node: &RawNode, clip: [f32; 4]) -> Option
     Some(r.map(|v| v as f32))
 }
 
-/// `intersectRect` (`utils/geometryHelpers.ts:386-400`) — degenerate
-/// (zero-area) intersections return None.
+/// Intersect two `[x, y, w, h]` rectangles; degenerate (zero-area)
+/// intersections return `None`.
 fn intersect_rect(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
     let x = a[0].max(b[0]);
     let y = a[1].max(b[1]);
@@ -4915,7 +4849,7 @@ mod tests {
     }
 
     /// Warped mask bounds must map each warped corner through the
-    /// affine THEN take the AABB — matching TS getNodeDistortCanvasBounds.
+    /// affine THEN take the AABB.
     /// A 30° rotation (NOT 90°, where the two orderings coincide) pins the
     /// ordering: taking the warped quad's local AABB first and mapping THAT
     /// box would include the image of the (edge, 100) box corner, which lies
@@ -5173,10 +5107,9 @@ mod tests {
         }))
     }
 
-    /// The byte-exactness contract: without the flag the clip comes back
-    /// VERBATIM, so every doc predating the field plans identically. A present-
-    /// but-JS-falsy value (`false`) must behave the same — `truthy` is the gate,
-    /// not mere presence, mirroring `!!node.clipTextToBounds` in TS.
+    /// Without the flag the clip comes back verbatim. A present-but-falsy value
+    /// (`false` or `null`) must behave the same — `truthy` is the gate, not
+    /// mere presence.
     #[test]
     fn clip_to_node_box_without_flag_is_identity() {
         let base = [0.0f32, 0.0, 800.0, 600.0];
@@ -5219,8 +5152,7 @@ mod tests {
     ///
     /// Analytic expectation for a 100x100 square at (150,150) rotated 45°:
     /// Moda's TRS rotates about the node's LOCAL ORIGIN (its top-left), not its
-    /// centre (`transform2d.ts:19-31` / `nodeTransformUtils.ts:54-66`, ported in
-    /// `Scene::node_canvas_affine`), so the local corners map to (0,0),
+    /// centre (see `Scene::node_canvas_affine`), so the local corners map to (0,0),
     /// (±70.71, 70.71), (0, 141.42) and the canvas AABB is
     /// x ∈ [150 − 100/√2, 150 + 100/√2], y ∈ [150, 150 + 100·√2] — a 141.42
     /// square, TWICE the node box's area, and not even concentric with it. That
@@ -5450,9 +5382,8 @@ mod tests {
         );
     }
 
-    /// B3 (canvas 27aa35fe p05): polygon mask must produce the hexagon's
-    /// tessellated coverage, not the full-quad fallback (which clipped as a
-    /// 420x420 square). Browser arm: WebGPUMaskRenderer.ts:968-975.
+    /// Polygon mask must produce the hexagon's tessellated coverage, not the
+    /// full-quad fallback (which clipped as a 420x420 square).
     #[test]
     fn polygon_mask_uses_polygon_geometry_not_full_quad() {
         let n = RawNode::from_value(moda_scene::value::json!({

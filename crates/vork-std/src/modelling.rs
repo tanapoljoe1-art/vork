@@ -9,9 +9,10 @@ mod bevel_count_tests;
 #[cfg(test)]
 mod bevel_design_tests;
 mod connectivity;
+pub mod fracture;
 mod priority;
 #[cfg(test)]
-mod wall_tests;
+pub(crate) mod wall_tests;
 use anyhow::{Context, Result, ensure};
 pub use bevel::run as bevel;
 
@@ -155,7 +156,7 @@ impl Mesh {
 
     /// The checks `solid` makes, without building a kernel solid: for an
     /// output that is only written, not combined.
-    fn validate_in(&self, room: &vork_limits::host::Budget) -> Result<()> {
+    pub(crate) fn validate_in(&self, room: &vork_limits::host::Budget) -> Result<()> {
         let (points, faces) = connectivity::topology_in(self, room)?;
         Self::with_streams(room, &points, &faces, |p, f| vork_manifold::validate(p, f, room))
     }

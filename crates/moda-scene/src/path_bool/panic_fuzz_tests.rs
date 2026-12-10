@@ -245,15 +245,6 @@ pub(super) const BOOLEAN_OPS: [BooleanOp; 4] = [
     BooleanOp::Exclude,
 ];
 
-pub(super) const PATHFINDER_OPS: [PathfinderOp; 6] = [
-    PathfinderOp::Divide,
-    PathfinderOp::Trim,
-    PathfinderOp::Merge,
-    PathfinderOp::Crop,
-    PathfinderOp::Outline,
-    PathfinderOp::MinusBack,
-];
-
 #[derive(Default, Debug)]
 pub(super) struct Tally {
     pub(super) runs: usize,
@@ -264,46 +255,19 @@ pub(super) struct Tally {
     pub(super) first_panic: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ops {
-    All,
-    Boolean,
-    Pathfinder,
-}
-
-/// Every op (of `ops`) on one case: `(op label, error, time)` per op. Booleans run on
-/// two operands, Pathfinder on three (divide / trim / merge see more
-/// interesting arrangements with a third shape).
+/// Every boolean op on one case: `(op label, error, time)` per op.
 pub(super) fn run_case(
     family: Family,
     case_seed: u64,
-    ops: Ops,
 ) -> Vec<(String, Option<BooleanError>, Duration)> {
     let mut rng = Rng::new(case_seed);
     let two = case_operands(&mut rng, family, 2);
-    let three = case_operands(&mut rng, family, 3);
     let mut out = Vec::new();
-    for op in BOOLEAN_OPS.into_iter().filter(|_| ops != Ops::Pathfinder) {
+    for op in BOOLEAN_OPS {
         let start = Instant::now();
         let outcome = boolean_paths(&BooleanRequest {
             op,
             operands: two.clone(),
-            accuracy: None,
-        });
-        out.push((format!("{op:?}"), outcome.err(), start.elapsed()));
-    }
-    for op in PATHFINDER_OPS.into_iter().filter(|_| ops != Ops::Boolean) {
-        let start = Instant::now();
-        let outcome = pathfinder_paths(&PathfinderRequest {
-            op,
-            operands: three.clone(),
-            paint: vec![
-                OperandPaint {
-                    painted: true,
-                    key: Some("a".into()),
-                };
-                3
-            ],
             accuracy: None,
         });
         out.push((format!("{op:?}"), outcome.err(), start.elapsed()));
@@ -322,7 +286,7 @@ pub(super) fn sweep(seed: u64, cases: usize) -> Vec<(Family, String, Tally)> {
     for family in FAMILIES {
         for case in 0..cases as u64 {
             let case_seed = case_seed(seed, case);
-            for (label, error, time) in run_case(family, case_seed, Ops::All) {
+            for (label, error, time) in run_case(family, case_seed) {
                 let at = match rows
                     .iter()
                     .position(|(f, l, _)| *f == family && *l == label)
@@ -430,24 +394,19 @@ fn measure_panic_rates() {
 }
 
 /// Always on: the first case of the sweep that panicked for each op before
-/// flo_curves' collision sort was patched (`native/vendor/flo_curves/
-/// MODA-PATCH.md`). A panic here is an engine abort on wasm. The full sweep
+/// flo_curves' collision sort was patched. The full sweep
 /// (`measure_panic_rates`) is too slow for a debug test run.
 #[test]
 fn curved_shapes_never_panic() {
-    let cases: [(Family, u64, Ops); 6] = [
+    let cases: [(Family, u64); 2] = [
         // uniform stroke outlines: every boolean op.
-        (Family::UniformStroke, 0xc0da_c9b8_7f4a_7c14, Ops::Boolean),
-        // Near copies: booleans; divide / outline; trim; merge; minus back.
-        (Family::NearCopy, 0xca77_73a4_a267_fad5, Ops::Boolean),
-        (Family::NearCopy, 0xb37f_ab81_ac55_31af, Ops::Pathfinder),
-        (Family::NearCopy, 0x259d_39e1_7ef4_36ef, Ops::Pathfinder),
-        (Family::NearCopy, 0x24ca_8862_3e0f_13a0, Ops::Pathfinder),
-        (Family::NearCopy, 0x912d_d59a_6017_cfb0, Ops::Pathfinder),
+        (Family::UniformStroke, 0xc0da_c9b8_7f4a_7c14),
+        // Near copies: booleans.
+        (Family::NearCopy, 0xca77_73a4_a267_fad5),
     ];
     let mut failures = Vec::new();
-    for (family, seed, ops) in cases {
-        for (label, error, _) in run_case(family, seed, ops) {
+    for (family, seed) in cases {
+        for (label, error, _) in run_case(family, seed) {
             if let Some(e) = error.filter(|e| e.code == "solver_failed") {
                 failures.push(format!("{family:?} {seed:#x} {label}: {}", e.message));
             }

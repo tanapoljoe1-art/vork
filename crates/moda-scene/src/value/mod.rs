@@ -860,12 +860,6 @@ impl Value {
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
-    pub fn as_null(&self) -> Option<()> {
-        match self {
-            Value::Null => Some(()),
-            _ => None,
-        }
-    }
 
     /// Look up by JSON Pointer (RFC 6901).
     pub fn pointer(&self, pointer: &str) -> Option<&Value> {

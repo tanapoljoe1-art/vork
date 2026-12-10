@@ -1525,7 +1525,7 @@ fn rigid_attempt_scratch_refuses_before_any_device_work() {
                 "NORMAL": {"type": "vec3", "data": [[0, 0, 1], [0, 0, 1], [0, 0, 1]]}}}},
             "nodes": [{"type": "camera", "name": "camera"},
                 {"type": "mesh", "name": "floor", "geometry": "piece", "translation": [0, -0.25, 0]}]},
-        "options": {"name": "rig", "dt": "1/60", "body": [{"geometry": "piece", "mass": 1, "friction": 0.5,
+        "options": {"name": "rig", "dt": (1.0 / 60.0), "body": [{"geometry": "piece", "mass": 1, "friction": 0.5,
             "translation": [0, 0.5, 0], "shape": {"type": "sphere", "radius": 0.1}}],
             "collider": [{"node": "floor", "friction": 0.5, "shape": {"type": "box", "size": [4, 0.5, 4]}}]}
     });
@@ -1536,7 +1536,7 @@ fn rigid_attempt_scratch_refuses_before_any_device_work() {
     let output = fixture.run(&json!([{"buffer": scratch, "read": "count", "at": 1}]), true);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("rigid solver scratch") && stderr.contains(&scratch), "{stderr}");
+    assert!(stderr.contains("solver scratch") && stderr.contains(&scratch), "{stderr}");
 }
 
 /// Every std shape and a few transforms, spread along X so each ray meets one shape.

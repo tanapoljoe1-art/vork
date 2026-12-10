@@ -1,7 +1,5 @@
-//! Font-catalog consumption — ports of `utils/fontStore.ts:223-225`
-//! (case-insensitive family lookup), `core/config/msdfFonts.ts` (MSDF
-//! readiness + nearest-variant snapping) and `core/config/msdfFallbacks.ts`
-//! (the Noto punctuation-fallback cascade).
+//! Font-catalog consumption: case-insensitive family lookup, MSDF readiness
+//! and nearest-variant snapping, and the Noto punctuation-fallback cascade.
 
 use crate::family_normalization::{family_name_candidates, CandidateKind};
 use serde_json::Value;
@@ -9,8 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-/// CSS default weight — i.e. "the caller did not ask for a particular weight"
-/// (`DEFAULT_FONT_WEIGHT`, `utils/fontStore.ts`).
+/// CSS default weight — i.e. "the caller did not ask for a particular weight".
 const DEFAULT_FONT_WEIGHT: i64 = 400;
 
 /// Upper bound on the normalized-lookup memo. Family names come from document
@@ -62,7 +59,7 @@ fn parse_variations(v: Option<&Value>) -> Vec<crate::vector::varfont::Variation>
     out
 }
 
-/// `MsdfVariant` (`msdfFonts.ts:12`).
+/// A single catalog font variant entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MsdfVariant {
     pub weight: i64,
@@ -84,10 +81,10 @@ pub struct Catalog {
     /// Which catalog this is ([`Self::id`]): unique per catalog read, 0 for the empty default one.
     id: u64,
     substitutes: HashMap<String, String>,
-    /// lowercased family name → family (`fontStore.ts`); built platform-then-team
+    /// Lowercased family name → family; built platform-then-team
     /// in catalog order, later entries overwrite.
     by_name: HashMap<String, CatalogFamily>,
-    /// Memo of the NORMALIZED lookup (`familyResolutionCache`, `fontStore.ts`).
+    /// Memo of the normalized lookup.
     /// Only names that miss the exact map ever reach it, so the hot path is
     /// untouched; `None` records a genuine miss so it stays as cheap as a hit.
     normalized_cache: RwLock<HashMap<String, Option<NormalizedHit>>>,
@@ -98,10 +95,8 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Build from the vendored `catalog.json`
-    /// (`{platform_fonts: [...], team_fonts: [...]}` — the shape
-    /// `setFontCatalog` ingests; `getAllFonts` = platform ++ team,
-    /// `fontStore.ts:200-204`).
+    /// Build from a `catalog.json` (`{platform_fonts: [...], team_fonts: [...]}`),
+    /// loading platform fonts followed by team fonts.
     pub fn from_catalog_json(v: &Value) -> Catalog {
         let mut by_name = HashMap::new();
         let mut substitutes = HashMap::new();
@@ -199,9 +194,8 @@ impl Catalog {
             .map(String::as_str)
     }
 
-    /// The catalog key `family` resolves to by NORMALIZATION, when the exact
-    /// lookup missed. Mirrors `resolveFontFamily`'s fallback arm
-    /// (`utils/fontStore.ts`) — see `family_normalization` for the conservatism
+    /// The catalog key `family` resolves to by normalization, when the exact
+    /// lookup missed — see `family_normalization` for the conservatism
     /// contract (fonts we deliberately do not host keep missing).
     fn normalized_hit(&self, family: &str) -> Option<NormalizedHit> {
         // ONE key for both halves — reading with the raw name while writing the
@@ -229,8 +223,7 @@ impl Catalog {
 
         if let Ok(mut cache) = self.normalized_cache.write() {
             // Clear rather than freeze at the cap: refusing to insert would make
-            // every later lookup recompute candidates forever (`fontStore.ts` does
-            // the same).
+            // every later lookup recompute candidates forever.
             if cache.len() >= RESOLUTION_CACHE_CAP {
                 cache.clear();
             }
@@ -239,7 +232,7 @@ impl Catalog {
         resolved
     }
 
-    /// `findFontByName` (`fontStore.ts`): exact first, then a conservative
+    /// Look up a family by name: exact first, then a conservative
     /// normalization of the name (weight suffix, PostScript name, Google rename,
     /// unresolvable OOXML theme token).
     pub fn find_font_by_name(&self, family: &str) -> Option<&CatalogFamily> {
@@ -249,8 +242,8 @@ impl Catalog {
         self.by_name.get(&self.normalized_hit(family)?.key)
     }
 
-    /// `canonicalFamilyName` (`utils/fontStore.ts`): the catalog's own name for
-    /// `family`, or `family` unchanged when it does not resolve. Resolving to the
+    /// Return the catalog's own canonical name for `family`, or `family`
+    /// unchanged when it does not resolve. Resolving to the
     /// canonical name is what makes a second `effective_variant` call a no-op, so a
     /// variant that has already been snapped can be looked up again safely.
     pub fn canonical_family_name(&self, family: &str) -> String {
@@ -277,8 +270,8 @@ impl Catalog {
         (w, s)
     }
 
-    /// `resolveSnapVariant` (`utils/fontStore.ts`): what a request MEANT, for a
-    /// caller that is about to SNAP.
+    /// Resolve what weight and style a request meant, for a caller that is
+    /// about to snap.
     ///
     /// The snapping pools cross-style-snap by themselves, so each axis is checked
     /// independently — insisting the exact pair exist would silently discard the
@@ -324,8 +317,8 @@ impl Catalog {
         )
     }
 
-    /// `resolveEffectiveVariant` (`utils/fontStore.ts`): the variant an EXACT
-    /// (non-snapping) accessor should serve for `family`.
+    /// Resolve the variant an exact (non-snapping) accessor should serve for
+    /// `family`.
     ///
     /// Unlike [`Self::snap_variant`] this may never name a variant the caller cannot
     /// use, so each candidate must exist AND satisfy `eligible` — the SAME predicate
@@ -374,7 +367,7 @@ impl Catalog {
                 .is_some_and(|hit| hit.kind == CandidateKind::Substituted)
     }
 
-    /// `isMsdfFamily` (`msdfFonts.ts:27-31`).
+    /// Whether the family has at least one MSDF-ready variant.
     pub fn is_msdf_family(&self, family: &str) -> bool {
         match self.find_font_by_name(family) {
             None => false,
@@ -385,7 +378,7 @@ impl Catalog {
         }
     }
 
-    /// `getMsdfVariants` (`msdfFonts.ts:47-61`) — catalog order preserved.
+    /// All MSDF-ready variants for `family`, catalog order preserved.
     pub fn get_msdf_variants(&self, family: &str) -> Vec<MsdfVariant> {
         let Some(f) = self.find_font_by_name(family) else {
             return Vec::new();
@@ -400,9 +393,8 @@ impl Catalog {
             .collect()
     }
 
-    /// `resolveNearestVariant` (`msdfFonts.ts:108-114`) via
-    /// `pickNearestVariant` (`msdfFonts.ts:79-103`): same-style pool
-    /// preferred, min |Δweight|, ties → heavier.
+    /// Resolve the nearest MSDF-ready variant via [`pick_nearest_variant`]:
+    /// same-style pool preferred, min |Δweight|, ties → heavier.
     pub fn resolve_nearest_variant(
         &self,
         family: &str,
@@ -422,9 +414,9 @@ impl Catalog {
         pick_nearest_variant_precise(&self.get_msdf_variants(family), weight, &style)
     }
 
-    /// `hasTtfFamily` (`msdfFonts.ts:139-143`) — the family has at least one
-    /// variant with a TTF URL (the vector engine reads outlines straight from
-    /// the TTF, so these render even without an MSDF atlas).
+    /// Whether the family has at least one variant with a TTF URL (the vector
+    /// engine reads outlines straight from the TTF, so these render even
+    /// without an MSDF atlas).
     pub fn has_ttf_family(&self, family: &str) -> bool {
         match self.find_font_by_name(family) {
             None => false,
@@ -432,9 +424,8 @@ impl Catalog {
         }
     }
 
-    /// `getTtfVariants` (`msdfFonts.ts:121-132`) — every variant with a TTF
-    /// URL, NOT gated on MSDF readiness (the vector engine reads outlines
-    /// straight from the TTF).
+    /// Every variant with a TTF URL, not gated on MSDF readiness (the vector
+    /// engine reads outlines straight from the TTF).
     pub fn get_ttf_variants(&self, family: &str) -> Vec<MsdfVariant> {
         let Some(f) = self.find_font_by_name(family) else {
             return Vec::new();
@@ -454,7 +445,7 @@ impl Catalog {
         self.find_font_by_name(family).is_some_and(|f| f.category == "serif")
     }
 
-    /// `resolveNearestTtfVariant` (`msdfFonts.ts:138-144`).
+    /// Resolve the nearest variant with a TTF URL.
     pub fn resolve_nearest_ttf_variant(
         &self,
         family: &str,
@@ -474,8 +465,8 @@ impl Catalog {
         pick_nearest_variant_precise(&self.get_ttf_variants(family), weight, &style)
     }
 
-    /// `getVariantTtfPath` (`msdfFonts.ts`) — EXACT weight+style match (no
-    /// snapping), `null` when the variant has no `ttf_url`. The requested variant
+    /// Look up a variant's TTF URL by exact weight+style match (no
+    /// snapping), returning `None` when the variant has no `ttf_url`. The requested variant
     /// goes through `effective_variant` first, so a weight the family NAME encoded
     /// (`Open Sans Light`) is honored.
     pub fn get_variant_ttf_path(&self, family: &str, weight: i64, style: &str) -> Option<String> {
@@ -535,12 +526,9 @@ impl Catalog {
     }
 }
 
-/// `pickNearestVariant` (`msdfFonts.ts:79-103`).
-// MIRRORED IN PYTHON: `backend/scripts/pdf_font_snap.py::snap_variant`, for the PDF
-// fidelity harness — it has to predict which face moda-text will draw in order to decide
-// whether a page's SSIM is meaningful. Change the rule here and that copy is
-// wrong: it will start suppressing scores for pages that render, or publishing scores for
-// pages that do not.
+/// Pick the variant closest to `(requested_weight, style)`: prefer the
+/// same-style pool, minimize `|Δweight|`, and break ties toward the heavier
+/// variant.
 pub fn pick_nearest_variant(
     variants: &[MsdfVariant],
     requested_weight: i64,
@@ -574,7 +562,7 @@ fn pick_nearest_variant_precise(
         } else if d == best_delta {
             if let Some(b) = best {
                 if v.weight > b.weight {
-                    // tie → heavier (msdfFonts.ts:97-100)
+                    // tie → heavier
                     best = Some(v);
                 }
             }
@@ -606,7 +594,6 @@ mod tests {
 
     #[test]
     fn nearest_prefers_same_style_then_heavier_tie() {
-        // msdfFonts.ts:79-103
         let vs = variants(&[(400, "normal"), (700, "normal"), (300, "italic")]);
         let v = pick_nearest_variant(&vs, 550, "normal").unwrap();
         assert_eq!(v.weight, 700); // |Δ|=150 tie → heavier
@@ -617,10 +604,7 @@ mod tests {
         assert_eq!((v.weight, v.style.as_str()), (400, "normal")); // cross-style fallback
     }
 
-    /// Mirrors `tests/vitest/utils/fontStoreResolution.test.ts` — the two engines
-    /// MUST resolve a family name the same way or the canvas and the exported file
-    /// render different fonts.
-    /// Predicate for the tests that only care about variant EXISTENCE.
+    /// Predicate for the tests that only care about variant existence.
     fn any_variant(_: &CatalogVariant) -> bool {
         true
     }
@@ -765,8 +749,8 @@ mod tests {
         }
     }
 
-    /// Mirrors "the snap → exact-lookup pipeline cannot re-apply the implied
-    /// weight" in `tests/vitest/utils/fontStoreResolution.test.ts`.
+    /// The snap → exact-lookup pipeline cannot re-apply the implied weight
+    /// across the style axis.
     #[test]
     fn implied_weight_is_never_applied_across_the_style_axis() {
         let c = resolution_catalog();
@@ -781,7 +765,7 @@ mod tests {
             .is_some());
     }
 
-    /// Mirrors "keeps the implied weight when the family has no italic axis at all".
+    /// Keeps the implied weight when the family has no italic axis at all.
     #[test]
     fn snap_variant_keeps_the_implied_weight_across_the_style_axis() {
         let c = resolution_catalog();

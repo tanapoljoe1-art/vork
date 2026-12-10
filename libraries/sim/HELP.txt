@@ -1,5 +1,7 @@
 sim advances state in fixed ticks. Each builder returns the names it adds.
-vork sim smoke JSON|FILE|-    vork.sim.smoke(scene, name, domain?, dt?, seed?, source?, modifier?, force?, radius?, cooling_rate?, burn_rate?, soot_yield?, expansion?, boundary?, collider?, turbulence?, buoyancy?, extinction?, emission?)
-vork sim rigid JSON|FILE|-    vork.sim.rigid(scene, name, body, collider?, dt?, seed?, gravity?, force?, sleep?)
-vork sim soft JSON|FILE|-    vork.sim.soft(scene, name, body, collider?)
-Use vork help sim smoke, vork help sim rigid or vork help sim soft for options, units and solver limits.
+vork sim smoke JSON|FILE|-    vork.sim.smoke(scene, name, domain?, dt?, seed?, sources?, shaping?, look?, buoyancy?, cooling_rate?, dissipation?, viscosity?, burn_rate?, soot_yield?, expansion?, boundary?, collider?, modifier?, force?)
+vork sim rigid JSON|FILE|-    vork.sim.rigid(scene, name, body, collider?, joint?, dt?, seed?, gravity?, force?, sleep?)
+vork sim particles JSON|FILE|-    vork.sim.particles(scene, name, rate, lifetime, emitter?, velocity?, gravity?, drag?, size?, source?, force?, collider?, geometry?, shape?, dt?)
+vork sim soft JSON|FILE|-    vork.sim.soft(scene, name, body, collider?, pins?, dt?, iterations?, density?, stretch_modulus?, bending_rigidity?, damping?, collision_margin?, friction?, self_collision?, gravity?)
+Relative resource paths resolve against the request FILE's folder, or the current folder for stdin (-) and inline JSON; --output FILE rebases once to FILE's folder.
+Use vork help sim smoke, vork help sim rigid, vork help sim particles or vork help sim soft for options, units and solver limits.

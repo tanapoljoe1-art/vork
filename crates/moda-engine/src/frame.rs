@@ -1,16 +1,15 @@
-//! frame.rs — per-page frame orchestration: display list → CoveragePlan →
-//! two-phase GPU execution → readback (render-semantics.md §1, §10).
+//! frame.rs — per-page frame orchestration: display list → `CoveragePlan` →
+//! two-phase GPU execution → readback.
 //!
-//! Pass structure (raster export path, `WebGPUExportCoordinator.ts:592-776`):
+//! Pass structure:
 //!   clear (white opaque or transparent) → page-fill quad @ depth 0.99999 →
 //!   opaque tessellated bodies (depth-write, submission order) →
-//!   transparent bodies grouped by ascending integer z bucket
+//!   transparent bodies grouped by ascending z bucket
 //!   (shadows → bodies → paths → text inside each bucket) → resolve MSAA →
-//!   readback. Backdrop ops split the pass (seams::BackdropSplit; hook wired,
-//!   M3e implements the effect chain).
+//!   readback. Backdrop ops split the pass (`seams::BackdropSplit`).
 //!
-//! All pipeline state (blend/depth/vertex layouts) comes from the extraction
-//! manifest — never hand-coded (DECISION §1.3).
+//! All pipeline state (blend/depth/vertex layouts) comes from the shader
+//! manifest.
 
 use std::io::Write as _;
 #[cfg(test)]
@@ -37,12 +36,11 @@ use crate::shape_to_path;
 use crate::tess::{self, moda_engine_path_types as pt};
 
 // ---------------------------------------------------------------------------
-// View-projection (port of WebGPUCoordinateUtils.ts:32-82 + WebGPUMath.ts)
+// View-projection math
 // ---------------------------------------------------------------------------
 
-/// `createViewProjectionMatrix`: VP = Ortho(0, w, h, 0, −1, 1) · S(zoom) ·
-/// T(−cameraX, −cameraY). Column-major, f32 storage (JS Float32Array), f64
-/// arithmetic — mirrored here.
+/// `VP = Ortho(0, w, h, 0, −1, 1) · S(zoom) · T(−camera_x, −camera_y)`.
+/// Column-major, f32 storage, f64 intermediate arithmetic.
 pub(crate) fn view_projection(
     camera_x: f64,
     camera_y: f64,
@@ -157,7 +155,8 @@ fn scale_matrix(x: f64, y: f64, z: f64) -> [f32; 16] {
     m
 }
 
-/// `WebGPUMath.multiply4x4Into` (column-major; f32 operands, f64 products).
+/// Column-major 4×4 matrix multiplication (`a · b`) with f32 operands and f64
+/// dot products.
 fn multiply4x4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     let mut out = [0.0f32; 16];
     for i in 0..4 {
@@ -172,7 +171,7 @@ fn multiply4x4(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     out
 }
 
-/// `affineToMatrix4x4` (`core/scene/affineTransform.ts:123-125`).
+/// Convert a 2D affine transform into a column-major 4×4 f32 matrix.
 fn affine_to_matrix(a: &moda_scene::types::Affine) -> [f32; 16] {
     Model2d::from(a).matrix()
 }
@@ -208,17 +207,14 @@ pub struct RenderOptions {
 
     /// 4 (export) or 1 (screenshot config / backdrop pages).
     pub sample_count: u32,
-    /// Deterministic shader clock (M3f): substituted for descriptor clock
-    /// params at pack time (production export context pins 0 —
-    /// `WebGPUPathRenderer.ts:367`; goldens captured at 0).
+    /// Deterministic shader clock (seconds) substituted for clock uniforms at
+    /// pack time (defaults to `0.0`).
     pub shader_time_s: f64,
     /// Node ids excluded from the render (`--exclude`).
     pub exclude: Vec<String>,
-    /// Node ids the render is ISOLATED to (`--isolate`) — the positive
-    /// counterpart to [`Self::exclude`], and the native half of the browser
-    /// `isolateNodeIds` capture option (`renderers/webgpu/exportExclusion.ts`).
-    /// A paint item survives only when its node, or one of its group /
-    /// transient-host ancestors, is listed here
+    /// Node ids the render is isolated to (`--isolate`) — the positive
+    /// counterpart to [`Self::exclude`]. A paint item survives only when its
+    /// node, or one of its group / transient-host ancestors, is listed here
     /// (`moda_scene::Scene::is_node_isolated`).
     ///
     /// EMPTY (the default) means NO isolation — every node renders, and the
@@ -1019,6 +1015,7 @@ pub struct CullOut {
 /// A cull window plus where to report what it left out.
 pub type CullCtx<'a> = (&'a crate::cull::Aabb, &'a mut CullOut);
 
+#[cfg(test)]
 pub(crate) fn build_coverage_plan(
     scene: &Scene,
     page_index: usize,
@@ -1027,12 +1024,11 @@ pub(crate) fn build_coverage_plan(
     build_coverage_plan_cached(scene, page_index, opts, None)
 }
 
-/// Task #95 Stage-1: plan building with optional per-node residency caches
-/// (R3 tessellation / R4 text / R6 expansion). `None` (the CLI/export
-/// default) is byte-identical Stage-0 behavior — the caches are pure
-/// memoization of deterministic functions, keyed by deny-list content hashes
-/// (residency.rs), so the cached path is byte-identical too; the fuzzer
-/// mutation-replay gate (PLAN §3.4.1) enforces that.
+/// Plan building with optional per-node residency caches (tessellation, text,
+/// and expansion). `None` disables caching; because caches are pure memoization
+/// keyed by deny-list content hashes (`residency.rs`), the cached path produces
+/// identical plans.
+#[cfg(test)]
 pub(crate) fn build_coverage_plan_cached(
     scene: &Scene,
     page_index: usize,
@@ -1047,6 +1043,7 @@ pub(crate) fn build_coverage_plan_cached(
 
 /// Reuse the display list built for a frame fingerprint without collecting an
 /// incremental editing index that the offscreen renderer does not consume.
+#[cfg(test)]
 pub(crate) fn build_coverage_plan_cached_with_dl(
     scene: &Scene,
     page_index: usize,
@@ -1064,6 +1061,7 @@ pub(crate) fn build_coverage_plan_cached_with_dl(
 /// rust-edit-incremental-z4: like [`build_coverage_plan_cached`] but also returns
 /// the per-node spans + page constants needed to seed the incremental patcher's
 /// plan index. Produces the same plan as `build_coverage_plan_cached`.
+#[cfg(test)]
 pub(crate) fn build_coverage_plan_indexed(
     scene: &Scene,
     page_index: usize,
@@ -1480,17 +1478,13 @@ pub(crate) fn build_camera_plan_culled_with(
         // Reborrow the caches for this page: the `Some` arm threads R3/R4 reuse
         // (tessellation + text layout) into every visible page; `None` is Stage-0.
         let page_caches = caches.as_mut().map(|(c, h)| (&mut **c, *h));
-        // Freeform pages may OVERLAP, and page z-order is document
-        // order (later pages paint on top). Thread the render-z cursor across
-        // those pages so every item of page N+1 — including its `__page_bg_`
-        // background node — sits nearer than all of page N's items. Standard
-        // layouts restart at 0 because their page interiors cannot overlap.
-        // Known fallback divergence: that orchestrator draws page BACKGROUNDS in
-        // a separate pass at one fixed depth (`WebGPUPageSystem`, z = 0.99999),
-        // so in the WebGPU fallback a later page's backdrop does not occlude an
-        // earlier page's content inside an overlap region the way it does here.
-        // The first visible page still starts at 0, so the single-in-range-page
-        // camera incremental seed below stays valid.
+        // Freeform pages may overlap, and page z-order is document order (later
+        // pages paint on top). Thread the render-z cursor across those pages so
+        // every item of page N+1 — including its `__page_bg_` background node —
+        // sits nearer than all of page N's items. Standard layouts restart at 0
+        // because their page interiors cannot overlap. The first visible page
+        // still starts at 0, so the single-in-range-page camera incremental
+        // seed below stays valid.
         // rust-edit-incremental-z4: capture this page's spans/constants ONLY in the
         // single-in-range-page case, so the camera incremental index can be seeded.
         let mut page_aux = PlanBuildAux::default();
@@ -1544,10 +1538,8 @@ pub(crate) fn build_camera_plan_culled_with(
     // Render freeform canvas-root (off-page) nodes into the combined
     // camera frame. They share the camera's world projection, so their
     // canvas-absolute transforms land correctly; appended AFTER all page items
-    // so floating nodes paint on top — matching the WebGPU orchestrator, which
-    // paints the freeform pass after every page and only in freeform layout
-    // (`WebGPURenderOrchestrator.ts:923-977`). Gating on the layout mode keeps
-    // exact parity: WebGPU never paints floating nodes outside freeform.
+    // so floating nodes paint on top, only when the document is in freeform
+    // layout mode.
     if scene.is_freeform() && !scene.doc().canvas_root_node_ids.is_empty() {
         // A floating glass/blur node splits the pass like a page backdrop node:
         // force single-sample and project the split into the camera target so it
@@ -1561,13 +1553,6 @@ pub(crate) fn build_camera_plan_culled_with(
         }
         if canvas_effect {
             any_backdrop_effect = true;
-            if opts.sample_count > 1 {
-                crate::backdrop::plan::note_backdrop_aliases_frame(
-                    scene,
-                    &scene.flattened_z_order_for_canvas(),
-                    opts.sample_count,
-                );
-            }
         }
         let backdrop_ctx = canvas_backdrop.then(|| {
             crate::backdrop::PlanCtx::new_camera(
@@ -2049,10 +2034,9 @@ fn build_coverage_plan_inner(
         flags
     });
 
-    // M3e hook (SEAMS §7 / quirk Q-02): pages with any ACTIVE backdrop effect
-    // render at sample_count 1 with an opaque white clear; `--transparent`
-    // and `--exclude` are unsupported on that path
-    // (`WebGPUExportCoordinator.ts:786-795`, `WebGPURenderer.ts:2548-2583`).
+    // Pages with any active backdrop effect render at `sample_count = 1` with
+    // an opaque white clear; `--transparent` and `--exclude` are unsupported
+    // on that path.
     let page_has_backdrop = page_effects().setup(opts).active_backdrop;
     if region.is_some() && page_has_backdrop {
         // A BackdropSplit samples ALREADY-DRAWN target pixels, so a tile's edge
@@ -2111,28 +2095,13 @@ fn build_coverage_plan_inner(
         && !page_has_backdrop
         && page_effects().setup(opts).backdrop == Some(true);
     let page_splits = page_has_backdrop || page_has_blend_split;
-    if page_has_backdrop {
-        // Say so (#1680): the export asked for MSAA and the page ships without it.
-        if opts.sample_count > 1 {
-            crate::backdrop::plan::note_backdrop_aliases_frame(
-                scene,
-                &scene.flattened_z_order_for_page(&page_id),
-                opts.sample_count,
-            );
-        }
-    }
     let sample_count = PageSetup::samples(opts, page_has_backdrop);
 
-    // Page-fill quad (`createPageBackgroundData` + `WebGPUPageSystem`): the
-    // export/screenshot paths bake `pageData.fill` from `getPageRenderData()`
-    // (`WebGPUExportCoordinator.ts:267-331,605-650`), which is NOT the page's
-    // stored `fill` for non-color priorities: shader pages get the
-    // "representative" palette average, gradient/pattern pages get white
-    // (`core/scene/scene.pages.ts:258-265` — ported as
-    // `moda_scene::page_render::page_render_fill`). The page system skips
-    // only an EMPTY fill string and otherwise draws
-    // `colorToNormalizedRgb(fill) || white`, alpha forced 1.0
-    // (`WebGPUPageSystem.ts:421-431`).
+    // Page-fill quad: `moda_scene::page_render::page_render_fill` returns the
+    // effective page fill color (shader pages get their representative palette
+    // average, gradient/pattern pages get white). Skip only an empty fill
+    // string; otherwise draw `color_to_normalized_rgb(fill) || white` with
+    // alpha forced to `1.0`.
     if !transparent || opts.preserve_page_fill {
         let fill = moda_scene::page_render::page_render_fill(page);
         if !fill.is_empty() {
@@ -2491,7 +2460,7 @@ fn item_skipped_without_z(
         }
     }
     if transparent && moda_scene::types::is_page_bg_id(&item.node_id) {
-        return true; // skipPageBackgrounds (displayListAdapter.ts:68)
+        return true; // Skip page background nodes on transparent exports.
     }
     // Group boundaries and mask-only sources consume no body render-z.
     if !source_has_body(item) {
@@ -3015,12 +2984,10 @@ fn append_node_draw_items(
         }
         let (skipped_before, dropped_before) = (warnings.skipped.len(), warnings.dropped.len());
         let degraded_limited_before = crate::text_draw::degraded_zoom_limited_count();
-        // Parity with the WebGPU `displayListAdapter.ts`
-        // resolvePaintItemNode path: fold ancestor group/container opacity into
-        // the node's own opacity so it flows into the body fill/stroke AND its
-        // shadows/text below — exactly as the baked node does on the WebGPU path.
-        // Leaf-only multiply-down (no group-compositing layer); the clone happens
-        // only when an ancestor actually dims this node.
+        // Fold ancestor group/container opacity into the node's own opacity so
+        // it flows into the body fill/stroke and its shadows/text below.
+        // Leaf-only multiply-down (no group-compositing layer); the clone
+        // happens only when an ancestor actually dims this node.
         // A group composited as one unit (`SubtreeCapture::fade`) fades its layers in its split, not each layer:
         // its opacity leaves their product, and its own paint (a frame's fill) draws at full opacity inside.
         let faded = |id: &str| inherited_has(id, 1) || subtrees.iter().any(|c| c.fade.is_some() && c.node.id() == id);
@@ -3067,10 +3034,9 @@ fn append_node_draw_items(
         let mut placement = None;
 
         match node_type.as_str() {
-            // M2: star/polygon route through the same body path (inscribed
-            // closed nonzero paths, shapeToPathNodeUtils.ts). No drop
-            // shadows for them — `silhouette_of` already guards the shadow
-            // hooks to rect/ellipse-derived nodes (copy the bug).
+            // Star/polygon route through the same body path (inscribed closed
+            // nonzero paths). `silhouette_of` guards SDF shadows to
+            // rect/ellipse-derived nodes.
             "rectangle" | "container" | "ellipse" | "path" | "star" | "polygon" => {
                 // Container: only draws when it has a visible fill or a
                 // visible stroke with a width, whatever their paint types
@@ -3101,10 +3067,8 @@ fn append_node_draw_items(
                 // as before, just not cut a second time at its frame's edge.
                 let clipped = plan_masks.mask_ref_for_node(scene, &item.node_id).is_some();
                 let mask = if clipped { plan_masks.clip_mask_ref_for_node(scene, &item.node_id) } else { None };
-                // Q-113: empty intersection → production's computeEffectivePageClip
-                // returns null and the SHAPE path sets no override — the body keeps
-                // the PLAIN page clip and the R8 mask alone clips it
-                // (`WebGPUShapeSystem.ts:720-721` `if (clip) …`).
+                // Empty intersection → `effective_page_clip` returns `None` and
+                // the shape keeps the plain page clip; the R8 mask alone clips it.
                 let eff_clip = crate::effects::effective_page_clip(scene, &item.node_id, page_clip)
                     .unwrap_or(page_clip);
                 // M3b/M3f: returns 1 body (solid/gradient/image) or
@@ -3216,14 +3180,11 @@ fn append_node_draw_items(
                     })
                     .unwrap_or(false)
                     && !stack_has_stroke;
-                // M3d hooks (SEAMS change log). Drop shadow at the body's z
-                // (shadow-first in the same bucket); inner-shadow quad at
-                // z + 0.5 in its OWN bucket above the body
-                // (`WebGPUPathRenderer.ts:727-744`). Shadows take the body's
-                // effective clip (the page clip intersected with the clipping
-                // ancestors' boxes): a child's shadow stops at its frame's
-                // clip, as in Figma (production used the plain page clip, so a
-                // shadow leaked out of a clipping board).
+                // Drop shadow at the body's z (shadow-first in the same bucket);
+                // inner-shadow quad at `z + 0.5` in its own bucket above the
+                // body. Shadows take the body's effective clip (the page clip
+                // intersected with clipping ancestors' boxes) so a child's
+                // shadow stops at its frame's clip, as in Figma.
                 // One quad per drop shadow, back to front: same-bucket shadows
                 // draw in plan order, so `effects[0]` lands furthest behind.
                 for sh in crate::effects::drop_shadow_instances(
@@ -3309,17 +3270,12 @@ fn append_node_draw_items(
                 z += leaf_z_cost(scene, &item.node_id);
             }
             "line" => {
-                // M2: body (stroked path, dash-capable) at z, arrowheads at
-                // z + ARROWHEAD_Z_OFFSET (WebGPUShapeSystem.renderLine
-                // :873-983). M4b: connector labels + arc-length text-gap
-                // carving — the label batch rides z + SHAPE_TEXT_Z_OFFSET
-                // with the PLAIN page clip (renderConnectorText computes its
-                // own page clip = getPageClipFromScene), and the gap is
-                // carved into the body via `line_parts_with_gap`.
+                // Body (stroked path, dash-capable) at `z`, arrowheads at
+                // `z + ARROWHEAD_Z_OFFSET`. Connector labels ride
+                // `z + SHAPE_TEXT_Z_OFFSET` with the plain page clip, and the
+                // text gap is carved into the body via `line_parts_with_gap`.
                 let mask = plan_masks.mask_ref_for_node(scene, &item.node_id);
-                // Q-113: null effective clip → plain page clip, like the shape
-                // path (`renderLine` sets `_pageClipBoundsOverride` only
-                // `if (clipLine)`, WebGPUShapeSystem.ts:885/:932).
+                // Empty intersection → keep plain page clip, like the shape path.
                 let eff_clip = crate::effects::effective_page_clip(scene, &item.node_id, page_clip)
                     .unwrap_or(page_clip);
                 let label = match crate::text_draw::plan_connector_text(
@@ -3431,48 +3387,34 @@ fn append_node_draw_items(
                 );
             }
             "richtext" => {
-                // M3a (SEAMS change log): MSDF text batch at the node's z;
-                // fallback-class nodes (browser Canvas2D path) draw nothing
-                // and are reported (manifest-Degraded until M4's cosmic-text
-                // tier). Consumes z even when not drawn
-                // (WebGPUShapeSystem.renderRichText). Text takes the
-                // EFFECTIVE clip and never binds the R8 mask (the MSDF
-                // pipelines carry no mask group — copy the bug). A mask the
-                // effective clip can't hold (a path, an ellipse, …) clips it
-                // through a mask capture instead (#2148, `needs_mask_capture`).
+                // Text batch at the node's z (consumes z even when nothing is
+                // drawn). Text takes the effective clip and never binds the R8
+                // mask (non-rectangular masks clip text through a mask capture
+                // instead via `needs_mask_capture`).
                 //
-                // Q-113: a NULL effective clip (disjoint ancestor mask AABBs)
-                // draws NOTHING in production — vector
-                // `WebGPUTextSystem.ts:663-665` and MSDF `:883-886` both
-                // early-return on a null computeEffectivePageClip. z is still
-                // consumed (the early return happens inside renderText).
+                // A `None` effective clip (disjoint ancestor mask AABBs) draws
+                // nothing while still consuming z.
                 //
-                // Table cell text overflow extends that with a
-                // FLAG-GATED second narrowing: a node carrying a truthy
-                // `clipTextToBounds` (`expand_table_node` sets it on each cell's
-                // richtext content node) additionally intersects with its OWN
-                // canvas AABB, so cell text cannot bleed into neighbouring cells.
-                // Without the flag `clip_to_node_box` returns the clip verbatim,
-                // which is what keeps every pre-flag doc's plan byte-identical.
+                // Table cell text overflow extends that with a flag-gated
+                // second narrowing: a node carrying a truthy `clipTextToBounds`
+                // (`expand_table_node` sets it on each cell's richtext content
+                // node) additionally intersects with its own canvas AABB, so
+                // cell text cannot bleed into neighbouring cells. Without the
+                // flag `clip_to_node_box` returns the clip verbatim.
                 //
-                // An empty intersection takes the SAME path as the null effective
-                // clip above — consume z, draw nothing — because it goes through
-                // the same `intersect_rect`, and both TS arms already early-return
-                // on a null clip. The mirrored TS narrowing is
-                // `applyNodeTextBoundsClip` (`MaskContextUtils.ts:137`), wired into
-                // the vector arm `WebGPUTextSystem.ts:740-747` and the MSDF arm
-                // `:980-985` in the same PR.
+                // An empty intersection takes the same path as the `None`
+                // effective clip above — consume z, draw nothing.
                 //
-                // This arm is the SINGLE call site of `build_richtext_item` and is
-                // shared by the page lane and the camera lane, and the incremental
-                // patcher re-enters it via `rebuild_node_items` — so the narrowing
-                // covers all three. On a text-cache HIT `patch_cached_batch`
-                // re-patches `page_clip_bounds` from this value, so a cached
-                // layout still picks up a moved/resized cell's narrower clip.
+                // This arm is the single call site of `build_richtext_item` and
+                // is shared by the page lane, camera lane, and incremental
+                // patcher (`rebuild_node_items`). On a text-cache hit
+                // `patch_cached_batch` re-patches `page_clip_bounds` from this
+                // value, so a cached layout still picks up a moved/resized
+                // cell's narrower clip.
                 //
-                // RESIDUAL: the box is an AABB, so the clip is LOOSE under
-                // rotation — same accepted approximation as container
-                // `clipContent` (see `clip_to_node_box`).
+                // Residual: the box is an AABB, so the clip is loose under
+                // rotation — same approximation as container `clipContent`
+                // (see `clip_to_node_box`).
                 let Some(eff_clip) =
                     crate::effects::effective_page_clip(scene, &item.node_id, page_clip)
                         .and_then(|c| crate::effects::clip_to_node_box(scene, node, c))
@@ -3486,7 +3428,7 @@ fn append_node_draw_items(
                 let text = match repainted {
                     Some(batch) => Ok(crate::text_draw::TextBuildOutcome::Item(Box::new(DrawItem::Text(batch)))),
                     None => crate::text_draw::build_richtext_item(scene, node, this_z as f64, eff_clip,
-                        opts.shader_time_s, opts.scale,
+                        opts.scale,
                         caches.as_mut().map(|(c, h)| (&mut **c, &**h))),
                 };
                 match text {
@@ -5298,8 +5240,7 @@ fn try_shape_sdf_body(
 
     let item = match routed {
         Routed::Solid(c) => {
-            // Opaque phase passes `opacity`; transparent passes `bodyAlpha`
-            // (`tryEnqueueSolidShapeSdf`, WebGPUShapeSystem.ts:2114-2136).
+            // Opaque phase passes `opacity`; transparent passes `body_alpha`.
             // `c.is_opaque` already folds in a translucent stroke.
             let alpha = if c.is_opaque { c.opacity } else { c.body_alpha };
             let instance = paint::build_solid_shape_instance(
@@ -5332,10 +5273,8 @@ fn try_shape_sdf_body(
             }
         }
         Routed::Gradient(c) => {
-            // Opaque iff fully-opaque body, no drop shadow, and (no stroke OR an
-            // opaque stroke) (`enqueueGradientShape`, WebGPUShapeSystem.ts:2308-
-            // 2313, + SDF stroke). `is_transparent` is the FILL's
-            // transparency only.
+            // Opaque iff fully-opaque body, no drop shadow, and (no stroke or an
+            // opaque stroke). `is_transparent` is the fill's transparency only.
             let stroke_translucent = c.stroke.is_some_and(|s| s.color[3] < 1.0);
             let is_opaque = !c.is_transparent && !c.has_shadow && !stroke_translucent;
             let (instance, stops) = paint::build_gradient_shape_instance(
@@ -5546,7 +5485,6 @@ fn build_shadow_capture_items(
             sil,
             z,
             clip,
-            opts.shader_time_s,
             opts.scale,
             None,
         ) {
@@ -5695,30 +5633,15 @@ fn build_body_item_inner(
     z: f64,
     page_clip: [f32; 4],
     mask: Option<crate::seams::MaskRef>,
-    // The engine's `disableOpaqueFastPath` equivalent — true on a
-    // blur-segmented (backdrop) page, where the analytic SDF fast path declines
-    // and the body tessellates, matching WebGPU. This is the ONLY context the
-    // ticket maps `disableOpaqueFastPath` to ("not in the engine's multi-pass/
-    // blur-segmented context"). We deliberately do NOT mirror WebGPU's OTHER,
-    // export-wide `disableOpaqueFastPath` (`WebGPURenderer` export passes /
-    // `renderConfig.ts`): that one tessellates ALL shapes on export to dodge
-    // A2C phantom lines at shape boundaries after the MSAA resolve on
-    // SwiftShader-class export backends. Keeping the fast path ON for export is
-    // the whole point of this ticket: the WASM engine IS the export/headless
-    // lane and its exports must be crisp (not faceted) at arbitrary zoom. The
-    // native opaque SDF body matches the WebGPU EDITOR SDF path's AA (alpha-to-
-    // coverage under MSAA, `shape_sdf_pipeline`) rather than that path; on the
-    // real-GPU export backends the native engine targets, single-quad SDF
-    // bodies carry no internal edges and so do not exhibit the SwiftShader
-    // phantom-line artifact. Consequence (expected, not a regression): native
-    // exports are crisper than — and so not pixel-identical to — WebGPU exports
-    // for these shapes.
+    // Disables the analytic SDF fast path in multi-pass / blur-segmented
+    // contexts (e.g. backdrop pages), where bodies fall back to tessellation.
+    // On normal exports, the SDF fast path stays enabled so rect/ellipse shapes
+    // remain crisp at arbitrary zoom (using alpha-to-coverage under MSAA on
+    // opaque clears).
     disable_shape_sdf: BodyMode<'_>,
     shader_time_s: f64,
-    // M4b: synthetic blend intermediates are not in the scene graph — the
-    // production renderer translates them by `_pageOrigin` (+ node.x/y;
-    // `createNodeModelMatrix` transient arm, `WebGPUPathRenderer.ts:2198-2221`).
-    // `Some(affine)` supplies that transform; `None` = scene lookup.
+    // Synthetic blend intermediates are not in the scene graph and supply their
+    // own canvas-space transform; `None` looks up the node in `scene`.
     canvas_affine_override: Option<moda_scene::types::Affine>,
     // The node's geometry hash when the caller has it and the resident maps
     // don't (placed brush artwork); `None` = look it up / hash the node.
@@ -5802,28 +5725,22 @@ fn build_body_item_inner(
         return Ok(items);
     }
 
-    // M3b: paint routing (WebGPUPathRenderer.ts:1076-1133 order; see
-    // paint::classify_fill docs for the copied quirks).
+    // Paint routing (see `paint::classify_fill` docs for precedence order).
     let route = paint::classify_fill(node);
 
     let fill_paint = paint::gradient::fill_paint(node);
-    // No stroke paint route → no stroke band (`getPaintedStrokeWidth`
-    // at every `tessellateCombined` call in `WebGPUPathRenderer.ts`). Without
-    // this, width alone emitted a band painted with the opaque-black `stroke`
-    // fallback below — an outline hit-testing and bounds never accounted for.
+    // No stroke paint route → no stroke band. Without this, `strokeWidth` alone
+    // would emit a band painted with the fallback stroke color.
     let stroke_width = paint::painted_stroke_width(node);
 
-    // The canonical `distort` warp (stored 3×3 unit-square matrix)
-    // pre-warps a shape's GEOMETRY on the CPU and warps pattern fills via the
-    // inverse homography (`getNodeDistort`, core/scene/distortGeometry.ts).
-    // `node_distort` gates on the capable leaf types (rectangle/ellipse/star/
-    // polygon; richtext warps in the vector text lane — but a shape's
-    // textContent LABEL does not warp yet, the documented gap in
-    // `build_shape_text_item`) and validates the matrix — a node WITHOUT a
-    // valid distort takes exactly the pre-existing paths.
+    // The canonical `distort` warp (stored 3×3 unit-square matrix) pre-warps a
+    // shape's geometry on the CPU and warps pattern fills via the inverse
+    // homography (`paint::node_distort`). Gates on capable leaf types
+    // (rectangle/ellipse/star/polygon; richtext warps in the vector text lane,
+    // while shape `textContent` labels stay unwarped) and validates the matrix.
     let distort = paint::node_distort(node);
 
-    // Geometry (export mode: rect/ellipse → cubic paths, shapeToPathNodeUtils).
+    // Geometry: convert leaf shapes to node-local cubic/polyline path commands.
     let style = moda_scene::paint::node_stroke_style(node);
     let (cmds, closure, fill_rule) = match node_type {
         "rectangle" | "container" => {
@@ -6028,19 +5945,16 @@ fn build_body_item_inner(
     // vertex's (along, across) coordinates, from the outline's centreline.
 
 
-    // Colors + opacity (WebGPUPathRenderer.ts:1250-1285, 1480-1481).
+    // Colors + opacity.
     let opacity = node.f64("opacity").unwrap_or(1.0);
     let top_stroke = paint::gradient::top_stroke(node);
     let stroke_paint = top_stroke.as_ref().map(|s| &s.paint);
     let fill = paint::gradient::solid_fill_color(fill_paint.as_ref());
     let stroke = paint::gradient::solid_stroke_color(stroke_paint);
 
-    // Transparency classification (getPathDrawMeta, WebGPUPathRenderer.ts:577-666).
-    // M3b terms: pattern fills classify against the neutral
-    // IMAGE_LOADING_FILL (a = 1), not node.fill; patterns are ALWAYS
-    // transparent (Q-22); a translucent gradient stop (fill OR stroke set)
-    // forces transparency. NOTE `hasPattern` here is fillPriority only —
-    // independent of the gradient-fields routing quirk above.
+    // Transparency classification: pattern/video fills classify against the
+    // neutral loading fill (alpha = 1) and are always routed to the transparent
+    // phase; a translucent gradient stop (fill or stroke) forces transparency.
     let blend_mode = BlendMode::from_node_value(node.str("blendMode"));
     // A 'video' fill routes through the same pattern texture path
     // (`classify_fill`) and shares the neutral IMAGE_LOADING_FILL placeholder
@@ -6093,13 +6007,8 @@ fn build_body_item_inner(
     // transient-origin translate instead (M4b).
     let affine = match canvas_affine_override {
         Some(a) => a,
-        // `createNodeModelMatrix`'s transform-id redirect
-        // (`WebGPUPathRenderer.ts:2202-2208`): synthetic proxies
-        // (generated-graphic expansion, Q-37-adjacent transients) inherit the
-        // SOURCE node's chain via `_transformSourceId`; their own x/y are
-        // ignored on this path. Without it, raster-asset generated proxies
-        // nested in containers render at host-local page coords (attribution
-        // sweep: 3d0f70ef p0 map, d31a991e p3 latex).
+        // Synthetic proxies inherit their source node's transform chain via
+        // `_transformSourceId`; their own `x`/`y` are ignored on this path.
         None => {
             let tid = moda_scene::scene::paint_transform_id(node);
             scene
@@ -6133,22 +6042,14 @@ fn build_body_item_inner(
     instance.bounds = geometry.bounds;
     instance.page_clip_bounds = page_clip;
 
-    // M3f: shader-fill instance overrides (`renderCustomShaderPaths`,
-    // `WebGPUPathRenderer.ts:2017-2090`): fillColor = [1,1,1, nodeOpacity]
-    // (the shader epilogue applies fillColor.a); a visible gradient stroke
-    // zeroes strokeColor (the overlay draw paints it); shaderParams/colorData
-    // come from the manifest-driven packer.
-
     let phase = if is_transparent {
         Phase::Transparent
     } else {
         Phase::Opaque
     };
 
-    // M3b: build the routed paint payload. M3f: a shader fill with a visible
-    // gradient stroke ALSO emits the stroke-only gradient overlay (drawn
-    // after the shader body — `postShaderGradientStrokePaths`,
-    // `WebGPUPathRenderer.ts:1079-1112`).
+    // Build the routed paint payload; pattern fills with a visible gradient
+    // stroke also emit a stroke-only gradient overlay draw.
     let needs_gradient_stroke_overlay = (route == paint::FillRoute::Pattern
        )
         && paint::has_visible_gradient_stroke(node);
@@ -6192,16 +6093,8 @@ fn build_body_item_inner(
         paint::FillRoute::Pattern => {
 
             let texture = match &fill_paint {
-
                 Some(moda_scene::paint::Paint::Video(v)) => {
-                    // A paint stack's top video layer streams its node's video
-                    // (`_videoStreamId`); lower video layers draw their posters.
-                    let stream_key = format!(
-                        "video:{}",
-                        node.str(paint::layers::VIDEO_STREAM_KEY)
-                            .unwrap_or(node.id())
-                    );
-                    paint::resolve_video_source(&stream_key, v.poster_src.as_deref())
+                    paint::resolve_pattern_source(v.poster_src.as_deref())
                 }
                 Some(moda_scene::paint::Paint::Image(i)) => {
                     paint::resolve_pattern_source(i.src.as_deref())
@@ -6286,10 +6179,8 @@ fn build_body_item_inner(
         ];
         overlay_instance.bounds = overlay_geometry.bounds;
         overlay_instance.page_clip_bounds = page_clip;
-        // Q-116: SHADER-fill overlays draw in the post-shader slot
-        // (`postShaderGradientStrokePaths` — after `renderCustomShaderPaths`,
-        // `WebGPUPathRenderer.ts:1190-1194`); PATTERN-fill overlays stay in
-        // the regular gradient slot (pushed into `gradientPaths`, :1121).
+        // Pattern-fill gradient-stroke overlays draw in the regular gradient
+        // slot within the bucket.
         let overlay_paint = BodyPaint::Gradient(Box::new(g));
         out.push(DrawItem::Body {
             node_id: format!("{}:gradient-stroke-overlay", node.id()),
@@ -6305,11 +6196,9 @@ fn build_body_item_inner(
     Ok(out)
 }
 
-/// M2: line node → body + arrowhead DrawItems
-/// (`WebGPUShapeSystem.renderLine` split; geometry from
-/// `tess::line_to_path`). Body draws at `z`; arrowheads at
-/// `z + ARROWHEAD_Z_OFFSET` (fractional — consumes no z slot). Gradient
-/// strokes on lines are M3b (skip like other non-solid paint).
+/// Convert a line node into body + arrowhead `DrawItem`s using
+/// `tess::line_to_path`. Body draws at `z`; arrowheads at `z + arrow_dz`
+/// (fractional — consumes no extra integer z slot).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn line_stroke_centerline(parts: &[tess::line_to_path::LinePart]) -> tess::stroke_param::Centerline {
     parts.iter()
@@ -6358,15 +6247,11 @@ fn build_line_items(
 ) -> Result<Vec<DrawItem>> {
     use tess::line_to_path::{line_parts_with_gap, LinePartKind, LineSpec};
 
-    // M3b: a visible gradient stroke routes the line BODY (and open
-    // arrowheads — stroked geometry) through the gradient pipeline with a
-    // transparent solid fill, mirroring the synthetic path node production
-    // builds (`WebGPULineToPath.ts:487-505`: fill 'transparent' + the stroke
-    // gradient fields copied; `renderUnifiedPathBatch` then routes it via
-    // needsGradientStrokeOverlay). FILLED arrowheads with a gradient stroke
-    // map the gradient onto the FILL (`getStrokeAsFillPaint`): every part is
-    // painted with the stroke's paint, mapped over the line body's bounds so
-    // the gradient runs on into the arrowheads.
+    // A visible gradient stroke routes the line body (and open arrowheads —
+    // stroked geometry) through the gradient pipeline with a transparent solid
+    // fill. Filled arrowheads with a gradient stroke map the gradient onto the
+    // fill over the line body's bounds so the gradient continues smoothly into
+    // the arrowheads.
     let line_gradient_stroke = paint::has_visible_gradient_stroke(node);
     // The line draws its top stroke: without one it draws nothing, arrowheads
     // included. A stack of strokes draws one clone per stroke (E3.1 P6,
@@ -6646,11 +6531,10 @@ fn build_line_items(
 }
 
 // ---------------------------------------------------------------------------
-// M4b — blend-node expansion drawing (`WebGPUShapeSystem.renderBlend`)
+// Blend-node expansion drawing
 // ---------------------------------------------------------------------------
 
-/// `getPageClipFromScene(scene, pageIndex)` for the blend SOURCES' page —
-/// production assigns it as `_pageClipBoundsOverride` on every intermediate.
+/// Compute the page clip rect for the blend sources' page.
 fn blend_page_clip(scene: &Scene, page_index: usize) -> [f32; 4] {
     if !scene.doc().config.render_page_clipping {
         return INFINITE_CLIP;
@@ -6667,15 +6551,9 @@ fn blend_page_clip(scene: &Scene, page_index: usize) -> [f32; 4] {
     ]
 }
 
-/// `shapeNodeToAbsolutePathPoints` (`core/utils/shapeToPath.ts`) —
-/// the converter injected into the blend expansion. Local geometry comes
-/// from the engine's existing shape→path converters (export-mode cubics);
-/// `applyAbsolute` composes the node's absolute TRS + page offset like the
-/// production helper. NOTE: production uses `rectangleToPathPoints` /
-/// `ellipseDimensionsToPathPoints` (command-path generators); the engine
-/// reuses its `shape_to_path` cubics instead — same silhouettes, different
-/// flattening density. Only the `path` arm is corpus-covered (`blend-nodes/rounded-paths`);
-/// if a real canvas surfaces a divergence in the others the generators get ported then.
+/// Convert a blend-source shape node into canvas-absolute path points using
+/// `shape_to_path` cubics and the node's full canvas affine (page offset
+/// included).
 pub(crate) fn blend_shape_to_abs_points(
     scene: &Scene,
     node: &moda_scene::types::RawNode,
@@ -6687,16 +6565,11 @@ pub(crate) fn blend_shape_to_abs_points(
     };
 
     match node.node_type() {
-        // The TS `path` arm short-circuits to `computePathRenderAbsolutePoints` — the
-        // DRAWN (rounded) outline under the node's FULL canvas affine, NOT the
-        // TRS + page-offset seam `apply_absolute` implements for the other arms. It calls
-        // the same helper the path-mode lane uses so the two cannot drift.
+        // Path nodes compute their drawn (rounded) outline directly under the
+        // node's full canvas affine.
         "path" => moda_scene::blend::path_absolute_points(scene, node),
         "line" => {
-            // convertLineBodyToPathNode({...ln, dash: undefined}) — body
-            // centerline only, dashes stripped (the 'line' arm of
-            // `shapeNodeToNodeLocalPathPoints` in core/utils/shapeToPath.ts,
-            // whose default 'body-only' mode strips the dash).
+            // Body centerline only, with dashes stripped.
             let mut spec = tess::line_to_path::LineSpec::from_json(|k| node.json_field(k));
             spec.dash = None;
             let part = tess::line_to_path::convert_line_body(&spec);
@@ -7218,9 +7091,9 @@ pub struct Engine {
     inactive_mask: Option<wgpu::BindGroup>,
     /// M3a (SEAMS change log): text pipelines + atlas/emoji texture caches.
     text: crate::text_draw::TextDraw,
-    /// Task #95 R2: retained-mode GPU frame residency. OFF by default — the
-    /// CLI/export lane keeps the exact Stage-0 per-render allocations; the
-    /// wasm editor lane (and the resident_smoke test) turns it on.
+    /// Retained-mode GPU frame residency. OFF by default so headless renders
+    /// keep per-render allocations; callers that reuse the engine across frames
+    /// can turn it on via [`Engine::set_retained`].
     retained: bool,
     /// False when the caller may defer reading an output until after the next render.
     reuse_frame_targets: bool,
@@ -7229,10 +7102,9 @@ pub struct Engine {
     /// ([`Engine::float_capture`]), which draws a graph export's pixel captures, uploads a frame's images once an
     /// export, not once a capture.
     keep_patterns: bool,
-    /// R2a/b/c: frame uniform + bind group, render targets keyed by
-    /// (w, h, samples), and the grow-only per-class buffer pool
-    /// (`WebGPUStorageBufferManager` semantics: capacity retained, contents
-    /// immediate; bind groups re-created only when the buffer is replaced).
+    /// Frame uniform + bind group, render targets keyed by `(w, h, samples)`,
+    /// and the grow-only per-class buffer pool (capacity retained, contents
+    /// overwritten each frame; bind groups recreated only when resized).
     retained_frame: std::sync::Arc<std::sync::RwLock<RetainedFrame>>,
     frame_cache_gate: std::sync::Arc<std::sync::Mutex<()>>,
     buffers_reclaimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8301,7 +8173,7 @@ impl PooledBuf {
 
 /// Keep at most this many target sizes resident (the outermost renders' sizes; captures never use these slots).
 const RETAINED_TARGET_SLOTS: usize = 3;
-/// R2d GPU texture budgets (PLAN §4).
+/// GPU pattern texture cache budget (bytes).
 const PATTERN_TEXTURE_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// A shared plan refers to a capture which needs the producing renderer's text and asset state.
@@ -8661,8 +8533,7 @@ impl Engine {
         result
     }
 
-    /// Task #95 R2: enable retained GPU frame residency (wasm editor lane +
-    /// the resident_smoke test). Default OFF — CLI/export is untouched.
+    /// Enable retained GPU frame residency across frames (default OFF).
     pub fn set_retained(&mut self, on: bool) {
         self.retained = on;
         // T9: the node-local text arena cache is retained GPU residency, so tie it
@@ -8686,6 +8557,7 @@ impl Engine {
     /// Retained mask-cache counters: (served from the cache, rendered, full-rect
     /// masks seen, resident texture bytes, entries). `None` before the first
     /// retained frame with masks.
+    #[cfg(test)]
     pub(crate) fn mask_cache_stats(&self) -> Option<(u64, u64, u64, u64, usize)> {
         self.retained_masks.borrow().as_ref().map(|c| {
             let (bytes, entries) = c.resident();
@@ -8929,6 +8801,7 @@ impl Engine {
     }
 
     /// Cap each vertex-stream buffer at `bytes` (tests force a split with a small cap); `None`: the device's limit.
+    #[cfg(test)]
     pub(crate) fn set_vertex_chunk_bytes(&self, bytes: Option<u64>) {
         if self.vertex_chunk_bytes.replace(bytes) != bytes {
             self.prepared_frame.borrow_mut().take();
@@ -9044,7 +8917,7 @@ impl Engine {
         });
         let mut grew = false;
         if entry.capacity < size {
-            // Grow 1.5× (WebGPUStorageBufferManager's resize policy class).
+            // Grow capacity by 1.5×, rounded up to a 4-byte multiple.
             let cap = size.max(entry.capacity + entry.capacity / 2).div_ceil(4) * 4;
             let old = std::mem::replace(
                 &mut entry.buf,
@@ -9242,14 +9115,9 @@ impl Engine {
             // by default, the browser-preferred format on the live wasm
             // lane; never -srgb (render-semantics §7).
             format: self.frame_format,
-            // COPY_SRC: export/PDF/screenshot lanes read the texels back.
-            // TEXTURE_BINDING: the wasm editor's blit lanes sample this
-            // single-sample resolved target in a fullscreen-blit pass into
-            // the canvas swapchain — the per-page direct-present path
-            // (`present_page`) and the backdrop-split fallback in
-            // `present_plan` (non-backdrop frames now render directly into the
-            // swapchain and never sample this). The blit avoids a
-            // `copy_texture_to_texture` into the swapchain, which needs the
+            // COPY_SRC: readback paths copy texels out.
+            // TEXTURE_BINDING: fullscreen-blit presentation samples this
+            // single-sample resolved target into a swapchain surface.
             // canvas surface to support COPY_DST (Android/Dawn often can't,
             // blanking the canvas). Adding the bind usage does not change
             // any rendered output and is free for lanes that never sample.
@@ -9444,8 +9312,7 @@ impl Engine {
         p.texture_slot.map_or_else(|| retained_pattern_draw_key(&p.texture), |slot| format!("\0pattern-slot:{slot}"))
     }
 
-    /// Shared "no mask" bind group: maskActive = 0, 1×1 white r-channel
-    /// texture (`WebGPUPathRenderer.bindMaskGroup` inactive branch).
+    /// Shared "no mask" bind group (`maskActive = 0`, 1×1 white r-channel texture).
     fn create_inactive_mask_group(&self) -> Result<wgpu::BindGroup> {
         let device = &self.gpu.device;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -9687,9 +9554,8 @@ impl Engine {
             })
             .collect();
 
-        // Blend-mode pipelines render in the transparent phase: depth-write
-        // OFF (`WebGPUPathPipelineManager.ts:834-929`); otherwise the
-        // manifest depth state applies verbatim.
+        // Blend-mode pipelines render in the transparent phase with depth-write
+        // disabled; otherwise the manifest depth state applies verbatim.
         let depth_stencil = desc
             .depth_stencil
             .as_ref()
@@ -9749,10 +9615,9 @@ impl Engine {
     /// The opaque variant exists only under MSAA over an opaque clear and uses
     /// **alpha-to-coverage** (`fragmentMainA2C`, no blend), so the analytic
     /// edge coverage becomes a per-sample mask and depth is written only on
-    /// covered samples — matching `WebGPUOpaqueShapeRenderer.shouldUseA2C`.
-    /// Elsewhere opaque SDF bodies draw in the transparent phase (#106). The
-    /// transparent variant uses `fragmentMainPremul` with premultiplied
-    /// `(one, one-minus-src-alpha)` blend. Cached under
+    /// covered samples. Elsewhere opaque SDF bodies draw in the transparent
+    /// phase. The transparent variant uses `fragmentMainPremul` with
+    /// premultiplied `(one, one-minus-src-alpha)` blend. Cached under
     /// `shape_variant(...)`, so `with_shape_pipeline` retrieves the matching one.
     fn shape_sdf_pipeline(
         &self,
@@ -10083,12 +9948,11 @@ impl Engine {
     /// (cached in retained mode) but goes unused as a render destination here.)
     ///
     /// Backdrop-split plans present direct too WHEN `present_copy_src`
-    /// is supplied (the swapchain texture, advertised COPY_SRC — see
-    /// `GpuContext::surface_copy_src`). `execute_split` then copies only the small
-    /// backdrop region back OUT of the swapchain into a scratch, runs the effect,
-    /// and composites the result directly into `present_view` — mirroring the
-    /// WebGPU renderer (`WebGPUBackdropBlurRenderer`) and dropping the full-frame
-    /// offscreen + blit. This also returns `Ok(None)`.
+    /// is supplied (the swapchain texture, advertised `COPY_SRC` — see
+    /// `GpuContext::surface_copy_src`). `execute_split` then copies only the
+    /// small backdrop region back out of the swapchain into a scratch texture,
+    /// runs the effect, and composites the result directly into `present_view`,
+    /// avoiding a full-frame offscreen render and blit. This also returns `Ok(None)`.
     ///
     /// Without `present_copy_src` (e.g. Dawn's Android Vulkan swapchains, which
     /// can't be a copy source), backdrop plans fall back to the offscreen path:
@@ -10112,6 +9976,7 @@ impl Engine {
     /// resident camera present (`finish_camera_frame`) and the isolated-target
     /// lane (`isolated::render_isolated_target`). The export/page-snapshot
     /// paths pass `None` and never engage the packet.
+    #[cfg(test)]
     pub(crate) fn render_plan_to_view(
         &self,
         plan: &CoveragePlan,
@@ -11127,9 +10992,9 @@ impl Engine {
 
         let solid_module = layer.as_ref().map_or("path-solid", |l| l.module);
         // Frame uniform (VP matrix).
-        // Page-local export path: the LOGICAL page size projection (zoom 1,
-        // camera at page origin); the physical pixel scale comes solely from
-        // the ceil()ed target size (`WebGPUExportCoordinator.ts:614-647`).
+        // Page-local export path: logical page size projection (zoom 1, camera
+        // at page origin); physical pixel scale comes solely from the ceiled
+        // target size.
         // Live-viewport: when a `camera_frame` is set the plan holds
         // N pages in canvas-absolute space, so project with the editor camera
         // (zoom + cameraX/Y) over the logical viewport; the device-pixel scale
@@ -12201,15 +12066,11 @@ impl Engine {
         let mut mask_surfaces = rendered_mask_views;
         let mut uses_private_texture = false;
         let pattern_textures: &paint::draw::PatternTextureCache = {
-            let streaming = plan.items.iter().any(|item| matches!(item,
-                DrawItem::Body { paint: BodyPaint::Pattern(pattern), .. }
-                    if pattern.texture.image.external.is_none() && pattern.texture.key.starts_with("video:")
-            ));
             // `keep_patterns`: a render inside another (a capture) finds the cache borrowed and uploads its own (the
             // keys are the same either way).
             let kept = if self.retained {
                 Some(self.retained_patterns.borrow_mut())
-            } else if self.keep_patterns || streaming {
+            } else if self.keep_patterns {
                 self.retained_patterns.try_borrow_mut().ok()
             } else {
                 None
@@ -12264,7 +12125,7 @@ impl Engine {
                     mask_surfaces.insert(src.to_string(), texture.create_view(&Default::default()));
                 }
             }
-            if self.retained || self.keep_patterns || streaming {
+            if self.retained || self.keep_patterns {
                 cache.trim(PATTERN_TEXTURE_BUDGET_BYTES);
             }
             cache
@@ -12416,10 +12277,9 @@ impl Engine {
             }
         }
 
-        // M3d: mask coverage pre-pass — r8unorm textures rendered into the
-        // frame's encoder BEFORE the main pass (production mask pre-pass;
-        // `WebGPURenderOrchestrator.ts:543-632`), plus per-mask consumption
-        // bind groups at MASK_BIND_GROUP_INDEX.
+        // Mask coverage pre-pass: `r8unorm` textures rendered into the frame's
+        // encoder before the main pass, plus per-mask consumption bind groups
+        // at `MASK_BIND_GROUP_INDEX`.
         // Retained mode keeps mask coverage across frames (canvas-space textures do
         // not change with a pan; zoom re-renders at power-of-two steps); exports
         // render every mask fresh. Coverage renders at the frame's pixel density, so a mask edge is antialiased at output resolution.
@@ -13039,15 +12899,9 @@ impl Engine {
                     if !bucket.paths.is_empty() || !bucket.texts.is_empty() {
                         flush_sdf!();
                     }
-                    // M3b intra-bucket slot order (`renderUnifiedPathBatch`):
-                    // non-gradient (solids, then patterns) → gradients →
-                    // custom shaders → post-shader gradient-stroke overlays.
-                    // Pattern-fill overlays are Gradient draws, so they
-                    // composite over their pattern body; SHADER-fill overlays
-                    // draw LAST so the shader body cannot paint over the
-                    // inner half of the centered stroke band
-                    // (`postShaderGradientStrokePaths`,
-                    // `WebGPUPathRenderer.ts:1190-1194`; Q-116).
+                    // Intra-bucket slot order: solids → patterns → gradients.
+                    // Pattern-fill gradient-stroke overlays are Gradient draws,
+                    // so they composite over their pattern body.
                     for slot_kind in [
                         PaintDrawKind::Solid,
                         PaintDrawKind::Pattern,
@@ -14216,8 +14070,8 @@ impl Engine {
 }
 
 /// The engine's pipelines by module, descriptor, sample count, blend or variant,
-/// color format and stencil mode. The frame
-/// format (8-bit) and the pixel graph's `Rgba16Float` capture targets (motion-model.md §10.1) must never share one.
+/// color format and stencil mode. The 8-bit frame format and `Rgba16Float`
+/// capture targets must never share one.
 type PipelineKey = (&'static str, usize, u32, &'static str, wgpu::TextureFormat, StrokeStencil);
 type PipelineMap = std::collections::HashMap<PipelineKey, wgpu::RenderPipeline>;
 
@@ -14725,13 +14579,11 @@ fn frame_color_target_format(s: &str, frame_format: wgpu::TextureFormat) -> wgpu
     }
 }
 
-/// Is `format` a legal engine frame color format? The two guaranteed WebGPU
-/// canvas-context 8-bit formats, plus `Rgba16Float` for the pixel graph's float
-/// captures (motion-model.md §10.1; the same gamma-space blend math, stored with
-/// more precision; never presented) — never `-srgb` (the
-/// gamma-space blending contract, render-semantics §7). Pure, so the allowlist
-/// is pinned in the native CI test lane; [`Engine::new_with_frame_format`] is
-/// the enforcing seam.
+/// Is `format` a legal engine frame color format? The two guaranteed 8-bit
+/// canvas formats, plus `Rgba16Float` for float captures (same gamma-space
+/// blend math, stored with more precision; never presented) — never `-srgb`
+/// (gamma-space blending contract). [`Engine::new_with_frame_format`] is the
+/// enforcing seam.
 fn is_supported_frame_format(format: wgpu::TextureFormat) -> bool {
     matches!(
         format,
@@ -14759,21 +14611,13 @@ fn compare_function(s: &str) -> wgpu::CompareFunction {
     }
 }
 
-/// The retained-mode draw key for a resolved pattern texture (R2d): settle
-/// state + decoded-pixel identity baked into the key make async settles
-/// self-invalidating with no message (MAP §5.7). The heap lane keys on the
-/// decoded-pixel `Arc` pointer; a browser-decoded external raster has no such
-/// `Arc` (its bytes never touch the wasm heap), so it keys on the per-install
-/// `upload_id` — stable across plan rebuilds, bumped when the source is
-/// re-installed so the retained cache self-invalidates.
-/// Heap video frames retain storage by node, state and dimensions; the pattern
-/// cache validates the pixel allocation separately and writes changed frames.
+/// The retained-mode draw key for a resolved pattern texture: settle state +
+/// decoded-pixel identity baked into the key make updates self-invalidating.
+/// Heap textures key on the decoded-pixel `Arc` pointer; external rasters have
+/// no heap `Arc` and key on their monotonic `upload_id` instead.
 fn retained_pattern_draw_key(texture: &paint::PatternTexture) -> String {
-    if texture.image.external.is_none() && texture.key.starts_with("video:") {
-        return format!("{}|{:?}|{}x{}", texture.key, texture.state, texture.image.width, texture.image.height);
-    }
     match &texture.image.external {
-        Some(ext) => format!("{}|{:?}|ext{}", texture.key, texture.state, ext.upload_id),
+        Some(ext) => format!("{}|{:?}|ext{}", texture.key, texture.state, ext.upload_id()),
         None => format!(
             "{}|{:?}|{:p}",
             texture.key,
@@ -15572,7 +15416,7 @@ mod tests {
         let taken = geometry_of(&original, bodies[1]);
         if let DrawItem::Body { geometry, .. } = &mut share.items[bodies[0]] { *geometry = taken; }
         // Two bodies that share a geometry trade places, each position keeping its depth and phase...
-        let mut twins = share.clone();
+        let twins = share.clone();
         let (a, b) = (bodies[0], bodies[1]);
         let (mut first, mut second) = (twins.items[b].clone(), twins.items[a].clone());
         for (item, at) in [(&mut first, a), (&mut second, b)] {
@@ -15655,33 +15499,6 @@ mod tests {
     }
 
     #[test]
-    fn retained_video_storage_key_ignores_pixels_but_not_dimensions_or_state() {
-        use crate::paint::{DecodedImage, PatternTexture, PatternTextureState};
-        use std::sync::Arc;
-
-        let mut texture = PatternTexture {
-            state: PatternTextureState::Loaded,
-            key: "video:clip".into(),
-            image: DecodedImage {
-                width: 4,
-                height: 4,
-                rgba_premultiplied: Arc::new(vec![255; 64]),
-                straight: false,
-                external: None,
-            },
-            scale_factor: (1.0, 1.0),
-        };
-        let key = retained_pattern_draw_key(&texture);
-        texture.image.rgba_premultiplied = Arc::new(vec![0; 64]);
-        assert_eq!(key, retained_pattern_draw_key(&texture));
-        texture.image.width = 2;
-        assert_ne!(key, retained_pattern_draw_key(&texture));
-        texture.image.width = 4;
-        texture.state = PatternTextureState::Loading;
-        assert_ne!(key, retained_pattern_draw_key(&texture));
-    }
-
-    #[test]
     fn retained_pattern_draw_key_external_keys_on_upload_id() {
         use crate::paint::{DecodedImage, ExternalTextureRef, PatternTexture, PatternTextureState};
         use std::sync::Arc;
@@ -15699,20 +15516,17 @@ mod tests {
             scale_factor: (1.0, 1.0),
         };
 
-        // External raster: keyed on `upload_id` (decoded pixels never hit the
-        // heap, so there is no `Arc` to key on). A re-install bumps `upload_id`,
-        // which MUST change the key so the retained cache self-invalidates.
+        // External GPU publication: keyed on `upload_id` (no heap `Arc` to key
+        // on). A new publication bumps `upload_id`, changing the cache key.
         let ext1 = retained_pattern_draw_key(&make(
-            Some(ExternalTextureRef {
-                texture: None,
+            Some(ExternalTextureRef::Capture {
                 key: "src".into(),
                 upload_id: 1,
             }),
             Arc::new(Vec::new()),
         ));
         let ext2 = retained_pattern_draw_key(&make(
-            Some(ExternalTextureRef {
-                texture: None,
+            Some(ExternalTextureRef::Capture {
                 key: "src".into(),
                 upload_id: 2,
             }),
@@ -15806,7 +15620,6 @@ mod tests {
                 node,
                 0.0,
                 clip,
-                0.0,
                 1.0,
                 Some((caches, &hashes)),
             )
@@ -16150,6 +15963,127 @@ mod tests {
             assert!(second_body[2] >= 250 && (127..=128).contains(&second_body[3]), "{observed:?}");
             assert!(first_shadow[0] >= 250 && first_shadow[1] <= 5 && first_shadow[3] > 0, "{observed:?}");
             assert!(second_shadow[1] >= 250 && second_shadow[0] <= 5 && second_shadow[3] > 0, "{observed:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn analytic_shape_coverage_matches_across_solid_and_gradient_paints() -> Result<()> {
+        use moda_scene::value::json;
+
+        let width = 240usize;
+        let height = 120usize;
+        let solid = json!({"type":"solid","color":"#ffffff"});
+        let gradient = json!({"type":"linear","interpolation":"srgb",
+            "start":{"x":0,"y":0},"end":{"x":100,"y":0},
+            "stops":[{"offset":0,"color":"#ffffff"},{"offset":1,"color":"#ffffff"}]});
+        let thin_stroke = |align: &str| json!([{
+            "id":"s","width":1.0,"align":align,
+            "paint":{"type":"solid","color":"#ff0000"}
+        }]);
+        let render_mode = |engine: &Engine, paint: moda_scene::value::Value, expect_gradient: bool, sample_count: u32| -> Result<Vec<u8>> {
+            let scene = Scene::load(&json!({
+                "nodes": [
+                    {"id":"rounded","type":"rectangle","x":16,"y":16,"width":48,"height":48,
+                     "cornerRadius":[16,4,12,0],"fills":[{"id":"f","paint":paint.clone()}]},
+                    {"id":"stroke_out","type":"rectangle","x":80,"y":16,"width":36,"height":36,
+                     "cornerRadius":8,"fills":[{"id":"f","paint":paint.clone()}],
+                     "strokes":thin_stroke("outside")},
+                    {"id":"stroke_mid","type":"rectangle","x":132,"y":16,"width":36,"height":36,
+                     "cornerRadius":8,"fills":[{"id":"f","paint":paint.clone()}],
+                     "strokes":thin_stroke("center")},
+                    {"id":"stroke_in","type":"rectangle","x":184,"y":16,"width":36,"height":36,
+                     "cornerRadius":8,"fills":[{"id":"f","paint":paint.clone()}],
+                     "strokes":thin_stroke("inside")},
+                    {"id":"inner_rect","type":"rectangle","x":16,"y":72,"width":48,"height":36,
+                     "cornerRadius":8,"fills":[{"id":"f","paint":paint.clone()}],
+                     "effects":[{"id":"e","type":"inner-shadow","color":"#00ff00","opacity":1.0,
+                                 "offset":{"x":8,"y":6},"blur":4,"spread":2}]},
+                    {"id":"inner_ellipse","type":"ellipse","x":96,"y":72,"width":48,"height":32,
+                     "fills":[{"id":"f","paint":paint}],
+                     "strokes":thin_stroke("outside"),
+                     "effects":[{"id":"e","type":"inner-shadow","color":"#00ff00","opacity":1.0,
+                                 "offset":{"x":6,"y":4},"blur":4,"spread":1}]}
+                ],
+                "pages":[{"id":"p","width":width,"height":height,
+                          "nodeIds":["rounded","stroke_out","stroke_mid","stroke_in","inner_rect","inner_ellipse"]}]
+            }))?;
+            let opts = RenderOptions { transparent: true, ..present_test_options(sample_count) };
+            let (plan, warnings) = build_coverage_plan(&scene, 0, &opts)?;
+            warnings.ensure_drawn()?;
+            let sdf_count = plan.items.iter().filter(|item| if expect_gradient {
+                matches!(item, DrawItem::GradientShapeSdf { .. })
+            } else {
+                matches!(item, DrawItem::SolidShapeSdf { .. })
+            }).count();
+            assert_eq!(sdf_count, 6, "expect_gradient={expect_gradient} sample_count={sample_count}");
+            engine.render_plan(&plan)
+        };
+
+        let px = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * width + x) * 4;
+            rgba[i..i + 4].try_into().unwrap()
+        };
+
+        let engine = Engine::new(gpu("analytic shape coverage"))?;
+        for sample_count in [1, 4] {
+            let solid_img = render_mode(&engine, solid.clone(), false, sample_count)?;
+            let grad_img = render_mode(&engine, gradient.clone(), true, sample_count)?;
+
+            for (label, img) in [("solid", &solid_img), ("gradient", &grad_img)] {
+                // Rounded corners: clipped outside TL radius=16 arc, full coverage at square BL corner.
+                assert_eq!(px(img, 17, 17)[3], 0, "{label} sc={sample_count}: outside TL rounded corner");
+                assert_eq!(px(img, 16, 63), [255, 255, 255, 255], "{label} sc={sample_count}: square BL corner full coverage");
+                assert_eq!(px(img, 40, 40), [255, 255, 255, 255], "{label} sc={sample_count}: rounded rect interior");
+
+                // Thin 1px stroke alignments on rounded rects (left vertical edge mid-height y=34).
+                let out_edge = px(img, 79, 34);
+                assert!(out_edge[0] > 180 && out_edge[1] < 40 && out_edge[3] > 180,
+                    "{label} sc={sample_count}: outside stroke edge {out_edge:?}");
+                assert_eq!(px(img, 81, 34), [255, 255, 255, 255],
+                    "{label} sc={sample_count}: outside stroke leaves interior fill");
+
+                let mid_edge = px(img, 132, 34);
+                assert!(mid_edge[0] > 180 && mid_edge[1] < 200 && mid_edge[3] > 200,
+                    "{label} sc={sample_count}: center stroke straddles edge {mid_edge:?}");
+
+                assert_eq!(px(img, 183, 34)[3], 0,
+                    "{label} sc={sample_count}: inside stroke stays within silhouette");
+                let in_edge = px(img, 184, 34);
+                assert!(in_edge[0] > 180 && in_edge[1] < 40 && in_edge[3] > 180,
+                    "{label} sc={sample_count}: inside stroke paints interior edge {in_edge:?}");
+
+                // Inner shadow on rounded rect: green-tinted near offset edge, unshadowed opposite side, clear outside.
+                let shadowed = px(img, 20, 76);
+                let unshadowed = px(img, 56, 100);
+                assert!(shadowed[1] > 200 && shadowed[0] < 160 && shadowed[3] == 255,
+                    "{label} sc={sample_count}: inner shadow on rect {shadowed:?}");
+                assert!(unshadowed[0] > 235 && unshadowed[1] > 235 && unshadowed[2] > 235 && unshadowed[3] == 255,
+                    "{label} sc={sample_count}: unshadowed rect interior {unshadowed:?}");
+                assert_eq!(px(img, 10, 72)[3], 0,
+                    "{label} sc={sample_count}: inner shadow clipped to silhouette");
+
+                // Ellipse with thin outside stroke + inner shadow.
+                let ellipse_stroke = px(img, 95, 88);
+                assert!(ellipse_stroke[0] > 180 && ellipse_stroke[1] < 40 && ellipse_stroke[3] > 180,
+                    "{label} sc={sample_count}: ellipse outside stroke {ellipse_stroke:?}");
+                let ellipse_shadow = px(img, 102, 84);
+                let ellipse_clear_fill = px(img, 132, 92);
+                assert!(ellipse_shadow[1] > 200 && ellipse_shadow[0] < 180 && ellipse_shadow[3] == 255,
+                    "{label} sc={sample_count}: ellipse inner shadow {ellipse_shadow:?}");
+                assert!(ellipse_clear_fill[0] > 235 && ellipse_clear_fill[1] > 235 && ellipse_clear_fill[2] > 235,
+                    "{label} sc={sample_count}: ellipse unshadowed interior {ellipse_clear_fill:?}");
+            }
+
+            // Solid and constant-color gradient share shape-coverage.wgsl and must match pixel-for-pixel.
+            for (idx, (s, g)) in solid_img.chunks_exact(4).zip(grad_img.chunks_exact(4)).enumerate() {
+                assert!(
+                    s.iter().zip(g).all(|(&a, &b)| a.abs_diff(b) <= 1),
+                    "sc={sample_count} pixel ({}, {}): solid={s:?} gradient={g:?}",
+                    idx % width, idx / width
+                );
+            }
         }
         Ok(())
     }
@@ -18100,10 +18034,8 @@ mod tests {
         );
     }
 
-    /// Parity guard: outside freeform layout the WebGPU orchestrator
-    /// never paints floating nodes (`WebGPURenderOrchestrator.ts:923-977`), so
-    /// the camera plan must omit canvas-root nodes there too — even if
-    /// `canvasRootNodeIds` is populated. Rendering them would be a NEW parity gap.
+    /// Outside freeform layout, floating canvas-root nodes are omitted even if
+    /// `canvasRootNodeIds` is populated.
     #[test]
     fn camera_plan_omits_canvas_root_nodes_outside_freeform() {
         let doc = moda_scene::value::json!({
@@ -18959,7 +18891,10 @@ mod tests {
         let (actual, nested_captures) = render(true)?;
         assert_eq!([direct_captures, nested_captures], [0, 2]);
         for x in [16, 48] {
-            assert_eq!([expected[32 * 64 + x], actual[32 * 64 + x]], [128, 128]);
+            // 0.5 * 255 = 127.5 is an exact UNORM8 tie, so conformant GPUs may round to 127 or 128.
+            let pair = [expected[32 * 64 + x], actual[32 * 64 + x]];
+            assert!(pair.into_iter().all(|alpha| (127..=128).contains(&alpha)),
+                "reader at x={x} expected half alpha in 127..=128, got {pair:?}");
         }
         assert!(actual.iter().zip(&expected).all(|(&a, &b)| a.abs_diff(b) <= 1),
             "nested matte differs from the reference by more than one coverage step");
@@ -20210,6 +20145,184 @@ mod deferred_mask_tests {
         let (plan, warnings) = build_coverage_plan(&Scene::from_document(valid).unwrap(), 0, &RenderOptions::default()).unwrap();
         warnings.ensure_drawn().unwrap();
         assert!(engine.render_plan(&plan).is_ok(), "a supported mask must still render");
+    }
+
+    #[test]
+    #[ignore = "requires a working GPU adapter"]
+    fn rotated_elliptical_and_rounded_rect_glass_and_shadows() -> Result<()> {
+        use moda_scene::value::json;
+
+        // High-contrast striped background so glass refraction, dispersion and rim lighting
+        // produce unmistakable pixel changes relative to the bare background.
+        let mut bg_nodes = Vec::new();
+        let mut bg_ids = Vec::new();
+        for i in 0..20 {
+            let id = format!("stripe-{i}");
+            let color = match i % 3 {
+                0 => "#183060",
+                1 => "#e8b820",
+                _ => "#c83048",
+            };
+            bg_nodes.push(json!({
+                "id": id, "type": "rectangle",
+                "x": i * 16, "y": 0, "width": 16, "height": 220,
+                "fills": [{"id": "f", "paint": {"type": "solid", "color": color}}]
+            }));
+            bg_ids.push(json!(id));
+        }
+
+        let engine = Engine::new(crate::GpuContext::new(crate::BackendChoice::Auto)?)?;
+        let opts = RenderOptions { sample_count: 1, ..RenderOptions::default() };
+
+        let bg_scene = Scene::load(&json!({
+            "nodes": bg_nodes,
+            "pages": [{"id": "p", "width": 320, "height": 220, "nodeIds": bg_ids}]
+        }))?;
+        let (bg_plan, bg_warnings) = build_coverage_plan(&bg_scene, 0, &opts)?;
+        bg_warnings.ensure_drawn()?;
+        let bg_rgba = engine.render_plan(&bg_plan)?;
+
+        // Add rotated elliptical glass, rotated non-uniform rounded-rect glass inside a
+        // rounded clipping frame, plus rounded-rect and ellipse shadows.
+        let mut nodes = bg_nodes;
+        let mut root_ids = bg_ids;
+        nodes.push(json!({
+            "id": "rot-ellipse-glass",
+            "type": "ellipse",
+            "x": 40, "y": 20, "width": 100, "height": 52,
+            "rotation": 35,
+            "effects": [{
+                "id": "glass-e", "type": "glass",
+                "frost": 2, "refraction": 70, "refractionStyle": "lens",
+                "depth": 50, "lightAngle": 45, "lightIntensity": 80,
+                "dispersion": 55, "splay": 0
+            }]
+        }));
+        root_ids.push(json!("rot-ellipse-glass"));
+
+        nodes.push(json!({
+            "id": "clip-frame",
+            "type": "container",
+            "x": 164, "y": 12, "width": 116, "height": 112,
+            "cornerRadius": [36, 36, 8, 8],
+            "clipContent": true,
+            "children": ["rot-rrect-glass"]
+        }));
+        nodes.push(json!({
+            "id": "rot-rrect-glass",
+            "type": "rectangle",
+            "x": 8, "y": 42, "width": 108, "height": 72,
+            "rotation": -24,
+            "cornerRadius": [28, 3, 24, 3],
+            "effects": [{
+                "id": "glass-r", "type": "glass",
+                "frost": 2, "refraction": 65, "refractionStyle": "barrel",
+                "depth": 45, "lightAngle": 135, "lightIntensity": 75,
+                "dispersion": 50, "splay": 0
+            }]
+        }));
+        root_ids.push(json!("clip-frame"));
+
+        // White strip at the bottom for testing rounded-rect and ellipse shadows (path-shadow.wgsl).
+        nodes.push(json!({
+            "id": "shadow-bg",
+            "type": "rectangle",
+            "x": 0, "y": 136, "width": 320, "height": 84,
+            "fills": [{"id": "f", "paint": {"type": "solid", "color": "#ffffff"}}]
+        }));
+        nodes.push(json!({
+            "id": "rrect-shadow",
+            "type": "rectangle",
+            "x": 30, "y": 150, "width": 90, "height": 48,
+            "cornerRadius": [20, 4, 16, 4],
+            "fills": [{"id": "f", "paint": {"type": "solid", "color": "#ffffff"}}],
+            "effects": [
+                {"id": "ds", "type": "drop-shadow", "color": "#000000cc", "offsetX": 8, "offsetY": 8, "blur": 10, "spread": 0},
+                {"id": "is", "type": "inner-shadow", "color": "#000000aa", "offsetX": 4, "offsetY": 4, "blur": 8, "spread": 0}
+            ]
+        }));
+        nodes.push(json!({
+            "id": "ellipse-shadow",
+            "type": "ellipse",
+            "x": 180, "y": 150, "width": 96, "height": 48,
+            "fills": [{"id": "f", "paint": {"type": "solid", "color": "#ffffff"}}],
+            "effects": [
+                {"id": "ds", "type": "drop-shadow", "color": "#000000cc", "offsetX": 8, "offsetY": 8, "blur": 10, "spread": 0}
+            ]
+        }));
+        root_ids.push(json!("shadow-bg"));
+        root_ids.push(json!("rrect-shadow"));
+        root_ids.push(json!("ellipse-shadow"));
+
+        let scene = Scene::load(&json!({
+            "nodes": nodes,
+            "pages": [{"id": "p", "width": 320, "height": 220, "nodeIds": root_ids}]
+        }))?;
+        let (plan, warnings) = build_coverage_plan(&scene, 0, &opts)?;
+        warnings.ensure_drawn()?;
+        let rgba = engine.render_plan(&plan)?;
+
+        let px = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 320 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        let diff = |x: usize, y: usize| -> u32 {
+            let a = px(&rgba, x, y);
+            let b = px(&bg_rgba, x, y);
+            (0..3).map(|c| a[c].abs_diff(b[c]) as u32).sum()
+        };
+
+        let local_to_canvas = |ox: f64, oy: f64, deg: f64, lx: f64, ly: f64| -> (usize, usize) {
+            let a = deg.to_radians();
+            let x = (ox + lx * a.cos() - ly * a.sin()).round() as usize;
+            let y = (oy + lx * a.sin() + ly * a.cos()).round() as usize;
+            (x, y)
+        };
+
+        // 1. Rotated ellipse at (40, 20), size 100x52, rotated +35 deg about its top-left.
+        // Local (96, 26) is right inside the rotated major-axis rim; local (4, 4) lies inside
+        // the unrotated bounding box corner but outside the ellipse.
+        let (e_rim_x, e_rim_y) = local_to_canvas(40.0, 20.0, 35.0, 96.0, 26.0);
+        let (e_out_x, e_out_y) = local_to_canvas(40.0, 20.0, 35.0, 4.0, 4.0);
+        assert!(diff(e_rim_x, e_rim_y) > 30, "rotated ellipse rim should refract/highlight backdrop");
+        assert_eq!(
+            px(&rgba, e_out_x, e_out_y),
+            px(&bg_rgba, e_out_x, e_out_y),
+            "point outside rotated ellipse must stay untouched"
+        );
+
+        // 2. Rotated rounded rect at (164+8, 12+42) = (172, 54), size 108x72, rotated -24 deg,
+        // non-uniform radii [28, 3, 24, 3], clipped by container at (164, 12) with rounded corners.
+        // Local (4, 4) sits in the large TL corner cut (r=28 -> outside SDF), while local (4, 68)
+        // sits inside the sharp BL corner (r=3 -> inside SDF, right on a stripe boundary with rim+dispersion).
+        let (tl_x, tl_y) = local_to_canvas(172.0, 54.0, -24.0, 4.0, 4.0);
+        let (bl_x, bl_y) = local_to_canvas(172.0, 54.0, -24.0, 4.0, 68.0);
+        assert_eq!(
+            px(&rgba, tl_x, tl_y),
+            px(&bg_rgba, tl_x, tl_y),
+            "large rounded TL corner must stay outside glass"
+        );
+        assert!(diff(bl_x, bl_y) > 30, "sharp BL corner must sit inside rotated rounded-rect glass");
+        // (270, 20) sits inside clip-frame's [164..280, 12..124] AABB and inside rot-rrect-glass's
+        // sharp TR corner, yet outside clip-frame's r=36 rounded TR corner (center (244, 48), d=38.2).
+        assert_eq!(
+            px(&rgba, 270, 20),
+            px(&bg_rgba, 270, 20),
+            "glass extending outside rounded clipping container corner must be clipped"
+        );
+
+        // 3. Shadows on white strip: drop shadows darken outside along (+8, +8), stay knocked out
+        // under the shape interior, and inner shadow darkens inside the rounded rect's top-left edge.
+        let rrect_outer_shadow = px(&rgba, 80, 202);
+        assert!(rrect_outer_shadow[0] < 240, "rounded-rect drop shadow should darken outside edge: {rrect_outer_shadow:?}");
+        assert_eq!(px(&rgba, 75, 174), [255, 255, 255, 255], "rounded-rect interior must stay white");
+        let rrect_inner_edge = px(&rgba, 42, 154);
+        assert!(rrect_inner_edge[0] < 245, "rounded-rect inner shadow should darken inside top-left edge: {rrect_inner_edge:?}");
+        let ellipse_outer_shadow = px(&rgba, 232, 202);
+        assert!(ellipse_outer_shadow[0] < 240, "ellipse drop shadow should darken outside edge: {ellipse_outer_shadow:?}");
+        assert_eq!(px(&rgba, 228, 174), [255, 255, 255, 255], "ellipse interior must stay white");
+
+        Ok(())
     }
 }
 

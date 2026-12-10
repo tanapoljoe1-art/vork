@@ -17,7 +17,7 @@ struct Prim {
 
 pub(super) struct Lowering<'a> {
     pub(super) input: MeshInput<'a>,
-    soft_visuals: Option<&'a crate::import::SoftVisuals>,
+    simulated_visuals: Option<&'a crate::import::SimulatedVisuals>,
     prims: Vec<Prim>,
     pub(super) geometry: Geometry,
     meshes: Meshes,
@@ -201,7 +201,7 @@ impl Lowering<'_> {
                     &mut self.shading,
                     &subsets,
                     skinning.as_ref(),
-                    self.soft_visuals.is_some_and(|visuals| visuals.contains_key(path)),
+                    self.simulated_visuals.is_some_and(|visuals| visuals.contains_key(path)),
                 )
                 .with_context(|| format!("{} {path}", self.input.file.display()))?
             {
@@ -738,7 +738,7 @@ pub(super) fn lower(
     scene: &Scene,
     file: &Path,
     animate: bool,
-    soft_visuals: Option<&crate::import::SoftVisuals>,
+    simulated_visuals: Option<&crate::import::SimulatedVisuals>,
 ) -> Result<gltf::Gltf> {
     let stage = &scene.stage;
     let intent = scene.physics(|path, field, msg| super::loss(file, path, field, msg))?;
@@ -798,7 +798,7 @@ pub(super) fn lower(
             rate: units.rate,
             animate,
         },
-        soft_visuals,
+        simulated_visuals,
         prims,
         materials,
         shading,

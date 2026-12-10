@@ -7,7 +7,7 @@ use super::setup_component::{mirror_base, published_release_base};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 // Standalone builds use the published converter with the version 1 helper protocol.
 // Release and development packages supply the converter for their own revision.
-const DEVELOPMENT_VDB_VERSION: &str = "0.8.0";
+pub(crate) const DEVELOPMENT_VDB_VERSION: &str = "0.8.0";
 
 pub(crate) struct ComponentSource {
     pub base: String,

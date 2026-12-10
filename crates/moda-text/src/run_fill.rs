@@ -1,5 +1,4 @@
-//! A gradient on a text range: the rich-text `--nf-text-fill` style (twin of
-//! `utils/richtext/textFill.ts`).
+//! Per-run gradient fills via the rich-text `--nf-text-fill` CSS custom property.
 //!
 //! A span (or paragraph) carries its gradient as a custom CSS property, in the
 //! node's 0-100 box space like every Moda paint (Figma maps a range's gradient
@@ -83,7 +82,7 @@ pub fn parse_text_fill(value: &str) -> Option<GradientSpec> {
     };
     let body = body.trim_end().strip_suffix(')')?;
     let mut parts = split_top_level(body);
-    // An optional last part `flags <n>`: the interpolation space + 8 × dither (textFill.ts writes it when non-zero).
+    // Optional trailing `flags <n>`: interpolation space + 8 × dither (emitted when non-zero).
     let mut flags = 0.0f32;
     if let Some(last) = parts.last().and_then(|p| p.trim().strip_prefix("flags ")) {
         flags = last

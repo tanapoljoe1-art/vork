@@ -56,8 +56,8 @@ Initialized read-only global tables (including static const arrays) are allowed.
 Bind material.inputs.NAME = {"buffer":"..."} for NAME_load(i) and NAME_count in surface, lit and compute. Compute can also write its writable buffers.
 Global resources and mutable globals are refused; use material inputs.
 Compiler names beginning vork_ or __ and ## token pasting are unavailable to authored
-programs. The VORK_ prefix is reserved except for VORK_ABI and the compute binding flag
-VORK_FLUID_STATUS_BOUND. Supplied helper modules vork_sampling and vork_openpbr_constants remain importable.
+programs. The VORK_ prefix is reserved except for VORK_ABI and compute writable-binding flags
+VORK_BOUND_<name>. Supplied helper modules vork_sampling and vork_openpbr_constants remain importable.
 Inputs bind numbers, bools and enum tokens directly; Image {"image"}, Aov {"aov"},
 FloatGrid/VectorGrid {"grid"}, Attribute<float..float4> {"attribute"}.
 [InputRange(min, max, min_closed, max_closed)] on numeric Inputs fields validates
@@ -90,7 +90,7 @@ Finite distances require 0 <= min_distance <= max_distance. Invalid inputs miss.
 Use ctx.POSITION and an explicit minimum distance to avoid self-intersection.
 The query ignores opacity and materials, including normal maps and backface culling.
 Hit fields: hit, distance, position, geometric_normal, shading_normal, object_id,
-instance_index, primitive_id, barycentrics (three weights), uv (UV0), front_facing.
+instance_index, primitive_id, barycentrics (three weights), uv (TEXCOORD_0), front_facing.
 Object selection is exact public identity; mask selects the low eight AS visibility bits.
 Miss: distance=-1, identities=0xffffffffu, other fields zero.
 The exposure profile counts every reached call, including calls with unused results.

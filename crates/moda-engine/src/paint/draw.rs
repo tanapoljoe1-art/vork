@@ -1,8 +1,4 @@
-//! draw.rs — GPU-side pattern texture plumbing (M3b).
-//!
-//! Mirrors the production texture manager's behavior for pattern fills
-//! (`renderers/webgpu/utils/WebGPUTextureManager.ts:107-148` samplers;
-//! `WebGPUPathRenderer.createTextureBindGroup` `:2269-2312`):
+//! draw.rs — GPU-side pattern texture plumbing:
 //! - decoded sRGB textures use premultiplied RGBA8 texels and mipmaps,
 //! - in an engine that blends in another encoding than sRGB (`moda_shaders::working_color`) a decoded image's
 //!   texture is `rgba16float` in that encoding: each texel is unassociated, converted and associated again when
@@ -12,12 +8,11 @@
 //! - bind groups are cached per (texture key, sampler kind).
 
 use std::io::Write as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use moda_scene::paint::{ImageMagFilter, ImageMinFilter, ImageSampler, ImageWrap};
 
-use crate::external_texture::ExternalUploadOutcome;
-use crate::paint::image_source::DecodedImage;
+use crate::paint::image_source::{DecodedImage, ExternalTextureRef};
 
 /// Uploaded immutable images shared by engines on one device and in one working colour.
 /// Entries are weak: the drawing caches, not the installation, own residency.
@@ -61,14 +56,6 @@ pub struct PatternTextureCache {
     usage: HashMap<String, (usize, u64)>,
     total_bytes: usize,
     tick: u64,
-    /// External-texture keys whose copy was deliberately SKIPPED this render
-    /// (`ExternalUploadOutcome::Skipped` — the wasm offscreen snapshot guard).
-    /// The skipped texture is transparent; it is cached so the current render
-    /// pass has a bind group, but it is evicted at the next `begin_frame` so the
-    /// following render re-attempts the real upload. Without this, a snapshot
-    /// that skips a (panic-prone) live-external copy would durably poison this
-    /// (retained, present-shared) cache and blank the image on the live present.
-    pending_retry: HashSet<String>,
 }
 
 /// Moda paints without an image sampler retain their placement's addressing.
@@ -125,7 +112,6 @@ impl PatternTextureCache {
             usage: HashMap::new(),
             total_bytes: 0,
             tick: 0,
-            pending_retry: HashSet::new(),
         }
     }
 
@@ -140,7 +126,7 @@ impl PatternTextureCache {
         crate::scratch::flush();
         let mut store = shared.0.lock().unwrap_or_else(|poison| poison.into_inner());
         for (key, pixels) in &self.heap_pixel_allocations {
-            if key.starts_with("video:") || key.starts_with("\0pattern-slot:") { continue; }
+            if key.starts_with("\0pattern-slot:") { continue; }
             let Some(texture) = self.textures.get(key) else { continue; };
             let owner = self.shared_textures.entry(key.clone())
                 .or_insert_with(|| std::sync::Arc::new(texture.clone()));
@@ -170,18 +156,6 @@ impl PatternTextureCache {
         }).collect();
         for key in expired {
             self.evict(&key);
-        }
-        // Re-attempt any external upload that was SKIPPED last render (offscreen
-        // snapshot guard): drop the transparent placeholder so this render
-        // re-runs the real copy. Evicting BEFORE the tick advances means a key
-        // that is skipped again this render is simply re-marked. This keeps a
-        // skipped snapshot from durably poisoning the (present-shared) cache,
-        // while a genuinely `Unavailable` key is left cached (not retried) to
-        // avoid per-frame texture churn.
-        if !self.pending_retry.is_empty() {
-            for key in std::mem::take(&mut self.pending_retry) {
-                self.evict(&key);
-            }
         }
         self.tick += 1;
     }
@@ -276,7 +250,6 @@ impl PatternTextureCache {
         }
         self.usage.clear();
         self.total_bytes = 0;
-        self.pending_retry.clear();
     }
 
     /// Look up an already-prepared bind group (no upload). The executor
@@ -312,7 +285,7 @@ impl PatternTextureCache {
         // A recorded render bundle owns its bind group. Keep its sampled texture in place
         // while immutable decoder frames supply new level-zero texels on the same queue.
         let private = key.starts_with("\0pattern-slot:");
-        let device_frame = image.external.as_ref().and_then(|ext| Some((ext.upload_id, ext.texture.as_ref()?)));
+        let device_frame = image.external.as_ref().and_then(ExternalTextureRef::device_frame);
         if image.external.is_some() && self.heap_pixel_allocations.contains_key(key) {
             self.evict(key);
         }
@@ -337,7 +310,8 @@ impl PatternTextureCache {
         let borrowed = image
             .external
             .as_ref()
-            .is_some_and(|ext| crate::external_texture::capture_texture(&ext.key).is_some());
+            .and_then(ExternalTextureRef::capture_key)
+            .is_some_and(|k| crate::external_texture::capture_texture(k).is_some());
         let levels = if borrowed {
             1
         } else {
@@ -351,7 +325,7 @@ impl PatternTextureCache {
             .and_modify(|(_, t)| *t = self.tick)
             .or_insert_with(|| (0, self.tick))
             .1 = self.tick;
-        let share = self.shared.is_some() && image.external.is_none() && !key.starts_with("video:")
+        let share = self.shared.is_some() && image.external.is_none()
             && !key.starts_with("\0pattern-slot:");
         if share && self.heap_pixel_allocations.get(key).is_some_and(|pixels|
             !pixels.ptr_eq(&std::sync::Arc::downgrade(&image.rgba_premultiplied))) {
@@ -365,7 +339,6 @@ impl PatternTextureCache {
                     self.evict(key);
                 } else if !self.heap_pixel_allocations[key].ptr_eq(&std::sync::Arc::downgrade(&image.rgba_premultiplied)) {
                     if !oversized {
-                        let _upload = key.starts_with("video:").then(|| crate::prof::span("video.upload"));
                         let (texels, texel_bytes) = level0(self.working.as_ref(), image);
                         crate::gpu_profile::count_texture_write(texels.len());
                         admission.charge(0, texels.len() as u64);
@@ -465,57 +438,31 @@ impl PatternTextureCache {
                 });
                 self.copy_frame(device, queue, key, source, &texture);
                 texture
-            } else if let Some((capture_key, texture)) = image.external.as_ref().and_then(|ext| {
-                crate::external_texture::capture_texture(&ext.key).map(|texture| (ext.key.clone(), texture))
-            }) {
-                // Borrow the pooled capture directly.
-                self.borrowed_textures.insert(key.to_string(), capture_key);
-                texture
-            } else if let Some(ext) = &image.external {
-                // Browser-decoded raster (wasm editor lane): the
-                // decoded pixels never enter the wasm heap — the installed
-                // ExternalImageUploader copies its ImageBitmap straight into
-                // this texture. copyExternalImageToTexture's destination is a
-                // render pass, so the texture also needs RENDER_ATTACHMENT.
-                // Its mip chain is regenerated by render passes into each level (RENDER_ATTACHMENT again).
-                let texture = admission.texture(device, &wgpu::TextureDescriptor {
-                    label: Some(key),
-                    size: extent,
-                    mip_level_count: levels,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                });
-                // On a miss (no uploader installed, or the ImageBitmap is gone —
-                // effectively unreachable: the wasm registry holds bitmaps for
-                // the session) we leave the texture UNWRITTEN. wgpu lazily
-                // zero-initializes textures, so it samples as transparent
-                // instead of garbage — without allocating a decoded-size zero
-                // buffer on the very heap this feature keeps pixels off of.
-                let outcome = crate::external_texture::external_uploader()
-                    .map(|u| u.upload(&ext.key, device, queue, &texture, image.width, image.height))
-                    .unwrap_or(ExternalUploadOutcome::Unavailable);
-                if outcome == ExternalUploadOutcome::Uploaded && levels > 1 {
-                    self.build_mips(device, queue, key, &texture);
+            } else if let Some(capture_key) = image.external.as_ref().and_then(ExternalTextureRef::capture_key) {
+                if let Some(texture) = crate::external_texture::capture_texture(capture_key) {
+                    // Borrow the pooled or published capture directly.
+                    self.borrowed_textures.insert(key.to_string(), capture_key.to_string());
+                    texture
+                } else {
+                    // Unpublished capture slot: leave an unwritten 1×1 transparent
+                    // placeholder (wgpu zero-initializes it) rather than indexing
+                    // into empty heap bytes.
+                    admission.texture(device, &wgpu::TextureDescriptor {
+                        label: Some(key),
+                        size: wgpu::Extent3d {
+                            width: 1,
+                            height: 1,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    })
                 }
-                if outcome == ExternalUploadOutcome::Skipped {
-                    // Deliberately skipped this render (wasm offscreen snapshot
-                    // guard): cache the transparent texture so this render pass
-                    // still has a bind group, but mark the key so `begin_frame`
-                    // evicts it next render and the real upload is re-attempted —
-                    // it must not durably mask the live present's real pixels.
-                    self.pending_retry.insert(key.to_string());
-                }
-                texture
             } else {
-                let _upload = key.starts_with("video:").then(|| crate::prof::span("video.upload"));
-                if key.starts_with("video:") && crate::prof::on() {
-                    crate::prof::add_work("video.texture_allocations", 0, 1);
-                }
                 let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
                 if levels > 1 {
                     usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
@@ -663,12 +610,7 @@ pub fn pattern_texture_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::external_texture::{
-        clear_external_uploader, install_external_uploader, lock_external_uploader_for_test,
-        ExternalImageUploader,
-    };
     use crate::paint::image_source::ExternalTextureRef;
-    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
     use std::sync::Arc;
 
     /// A decoded image's level 0: its bytes as they are in an sRGB engine; in a working colour each texel
@@ -681,8 +623,8 @@ mod tests {
         assert_eq!(bytes.as_ref(), image.rgba_premultiplied.as_slice());
         // Linear light on sRGB's primaries.
         let linear = moda_shaders::WorkingColor {
-            from_srgb: moda_shaders::working_color::Conversion { decode: true, matrix: None, encode: false },
-            to_srgb: moda_shaders::working_color::Conversion { decode: false, matrix: None, encode: true },
+            from_srgb: vork_scene::v2::WorkingColorSpace::Srgb.conversion(vork_scene::v2::WorkingColorSpace::LinearRec709),
+            to_srgb: vork_scene::v2::WorkingColorSpace::LinearRec709.conversion(vork_scene::v2::WorkingColorSpace::Srgb),
         };
         let halves = |image: &DecodedImage| -> Vec<f32> {
             let (bytes, texel_bytes) = level0(Some(&linear), image);
@@ -710,66 +652,18 @@ mod tests {
         assert_eq!((bytes.as_ref(), texel_bytes), (&[100u8, 50, 25, 128][..], 4));
     }
 
-    /// Records every `upload` call and returns a switchable outcome, so a test
-    /// can assert exactly WHEN the pattern cache (re-)attempts an external copy.
-    struct ProbeUploader {
-        calls: AtomicUsize,
-        /// 0 = `Uploaded`, 1 = `Skipped`, 2 = `Unavailable`.
-        outcome: AtomicU8,
-    }
-
-    impl ExternalImageUploader for ProbeUploader {
-        fn upload(
-            &self,
-            _key: &str,
-            _device: &wgpu::Device,
-            _queue: &wgpu::Queue,
-            _texture: &wgpu::Texture,
-            _width: u32,
-            _height: u32,
-        ) -> ExternalUploadOutcome {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            match self.outcome.load(Ordering::Relaxed) {
-                1 => ExternalUploadOutcome::Skipped,
-                2 => ExternalUploadOutcome::Unavailable,
-                _ => ExternalUploadOutcome::Uploaded,
-            }
-        }
-    }
-
-    /// Clears the process-global uploader slot on drop, so a panicking
-    /// assertion can't leak a test uploader into a later test in this
-    /// (`--test-threads=1`) GPU binary.
-    struct UploaderSlotGuard;
-    impl Drop for UploaderSlotGuard {
-        fn drop(&mut self) {
-            clear_external_uploader();
-        }
-    }
-
-    fn external_image(asset_key: &str) -> DecodedImage {
-        // A heap-free external raster carries no pixels — the uploader fills the
-        // texture. The 4×4 dims only drive the (cache-bookkeeping) byte count.
-        // `asset_key` is the bare registry key the uploader receives; in
-        // production it differs from the COMPOSITE cache key (`pattern_draw_key`
-        // embeds state + upload_id), so the tests keep them distinct to pin that
-        // the cache (textures, bind groups, `pending_retry`) keys by the CACHE
-        // key the pass uses — not the asset key.
+    fn capture_image(asset_key: &str) -> DecodedImage {
         DecodedImage {
             width: 4,
             height: 4,
             rgba_premultiplied: Arc::new(Vec::new()),
             straight: false,
-            external: Some(ExternalTextureRef {
-                texture: None,
+            external: Some(ExternalTextureRef::Capture {
                 key: asset_key.to_string(),
                 upload_id: 1,
             }),
         }
     }
-
-    // These tests share the process-global uploader slot, so each holds the
-    // common test lock while it initializes the GPU and exercises the cache.
 
     #[test]
     #[ignore = "requires a working GPU adapter"]
@@ -841,7 +735,7 @@ mod tests {
         let pool = crate::pixel::TexturePool::new(&gpu.device, 1 << 20);
         let texture = pool.acquire(4, 4, crate::pixel::Storage::F16).unwrap();
         let capture = crate::external_texture::CaptureTexture::new(texture.clone());
-        let image = external_image(capture.key());
+        let image = capture_image(capture.key());
         let layout = pattern_texture_bgl(&gpu.device);
         let mut cache = PatternTextureCache::new(None);
         cache.bind_group(&gpu.device, &gpu.queue, &layout, "capture", &image, placement_sampler(true));
@@ -853,96 +747,5 @@ mod tests {
         let key = capture.key().to_string();
         drop(capture);
         assert!(crate::external_texture::capture_texture(&key).is_none());
-    }
-
-    /// De-poison contract: a `Skipped` external upload (the wasm offscreen
-    /// snapshot guard) still caches a bind group for the current pass, but is
-    /// re-attempted on the NEXT render — so it can't durably mask the real pixels
-    /// a later live present uploads under the same (present-shared) cache key.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn skipped_external_upload_is_retried_next_render() {
-        let _test_lock = lock_external_uploader_for_test();
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let (device, queue) = (&gpu.device, &gpu.queue);
-        let layout = pattern_texture_bgl(device);
-        let mut cache = PatternTextureCache::new(None);
-
-        let probe = Arc::new(ProbeUploader {
-            calls: AtomicUsize::new(0),
-            outcome: AtomicU8::new(1), // Skipped (snapshot render)
-        });
-        install_external_uploader(probe.clone());
-        let _slot = UploaderSlotGuard;
-        // Distinct composite cache key vs bare asset key (see `external_image`).
-        let cache_key = "ext-skip|Loaded|ext1";
-        let image = external_image("ext-skip-asset");
-
-        // Render 1 (snapshot-style skip): the pass still needs a bind group, so
-        // the transparent texture IS cached this render.
-        cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
-        assert!(
-            cache.get(cache_key, placement_sampler(true)).is_some(),
-            "a skipped upload still caches a bind group so the render pass can draw"
-        );
-        assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
-
-        // Render 2 (live present): begin_frame must evict the skipped placeholder
-        // so bind_group re-attempts the real upload — the call count climbs.
-        probe.outcome.store(0, Ordering::Relaxed); // Uploaded now
-        cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
-        assert_eq!(
-            probe.calls.load(Ordering::Relaxed),
-            2,
-            "a skipped external upload must be re-attempted on the next render (de-poison)"
-        );
-
-        // Render 3: the previous upload SUCCEEDED, so it stays cached — NOT
-        // re-uploaded every render (no churn for healthy textures).
-        cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
-        assert_eq!(
-            probe.calls.load(Ordering::Relaxed),
-            2,
-            "a successful external upload is cached, not re-uploaded each render"
-        );
-    }
-
-    /// `Unavailable` (no bitmap / no uploader) is the pre-existing behavior: the
-    /// transparent texture is cached as-is and NOT retried every render, so a
-    /// genuinely-missing key never churns a fresh texture per frame.
-    #[test]
-    #[ignore = "requires a working GPU adapter"]
-    fn unavailable_external_upload_is_not_retried() {
-        let _test_lock = lock_external_uploader_for_test();
-        let gpu = crate::device::GpuContext::new(crate::device::BackendChoice::Auto).expect("GPU test requires a working adapter");
-        let (device, queue) = (&gpu.device, &gpu.queue);
-        let layout = pattern_texture_bgl(device);
-        let mut cache = PatternTextureCache::new(None);
-
-        let probe = Arc::new(ProbeUploader {
-            calls: AtomicUsize::new(0),
-            outcome: AtomicU8::new(2), // Unavailable
-        });
-        install_external_uploader(probe.clone());
-        let _slot = UploaderSlotGuard;
-        let cache_key = "ext-missing|Loaded|ext1";
-        let image = external_image("ext-missing-asset");
-
-        cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
-        assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
-
-        // Next render: nothing was queued for retry, so the cached (transparent)
-        // texture is reused — the uploader is NOT called again.
-        cache.begin_frame();
-        cache.bind_group(device, queue, &layout, cache_key, &image, placement_sampler(true));
-        assert_eq!(
-            probe.calls.load(Ordering::Relaxed),
-            1,
-            "an Unavailable upload is cached as-is, not re-attempted every render"
-        );
     }
 }

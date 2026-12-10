@@ -44,6 +44,14 @@ MaterialUv surface_material_context(Varying v, Coordinates k) {
 #endif
     return m;
 }
+// Coverage queries use the same bindings and footprint as surface preparation.
+float table_hit_opacity(Varying v, Coordinates k) {
+    return material_opacity<Unspecialized>(v,surface_material_context(v,k));
+}
+float authored_base_opacity(uint record,float vertex_alpha) {
+    let value=material_value(record,MATERIAL_OPACITY_WORD);
+    return (material_records[record].tag.z&REG_FLAG_VERTEX_ALPHA)!=0u ? value*vertex_alpha : value;
+}
 Coordinates raster_coordinates(inout Varying v, bool object_front, float3 incident) {
     // The derivative cross has screen orientation; recover the object's winding side.
     let face=cross(ddx(v.world),ddy(v.world));
@@ -103,14 +111,14 @@ float3 normal_map_sample(Tap tap,float3 factors) {
 }
 // Shared normal/tangent map frame, with fallbacks kept in structured flow.
 // `tangent` retains the derived vector for tangent maps' degenerate-frame fallback.
-bool surface_tangent_frame(Varying v, float3 normal, Tap t, Coordinates k, out float3 tangent, out float3 axis, out float handedness) {
+bool surface_tangent_frame(Varying v, float3 normal, float2 dx, float2 dy, bool derive, Coordinates k, out float3 tangent, out float3 axis, out float handedness) {
     tangent=v.TANGENT.xyz;handedness=v.tangent_metadata.x;var valid=true;
-    if (t.basis || abs(v.tangent_metadata.x)>=2. || dot(tangent,tangent)<1e-12) {
-        let determinant=t.dx.x*t.dy.y-t.dx.y*t.dy.x;
+    if (derive || abs(v.tangent_metadata.x)>=2. || dot(tangent,tangent)<1e-12) {
+        let determinant=dx.x*dy.y-dx.y*dy.x;
         if (abs(determinant)<1e-12) {valid=false;}
         else {
-            tangent=(k.position_dx*t.dy.y-k.position_dy*t.dx.y)/determinant;
-            let bitangent=(k.position_dy*t.dx.x-k.position_dx*t.dy.x)/determinant;
+            tangent=(k.position_dx*dy.y-k.position_dy*dx.y)/determinant;
+            let bitangent=(k.position_dy*dx.x-k.position_dx*dy.x)/determinant;
             // UV derivatives already encode the orientation of both texture axes.
             // Use B = cross(N, T) * w, as for authored glTF tangents.
             // Measure against the original normal, so facing a back face (or
@@ -124,11 +132,14 @@ bool surface_tangent_frame(Varying v, float3 normal, Tap t, Coordinates k, out f
     return valid;
 }
 // Constant vectors use the same tangent-space convention as decoded maps.
-float3 material_vector_frame(Varying v, float3 normal, float3 local) {
-    let projected=v.TANGENT.xyz-normal*dot(normal,v.TANGENT.xyz);
-    let fallback=abs(normal.x)<.9 ? cross(float3(1.,0.,0.),normal) : cross(float3(0.,1.,0.),normal);
-    let axis=normalize(dot(projected,projected)>1e-12 ? projected : fallback);
-    let handedness=v.tangent_metadata.x==0. ? 1. : v.tangent_metadata.x;
+float3 material_vector_frame(Varying v, float3 normal, float3 local, MaterialUv m, Coordinates k) {
+    float3 tangent;float3 axis;float handedness;
+    if (!surface_tangent_frame(v,normal,m.dx0,m.dy0,false,k,tangent,axis,handedness)) {
+        let projected=v.TANGENT.xyz-normal*dot(normal,v.TANGENT.xyz);
+        let fallback=abs(normal.x)<.9 ? cross(float3(1.,0.,0.),normal) : cross(float3(0.,1.,0.),normal);
+        axis=normalize(dot(projected,projected)>1e-12 ? projected : fallback);
+        handedness=v.tangent_metadata.x<0. ? -1. : 1.;
+    }
     return axis*local.x+cross(normal,axis)*handedness*local.y+normal*local.z;
 }
 // Tangent-space normal mapping.
@@ -141,24 +152,24 @@ float3 surface_normal<V:IVariant,let input:uint,let word:uint>(Varying v, float3
     var result=geometric;
     if ((b&0x80000000u)!=0u && (b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {
         let local=material_constant_color(r,word);
-        let world=material_vector_frame(v,geometric,local);
+        let world=material_vector_frame(v,geometric,local,m,k);
         if (dot(world,world)>0.) {result=normalize(world);}
     }
     if ((b&REG_MATERIAL_TAP_INDEX_MASK)!=0u) {
         let t=material_tap(r,b&REG_MATERIAL_TAP_INDEX_MASK,m);
         float3 tangent;float3 axis;float handedness;
-        if (surface_tangent_frame(v,geometric,t,k,tangent,axis,handedness)) {
+        if (surface_tangent_frame(v,geometric,t.dx,t.dy,t.basis,k,tangent,axis,handedness)) {
             let strength=material_value(r,word);
             var factors=float3(strength,strength,1.);
             if ((b&0x80000000u)!=0u) {factors=material_constant_color(r,word);}
-            float3 local;
-            if (material_filtered(t)) {
-                let n0=normal_map_unit(normal_map_sample(material_filter_tap(t,0u),factors));
-                let n1=normal_map_unit(normal_map_sample(material_filter_tap(t,1u),factors));
-                let n2=normal_map_unit(normal_map_sample(material_filter_tap(t,2u),factors));
-                let n3=normal_map_unit(normal_map_sample(material_filter_tap(t,3u),factors));
-                local=filtered_normal(n0,n1,n2,n3,normal_variance);
-            } else {local=normal_map_sample(t,factors);}
+            float3 n[4];
+            let filtered=material_filtered(t);
+            let count=filtered ? 4u : 1u;
+            [loop] for (uint i=0u;i<count;i++) {
+                let s=normal_map_sample(filtered ? material_filter_tap(t,i) : t,factors);
+                n[i]=filtered ? normal_map_unit(s) : s;
+            }
+            let local=filtered ? filtered_normal(n[0],n[1],n[2],n[3],normal_variance) : n[0];
             let world=axis*local.x+cross(geometric,axis)*handedness*local.y+geometric*local.z;
             result=dot(world,world)>0. ? normalize(world) : geometric;
             // Zero scalar strength is the exact unbound frame. Renormalizing
@@ -176,12 +187,12 @@ float3 surface_tangent<V:IVariant,uint input,uint word>(Varying v, float3 normal
     if (V.has_anisotropy) {
         let r=material_record(v.object);let b=material_byte<V>(r,input);
         if ((b&0x80000000u)!=0u && (b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {
-            result=material_vector_frame(v,normal,material_constant_color(r,word));
+            result=material_vector_frame(v,normal,material_constant_color(r,word),m,k);
         }
         if ((b&REG_MATERIAL_TAP_INDEX_MASK)!=0u) {
             let tap=material_tap(r,b&REG_MATERIAL_TAP_INDEX_MASK,m);
             float3 tangent;float3 axis;float handedness;
-            let valid=surface_tangent_frame(v,normal,tap,k,tangent,axis,handedness);
+            let valid=surface_tangent_frame(v,normal,tap.dx,tap.dy,tap.basis,k,tangent,axis,handedness);
             result=tangent;
             if (valid) {
                 let sample_=material_sample(tap).xyz*2.-1.;
@@ -329,16 +340,34 @@ Surface installed_surface<V:IVariant>(Surface s) {
 }
 // One surface evaluation for raster fragments and ray hits: `object_front` is
 // the side of the object's own winding, `view` points toward the viewer.
+Surface finish_surface_at<V:IVariant>(uint record, Varying v, Surface s) {
+    var evaluated=surface_response<V>(s);
+    // Keep this runtime record operation independent of optional closure state.
+    // Even default-white COLOR_0 can interpolate to a value slightly off one.
+    if ((material_records[record].tag.z&REG_FLAG_VERTEX_COLOR)!=0u) {
+        evaluated.closure.base_color*=v.COLOR_0.rgb;
+    }
+#ifndef VORK_NO_GLTF_TINT
+    if (V.has_gltf_tint) {
+        evaluated.closure.gltf_flags=material_records[record].tag.z&(REG_FLAG_VERTEX_COLOR|REG_FLAG_GLTF_DIELECTRIC_SPECULAR);
+    }
+    if (V.has_gltf_tint && (material_records[record].tag.z&REG_FLAG_GLTF_UNLIT)!=0u) { evaluated.closure.emission_color=evaluated.closure.base_color;evaluated.closure.emission_luminance=1.; }
+#endif
+    return evaluated;
+}
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
 Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v, bool object_front, float3 view, Coordinates k, Lobe lobe) {
     let m=surface_material_context(v,k);
     let record=material_record(v.object);
     // Authored records start from the ABI defaults. The callable supplies
     // their parameters. Mixed queues still decode every table material.
     bool table=decode_table;
-#if defined(VORK_QUEUED_PATH) && defined(VORK_MESH_SURFACE_CALLS)
+#if defined(VORK_QUEUED_PATH) || defined(VORK_CAMERA_PREPARED) || defined(VORK_HIT_PREPARED)
     table=table && material_records[record].tag.x==0u;
 #endif
-    let opacity=table ? material_opacity<V>(v,m) : select((material_records[record].tag.z&REG_FLAG_VERTEX_ALPHA)!=0u,material_value(record,MATERIAL_OPACITY_WORD)*v.COLOR_0.a,material_value(record,MATERIAL_OPACITY_WORD));
+    let opacity=table ? material_opacity<V>(v,m) : authored_base_opacity(record,v.COLOR_0.a);
     let discarded=!material_covers_side<V>(v,object_front);
     let geometric=surface_geometric(v,object_front);
     var normal_variance=float2(0.);var n=geometric;var tangent=v.TANGENT.xyz;
@@ -361,19 +390,7 @@ Surface surface_at<V:IVariant, P:IProgram,let decode_table:bool=true>(Varying v,
     c.geometry_opacity=opacity;
     Surface s={};s.front_facing=object_front;s.closure=c;s.geometric=geometric;s.view=view;s.discarded=discarded;
     s.strand=v.TANGENT.xyz;s.weight=1.;s.lobes=1u;s.normal=n;
-    var evaluated=surface_response<V>(P.apply(v,s,k,lobe));
-    // Keep this runtime record operation independent of optional closure state.
-    // Even default-white COLOR_0 can interpolate to a value slightly off one.
-    if ((material_records[record].tag.z&REG_FLAG_VERTEX_COLOR)!=0u) {
-        evaluated.closure.base_color*=v.COLOR_0.rgb;
-    }
-#ifndef VORK_NO_GLTF_TINT
-    if (V.has_gltf_tint) {
-        evaluated.closure.gltf_flags=material_records[record].tag.z&(REG_FLAG_VERTEX_COLOR|REG_FLAG_GLTF_DIELECTRIC_SPECULAR);
-    }
-    if (V.has_gltf_tint && (material_records[record].tag.z&REG_FLAG_GLTF_UNLIT)!=0u) { evaluated.closure.emission_color=evaluated.closure.base_color;evaluated.closure.emission_luminance=1.; }
-#endif
-    return evaluated;
+    return finish_surface_at<V>(record,v,P.apply(v,s,k,lobe));
 }
 float3 surface_geometric(Varying v, bool object_front) {return finite_unit_normal(v.NORMAL,float3(0.,0.,1.))*select(object_front,1.,-1.);}
 Surface surface<V:IVariant, P:IProgram>(Varying v, bool front) {return surface<V,P>(v,front,0u);}

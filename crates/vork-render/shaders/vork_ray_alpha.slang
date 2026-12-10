@@ -1,10 +1,9 @@
 import vork_constants;
 import vork_material_table;
 import vork_shadow_coverage;
-import hit_geometry;
+__exported import hit_geometry;
 // The consuming pass supplies its retained hit/alpha table. Keeping the resource
 // explicit lets unused ray variants eliminate the binding on every backend.
-public struct RayIntersection { public uint instance_index; public uint instance_custom_data; public uint primitive_index; public float2 barycentrics; };
 import frame;
 public uint2 ray_fields(StructuredBuffer<uint> words) {return frame.field_geometry.xy;}
 // First TLAS slot word (rt.rs alpha table): opaque, scalar material coverage,

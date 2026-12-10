@@ -1,4 +1,4 @@
-// layer-filter-noise — (native-only; hand-authored, no TS-renderer twin).
+// layer-filter-noise — hand-authored noise effect pass.
 //
 // Figma's noise effect over a layer-filter capture (moda-engine
 // layer_blur/exec.rs). Measured on Figma's own 2x export (the 03-effects

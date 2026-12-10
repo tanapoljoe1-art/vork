@@ -6,42 +6,9 @@ use crate::text::{
 use anyhow::{Context, Result, ensure};
 use lyon_path::math::{Point, Vector, point, vector};
 use lyon_tessellation::VertexBuffers;
-use serde::Deserialize;
+pub(crate) use vork_scene::libraries::std_helpers::ExtrudeOptions as Options;
 
-/// Blender 5.2.1 Shade Auto Smooth / Smooth by Angle default, as SMOOTH_ANGLE_DEGREES in
-/// packages/ts/src/lib/constants.ts: wall corners turning further are sharp.
-const SMOOTH_ANGLE_DEGREES: f32 = 30.;
-
-fn default_name() -> String {
-    "extrude".into()
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Options {
-    #[serde(default = "default_name")]
-    name: String,
-    #[serde(default)]
-    outline: Option<Vec<[f32; 2]>>,
-    #[serde(default)]
-    d: Option<String>,
-    #[serde(default)]
-    holes: Vec<Vec<[f32; 2]>>,
-    #[serde(default = "default_depth")]
-    depth: f32,
-    /// Inward rounded rim radius in metres; preserves outline bounds and total depth.
-    #[serde(default)]
-    bevel_depth: f32,
-    /// Quarter-circle subdivisions (1..32).
-    #[serde(default = "default_bevel_resolution")]
-    bevel_resolution: u32,
-}
-fn default_bevel_resolution() -> u32 {
-    4
-}
-fn default_depth() -> f32 {
-    1.
-}
+use crate::shapes::SMOOTH_ANGLE_DEGREES;
 
 pub(crate) fn evaluate(argument: &str) -> Result<String> {
     Ok(serde_json::to_string(&geometry(serde_json::from_str(
@@ -707,9 +674,12 @@ fn geometry(mut o: Options) -> Result<serde_json::Value> {
             rounded
         };
         o.bevel_depth = crate::clamp_radii(
-            &[o.bevel_depth],
-            &[(o.depth, &[0, 0]), (profile_limit.max(0.), &[0])],
-        )[0];
+            &[f64::from(o.bevel_depth)],
+            &[
+                (f64::from(o.depth), &[0, 0]),
+                (f64::from(profile_limit.max(0.)), &[0]),
+            ],
+        )?[0] as f32;
     }
     // Each contour point needs at least one wall column. Admit that lower bound
     // before triangulation, then account for actual caps and split columns below.
@@ -798,7 +768,7 @@ fn geometry(mut o: Options) -> Result<serde_json::Value> {
         }
     }
     // Walls: u by length along each contour from its first point, v from front (0) to back (1).
-    let smooth = SMOOTH_ANGLE_DEGREES.to_radians().cos();
+    let smooth = (SMOOTH_ANGLE_DEGREES as f32).to_radians().cos();
     let rows = rings.len() as u32;
     for (contour, miter) in contours.iter().zip(&miters) {
         let n = contour.len();

@@ -37,6 +37,80 @@ impl ReadError {
     }
 }
 
+#[cfg(windows)]
+fn windows_file_identity(file: &std::fs::File) -> io::Result<Option<(u64, u128)>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the live file owns the handle and info is a writable,
+    // correctly sized FILE_ID_INFO for the requested information class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = u128::from_le_bytes(info.FileId.Identifier);
+    Ok((index != 0).then_some((info.VolumeSerialNumber, index)))
+}
+
+/// An open file's OS-level `(volume, file_index)` identity, or `None` when the
+/// filesystem cannot supply a nonzero identity.
+pub fn file_identity(file: &std::fs::File, metadata: &std::fs::Metadata) -> Option<(u64, u128)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = file;
+        (metadata.ino() != 0).then_some((metadata.dev(), metadata.ino().into()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = metadata;
+        windows_file_identity(file).ok().flatten()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, metadata);
+        None
+    }
+}
+
+/// Resolve `path` (following symlinks) to its OS-level `(volume, file_index)`
+/// identity. Returns `Ok(None)` when `path` does not exist or its filesystem
+/// supplies no nonzero identity; other I/O errors are propagated.
+pub fn path_file_identity(path: &Path) -> io::Result<Option<(u64, u128)>> {
+    let identity: io::Result<Option<(u64, u128)>> = (|| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(path)?;
+            Ok((metadata.ino() != 0).then_some((metadata.dev(), metadata.ino().into())))
+        }
+        #[cfg(windows)]
+        {
+            let file = std::fs::File::open(path)?;
+            windows_file_identity(&file)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = std::fs::metadata(path)?;
+            Ok(None)
+        }
+    })();
+    match identity {
+        Ok(id) => Ok(id),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// A successful read can use matching Unix metadata as a witness only after
 /// the timestamp tick containing the last change had ended before that read.
 #[derive(Clone, Debug)]
@@ -245,6 +319,7 @@ struct ByteInputs {
     reopen_sizes: BTreeMap<PathBuf, u64>,
     retained_reopenable: usize,
     digests: BTreeMap<PathBuf, blake3::Hash>,
+    pinned: BTreeMap<PathBuf, PinnedFile>,
     private: BTreeMap<PathBuf, Arc<PrivateInput>>,
     decoded_only: std::collections::BTreeSet<PathBuf>,
     /// Captures of streamed files kept for a later reader of the same export.
@@ -285,11 +360,160 @@ pub struct Streamed<T> {
     pub digest: blake3::Hash,
 }
 
+static PRIVATE_DIRS: std::sync::LazyLock<Mutex<std::collections::BTreeSet<PathBuf>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
 /// A descriptor-based decoder can open this private name after the author
 /// replaces or removes the input. The directory lives as long as any reader.
 pub struct PrivateInput {
     _dir: tempfile::TempDir,
     pub path: PathBuf,
+}
+
+impl PrivateInput {
+    fn new(directory: tempfile::TempDir, path: PathBuf) -> Self {
+        PRIVATE_DIRS.lock().unwrap_or_else(|error| error.into_inner()).insert(directory.path().to_path_buf());
+        Self { _dir: directory, path }
+    }
+}
+
+impl Drop for PrivateInput {
+    fn drop(&mut self) {
+        PRIVATE_DIRS.lock().unwrap_or_else(|error| error.into_inner()).remove(self._dir.path());
+    }
+}
+
+/// Remove live private export directories before a direct process exit
+/// (`_exit` / `std::process::exit`) that skips Rust destructors.
+pub fn remove_private_inputs_for_exit() {
+    let dirs: Vec<_> = std::mem::take(&mut *PRIVATE_DIRS.lock().unwrap_or_else(|error| error.into_inner()))
+        .into_iter()
+        .collect();
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PinnedStamp {
+    size: u64,
+    #[cfg(unix)]
+    modified: (i64, i64),
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl PinnedStamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self { size: metadata.len(), modified: (metadata.mtime(), metadata.mtime_nsec()) }
+        }
+        #[cfg(not(unix))]
+        {
+            Self { size: metadata.len(), modified: metadata.modified().ok() }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PinnedFile {
+    file: Arc<std::fs::File>,
+    stamp: PinnedStamp,
+}
+
+struct PositionalReader {
+    file: Arc<std::fs::File>,
+    offset: u64,
+}
+
+impl io::Read for PositionalReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            #[cfg(unix)]
+            let result = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.offset);
+            #[cfg(windows)]
+            let result = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.offset);
+            #[cfg(not(any(unix, windows)))]
+            let result = {
+                use io::Seek;
+                let mut file = &*self.file;
+                file.seek(io::SeekFrom::Start(self.offset))?;
+                file.read(buf)
+            };
+            match result {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(count) => {
+                    self.offset += count as u64;
+                    return Ok(count);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn open_pinned_regular_file(path: &Path) -> io::Result<std::fs::File> {
+    if !path.metadata()?.is_file() { return Err(not_regular(path)); }
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        // Omit FILE_SHARE_WRITE so in-place writes are rejected while pinned.
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() { return Err(not_regular(path)); }
+    Ok(file)
+}
+
+fn hash_pinned_file(path: &Path, file: &Arc<std::fs::File>) -> io::Result<(PinnedStamp, blake3::Hash)> {
+    use io::Read;
+    let before = PinnedStamp::of(&file.metadata()?);
+    let mut reader = PositionalReader { file: file.clone(), offset: 0 };
+    let mut hash = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 { break; }
+        hash.update(&buffer[..count]);
+    }
+    let after = PinnedStamp::of(&file.metadata()?);
+    if reader.offset != before.size || after != before {
+        return Err(io::Error::other(format!("input changed during export: {}", path.display())));
+    }
+    Ok((after, hash.finalize()))
+}
+
+fn read_pinned_verified<T, E: From<io::Error>>(
+    path: &Path, pinned: &PinnedFile, digest: blake3::Hash, scratch: &mut [u8],
+    consume: impl FnOnce(&mut dyn io::Read, u64, &mut [u8]) -> Result<T, E>,
+) -> Result<T, E> {
+    use io::Read;
+    let changed = || io::Error::other(format!("input changed during export: {}", path.display()));
+    let size = pinned.stamp.size;
+    if PinnedStamp::of(&pinned.file.metadata()?) != pinned.stamp {
+        return Err(changed().into());
+    }
+    let mut source = PositionalReader { file: pinned.file.clone(), offset: 0 };
+    let mut reader = HashingReader { source: (&mut source).take(size), hash: blake3::Hasher::new() };
+    let result = consume(&mut reader, size, scratch);
+    drain(&mut reader, scratch)?;
+    if reader.source.limit() != 0 || reader.hash.finalize() != digest
+        || source.read(&mut scratch[..1])? != 0
+        || PinnedStamp::of(&pinned.file.metadata()?) != pinned.stamp
+    {
+        return Err(changed().into());
+    }
+    result
 }
 
 fn copy_hashed(mut input: impl io::Read, mut output: impl io::Write) -> io::Result<blake3::Hash> {
@@ -499,6 +723,13 @@ impl ExportBytes {
         if let Some(copy) = inputs.private.get(&key) {
             return std::fs::read(&copy.path).map(Arc::from);
         }
+        if let Some(pinned) = inputs.pinned.get(&key).cloned() {
+            let digest = inputs.digests[&key];
+            drop(inputs);
+            let mut bytes = Vec::new();
+            read_pinned_verified(&key, &pinned, digest, &mut [0; 8192], |reader, _, _| io::copy(reader, &mut bytes))?;
+            return Ok(bytes.into());
+        }
         if let Some(&size) = inputs.reopen_sizes.get(&key) {
             let digest = inputs.digests[&key];
             drop(inputs);
@@ -562,6 +793,10 @@ impl ExportBytes {
             use io::Write;
             output.write_all(&retained.as_ref().map_err(ReadError::error)?.bytes)?;
             inputs.digests[&key]
+        } else if let Some(pinned) = inputs.pinned.get(&key).cloned() {
+            let digest = inputs.digests[&key];
+            read_pinned_verified(&key, &pinned, digest, &mut [0; 65536], |reader, _, _| io::copy(reader, &mut output))?;
+            digest
         } else if let Some(&size) = inputs.reopen_sizes.get(&key) {
             let digest = inputs.digests[&key];
             reopen_verified(&key, size, digest, &mut [0; 8192], |reader, _, _| io::copy(reader, &mut output))?;
@@ -570,12 +805,80 @@ impl ExportBytes {
             copy_hashed(open_regular_file(path)?, &mut output)?
         };
         if whole_asset { inputs.assets.insert(key.clone()); }
-        let copy = Arc::new(PrivateInput { _dir: directory, path: backing });
+        let copy = Arc::new(PrivateInput::new(directory, backing));
         inputs.digests.insert(key.clone(), digest);
         inputs.private.insert(key.clone(), copy.clone());
         inputs.release(&key);
         inputs.reopen_sizes.remove(&key);
         Ok(copy)
+    }
+
+    /// Pin an immutable regular file by open handle without copying it to
+    /// temporary storage. Atomic replacement or unlink leaves the handle on
+    /// the admitted inode; [`Self::verify_pinned`] checks for in-place writes.
+    pub fn pinned_file(&self, path: &Path) -> io::Result<Arc<std::fs::File>> {
+        let key = std::path::absolute(path)?;
+        observe_asset(&key);
+        let known_digest = {
+            let mut inputs = self.0.lock().unwrap();
+            if inputs.non_regular.contains(&key) { return Err(not_regular(path)); }
+            if let Some(pinned) = inputs.pinned.get(&key).cloned() {
+                if inputs.sealed && !inputs.assets.contains(&key) {
+                    return Err(io::Error::other(format!("{} was not admitted for export", path.display())));
+                }
+                inputs.assets.insert(key);
+                return Ok(pinned.file);
+            }
+            if let Some(copy) = inputs.private.get(&key).cloned() {
+                if inputs.sealed && !inputs.assets.contains(&key) {
+                    return Err(io::Error::other(format!("{} was not admitted for export", path.display())));
+                }
+                let file = Arc::new(open_pinned_regular_file(&copy.path)?);
+                let stamp = PinnedStamp::of(&file.metadata()?);
+                inputs.assets.insert(key.clone());
+                inputs.pinned.insert(key, PinnedFile { file: file.clone(), stamp });
+                return Ok(file);
+            }
+            if inputs.sealed {
+                return Err(io::Error::other(format!("{} has no admitted file handle", path.display())));
+            }
+            inputs.digests.get(&key).copied()
+        };
+        let file = Arc::new(open_pinned_regular_file(path)?);
+        let (stamp, digest) = hash_pinned_file(path, &file)?;
+        if known_digest.is_some_and(|known| known != digest) {
+            return Err(io::Error::other(format!("input changed during export: {}", path.display())));
+        }
+        let mut inputs = self.0.lock().unwrap();
+        if inputs.sealed && !inputs.assets.contains(&key) {
+            return Err(io::Error::other(format!("{} was not admitted for export", path.display())));
+        }
+        if inputs.digests.get(&key).is_some_and(|known| *known != digest) {
+            return Err(io::Error::other(format!("input changed during export: {}", path.display())));
+        }
+        if let Some(existing) = inputs.pinned.get(&key).cloned() {
+            inputs.assets.insert(key);
+            return Ok(existing.file);
+        }
+        inputs.digests.insert(key.clone(), digest);
+        inputs.assets.insert(key.clone());
+        inputs.pinned.insert(key.clone(), PinnedFile { file: file.clone(), stamp });
+        inputs.release(&key);
+        inputs.reopen_sizes.remove(&key);
+        Ok(file)
+    }
+
+    /// Confirm that no pinned read-only handle was mutated in place since admission.
+    pub fn verify_pinned(&self) -> io::Result<()> {
+        let pinned: Vec<_> = self.0.lock().unwrap().pinned.iter()
+            .map(|(path, pinned)| (path.clone(), pinned.file.clone(), pinned.stamp))
+            .collect();
+        for (path, file, stamp) in pinned {
+            if PinnedStamp::of(&file.metadata()?) != stamp {
+                return Err(io::Error::other(format!("input changed during export: {}", path.display())));
+            }
+        }
+        Ok(())
     }
 
     pub fn digest(&self, path: &Path) -> io::Result<blake3::Hash> {
@@ -624,6 +927,11 @@ impl ExportBytes {
             let mut file = std::fs::File::open(&copy.path)?;
             let size = file.metadata()?.len();
             return Ok(Streamed { value: consume(&mut file, size, scratch)?, digest });
+        }
+        if let Some(pinned) = inputs.pinned.get(&key).cloned() {
+            let digest = inputs.digests[&key];
+            drop(inputs);
+            return Ok(Streamed { value: read_pinned_verified(&key, &pinned, digest, scratch, consume)?, digest });
         }
         if let Some(&size) = inputs.reopen_sizes.get(&key) {
             let digest = inputs.digests[&key];
@@ -1470,11 +1778,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("part.bin");
         std::fs::write(&path, b"shared bytes")?;
-        let firsts: [(&str, fn(&ExportBytes, &Path) -> io::Result<()>); 4] = [
+        let firsts: [(&str, fn(&ExportBytes, &Path) -> io::Result<()>); 5] = [
             ("a first stream", |_, _| Ok(())),
             ("a whole-file read", |files, path| files.read(path).map(drop)),
             ("a reopenable admission", |files, path| files.admit_reopenable(path)),
             ("a private copy", |files, path| files.private_file(path).map(drop)),
+            ("a pinned file", |files, path| files.pinned_file(path).map(drop)),
         ];
         for (first, arrive) in firsts {
             let files = ExportBytes::default();
@@ -1706,6 +2015,115 @@ mod tests {
             let observed = ReadError::from(error);
             assert_eq!(ReadError::from(observed.error()), observed);
         }
+    }
+
+    #[test]
+    fn file_identity_matches_hard_links_and_missing_paths() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing");
+        assert_eq!(path_file_identity(&missing)?, None);
+
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let c = dir.path().join("c");
+        std::fs::write(&a, b"same")?;
+        std::fs::hard_link(&a, &b)?;
+        std::fs::write(&c, b"other")?;
+
+        let file_a = std::fs::File::open(&a)?;
+        let id_a = file_identity(&file_a, &file_a.metadata()?).expect("regular file identity");
+        assert_eq!(path_file_identity(&a)?, Some(id_a));
+        assert_eq!(path_file_identity(&b)?, Some(id_a));
+        assert_ne!(path_file_identity(&c)?, Some(id_a));
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_file_creates_no_private_copy_and_survives_replacement() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hero.vtake");
+        std::fs::write(&path, b"original take bytes")?;
+        let files = ExportBytes::default();
+        let pinned = files.pinned_file(&path)?;
+        assert!(files.0.lock().unwrap().private.is_empty(), "pinned_file must not copy to temp dir");
+        assert_eq!(files.digest(&path)?, blake3::hash(b"original take bytes"));
+        assert!(files.uses_whole_asset(&std::path::absolute(&path)?));
+        files.seal();
+
+        // Atomic replacement and unlink must keep the pinned handle on the admitted inode.
+        let replacement = dir.path().join("replacement.vtake");
+        std::fs::write(&replacement, b"replaced take bytes!")?;
+        std::fs::rename(&replacement, &path)?;
+        files.verify_pinned()?;
+        assert_eq!(files.read_regular(&path)?.as_ref(), b"original take bytes");
+        assert!(Arc::ptr_eq(&pinned, &files.pinned_file(&path)?));
+
+        std::fs::remove_file(&path)?;
+        files.verify_pinned()?;
+        assert_eq!(files.read_regular(&path)?.as_ref(), b"original take bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_file_detects_in_place_mutation() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hero.vtake");
+        std::fs::write(&path, b"original take bytes")?;
+        let files = ExportBytes::default();
+        files.pinned_file(&path)?;
+        files.seal();
+
+        // On Unix, an in-place write mutates the pinned inode's size/mtime.
+        // On Windows, the pinned handle rejects in-place writes at open time.
+        #[cfg(unix)]
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&path, b"mutated  take bytes!!")?;
+            assert!(files.verify_pinned().unwrap_err().to_string().contains("input changed during export"));
+            assert!(files.read_regular(&path).unwrap_err().to_string().contains("input changed during export"));
+        }
+        #[cfg(windows)]
+        {
+            assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+            files.verify_pinned()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remove_private_inputs_for_exit_cleans_live_temp_dirs() -> io::Result<()> {
+        const CHILD: &str = "VORK_TEST_PRIVATE_EXIT_CLEANUP";
+        if let Some(target) = std::env::var_os(CHILD) {
+            let files = ExportBytes::default();
+            let private = files.private_file(Path::new(&target))?;
+            assert!(private.path.exists());
+            // Keep `files` and `private` alive across a direct process exit,
+            // matching RenderedShot::exit_process.
+            remove_private_inputs_for_exit();
+            assert!(!private.path.exists());
+            assert!(!private.path.parent().unwrap().exists());
+            std::mem::forget((files, private));
+            #[cfg(unix)]
+            unsafe { libc::_exit(0) }
+            #[cfg(not(unix))]
+            std::process::exit(0);
+        }
+        let work = tempfile::tempdir()?;
+        let tmp = tempfile::tempdir()?;
+        let source = work.path().join("clip.wav");
+        std::fs::write(&source, b"audio bytes")?;
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name])
+            .env(CHILD, &source)
+            .env("TMPDIR", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("TMP", tmp.path())
+            .status()?;
+        assert!(status.success());
+        let leftover: Vec<_> = std::fs::read_dir(tmp.path())?.collect::<Result<_, _>>()?;
+        assert!(leftover.is_empty(), "private temp dirs leaked after exit: {leftover:?}");
+        Ok(())
     }
 }
 

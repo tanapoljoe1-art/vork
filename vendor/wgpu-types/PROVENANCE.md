@@ -21,3 +21,5 @@ geometry counts, compatible flags, stride/alignment, buffer range, usage and dev
 ownership, and tracks initialization and build-input transitions.
 
 Native loss callbacks and poll errors distinguish logical invalidation, OOM and the Metal command-buffer error code.
+
+Local passthrough math policy: `ShaderMathMode` and `CreateShaderModuleDescriptorPassthrough::math_mode` carry explicit floating-point math mode (`Fast` vs `Safe`) into Metal HAL passthrough compilation and packaged library lookup without scanning MSL source text. Remove when upstream exposes per-module MTLCompileOptions math settings on passthrough shaders.

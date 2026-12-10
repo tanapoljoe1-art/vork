@@ -1,12 +1,10 @@
-//! Ports of `utils/richtext/fontWeight.ts` and the subset of
-//! `utils/richtext/typographyNormalizer.ts` the rich-text parser consumes
-//! (letter-spacing normalization, font-weight/font-style normalization).
-//! Hand-rolled scanners replace the JS regexes 1:1; each function cites its
-//! TS source.
+//! Font-weight, font-style, and letter-spacing normalization for the rich-text
+//! parser. Hand-rolled scanners avoid regex overhead while preserving CSS
+//! normalization rules.
 
 use crate::jsnum::{js_parse_float, js_to_fixed6_value};
 
-/// `FONT_WEIGHT_ALIASES` (`fontWeight.ts:1-18`).
+/// Named CSS font-weight aliases mapped to their canonical numeric string.
 fn alias_for(key: &str) -> Option<&'static str> {
     Some(match key {
         "normal" => "400",
@@ -31,8 +29,8 @@ fn alias_for(key: &str) -> Option<&'static str> {
 
 const RELATIVE_WEIGHT_STEPS: [i64; 4] = [100, 400, 700, 900];
 
-/// `normalizeWeightKey` (`fontWeight.ts:22-27`): lowercase, strip quotes,
-/// collapse `[\s_-]+` to nothing.
+/// Normalize a weight keyword key: lowercase, strip quotes, and collapse
+/// `[\s_-]+` to nothing.
 fn normalize_weight_key(value: &str) -> String {
     let mut out = String::new();
     for c in value.to_lowercase().chars() {
@@ -53,7 +51,8 @@ fn parse_numeric_weight_str(raw: &str) -> Option<f64> {
     (value.is_finite() && (1.0..=1000.0).contains(&value)).then_some(value)
 }
 
-/// `resolveRelativeWeight` (`fontWeight.ts:47-62`).
+/// Resolve CSS `bolder` / `lighter` relative to `base_weight` across
+/// `[100, 400, 700, 900]`.
 fn resolve_relative_weight(base_weight: f64, keyword: &str) -> i64 {
     let min_step = RELATIVE_WEIGHT_STEPS[0];
     let max_step = RELATIVE_WEIGHT_STEPS[3];
@@ -74,7 +73,7 @@ fn resolve_relative_weight(base_weight: f64, keyword: &str) -> i64 {
     min_step
 }
 
-/// `resolveBaseWeight` (`fontWeight.ts:64-71`), string input.
+/// Parse an optional base font-weight string to a numeric weight.
 fn resolve_base_weight(value: Option<&str>) -> Option<f64> {
     let value = value?;
     if let Some(n) = parse_numeric_weight_str(value) {
@@ -84,8 +83,8 @@ fn resolve_base_weight(value: Option<&str>) -> Option<f64> {
     alias_for(&key).and_then(|a| a.parse::<f64>().ok())
 }
 
-/// `normalizeFontWeightValue` (`fontWeight.ts:73-88`), string input.
-/// Returns the normalized numeric-string, or None (TS `undefined`).
+/// Normalize a CSS `font-weight` string to its canonical numeric string,
+/// resolving `bolder`/`lighter` against `base_weight`, or `None` if invalid.
 pub fn normalize_font_weight_value(value: &str, base_weight: Option<&str>) -> Option<String> {
     if let Some(n) = parse_numeric_weight_str(value) {
         return Some(n.to_string());
@@ -102,16 +101,16 @@ pub fn normalize_font_weight_value(value: &str, base_weight: Option<&str>) -> Op
     alias_for(&key).map(|s| s.to_string())
 }
 
-/// `parseFontWeightNumber` (`fontWeight.ts:90-96`).
+/// Parse a CSS `font-weight` string to a numeric weight in `1..=1000`.
 pub fn parse_font_weight_number(value: &str, base_weight: Option<&str>) -> Option<f64> {
     normalize_font_weight_value(value, base_weight).and_then(|s| s.parse::<f64>().ok())
 }
 
 // ---------------------------------------------------------------------------
-// typographyNormalizer.ts subset
+// Typography style normalizers
 // ---------------------------------------------------------------------------
 
-/// `normalizeFontStyleToken` (`typographyNormalizer.ts:56-59`).
+/// Normalize a CSS `font-style` keyword (`normal` / `italic` / `oblique`).
 fn normalize_font_style_token(value: &str) -> Option<&'static str> {
     match value.trim().to_lowercase().as_str() {
         "normal" => Some("normal"),
@@ -121,7 +120,7 @@ fn normalize_font_style_token(value: &str) -> Option<&'static str> {
     }
 }
 
-/// `normalizeFontWeightNumber` (`typographyNormalizer.ts:69-74`).
+/// Parse a CSS `font-weight` string to a numeric weight (without a base).
 fn normalize_font_weight_number(value: &str) -> Option<f64> {
     normalize_font_weight_value(value, None).and_then(|s| s.parse::<f64>().ok())
 }
@@ -133,8 +132,7 @@ pub struct CombinedFontStyle {
     pub unresolved_weight: bool,
 }
 
-/// `normalizeCombinedFontStyle` for string input
-/// (`typographyNormalizer.ts:76-121`).
+/// Parse a combined CSS font weight/style string (e.g. `"italic 700"`).
 pub fn normalize_combined_font_style(value: &str, normal_as_weight: bool) -> CombinedFontStyle {
     let raw = value.trim();
     if raw.is_empty() {
@@ -190,8 +188,7 @@ pub fn normalize_combined_font_style(value: &str, normal_as_weight: bool) -> Com
     }
 }
 
-/// Result of `normalizeTypographyStyleValues({fontWeight})`
-/// (`typographyNormalizer.ts:288-312`) — styles only; warnings dropped.
+/// Normalized font weight and style extracted from a `font-weight` value.
 pub struct NormalizedWeightStyles {
     pub font_weight: Option<f64>,
     pub font_style: Option<&'static str>,
@@ -220,15 +217,13 @@ pub fn normalize_typography_font_weight(value: &str) -> NormalizedWeightStyles {
     }
 }
 
-/// `normalizeTypographyStyleValues({fontStyle})` core
-/// (`typographyNormalizer.ts:314-335`) — style result only.
+/// Extract the normalized `font-style` token from a `font-style` value.
 pub fn normalize_typography_font_style(value: &str) -> Option<&'static str> {
     normalize_combined_font_style(value, false).font_style
 }
 
-/// `normalizeLetterSpacingValue` for string input
-/// (`typographyNormalizer.ts:123-185`). Returns the normalized CSS string
-/// (e.g. `"1.5px"`, `"0.2em"`) or None on invalid.
+/// Normalize a CSS `letter-spacing` string (e.g. `"1.5px"`, `"0.2em"`),
+/// returning `None` if invalid.
 pub fn normalize_letter_spacing_value(value: &str) -> Option<String> {
     let raw = value.trim();
     // LETTER_SPACING_RE: ^([-+]?(?:\d+\.?\d*|\.\d+))(px|em|pt|%)?$ (i)
@@ -249,9 +244,7 @@ pub fn normalize_letter_spacing_value(value: &str) -> Option<String> {
     }
 }
 
-/// `formatNumber` (`typographyNormalizer.ts:42-45`) — JS shortest repr of the
-/// toFixed(6)-rounded value. We need a string parseFloat round-trips to the
-/// same f64; Rust's `{}` for f64 is shortest round-trip like JS.
+/// Shortest round-trip string representation of a `toFixed(6)`-rounded f64.
 fn format_number(value: f64) -> String {
     let v = js_to_fixed6_value(value);
     if v == 0.0 {
@@ -315,7 +308,6 @@ mod tests {
 
     #[test]
     fn weight_aliases_and_relative() {
-        // fontWeight.ts:1-18, 47-62
         assert_eq!(
             normalize_font_weight_value("bold", None).as_deref(),
             Some("700")
@@ -359,7 +351,6 @@ mod tests {
 
     #[test]
     fn letter_spacing_norm() {
-        // typographyNormalizer.ts:123-185
         assert_eq!(
             normalize_letter_spacing_value("1.5px").as_deref(),
             Some("1.5px")
@@ -385,7 +376,6 @@ mod tests {
 
     #[test]
     fn combined_font_styles() {
-        // typographyNormalizer.ts:76-121
         let c = normalize_combined_font_style("italic 700", false);
         assert_eq!(c.font_weight, Some(700.0));
         assert_eq!(c.font_style, Some("italic"));

@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { engine, launchError } from './engine.js';
 
 export type AskTime = number | string;
-export type AskQuestion = { asset: string; read: 'info'; at?: never } | ({ at?: AskTime | AskTime[] } & (
+export type AskQuestion = { clip: 'info'; at?: never } | { asset: string; read: 'info'; at?: never } | ({ at?: AskTime | AskTime[] } & (
   { node: string; read: 'transform' | 'bounds'; instance?: number } |
   { node: string; read: 'screen'; instance?: number; camera?: string } |
   { text: string; read: 'size' } |

@@ -515,7 +515,8 @@ fn implicit_emitter_connections_light_receivers() -> Result<()> {
             {"type":"camera","name":"camera","translation":[4,3,6],"target":[0,0.5,0],"material":{"program":"std/camera","inputs":{"lens":45}}},
             {"type":"light","shape":"environment","color":[0,0,0]}]);
         if glow {
-            for event in ["visible_diffuse","visible_glossy","visible_transmission"] {document["nodes"][0][event]=false.into();}
+            for event in ["visible_diffuse","visible_glossy"] {document["nodes"][0][event]=false.into();}
+            if strategy == "std/path" {document["nodes"][0]["visible_transmission"]=false.into();}
         }
         let mut scene=crate::test_scene(document,Path::new("."))?;
         scene.render.settings=vork_scene::Settings::for_test_profile(strategy,Default::default());
@@ -780,11 +781,10 @@ fn implicit_controls_continue_after_rejected_crossing() -> Result<()> {
             frame.submit_outputs(&installed,&renderer,0.,ReadbackOutputs {depth_ids:true,float:FloatOutputs {color:true,depth:true,normals:true,..Default::default()},..Default::default()})?;
             let result=frame.collect(&renderer)?;let at=16*32+16;
             let red=result.linear_rgba.as_ref().unwrap()[at][0];
-            let depth=result.depth_f32.as_ref().unwrap()[at];let mut normal=result.normals_f32.as_ref().unwrap()[at];let id=result.ids[at];
-            // Path exports the outward vertex normal; raster controls export the
-            // incident-facing shading normal. This accepted root is the exit.
-            assert!(if strategy == "std/path" {normal[2]< -0.9} else {normal[2]>0.9},"accepted exit normal: strategy={strategy:?}, {normal:?}");
-            if strategy == "std/path" {normal=normal.map(|v|-v);}
+            let depth=result.depth_f32.as_ref().unwrap()[at];let normal=result.normals_f32.as_ref().unwrap()[at];let id=result.ids[at];
+            // Both path and raster controls export the incident-facing shading
+            // normal. This accepted root is the exit.
+            assert!(normal[2]>0.9,"accepted exit normal: strategy={strategy:?}, {normal:?}");
             assert!(red>0.9 && depth>3.5 && depth<3.8,"{opacity}, mirrored={mirrored}, strategy={strategy:?}: red={red} depth={depth}");
             if let Some((d,i,n))=reference {
                 assert!((depth-d).abs()<0.03 && id==i,"accepted depth/ID mismatch");
@@ -840,7 +840,7 @@ fn fluid_fixture(kind:&str,n:u32) -> Result<serde_json::Value> {
     }
     let output=std::process::Command::new("python3")
         .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .args(["-m","libraries.fluid.gpu_fixture",kind,&n.to_string()]).output()?;
+        .args(["-m","libraries.sim.fluid.gpu_fixture",kind,&n.to_string()]).output()?;
     ensure!(output.status.success(),"fluid fixture: {}",String::from_utf8_lossy(&output.stderr));
     Ok(serde_json::from_slice(&output.stdout)?)
 }
@@ -1065,7 +1065,7 @@ fn discarded_take_visit_retries_every_unsubmitted_field() -> Result<()> {
     std::fs::write(&file, serde_json::to_vec(&source)?)?;
     let take = dir.path().join("first.vtake");
     let generation = renderer.publish_take(&file, &take)?;
-    let mut live = renderer.install(crate::test_scene(source.clone(), dir.path())?, dir.path())?;
+    let live = renderer.install(crate::test_scene(source.clone(), dir.path())?, dir.path())?;
     let at = vork_time::Time::new(1, 2)?;
     let expected = live.stage_take_field(&renderer, "first", at)?.collect(&renderer)?;
     let zero = live.stage_take_field(&renderer, "first", vork_time::Time::ZERO)?.collect(&renderer)?;
@@ -1086,7 +1086,7 @@ fn discarded_take_visit_retries_every_unsubmitted_field() -> Result<()> {
     second["name"] = "second".into();
     second["geometry"] = "other".into();
     source["nodes"].as_array_mut().unwrap().push(second);
-    let mut played = renderer.install(crate::test_scene(source, dir.path())?, dir.path())?;
+    let played = renderer.install(crate::test_scene(source, dir.path())?, dir.path())?;
     assert_eq!(played.stage_take_field(&renderer, "first", vork_time::Time::ZERO)?.collect(&renderer)?, zero);
     // Playback already holds the index and file handle. Restore the same inode.
     std::fs::OpenOptions::new().write(true).open(&other)?.set_len(0)?;
@@ -1112,7 +1112,7 @@ fn published_grid_uses_the_destination_scalar_field() -> Result<()> {
     std::fs::write(&path, serde_json::to_vec(&source)?)?;
     let generation = renderer.publish_take(&path, &dir.path().join("sphere.vtake"))?;
     let read = |document| -> Result<Vec<u8>> {
-        let mut scene = renderer.install(crate::test_scene(document, dir.path())?, dir.path())?;
+        let scene = renderer.install(crate::test_scene(document, dir.path())?, dir.path())?;
         scene.stage_take_field(&renderer, "sphere", vork_time::Time::ZERO)?.collect(&renderer)
     };
     let expected = read(source.clone())?;
@@ -1122,5 +1122,62 @@ fn published_grid_uses_the_destination_scalar_field() -> Result<()> {
     source["geometry"]["sphere"]["generation"] = generation.into();
     source["geometry"]["sphere"]["output"] = "sphere".into();
     assert!(read(source)? == expected, "played distance field differs from the live field");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a real ray-query GPU and pinned Slang"]
+fn huge_triangle_alongside_implicit_grid_renders_finitely() -> Result<()> {
+    // Regression for #6442: a valid finite mesh with ~3e38 vertices alongside a
+    // valid implicit grid must not poison downstream ray origins or trigger
+    // IMPLICIT_INVALID in std/final or std/path.
+    let renderer = crate::test_renderer()?;
+    let document = serde_json::json!({
+        "version": 2,
+        "buffers": {"field": {"type": "f32", "dims": [16, 16, 16]}},
+        "geometry": {
+            "sphere": {"topology": "implicit", "attributes": {"phi": "field"}},
+            "huge": {
+                "attributes": {"POSITION": {"type": "vec3", "data": [[0.0, 0.0, 0.0], [3e38, 0.0, 0.0], [0.0, 3e38, 0.0]]}},
+                "indices": {"type": "u32", "data": [0, 1, 2]}
+            }
+        },
+        "programs": {
+            "seed": {
+                "schedule": "install",
+                "dispatch": 4096,
+                "source": "struct Inputs {}; void compute(ComputeContext ctx, Inputs i) { uint n = ctx.id.x; uint3 c = uint3(n % 16u, (n / 16u) % 16u, n / 256u); float3 p = (float3(c) + .5) / 8. - 1.; field_store(n, length(p) - .5); }"
+            }
+        },
+        "materials": {"seed": {"program": "seed", "inputs": {"field": {"buffer": "field"}}}},
+        "nodes": [
+            {"name": "floor", "type": "mesh", "geometry": {"std": "grid", "size": [20.0, 20.0]}, "translation": [0.0, -1.0, 0.0]},
+            {"name": "imp", "type": "mesh", "geometry": "sphere", "translation": [0.75, 0.06, -0.19]},
+            {"name": "huge", "type": "mesh", "geometry": "huge", "translation": [-0.59, -0.33, 0.01]},
+            {"name": "lamp", "type": "light", "shape": "point", "color": [1.0, 1.0, 1.0], "energy": 10.0, "translation": [1.6, -1.0, -1.3]},
+            {"name": "cam", "type": "camera", "translation": [-2.0, 0.9, -2.0], "target": [0.0, 0.0, 0.0], "material": {"program": "std/camera", "inputs": {"lens": 18}}}
+        ],
+        "render": {"camera": "cam", "resolution": [16, 16]}
+    });
+    for strategy in ["std/final", "std/path"] {
+        let mut scene = crate::test_scene(document.clone(), Path::new("."))?;
+        scene.render.settings = vork_scene::Settings::for_test_profile(strategy, Default::default());
+        scene.render.settings.samples = 1;
+        scene.render.settings.seed = 1;
+        let installed = renderer.install(scene, Path::new("."))?;
+        let mut frame = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        frame.submit_outputs(
+            &installed,
+            &renderer,
+            0.,
+            ReadbackOutputs { float: FloatOutputs { color: true, ..Default::default() }, ..Default::default() },
+        )?;
+        let collected = frame.collect(&renderer)?;
+        let color = collected.linear_rgba.context("expected float color readback")?;
+        assert!(
+            color.iter().all(|px| px.iter().all(|v| v.is_finite() && *v >= 0.)),
+            "{strategy}: nonfinite or negative pixel in huge-triangle + implicit scene"
+        );
+    }
     Ok(())
 }

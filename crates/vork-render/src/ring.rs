@@ -51,26 +51,57 @@ enum Sink {
     Normal,
     Motion,
     FloatColor,
+    FloatNoisy,
     FloatDepth,
     FloatNormal,
     FloatMotion,
     Aov,
+    LightGroups,
+    Cryptomatte,
+    LightingLayers,
+    Variance,
+    DenoiseGuides,
+    ExtraGuides,
 }
 impl Sink {
     fn enabled(self, outputs: crate::ReadbackOutputs) -> bool {
         match self {
             Self::Aov => outputs.aovs,
+            Self::LightGroups => outputs.light_groups,
+            Self::Cryptomatte => outputs.cryptomatte,
+            Self::LightingLayers => outputs.path_passes.lighting,
+            Self::Variance => outputs.path_passes.variance,
+            Self::DenoiseGuides => outputs.path_passes.denoise_guides,
+            Self::ExtraGuides => outputs.path_passes.extra_guides,
             Self::Color => outputs.color,
             Self::Color16 => outputs.color16,
             Self::DepthIds => outputs.depth_ids,
             Self::Normal => outputs.normals,
             Self::Motion => outputs.motion,
             Self::FloatColor => outputs.float.color,
+            Self::FloatNoisy => outputs.float.noisy_image,
             Self::FloatDepth => outputs.float.depth,
             Self::FloatNormal => outputs.float.normals,
             Self::FloatMotion => outputs.float.motion,
         }
     }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct OutputPlaneLayout {
+    pub total: u32,
+    pub catcher_base: u32,
+    pub noisy_base: Option<u32>,
+    pub light_group_base: Option<u32>,
+    pub light_group_count: u32,
+    pub crypto_sample_base: Option<u32>,
+    pub crypto_base: Option<u32>,
+    pub crypto_types: u32,
+    pub crypto_levels: u32,
+    pub lighting_base: Option<u32>,
+    pub variance_base: Option<u32>,
+    pub denoise_guides_base: Option<u32>,
+    pub extra_guides_base: Option<u32>,
+    pub display_base: Option<u32>,
 }
 impl Entry {
     /// Staging covers the planes up to the highest one the install reads back.
@@ -81,8 +112,7 @@ impl Entry {
         float: bool,
         outputs: crate::ReadbackOutputs,
         aovs: usize,
-        // First display staging plane of a camera view; RGBA16 colour occupies two.
-        display_base: Option<u32>,
+        layout: OutputPlaneLayout,
     ) -> Self {
         use crate::constants::*;
         let planes = if float {
@@ -90,6 +120,63 @@ impl Entry {
         } else {
             PACKED_OUTPUT_PLANES
         };
+        let noisy_copies = layout.noisy_base.into_iter().flat_map(|base| {
+            (0..4u32).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::FloatNoisy,
+            })
+        });
+        let light_group_copies = layout.light_group_base.into_iter().flat_map(|base| {
+            (0..layout.light_group_count * 3).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::LightGroups,
+            })
+        });
+        let crypto_copies = layout.crypto_base.into_iter().flat_map(|base| {
+            let total_planes = layout.crypto_types * layout.crypto_levels * 2;
+            (0..total_planes).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::Cryptomatte,
+            })
+        });
+        let lighting_copies = layout.lighting_base.into_iter().flat_map(|base| {
+            (0..30u32).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::LightingLayers,
+            })
+        });
+        let variance_copies = layout.variance_base.into_iter().flat_map(|base| {
+            (0..3u32).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::Variance,
+            })
+        });
+        let denoise_guide_copies = layout.denoise_guides_base.into_iter().flat_map(|base| {
+            (0..6u32).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::DenoiseGuides,
+            })
+        });
+        let extra_guide_copies = layout.extra_guides_base.into_iter().flat_map(|base| {
+            (0..12u32).map(move |c| Copy {
+                source: pixels.clone(),
+                offset: u64::from(base + c) * plane_bytes,
+                size: plane_bytes,
+                sink: Sink::ExtraGuides,
+            })
+        });
         let copies = (0..planes as usize+aovs*4)
             .map(|plane| Copy {
                 source: pixels.clone(),
@@ -107,7 +194,14 @@ impl Entry {
                     _ => Sink::FloatMotion,
                 },
             })
-            .chain(display_base.map(|base| Copy {
+            .chain(noisy_copies)
+            .chain(light_group_copies)
+            .chain(crypto_copies)
+            .chain(lighting_copies)
+            .chain(variance_copies)
+            .chain(denoise_guide_copies)
+            .chain(extra_guide_copies)
+            .chain(layout.display_base.map(|base| Copy {
                 source: pixels.clone(),
                 offset: u64::from(base) * plane_bytes,
                 size: 2 * plane_bytes,
@@ -229,7 +323,7 @@ mod tests {
         }
         for _ in 1..constants::OUTPUT_RING_DEPTH {
             slot.spare_ring.push_back(super::Entry::new(&r.device, &slot.view.post.pixels,
-                8 * 8 * 4, slot.view.float_output, s.readback, 0, slot.view.post.display_base));
+                8 * 8 * 4, slot.view.float_output, s.readback, 0, slot.view.post.planes));
         }
         slot.submit(&s, &r, 0.)?;
         let red = slot.collect(&r)?;

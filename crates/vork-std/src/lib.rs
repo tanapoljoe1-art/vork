@@ -1,14 +1,17 @@
 //! Unstable, internal: all Rust APIs in this crate are free to change.
 //!
-//! Language-independent JSON fragments from the same implementation as @voyager-so/vork.
-//! The embedded engine has no host bindings, filesystem or network access.
+//! Native Rust implementations of the `std/*`, `geo/*` and `sim/*` JSON builders.
 #![cfg_attr(not(test), deny(clippy::print_stderr))]
 pub mod scatter;
+#[path = "../../../libraries/geo/ocean/host.rs"]
+pub mod ocean;
 pub mod terrain;
 pub mod modelling;
+pub mod shapes;
 mod expand;
 pub use expand::{Erosion, Expansion, Packed, PackedColumns, PackedGeometry, expand_geometry_with, expand_scene, expand_scene_with, load_scene, pack_terrain};
 pub mod environment;
+pub mod hdr;
 pub mod sim;
 mod extrude;
 pub mod operation_graph;
@@ -19,18 +22,22 @@ pub use skin_curves::{SKIN_CURVES_PROGRAM, SURFACE_CURVES_PROGRAM};
 mod sweep;
 mod text;
 #[cfg(test)]
-mod test_heap;
+pub(crate) use vork_limits::test_heap;
+#[cfg(test)]
+#[global_allocator]
+static COUNTING: vork_limits::test_heap::Counting = vork_limits::test_heap::Counting;
 pub use text::input_help as text_input_help;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 #[cfg(test)]
 use serde_json::Value;
 
 pub const HELP: &str = include_str!("help.txt");
 
-/// Same per-shape vertex budget as the embedded SDK, including cap and seam duplicates.
+/// Per-shape vertex budget across std geometry builders, including cap and seam duplicates.
+pub(crate) const MAX_SHAPE_VERTICES: usize = 262_144;
+
 fn check_shape_vertices(existing: usize, groups: usize, vertices_per_group: usize) -> Result<()> {
-    const MAX_SHAPE_VERTICES: usize = 262_144;
     anyhow::ensure!(
         existing.saturating_add(groups.saturating_mul(vertices_per_group)) <= MAX_SHAPE_VERTICES,
         "std geometry exceeds the limit of {MAX_SHAPE_VERTICES} vertices per shape; simplify the shape or split it into smaller parts"
@@ -38,24 +45,27 @@ fn check_shape_vertices(existing: usize, groups: usize, vertices_per_group: usiz
     Ok(())
 }
 
-// Native counterpart of validate.ts clampRadii: one proportional scale satisfies
-// all edge constraints. Callers validate finite, nonnegative radii first.
-fn clamp_radii(radii: &[f32], edges: &[(f32, &[usize])]) -> Vec<f32> {
-    let maximum = radii.iter().copied().fold(0f32, f32::max);
+/// Scale every corner by one factor so each shared edge fits, preserving unequal radii.
+/// Normalizes first so sums of finite radii cannot overflow.
+pub(crate) fn clamp_radii(radii: &[f64], edges: &[(f64, &[usize])]) -> Result<Vec<f64>> {
+    for &r in radii {
+        anyhow::ensure!(r.is_finite() && r >= 0., "radius must be finite and >= 0");
+    }
+    let maximum = radii.iter().copied().fold(0f64, f64::max);
     if maximum == 0. {
-        return radii.to_vec();
+        return Ok(radii.to_vec());
     }
     let mut fitted = maximum;
     for (length, corners) in edges {
-        let sum: f32 = corners.iter().map(|&i| radii[i] / maximum).sum();
+        let sum: f64 = corners.iter().map(|&i| radii[i] / maximum).sum();
         if sum > 0. {
             fitted = fitted.min(length / sum);
         }
     }
     if fitted == maximum {
-        radii.to_vec()
+        Ok(radii.to_vec())
     } else {
-        radii.iter().map(|r| (r / maximum) * fitted).collect()
+        Ok(radii.iter().map(|r| (r / maximum) * fitted).collect())
     }
 }
 
@@ -109,32 +119,10 @@ pub fn evaluate_observed(
     }
     let result = match function {
         "geo/terrain" => terrain::evaluate(argument),
-        _ => evaluate_embedded(function, argument),
+        _ => shapes::evaluate(function, argument),
     }?;
     write(&result);
     Ok(result)
-}
-
-fn evaluate_embedded(function: &str, argument: &str) -> Result<String> {
-    let runtime = rquickjs::Runtime::new().context("initialize standard-library engine")?;
-    let context =
-        rquickjs::Context::full(&runtime).context("initialize standard-library context")?;
-    let script = format!(
-        "{}\nJSON.stringify(stdEvaluate({},JSON.parse({})), (key,value) => {{ if (typeof value === 'number' && !Number.isFinite(value)) throw new Error('non-finite standard-library result at '+key); return value; }})",
-        include_str!("sdk.js"),
-        serde_json::to_string(function)?,
-        serde_json::to_string(argument)?
-    );
-    context.with(|ctx| {
-        ctx.eval::<String, _>(script).map_err(|error| {
-            let exception = ctx.catch();
-            let message = exception
-                .as_exception()
-                .and_then(|e| e.message())
-                .unwrap_or_else(|| error.to_string());
-            anyhow::anyhow!("standard-library function failed: {message}")
-        })
-    })
 }
 
 #[cfg(test)]

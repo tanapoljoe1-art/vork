@@ -117,7 +117,7 @@ impl Scene {
             return Ok(());
         }
         for buffer in g.attributes.values().chain(g.indices.iter()) {
-            ensure!(lookup(buffer)?.grid.is_none() && lookup(buffer)?.dims.is_none(), "geometry {name}: grid buffers require volume topology");
+            ensure!(lookup(buffer)?.is_row_buffer(), "geometry {name}: multidimensional grid buffers require volume topology");
         }
         if matches!(g.topology, Topology::Curves) {
             let counts = g.curve_vertex_counts.as_ref().context("curves require curve_vertex_counts")?;
@@ -380,7 +380,7 @@ impl Scene {
                 let advance = self.programs.get(&sim.steps[block.end - 1])
                     .and_then(|program| program.bundled_compute.as_deref());
                 let most = match (block.until.is_some(), advance) {
-                    (true, Some("sim/rigid_advance_pose")) => u64::MAX,
+                    (true, Some("sim/rigid_advance_pose" | "sim/rigid_joint_load")) => u64::MAX,
                     (true, Some("sim/soft_finish_attempt")) => 255 * u64::from(u32::MAX),
                     (true, _) => 255,
                     _ => 32,
@@ -449,7 +449,16 @@ impl Scene {
                         }
                     }
                 }
-                ensure!(self.materials.values().filter(|m| &m.program == *pass).all(|m| m.buffer_inputs().all(|(_, b)| state.contains(b) || (p.sim_callback.is_some() && !self.compute_binding_writable(pass,b)))), "simulation pass {pass}: every binding must be declared in state");
+                ensure!(
+                    self.materials.values().filter(|m| &m.program == *pass).all(|m| {
+                        m.buffer_inputs().all(|(_, b)| {
+                            state.contains(b)
+                                || (!self.compute_binding_writable(pass, b)
+                                    && !self.compute_writes_buffer(b, |other| other.schedule == Some(ComputeSchedule::Frame)))
+                        })
+                    }),
+                    "simulation pass {pass}: non-state bindings are read-only and cannot be written by a frame pass"
+                );
             }
             for (name, p) in &self.programs {
                 if p.schedule == Some(ComputeSchedule::Simulation) {
@@ -506,7 +515,7 @@ impl Scene {
             if let Some(ids) = &geometry.ids {
                 ensure!(matches!(geometry.topology,Topology::Points),"geometry.ids requires points");
                 let ids=lookup(ids)?;
-                ensure!(ids.element_type==BufferType::U32 && ids.grid.is_none() && ids.dims.is_none(),"geometry.ids requires a numeric u32 buffer");
+                ensure!(ids.element_type==BufferType::U32 && ids.is_row_buffer(),"geometry.ids requires a numeric u32 buffer");
                 if let Some(position)=geometry.attributes.get("POSITION") {
                     if let (Some(a),Some(b))=(ids.len(),lookup(position)?.len()) {ensure!(a==b,"point ids count must match POSITION");}
                 }
@@ -528,7 +537,7 @@ impl Scene {
             }
             for buffer in geometry.curve_vertex_counts.iter().chain(geometry.widths.iter()) {
                 if !matches!(geometry.topology, Topology::Points) { immutable(buffer, "curve tessellation")?; }
-                ensure!(lookup(buffer)?.grid.is_none() && lookup(buffer)?.dims.is_none(), "curve data cannot use grid buffers");
+                ensure!(lookup(buffer)?.is_row_buffer(), "curve data requires one-dimensional rows");
             }
             if let Some(buffer) = &geometry.indices {
                 immutable(buffer, "indices")?;
@@ -608,6 +617,9 @@ impl Scene {
             if let Some(module) = crate::libraries::modules().find(|module| module.name == m.program) {
                 ensure!(module.material, "material {name}: {} is a library-only module, not a material program", m.program);
             }
+            if let Some(group) = &m.lightgroup {
+                validate_authored_lightgroup(group, &format!("material {name}"))?;
+            }
             ensure!(
                 self.programs.contains_key(&m.program)
                     || crate::libraries::material_programs().any(|name| name == m.program),
@@ -655,21 +667,51 @@ impl Scene {
                         let target=nodes_by_name.get(geometry.as_str()).with_context(||format!("material {name}: input {key}: {}; name a native mesh object",diagnostics::unknown("mesh node",geometry,nodes_by_name.names.keys().copied())))?;
                         ensure!(matches!(target.kind,NodeKind::Mesh {..}),"material {name}: input {key}: geometry reference {geometry:?} requires a native mesh; use a named triangle collision proxy");
                     },
+                    Input::Geometries(GeometryArrayBinding {geometries}) => {
+                        ensure!(!key.is_empty() && key.bytes().enumerate().all(|(i, b)|
+                            b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit())),
+                            "material {name}: invalid geometry array input identifier {key}");
+                        ensure!(self.programs.get(&m.program).is_some_and(|program|program.is_compute()),
+                            "material {name}: input {key}: Geometries requires a compute program; bind the collider on the geometry producer");
+                        for geometry in geometries {
+                            let target=nodes_by_name.get(geometry.as_str()).with_context(||format!("material {name}: input {key}: {}; name a native mesh object",diagnostics::unknown("mesh node",geometry,nodes_by_name.names.keys().copied())))?;
+                            ensure!(matches!(target.kind,NodeKind::Mesh {..}),"material {name}: input {key}: geometry reference {geometry:?} requires a native mesh; use a named triangle collision proxy");
+                        }
+                    },
                     Input::Grid(GridBinding { grid }) => ensure!(
                         self.buffers.get(grid).is_some_and(|b| b.is_volume_grid()),
                         "material {name}: input {key}: {}",
                         diagnostics::unknown("grid buffer", grid,
                             self.buffers.iter().filter(|(_, b)| b.is_volume_grid()).map(|(n, _)| n.as_str()))
                     ),
-                    Input::Aov(AovBinding { aov, resolve: Some(_) }) => ensure!(
-                        self.render.aovs.iter().any(|a| &a.name == aov && a.kind == AovType::Value),
-                        "material {name}: input {key}: coverage requires a scalar render.aovs entry named {aov}"
-                    ),
-                    Input::Aov(AovBinding { aov, .. }) => ensure!(
+                    Input::Aov(AovBinding { aov }) => ensure!(
                         self.render.aovs.iter().any(|a| &a.name == aov),
                         "material {name}: input {key}: {}",
                         diagnostics::unknown("render.aovs entry", aov, self.render.aovs.iter().map(|a| a.name.as_str()))
                     ),
+                    Input::Channel(ChannelBinding { channel: KernelChannel::Aov(aov), resolve: Some(_) }) => ensure!(
+                        self.render.aovs.iter().any(|a| &a.name == aov && a.kind == AovType::Value),
+                        "material {name}: input {key}: coverage requires a scalar render.aovs entry named {aov}"
+                    ),
+                    Input::Channel(ChannelBinding { channel: KernelChannel::Aov(aov), resolve: None }) => ensure!(
+                        self.render.aovs.iter().any(|a| &a.name == aov),
+                        "material {name}: input {key}: {}",
+                        diagnostics::unknown("render.aovs entry", aov, self.render.aovs.iter().map(|a| a.name.as_str()))
+                    ),
+                    Input::Channel(ChannelBinding { resolve: Some(_), channel }) => bail!(
+                        "material {name}: input {key}: resolve is only supported on scalar aov:<name> channels, not {}",
+                        channel.token()
+                    ),
+                    Input::Channel(ChannelBinding { channel: KernelChannel::LightGroup(group), .. }) => {
+                        if group != constants::LIGHTGROUP_UNGROUPED {
+                            let known = self.light_groups();
+                            ensure!(
+                                known.contains(group),
+                                "material {name}: input {key}: unknown lightgroup {group:?}; known light groups: {}",
+                                format_known_lightgroups(&known)
+                            );
+                        }
+                    }
                     _ => {}
                 }
                 if let Input::Texture(t) = value {
@@ -805,11 +847,23 @@ impl Scene {
                                         let vertex = g.attributes.get(&binding.attribute);
                                         let instance = instances.as_ref().and_then(|i| i.attributes.get(&binding.attribute));
                                         ensure!(vertex.is_none() || instance.is_none(), "attribute {:?} exists on both geometry and instances", binding.attribute);
-                                        let buffer = vertex.or(instance).with_context(|| format!(
-                                            "mesh {:?}: material {m} input {input}: missing attribute {:?}", n.name, binding.attribute))?;
+                                        let buffer = vertex.or(instance).with_context(|| {
+                                            let mut available: Vec<_> = g.attributes.keys()
+                                                .chain(instances.iter().flat_map(|i| i.attributes.keys()))
+                                                .map(String::as_str)
+                                                .collect();
+                                            available.sort();
+                                            available.dedup();
+                                            format!(
+                                                "mesh {:?}: material {m} input {input}: missing attribute {:?}; available: {}",
+                                                n.name,
+                                                binding.attribute,
+                                                if available.is_empty() { "none".to_owned() } else { available.join(", ") }
+                                            )
+                                        })?;
                                         let source = scene.buffers.get(buffer).with_context(|| diagnostics::unknown(
                                             "attribute buffer", buffer, scene.buffers.keys().map(String::as_str)))?;
-                                        ensure!(source.grid.is_none() && source.dims.is_none(), "surface attribute bindings cannot read volume grids; use a medium program");
+                                        ensure!(source.is_row_buffer(), "surface attribute bindings cannot read volume grids; use a medium program");
                                         let ty = source.element_type;
                                         ensure!(
                                             instance.is_some() && ty.width() <= 4 || matches!(
@@ -847,14 +901,16 @@ impl Scene {
                             if i.take.is_some() || i.generation.is_some() || i.output.is_some() {
                                 ensure!([&i.take, &i.generation, &i.output].iter().all(|s| s.as_deref().is_some_and(|v| !v.is_empty())),
                                     "mesh {:?}: instances.take, generation and output are required together", n.name);
-                                ensure!(i.count.is_none() && i.ids.is_some()
-                                    && ["TRANSLATION", "ROTATION", "POSITION"].iter().all(|key| i.attributes.contains_key(*key)),
-                                    "mesh {:?}: a rigid take requires fixed instance rows with ids, TRANSLATION, ROTATION and POSITION", n.name);
-                                ensure!(i.attributes.contains_key("turn"),
-                                    "mesh {:?}: this take was published before rigid takes recorded per-tick turn; publish it again", n.name);
-                                for key in ["POSITION", "turn"] {
-                                    ensure!(scene.buffers.get(&i.attributes[key]).is_some_and(|b| b.element_type == BufferType::Vec3),
-                                        "mesh {:?}: rigid take instances.attributes.{key} requires a vec3 buffer", n.name);
+                                if i.count.is_none()
+                                    && i.ids.is_some()
+                                    && ["TRANSLATION", "ROTATION", "POSITION"].iter().all(|key| i.attributes.contains_key(*key))
+                                {
+                                    ensure!(i.attributes.contains_key("turn"),
+                                        "mesh {:?}: this take was published before instanced takes recorded per-tick turn; publish it again", n.name);
+                                    for key in ["POSITION", "turn"] {
+                                        ensure!(scene.buffers.get(&i.attributes[key]).is_some_and(|b| b.element_type == BufferType::Vec3),
+                                            "mesh {:?}: rigid take instances.attributes.{key} requires a vec3 buffer", n.name);
+                                    }
                                 }
                             }
                             if let Some(count) = &i.count {
@@ -866,7 +922,7 @@ impl Scene {
                                     "instance count requires a u32 buffer"
                                 );
                                 ensure!(
-                                    scene.compute_materials().any(|(_, m, p)| p.is_compute()
+                                    i.take.is_some() || scene.compute_materials().any(|(_, m, p)| p.is_compute()
                                         && scene.compute_binding_writable(&m.program, count)
                                         && m.buffer_inputs().any(|(_, b)| b == count)),
                                     "instance count requires a compute binding"
@@ -943,8 +999,12 @@ impl Scene {
                         radius,
                         size: width,
                         size_y: height,
+                        lightgroup,
                         ..
                     } => {
+                        if let Some(group) = lightgroup {
+                            validate_authored_lightgroup(group, &format!("light {:?}", n.name))?;
+                        }
                         ensure!(
                             color.is_none_or(|c| c.iter().all(|v| v.is_finite() && *v >= 0.))
                                 && intensity.is_none_or(|v| v.is_finite() && v >= 0.),
@@ -1039,6 +1099,13 @@ impl Scene {
                                 image.is_none(),
                                 "environment image and material are mutually exclusive"
                             );
+                            if let Some(mat) = scene.materials.get(p) {
+                                ensure!(
+                                    mat.lightgroup.is_none(),
+                                    "light {:?}: material {p:?} sets lightgroup, but the light node owns lightgroup; move lightgroup to the light node",
+                                    n.name
+                                );
+                            }
                             ensure!(
                                 scene.materials.contains_key(p),
                                 "unknown environment material {p}"
@@ -1169,7 +1236,7 @@ impl Scene {
         if render.camera.is_some() || self.animation.iter().any(|layer| layer.blend == Blend::Replace
             && layer.tracks.iter().flatten().any(|track| track.path == ["render", "camera"])) { return None; }
         let mut count = 0;
-        self.visit_space_nodes(|node, _| count += usize::from(matches!(node.kind, NodeKind::Camera { .. })));
+        self.visit_space_nodes(|node, _| count += usize::from(matches!(node.kind, NodeKind::Camera { .. }) && !node.is_session_view()));
         Some(count)
     }
     /// Check the main view's default when a render call supplies no camera.
@@ -1178,7 +1245,8 @@ impl Scene {
         if self.is_canvas() { return Ok(()); }
         let mut has_camera_source = false;
         self.visit_space_nodes(|node, _| {
-            has_camera_source |= matches!(node.kind, NodeKind::Camera { .. } | NodeKind::Asset { .. });
+            has_camera_source |= (matches!(node.kind, NodeKind::Camera { .. }) && !node.is_session_view())
+                || matches!(node.kind, NodeKind::Asset { .. });
         });
         ensure!(has_camera_source, "scene requires at least one camera");
         self.require_camera_selection(&self.render)?;
@@ -1188,7 +1256,7 @@ impl Scene {
         if let Some(cameras) = self.unselected_camera_count(render) && cameras > 1 {
             let mut names = Vec::new();
             self.visit_space_nodes(|node, _| {
-                if matches!(node.kind, NodeKind::Camera { .. }) {
+                if matches!(node.kind, NodeKind::Camera { .. }) && !node.is_session_view() {
                     names.push(if node.name.is_empty() { "(unnamed)".to_owned() } else { format!("{:?}", node.name) });
                 }
             });
@@ -1204,8 +1272,8 @@ impl Scene {
         let mut names=std::collections::BTreeSet::new();
         for aov in &r.aovs {
             ensure!(!aov.name.is_empty() && aov.name.bytes().all(|b|b.is_ascii_alphanumeric() || b==b'_' || b==b'-') && names.insert(&aov.name),"AOV name {:?} must be unique, nonempty and use only ASCII letters, digits, _ and -",aov.name);
-            ensure!(!constants::OUTPUT_CHANNELS.contains(&aov.name.as_str()),
-                "AOV name {:?} is reserved: it names a built-in output channel and EXR layer ({}); rename the AOV",
+            ensure!(!constants::is_reserved_aov_name(&aov.name),
+                "AOV name {:?} is reserved: it collides with a built-in output channel or reserved EXR layer namespace ({}, noisy_image, lightgroup_*, CryptoObject*, CryptoMaterial*, CryptoAsset*); rename the AOV",
                 aov.name, constants::OUTPUT_CHANNELS.join(", "));
         }
         if let Some(name) = &r.camera {
@@ -1227,6 +1295,14 @@ impl Scene {
                 && r.duration.as_f32().is_finite()
                 && r.duration.as_f32() > 0.,
             "render requires positive dimensions/time and samples in {MIN_RENDER_SAMPLES}..={MAX_RENDER_SAMPLES}"
+        );
+        ensure!(
+            (constants::CRYPTOMATTE_LEVELS_MIN..=constants::CRYPTOMATTE_LEVELS_MAX).contains(&r.cryptomatte_levels)
+                && r.cryptomatte_levels % 2 == 0,
+            "render.cryptomatte_levels: expected an even integer in {}..={}; got {}",
+            constants::CRYPTOMATTE_LEVELS_MIN,
+            constants::CRYPTOMATTE_LEVELS_MAX,
+            r.cryptomatte_levels
         );
         if let Some(m) = &r.motion_blur {
             ensure!(m.shutter.is_finite() && m.shutter >= 0., "render.motion_blur.shutter must be nonnegative frames");
@@ -1252,9 +1328,15 @@ impl Scene {
             let material = self.materials.get(name).with_context(|| format!("composition.compositor[{index}]: unknown material {name}"))?;
             entry.extent(resolution)?;
 
-            for input in material.inputs.values() {
+            for (key, input) in &material.inputs {
                 if let Input::Step(binding) = input {
                     ensure!(earlier.contains(binding.step.as_str()), "composition.compositor[{index}]: step {} must name an earlier entry", binding.step);
+                }
+                if let Input::Aov(binding) = input {
+                    bail!(
+                        "composition.compositor[{index}]: input {key}: {{\"aov\": {:?}}} was retired in compositor programs; use {{\"channel\": \"aov:{}\"}}",
+                        binding.aov, binding.aov
+                    );
                 }
             }
             if let Some(name) = entry.name() {
@@ -1264,6 +1346,25 @@ impl Scene {
         Ok(())
     }
 
+}
+fn validate_authored_lightgroup(name: &str, site: &str) -> Result<()> {
+    ensure!(
+        name != constants::LIGHTGROUP_UNGROUPED,
+        "{site}: lightgroup \"ungrouped\" is reserved; omit lightgroup to leave a source in lightgroup:ungrouped"
+    );
+    ensure!(
+        constants::is_valid_lightgroup_name(name),
+        "{site}: lightgroup {name:?} must match [A-Za-z_][A-Za-z0-9_]*"
+    );
+    Ok(())
+}
+pub fn format_known_lightgroups(groups: &std::collections::BTreeSet<String>) -> String {
+    groups
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(constants::LIGHTGROUP_UNGROUPED))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 pub(super) fn validate_camera(name: &str, nodes: &NodeIndex<'_>) -> Result<()> {
     ensure!(
@@ -2265,6 +2366,23 @@ mod simulation_tests {
         v["programs"]["other"]["schedule"] = "install".into();
         let error = valid(v).expect_err("install programs cannot bind simulation state");
         assert!(error.to_string().contains("simulation state has a single writer schedule"), "{error:#}");
+
+        // Simulation passes may read immutable non-state buffers, but not buffers written by a frame pass.
+        let mut ro = base.clone();
+        ro["buffers"]["const_data"] = serde_json::json!({"type":"u32","data":[42]});
+        ro["materials"]["step"]["inputs"]["const_data"] = serde_json::json!({"buffer":"const_data"});
+        let ro_scene: Scene = crate::v2::from_test_value(ro.clone())?;
+        ro_scene.validate()?;
+        assert!(!ro_scene.compute_binding_writable("step", "const_data"));
+        assert!(!ro_scene.writes_buffer("const_data"));
+        ro["programs"]["frame_writer"] = serde_json::json!({
+            "source": "struct Inputs {}; void compute(ComputeContext c, Inputs i) { const_data_store(0, 1u); }",
+            "schedule": "frame", "dispatch": 1
+        });
+        ro["materials"]["frame_writer"] = serde_json::json!({"program":"frame_writer","inputs":{"const_data":{"buffer":"const_data"}}});
+        let err = valid(ro).expect_err("simulation pass must not read a frame-written buffer");
+        assert!(err.to_string().contains("cannot be written by a frame pass"), "{err:#}");
+
         let mut v=base;v.as_object_mut().unwrap().remove("simulation");assert!(valid(v).is_err());
         Ok(())
     }
@@ -2458,5 +2576,57 @@ mod point_shape_tests {
         assert!(implicit.contains("point_shape: disc"), "{implicit}");
         let triangles = check(serde_json::json!({"attributes": {"POSITION": "p"}, "point_shape": "disc"})).unwrap_err().to_string();
         assert!(triangles.contains("point_shape requires points"), "{triangles}");
+    }
+
+    #[test]
+    fn instance_take_validation_admits_custom_fixed_and_counted_instancers() {
+        let doc = |instances: serde_json::Value| {
+            let scene: Scene = crate::v2::from_test_value(serde_json::json!({
+                "version": 2,
+                "buffers": {
+                    "p": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 1, 0]]},
+                    "t": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0]]},
+                    "r": {"type": "vec4", "data": [[0, 0, 0, 1], [0, 0, 0, 1]]},
+                    "s": {"type": "vec3", "data": [[1, 1, 1], [1, 1, 1]]},
+                    "c": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0]]},
+                    "w": {"type": "vec3", "data": [[0, 0, 0], [0, 0, 0]]},
+                    "heat": {"type": "f32", "data": [1.0, 2.0]},
+                    "ids": {"type": "u32", "data": [0, 1]},
+                    "count": {"type": "u32", "data": [2]},
+                },
+                "geometry": {"g": {"attributes": {"POSITION": "p"}}},
+                "nodes": [
+                    {"name": "inst", "type": "mesh", "geometry": "g", "instances": instances},
+                    {"type": "camera"},
+                ],
+            }))
+            .unwrap();
+            scene.validate()
+        };
+        // Custom fixed-count compute instancer (no ids, no count, no rigid POSITION/turn).
+        doc(serde_json::json!({
+            "take": "pyro.vtake", "generation": "gen", "output": "spark_streaks",
+            "attributes": {"TRANSLATION": "t", "ROTATION": "r", "SCALE": "s", "heat": "heat"},
+        }))
+        .unwrap();
+        // Custom counted compute instancer without ids.
+        doc(serde_json::json!({
+            "take": "pyro.vtake", "generation": "gen", "output": "sparks",
+            "count": "count", "attributes": {"TRANSLATION": "t", "heat": "heat"},
+        }))
+        .unwrap();
+        // Rigid pose take with turn passes; omitting turn on rigid pose take still fails.
+        doc(serde_json::json!({
+            "take": "rigid.vtake", "generation": "gen", "output": "pieces",
+            "ids": "ids", "attributes": {"TRANSLATION": "t", "ROTATION": "r", "POSITION": "c", "turn": "w"},
+        }))
+        .unwrap();
+        let err = doc(serde_json::json!({
+            "take": "rigid.vtake", "generation": "gen", "output": "pieces",
+            "ids": "ids", "attributes": {"TRANSLATION": "t", "ROTATION": "r", "POSITION": "c"},
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("recorded per-tick turn"), "{err}");
     }
 }

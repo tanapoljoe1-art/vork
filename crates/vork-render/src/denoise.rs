@@ -10,6 +10,7 @@ use vork_scene::v2::Denoiser;
 type Handle = *mut c_void;
 const OIDN_QUALITY_HIGH: i32 = 6;
 pub(crate) mod gpu;
+pub(crate) mod sequence;
 pub(crate) mod spatial;
 
 // Inputs are bytes; OIDN's maxMemoryMB uses MiB. Camera budget is headroom at
@@ -400,6 +401,16 @@ pub(crate) struct Timing {
     pub upload_ms: f64,
 }
 
+/// Scene-linear beauty and unpacked guides captured after per-frame OIDN
+/// for cross-frame sequence denoising.
+pub(crate) struct DenoisedCapture {
+    pub(crate) color: Vec<[f32; 4]>,
+    pub(crate) albedo: Vec<[f32; 3]>,
+    pub(crate) normal: Vec<[f32; 3]>,
+    pub(crate) surface: Vec<bool>,
+    pub(crate) sample_count: usize,
+}
+
 struct Inputs {
     associated: Vec<[f32; 4]>,
     color: Vec<[f32; 3]>,
@@ -446,6 +457,7 @@ fn unpack_inputs(data: &[u8], samples: usize, count: usize, guide_alpha: bool) -
 }
 
 pub(crate) struct Stage {
+    raw: OnceLock<spatial::Stage>,
     gpu: Option<Arc<gpu::Stage>>,
     settings: Denoiser,
     size: [u32; 2],
@@ -492,6 +504,17 @@ pub(crate) fn ensure_runtime(r: &Renderer) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn warn_unavailable(error: &anyhow::Error) {
+    crate::warnings::dropped(
+        "denoiser_unavailable",
+        serde_json::json!({"denoise": true}),
+        format!(
+            "warning: OIDN unavailable; rendering without denoising: {error:#}. \
+             Use --set denoise=false to render without this warning."
+        ),
+    );
 }
 
 /// Open this adapter's GPU denoiser, or say why it has none, without opening a
@@ -744,11 +767,12 @@ impl Stage {
             .as_ref().context("OIDN runtime not initialized")?.device.gpu;
         let gpu = shared_device.then(|| gpu::Stage::shared(r)).transpose()?;
         let bytes = u64::from(size[0]) * u64::from(size[1]) * 48;
-        let host_staging = gpu.is_none() || cfg!(test);
+        let host_staging = gpu.is_none() || settings.sequence || cfg!(test);
         Ok(Self {
             gpu,
             settings: settings.clone(),
             size,
+            raw: OnceLock::new(),
             accumulation: accumulation.clone(),
             output: output.clone(),
             staging: host_staging.then(|| crate::gpu_memory::buffer(&r.device, &wgpu::BufferDescriptor {
@@ -777,6 +801,10 @@ impl Stage {
             }),
         });
     }
+    pub(crate) fn raw_reconstruction(&self, r: &Renderer, samples: u32) -> &spatial::Stage {
+        self.raw.get_or_init(|| spatial::Stage::new(r, &self.accumulation, &self.output, self.size, samples))
+    }
+
     /// Denoising writes the filtered sum back for downstream compositors.
     /// Save the linear sum when another request may extend this exposure.
     pub(crate) fn save_sum(&self, r: &Renderer, encoder: &mut wgpu::CommandEncoder) -> (wgpu::Buffer, wgpu::Buffer) {
@@ -905,6 +933,85 @@ impl Stage {
         timing.filter_ms += filter_ms;
         timing.upload_ms += upload_start.elapsed().as_secs_f64() * 1000.;
         Ok(())
+    }
+
+    /// Capture per-frame OIDN-denoised scene-linear beauty (`accumulation / samples`)
+    /// and unpacked guides so the cross-frame temporal filter can align and blend
+    /// across neighbouring frames before compositor and display transform.
+    pub(crate) fn capture_denoised(
+        &self,
+        r: &Renderer,
+        encoder: &mut wgpu::CommandEncoder,
+        samples: usize,
+        timing: &mut Timing,
+        segments: &mut crate::command_finish::Segments,
+    ) -> Result<Option<DenoisedCapture>> {
+        if r.recipe_capture.is_some() {
+            return Ok(None);
+        }
+        let staging = self.staging.as_ref().context("sequence denoise staging missing")?;
+        let start = std::time::Instant::now();
+        let [w, h] = self.size;
+        let count = w as usize * h as usize;
+        let color_bytes = count as u64 * 16;
+        let guide_bytes = count as u64 * 32;
+        encoder.copy_buffer_to_buffer(&self.accumulation, 0, staging, 0, color_bytes);
+        encoder.copy_buffer_to_buffer(&self.guides, 0, staging, color_bytes, guide_bytes);
+        if let Some(feedback) = &self.feedback {
+            feedback.encode(encoder);
+        }
+        let (submission, finish_ms) = segments.interop(r, encoder, "sequence denoise capture");
+        timing.finish_ms += finish_ms;
+        let (tx, rx) = std::sync::mpsc::channel();
+        for buffer in std::iter::once(staging).chain(self.feedback.as_ref().map(|f| &f.staging)) {
+            let tx = tx.clone();
+            buffer.map_async(wgpu::MapMode::Read, .., move |result| {
+                let _ = tx.send(result);
+            });
+        }
+        r.wait(submission)?;
+        for _ in 0..1 + usize::from(self.feedback.is_some()) {
+            rx.recv()??;
+        }
+        timing.wait_ms += start.elapsed().as_secs_f64() * 1000.;
+        if self.feedback.as_ref().is_some_and(Feedback::rejected) {
+            staging.unmap();
+            return Ok(None);
+        }
+        let pack_start = std::time::Instant::now();
+        let data = staging.get_mapped_range(..);
+        let Inputs { associated, albedo, normals, surface, .. } =
+            unpack_inputs(&data, samples, count, self.guide_alpha);
+        drop(data);
+        staging.unmap();
+        timing.pack_ms += pack_start.elapsed().as_secs_f64() * 1000.;
+        Ok(Some(DenoisedCapture {
+            color: associated,
+            albedo,
+            normal: normals,
+            surface,
+            sample_count: samples,
+        }))
+    }
+
+    /// Upload temporally filtered scene-linear beauty directly into `output`
+    /// and scaled `accumulation` for downstream compositor and resolve passes.
+    pub(crate) fn upload_denoised_output(
+        &self,
+        r: &Renderer,
+        color: &[[f32; 4]],
+        samples: usize,
+        timing: &mut Timing,
+    ) {
+        let start = std::time::Instant::now();
+        r.uploads.write_buffer(&self.output, 0, bytemuck::cast_slice(color));
+        let scale = samples as f32;
+        let scaled: Vec<[f32; 4]> = color
+            .iter()
+            .map(|p| [p[0] * scale, p[1] * scale, p[2] * scale, p[3] * scale])
+            .collect();
+        r.uploads.write_buffer(&self.accumulation, 0, bytemuck::cast_slice(&scaled));
+        timing.upload_ms += start.elapsed().as_secs_f64() * 1000.;
     }
 }
 

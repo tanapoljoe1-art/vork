@@ -1,19 +1,19 @@
 //! Per-camera resources over one shared installed and evaluated scene.
 use crate::*;
-/// Immutable resources and recorded bindings for one installed view/ring variant.
-struct PathRecording {
-    view_index: usize,
-    targets: Targets,
-    catcher_base: u32,
-    outputs: crate::compositor::Dependencies,
-}
 
 pub struct View {
-    path_recording: Option<PathRecording>,
+    #[cfg(test)]
+    path_targets: Option<Targets>,
     pub(crate) diagnostic_name: String,
     pub(crate) decoupled: Option<passes::decoupled::View>,
     pub(crate) aov_resolve: Option<crate::aov::Resolve>,
+    pub(crate) crypto: Option<crate::cryptomatte::CryptoPass>,
     pub(crate) aovs: Vec<vork_scene::v2::Aov>,
+    pub(crate) light_groups: Vec<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) catcher_scratch_bytes: u64,
+    pub(crate) crypto_types: Vec<crate::CryptoType>,
+    pub(crate) crypto_levels: u32,
     pub(crate) has_catchers: bool,
     variants: std::sync::OnceLock<ShadingBundles>,
     pending_bundles: std::sync::Mutex<Option<(ShadingBundles, Rerecord)>>,
@@ -32,6 +32,7 @@ pub struct View {
     pub(crate) transparent_instances: Option<wgpu::Buffer>,
     pub(crate) transparent_indirect: Option<wgpu::Buffer>,
     pub(crate) post: passes::resolve::Resources,
+    pub(crate) sequence_compositor: Option<crate::compositor::SequenceTargets>,
     pub(crate) publication: Option<wgpu::BindGroup>,
     pub(crate) float_output: bool,
     /// Output resolution: colour output, packed planes and readback.
@@ -39,6 +40,9 @@ pub struct View {
     pub(crate) height: u32,
     /// Raster and screen-effect resolution.
     pub(crate) internal: [u32; 2],
+    pub(crate) gi_ready: bool,
+    pub(crate) reflections_ready: bool,
+    pub(crate) geometry_pending: usize,
     pub(crate) lighting: ViewLighting,
 }
 /// Values and upload handles for one ring entry over its immutable recorded work.
@@ -57,12 +61,18 @@ pub struct ViewState {
     pub(crate) transparent_runs: Vec<usize>,
     pub(crate) readback_outputs: ReadbackOutputs,
     pub(crate) sample_index: usize,
+    pub(crate) sample_batch_count: usize,
     pub(crate) sample_count: usize,
     pub(crate) sequence_budget: Option<usize>,
     pub(crate) visibility_samples: u32,
     pub(crate) nominal_sample: bool,
     pub(crate) composite_shutter: [f32; 4],
     pub(crate) composite_steps: u32,
+    pub(crate) stop_still: Option<std::sync::Arc<dyn crate::shot::StopSignal>>,
+    pub(crate) realtime: crate::realtime::RealtimeOverrides,
+    /// Per-stage readiness bitmask snapshotted from `passes::path::Pipeline::ready_stage_mask`
+    /// at the start of each frame and each path sample batch.
+    pub(crate) path_ready_mask: u64,
 }
 impl std::ops::Deref for ViewState {
     type Target = View;
@@ -116,32 +126,34 @@ impl ViewState {
     pub(crate) fn sample_budget(&self) -> usize {
         self.sequence_budget.unwrap_or(self.sample_count)
     }
-    pub(crate) fn refresh_path_budget(&mut self, s: &InstalledScene, r: &Renderer,
-        objects: &wgpu::Buffer, rays: Option<&crate::rt::FrameRays>, materials: &materials::FrameMaterials,
-    ) -> Result<()> {
-        let Some(index) = self.steps.iter().position(|step| step.pass == crate::graph::Pass::Path) else { return Ok(()) };
-        if !self.steps[index].path_needs_resize() { return Ok(()); }
-        let view = std::sync::Arc::get_mut(&mut self.recorded).context("path recording still in use before exposure")?;
-        let plan = view.path_recording.as_ref().context("missing path recording inputs")?;
-        let desc = &s.graph.views.entries[plan.view_index];
-        // Release the old tile state before allocating its replacement: the
-        // slot's previous frame has retired, so both need never be resident.
-        let count = view.steps[index..].iter().take_while(|step| step.pass == crate::graph::Pass::Path).count();
-        drop(view.steps.drain(index..index + count));
-        r.device.poll(wgpu::PollType::Poll).ok();
-        let targets = &plan.targets;
-        let lights = &view.lighting;
-        let mut work = crate::graph::Recorder::default();
-        passes::path::record(s, r, &lights.uniform, &lights.lights, &lights.analytic_light_tree,
-            &lights.cluster_config, &lights.cluster_lights, objects, rays, materials,
-            &targets.resolved, &targets.aov_values, targets, &targets.catcher, &view.post.pixels,
-            plan.catcher_base, (view.post.invalid_bitmap.start / 4) as u32, &mut work, desc, plan.outputs)?;
-        let steps = view.graph.record(false, work)?;
-        view.steps.splice(index..index, steps.into_iter().filter(|step| step.pass == crate::graph::Pass::Path));
-        Ok(())
+    pub(crate) fn direct_accumulate_batch(&self) -> Option<usize> {
+        self.steps.iter().find_map(crate::graph::Step::direct_accumulate_batch)
     }
     pub(crate) fn refresh_variants(&mut self,s:&InstalledScene,r:&Renderer)->Result<()> {
+        if let Some(path) = &s.path {
+            self.path_ready_mask = path.ready_stage_mask();
+        }
         self.recorded.refresh_variants(s,r)
+    }
+    /// Refresh path stage readiness between sample batches of a single request.
+    /// Multi-sample requests adopt an atomic VM -> native flip as soon as the
+    /// complete native generation finishes compiling, while keeping single-sample
+    /// frames pinned to the generation they started with.
+    pub(crate) fn refresh_interchangeable_path_variants(&mut self, s: &InstalledScene, r: &Renderer) -> Result<()> {
+        if let Some(path) = &s.path {
+            let vm_mask = path.vm_stage_mask();
+            let prev = self.path_ready_mask;
+            let next = path.ready_stage_mask();
+            self.path_ready_mask = if self.sample_count > 1 {
+                next
+            } else {
+                passes::path::pin_vm_generation(prev, next, vm_mask)
+            };
+            if (prev & vm_mask) == (next & vm_mask) {
+                self.recorded.refresh_variants(s, r)?;
+            }
+        }
+        Ok(())
     }
     /// Keep the installed recording borrowed independently while frame passes
     /// update ring state (ray acceleration structures, for example).
@@ -200,18 +212,97 @@ impl ViewState {
         } else {
             constants::PACKED_OUTPUT_PLANES
         };
+        let light_group_count = if dependencies.light_groups {
+            desc.light_groups.names.len() as u32
+        } else {
+            0
+        };
+        let crypto_type_count = if !capture && dependencies.crypto {
+            s.cryptomatte.types.len() as u32
+        } else {
+            0
+        };
+        let crypto_levels = if crypto_type_count > 0 { s.cryptomatte.levels } else { 0 };
+        let has_noisy = !capture && s.readback.float.noisy_image;
+        let has_lighting = !capture && dependencies.lighting_layers;
+        let has_variance = !capture && dependencies.variance;
+        let has_denoise_guides = !capture && dependencies.denoise_guides;
+        let has_extra_guides = !capture && dependencies.extra_guides;
+        let has_any_path_pass = has_lighting || has_variance || has_denoise_guides || has_extra_guides;
         // Packed colour needs one delivery plane and four float display-input
         // planes. Keep fixed control/AOV offsets only when a consumer uses them.
-        let output_planes=if !capture && !float_output && !s.main_outputs.controls()
-            && !dependencies.aov_output && !s.has_catchers {5} else {
-            aov_base+if dependencies.aov_output {s.render.aovs.len() as u32*4} else {0} + if s.has_catchers {4} else {0} + if !capture {4} else {0}
+        let plane_layout = if !capture && !float_output && !s.main_outputs.controls()
+            && !dependencies.aov_output && !s.has_catchers && light_group_count == 0 && crypto_type_count == 0 && !has_noisy && !has_any_path_pass
+        {
+            crate::ring::OutputPlaneLayout {
+                total: 5,
+                catcher_base: 0,
+                noisy_base: None,
+                light_group_base: None,
+                light_group_count: 0,
+                crypto_sample_base: None,
+                crypto_base: None,
+                crypto_types: 0,
+                crypto_levels: 0,
+                lighting_base: None,
+                variance_base: None,
+                denoise_guides_base: None,
+                extra_guides_base: None,
+                display_base: Some(1),
+            }
+        } else {
+            let mut cursor = aov_base;
+            let aov_planes = if dependencies.aov_output { s.render.aovs.len() as u32 * 4 } else { 0 };
+            cursor += aov_planes;
+            let catcher_base = cursor;
+            if s.has_catchers { cursor += 4; }
+            let noisy_base = if has_noisy { let b = cursor; cursor += 4; Some(b) } else { None };
+            let light_group_base = if light_group_count > 0 { let b = cursor; cursor += light_group_count * 3; Some(b) } else { None };
+            let (crypto_sample_base, crypto_base) = if crypto_type_count > 0 {
+                let sb = cursor;
+                cursor += 1;
+                let cb = cursor;
+                cursor += crypto_type_count * crypto_levels * 2;
+                (Some(sb), Some(cb))
+            } else {
+                (None, None)
+            };
+            let lighting_base = if has_lighting { let b = cursor; cursor += 30; Some(b) } else { None };
+            let variance_base = if has_variance { let b = cursor; cursor += 3; Some(b) } else { None };
+            let denoise_guides_base = if has_denoise_guides { let b = cursor; cursor += 6; Some(b) } else { None };
+            let extra_guides_base = if has_extra_guides { let b = cursor; cursor += 12; Some(b) } else { None };
+            let display_base = if !capture { let b = cursor; cursor += 4; Some(b) } else { None };
+            crate::ring::OutputPlaneLayout {
+                total: cursor,
+                catcher_base,
+                noisy_base,
+                light_group_base,
+                light_group_count,
+                crypto_sample_base,
+                crypto_base,
+                crypto_types: crypto_type_count,
+                crypto_levels,
+                lighting_base,
+                variance_base,
+                denoise_guides_base,
+                extra_guides_base,
+                display_base,
+            }
         };
+        let catcher_scratch_stride = passes::path::catcher_scratch_stride(
+            s.has_catchers,
+            light_group_count,
+            has_lighting,
+            has_variance,
+            has_extra_guides,
+        );
+        let output_planes = plane_layout.total;
         let output_pixels = u64::from(w) * u64::from(h);
         let pixels = u64::from(iw) * u64::from(ih);
         let aov_bytes=if view_graph.uses("AOV resolved") {(pixels*s.render.aovs.len() as u64*16).max(16)} else {16};
         for (name, bytes) in [
             ("AOV resolved",aov_bytes),
-            ("catcher radiance sums",if s.has_catchers && view_graph.runs(Pass::Path) {pixels*48} else {48}),
+            ("catcher radiance sums",if catcher_scratch_stride > 0 && view_graph.runs(Pass::Path) {pixels * u64::from(catcher_scratch_stride) * 16} else {48}),
             (
                 "packed output",
                 output_pixels * 4 * u64::from(output_planes) + crate::frame::invalid_pixel_bitmap_bytes(output_pixels),
@@ -436,8 +527,13 @@ impl ViewState {
             };
         }
         let control_materials = frame_materials.as_ref().map_or_else(|| s.material_table.records(), |m| &m.records);
-        let mut targets = Targets::new(s, r, internal, aov_bytes, &uniform, &lighting.lights,
-            control_materials, &view_graph, &mut work, capture_owner)?;
+        let sequence_copy = (!capture
+            && dependencies.color
+            && s.render.settings.integrator.denoiser().is_some_and(|d| d.sequence)
+            && (!s.render.compositor.is_empty() || s.has_catchers))
+            .then(|| crate::compositor::dependencies(&s.compositor, &s.render.compositor).0);
+        let mut targets = Targets::new(s, r, internal, aov_bytes, catcher_scratch_stride, has_denoise_guides, &uniform, &lighting.lights,
+            control_materials, &view_graph, &mut work, capture_owner, sequence_copy)?;
         let fixed_camera = match &desc.kind {
             crate::views::ViewKind::Image { render, .. } => Some(render.camera),
             _ => None,
@@ -452,6 +548,7 @@ impl ViewState {
             None
         };
         // Ray reflections shade unseen hits with this view's lights.
+        let reflections_ready = s.reflections_ready();
         let reflections = passes::reflections::Resources::new(
             d,
             s,
@@ -471,7 +568,8 @@ impl ViewState {
                 .materials
                 .as_ref()
                 .map_or_else(|| s.material_table.bind(), |m| &m.bind),
-            view_graph.runs(Pass::Reflections),
+            &frame_materials.as_ref().unwrap_or_else(|| s.material_table.shared_frame()).shader_errors,
+            view_graph.runs(Pass::Reflections) && reflections_ready,
             !capture,
             &mut work,
         )?;
@@ -491,11 +589,12 @@ impl ViewState {
         };
         let rerecord=(!s.variants_ready()).then_some(recording);
         let ao_guides = decoupled.as_ref().map(|v| (&v.receivers, &v.normals));
+        let gi_ready = s.gi_ready();
         let ao = passes::ao::Resources::new(
             s, d, &lighting.uniform,
             ao_guides, [targets.resolved.texture().width(), targets.resolved.texture().height()], &targets.post_ambient, &targets.diffuse_response,
             shared.rays, &lighting.lights, Some(&lighting.analytic_light_tree), objects, &lighting.cluster_config, &lighting.cluster_lights,
-            frame_materials.as_ref().map_or_else(|| s.material_table.bind(), |m| &m.bind), visibility_samples, view_graph.runs(Pass::Ao), !capture, &mut work,
+            frame_materials.as_ref().map_or_else(|| s.material_table.bind(), |m| &m.bind), visibility_samples, view_graph.runs(Pass::Ao) && gi_ready, !capture, &mut work,
         )?;
         let (mut post, output_bind) = passes::resolve::Resources::new(
             s,
@@ -514,7 +613,7 @@ impl ViewState {
             &reflections,
             &ao,
             &output,
-            output_planes,
+            plane_layout,
             exposure_samples,
             shared.rays,
             frame_materials.as_ref().unwrap_or_else(||s.material_table.shared_frame()),
@@ -542,6 +641,13 @@ impl ViewState {
             stage.set_rejection_feedback(r, feedback);
         }
         let aov_resolve=if view_graph.runs(Pass::AovResolve) {crate::aov::Resolve::new(s,r,&uniform,&targets.aov_values,&post.pixels,[w,h],[iw,ih],aov_base)?} else {None};
+        let crypto = if let (Some(sample_plane), Some(output_plane)) = (plane_layout.crypto_sample_base, plane_layout.crypto_base)
+            && view_graph.runs(Pass::CryptoResolve)
+        {
+            crate::cryptomatte::CryptoPass::new(s, r, &uniform, &post.pixels, [w, h], sample_plane, output_plane)?
+        } else {
+            None
+        };
         let publication = if let crate::views::ViewKind::Image { render, .. } = &desc.kind {
             // Native Metal does not expose StructuredBuffer.GetDimensions.
             let settings = init(d, "render image publication offset",
@@ -559,12 +665,12 @@ impl ViewState {
         } else {
             None
         };
-        let path_recording = (!r.noop() && view_graph.runs(Pass::Path)).then(|| PathRecording {
-            view_index: s.graph.views.entries.iter().position(|entry| std::ptr::eq(entry, desc)).expect("installed path view"),
-            targets: targets.clone(),
-            catcher_base: output_planes.saturating_sub(4 + if capture { 0 } else { 4 }),
-            outputs: dependencies,
+        let sequence_compositor = sequence_copy.and_then(|deps| {
+            crate::compositor::SequenceTargets::new(s, deps, &targets, &post, [w, h])
         });
+        #[cfg(test)]
+        let path_targets = (!r.noop() && view_graph.runs(Pass::Path)).then(|| targets.clone());
+        let _ = (plane_layout, dependencies);
         let Targets {
             depth,
             ids,
@@ -572,6 +678,8 @@ impl ViewState {
             motion,
             ambient,
             denoising_albedo,
+            #[cfg(any(test, feature = "test-support"))]
+            catcher,
             ..
         } = targets;
         let bundles = ShadingBundles {
@@ -583,7 +691,8 @@ impl ViewState {
             None => (std::sync::OnceLock::from(bundles), None),
         };
         let result = View {
-            path_recording,
+            #[cfg(test)]
+            path_targets,
             diagnostic_name: match &desc.kind {
                 crate::views::ViewKind::Camera(_) => "camera".into(),
                 crate::views::ViewKind::Image { name, .. } => format!("image:{name}"),
@@ -591,7 +700,13 @@ impl ViewState {
             decoupled,
             camera_cull,
             aov_resolve,
+            crypto,
             has_catchers: s.has_catchers,
+            light_groups: if light_group_count > 0 { desc.light_groups.names.clone() } else { Vec::new() },
+            #[cfg(any(test, feature = "test-support"))]
+            catcher_scratch_bytes: catcher.size(),
+            crypto_types: if crypto_type_count > 0 { s.cryptomatte.types.clone() } else { Vec::new() },
+            crypto_levels,
             aovs: s.render.aovs.iter().cloned().chain(s.has_catchers.then(||vork_scene::v2::Aov {name:"shadow_catcher".into(),kind:vork_scene::v2::AovType::Color})).collect(),
             variants,
             subsurface,
@@ -608,12 +723,16 @@ impl ViewState {
             transparent_instances: transparent_instances,
             transparent_indirect: transparent_indirect,
             post: post,
+            sequence_compositor,
             publication,
             steps: view_graph.record(!capture, work)?,
             graph: view_graph,
             width: w,
             height: h,
             internal,
+            gi_ready,
+            reflections_ready,
+            geometry_pending: s.pending_geometry_shaders(),
             lighting,
         };
         let recorded = std::sync::Arc::new(result);
@@ -637,12 +756,16 @@ impl ViewState {
                 ReadbackOutputs::ALL
             },
             sample_index: 0,
+            sample_batch_count: 1,
             sample_count: exposure_samples as usize,
             sequence_budget: None,
             visibility_samples,
             nominal_sample: false,
             composite_shutter: [0.; 4],
             composite_steps: 1,
+            stop_still: None,
+            realtime: Default::default(),
+            path_ready_mask: s.path.as_ref().map_or(!0u64, |p| p.ready_stage_mask()),
             transparent_order,
             transparent_runs: Vec::new(),
         })
@@ -826,12 +949,15 @@ impl Targets {
         r: &Renderer,
         resolution: [u32; 2],
         aov_bytes: u64,
+        catcher_scratch_stride: u32,
+        export_denoise_guides: bool,
         uniform: &wgpu::Buffer,
         lights: &wgpu::Buffer,
         material_words: &wgpu::Buffer,
         graph: &crate::graph::Graph,
         recorder: &mut crate::graph::Recorder,
         capture_owner: Option<&str>,
+        sequence_copy: Option<crate::compositor::Dependencies>,
     ) -> Result<Self> {
         use crate::graph::Pass;
         let d = &r.device;
@@ -843,10 +969,18 @@ impl Targets {
             } else { label };
             s.transients.buffer(d,label,size,usage)
         };
+        let copy_buffer = |needed: bool| {
+            if needed {
+                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
+            } else {
+                wgpu::BufferUsages::empty()
+            }
+        };
         let nonfinite=s.transients.buffer(d,"nonfinite output diagnostics",(vork_slang::registry::NONFINITE_WORDS*4) as u64,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC|wgpu::BufferUsages::COPY_DST);
         let catcher=buffer("catcher radiance sums",
-            if s.has_catchers && graph.runs(Pass::Path) {u64::from(w)*u64::from(h)*48} else {48},wgpu::BufferUsages::STORAGE);
-        let aov_values=buffer("AOV resolved",if graph.uses("AOV resolved") {aov_bytes} else {16},wgpu::BufferUsages::STORAGE);
+            if catcher_scratch_stride > 0 && graph.runs(Pass::Path) {u64::from(w)*u64::from(h)*u64::from(catcher_scratch_stride)*16}
+            else {48},wgpu::BufferUsages::STORAGE | copy_buffer(sequence_copy.is_some_and(|deps| deps.catcher || (s.has_catchers && deps.beauty))));
+        let aov_values=buffer("AOV resolved",if graph.uses("AOV resolved") {aov_bytes} else {16},wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | copy_buffer(sequence_copy.is_some_and(|deps| deps.aovs)));
         let samples = s.pipelines.raster_samples;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let view = |label, format, samples, usage| {
@@ -894,27 +1028,32 @@ impl Targets {
                 usage,
             )
         });
-        let control_view = |label, format| {
+        let control_view = |label, format, copy: bool| {
+            let copy_usage = if copy {
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST
+            } else {
+                wgpu::TextureUsages::empty()
+            };
             view(
                 label,
                 format,
                 1,
-                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+                wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | copy_usage,
             )
         };
-        let post_depth = control_view("resolved depth", wgpu::TextureFormat::Rg32Float);
-        let post_ids = control_view("resolved IDs", wgpu::TextureFormat::R32Uint);
+        let post_depth = control_view("resolved depth", wgpu::TextureFormat::Rg32Float, sequence_copy.is_some_and(|deps| deps.depth));
+        let post_ids = control_view("resolved IDs", wgpu::TextureFormat::R32Uint, sequence_copy.is_some_and(|deps| deps.ids));
         // Only raster indirect replacement consumes the exact three-channel
         // response. All other plans bind one unused RGB record.
         let diffuse_response = buffer( "indirect diffuse response",
             if graph.runs(Pass::Ao) {u64::from(w)*u64::from(h)*12} else {12},
             wgpu::BufferUsages::STORAGE);
-        let post_normals = control_view("resolved normals", wgpu::TextureFormat::Rgba16Float);
+        let post_normals = control_view("resolved normals", wgpu::TextureFormat::Rgba16Float, sequence_copy.is_some_and(|deps| deps.normals));
         // The subsurface correction adds to the resolved ambient as an attachment.
         let post_ambient = view("resolved ambient", pipelines::resolved_ambient_format(samples), 1,
             wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
-        let denoising_guides = (s.pipelines.denoise && ((graph.runs(Pass::Path) && graph.runs(Pass::Denoise)) || graph.runs(Pass::Controls))).then(|| buffer( "denoising guides", u64::from(w)*u64::from(h)*32, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
-        let post_motion = control_view("resolved motion", wgpu::TextureFormat::Rgba16Float);
+        let denoising_guides = ((s.pipelines.denoise && ((graph.runs(Pass::Path) && graph.runs(Pass::Denoise)) || graph.runs(Pass::Controls))) || (export_denoise_guides && graph.runs(Pass::Path))).then(|| buffer( "denoising guides", u64::from(w)*u64::from(h)*32, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST));
+        let post_motion = control_view("resolved motion", wgpu::TextureFormat::Rgba16Float, sequence_copy.is_some_and(|deps| deps.motion));
         if graph.runs(crate::graph::Pass::Controls) {
         let control_resolve = s.pipelines.control_resolve_pipeline.get()
             .context("scheduled controls pass has no installed control-resolve pipeline")?;
@@ -1015,7 +1154,7 @@ mod path_guide_tests {
     fn photon_launch_preserves_camera_film() -> Result<()> {
         let mut renderer = crate::test_renderer()?;
         renderer.test_path_launches = Some(std::sync::Mutex::new(crate::graph::TestPathLaunches {
-            max_rays: u32::MAX, ..Default::default()
+            max_rays: 64, ..Default::default()
         }));
         for energy in [0, 1] {
             let (positions, indices) = crate::modelling::box_columns([2.; 3]);
@@ -1023,10 +1162,12 @@ mod path_guide_tests {
                 "version":2, "render":{"resolution":[8,8], "background":"environment",
                     "settings":{"integrator":"path","samples":1,"denoiser":null}},
                 "programs":{"world":{"source":"struct Inputs {}; float3 environment(EnvironmentContext c, Inputs i) { return float3(2., 3.+c.direction.y, 4.); }"}},
-                "materials":{"world":{"program":"world"},"glass":{"inputs":{"transmission_weight":1,"specular_roughness":0}}},
+                "materials":{"world":{"program":"world"},"glass":{"inputs":{"transmission_weight":1,"specular_roughness":0}},
+                    "matte":{"inputs":{"base_color":[0.5,0.5,0.5],"specular_weight":0}}},
                 "geometry":{"box":{"attributes":{"POSITION":{"type":"vec3","data":positions}},"indices":{"type":"u32","data":indices}}},
                 "nodes":[{"type":"camera"},
                     {"type":"mesh","geometry":"box","translation":[0,0,-4],"materials":["glass"]},
+                    {"type":"mesh","geometry":"box","translation":[0,-3,-4],"materials":["matte"]},
                     {"type":"light","shape":"environment","material":"world"},
                     {"type":"light","shape":"sun","energy":energy}]
             }))?;
@@ -1034,7 +1175,7 @@ mod path_guide_tests {
             path.quality.caustics.photon = true;
             let scene = renderer.install(scene, Path::new("."))?;
             let mut slot = scene.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
-            let film = slot.view.path_recording.as_ref().context("path recording")?.targets.resolved.texture().clone();
+            let film = slot.view.path_targets.as_ref().context("path targets")?.resolved.texture().clone();
             let observation = renderer.test_path_launches.as_ref().unwrap();
             observation.lock().unwrap().film = Some(film);
             slot.submit_outputs(&scene, &renderer, 0., ReadbackOutputs {
@@ -1058,8 +1199,8 @@ mod path_guide_tests {
         let mut slot = installed.create_frame_slot(renderer, Default::default())?;
         installed.render_frame(renderer, &mut slot, time)?;
 
-        let guides = slot.view.path_recording.as_ref().context("path recording")?
-            .targets.denoising_guides.as_ref().context("OIDN guides")?;
+        let guides = slot.view.path_targets.as_ref().context("path targets")?
+            .denoising_guides.as_ref().context("OIDN guides")?;
         let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("OIDN guide readback"),
             size: guides.size(),
@@ -1130,7 +1271,17 @@ mod path_guide_tests {
             let with_carrier = render_guides(&renderer, &document, 0.)?;
             assert_eq!(with_carrier.len(), without_carrier.len());
             for (index, (with, without)) in with_carrier.iter().zip(&without_carrier).enumerate() {
-                assert_eq!(with, without, "duration {duration:?}, pixel {} guide {}", index / 2, index % 2);
+                // Parallel direct guide accumulation (and packed direct guides when no medium is
+                // installed) preserves exact sample coverage and guide values up to atomic
+                // summation / fixed-point packing tolerance.
+                assert_eq!(with[3], without[3], "duration {duration:?}, pixel {} guide {} coverage", index / 2, index % 2);
+                for c in 0..3 {
+                    assert!(
+                        (with[c] - without[c]).abs() <= 5e-3,
+                        "duration {duration:?}, pixel {} guide {} channel {c}: with={with:?} without={without:?}",
+                        index / 2, index % 2,
+                    );
+                }
             }
         }
         let scattering = render_guides(&renderer, &document, 2.)?;
@@ -1192,6 +1343,146 @@ mod path_guide_tests {
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires supported GPU, pinned Slang and OIDN; set VORK_GPU_TESTS=1"]
+    fn participating_media_write_volume_albedo_and_attenuate_surface_guides() -> Result<()> {
+        let renderer = crate::test_renderer()?;
+
+        // 1. Homogeneous scattering sphere: analytical volume albedo and neutral zero normal.
+        let homog = json!({
+            "version": 2,
+            "render": {
+                "resolution": [16, 16], "background": "environment",
+                "settings": {"integrator": "path", "samples": 4, "denoiser": {}}
+            },
+            "materials": {
+                "haze": {"program": {"source": r#"
+                    import vork;
+                    struct Inputs {}
+                    MediumCoefficients medium(MediumContext ctx, Inputs inputs) {
+                        MediumCoefficients m;
+                        m.scattering = float3(0.6, 0.3, 0.15);
+                        m.absorption = float3(0.2, 0.1, 0.05);
+                        return m;
+                    }
+                "#}}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 0.1}}},
+                {"type": "light", "shape": "environment", "color": [1, 1, 1], "energy": 1},
+                {"type": "mesh", "name": "carrier", "geometry": {"std": "sphere", "radius": 1},
+                 "materials": ["haze"]}
+            ]
+        });
+        let homog_guides = render_guides(&renderer, &homog, 0.)?;
+        let mut sum_albedo = [0.0_f64; 3];
+        let mut sum_cov = 0.0_f64;
+        for pixel in homog_guides.chunks_exact(2) {
+            assert!((pixel[0][3] - 4.).abs() < 1e-4, "expected 4 samples coverage, got {}", pixel[0][3]);
+            sum_cov += pixel[0][3] as f64;
+            for c in 0..3 {
+                sum_albedo[c] += pixel[0][c] as f64;
+                assert!(pixel[1][c].abs() < 1e-5, "volume normal should be neutral zero, got {:?}", pixel[1]);
+            }
+        }
+        let expected = [0.8_f64, 0.4, 0.2].map(|s| 0.75 * (1. - (-s * 2.).exp()));
+        for c in 0..3 {
+            let got = sum_albedo[c] / sum_cov;
+            assert!((got - expected[c]).abs() < 0.05,
+                "homogeneous volume albedo ch {c}: got {got}, expected {}", expected[c]);
+        }
+
+        // 2. Mixed shot: dense heterogeneous smoke+emission in front of a bright red wall on the
+        //    left, with the wall unoccluded on the right. Controls (depth/ids) still resolve behind
+        //    the smoke without overwriting the volume's OIDN guides.
+        let mixed = json!({
+            "version": 2,
+            "render": {
+                "resolution": [32, 24], "background": "environment",
+                "settings": {"integrator": "path", "samples": 16, "denoiser": {}}
+            },
+            "materials": {
+                "wall": {"inputs": {"base_color": [0.9, 0.1, 0.05], "specular_weight": 0}},
+                "smoke": {"program": {"source": r#"
+                    import vork;
+                    struct Inputs {}
+                    MediumCoefficients medium(MediumContext ctx, Inputs inputs) {
+                        MediumCoefficients m;
+                        float d = 1.0 + 0.01 * saturate(ctx.position.x);
+                        m.scattering = float3(10.0 * d, 10.0 * d, 10.0 * d);
+                        m.emission = float3(0.0, 0.25 * d, 0.0);
+                        return m;
+                    }
+                "#}, "extinction_majorant": 12.0}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 2.0}}},
+                {"type": "light", "shape": "environment", "color": [1, 1, 1], "energy": 1},
+                {"type": "mesh", "name": "wall", "geometry": {
+                    "attributes": {"POSITION": {"type": "vec3", "data": [
+                        [-3, -3, 0], [3, -3, 0], [3, 3, 0], [-3, 3, 0]
+                    ]}},
+                    "indices": {"type": "u32", "data": [0, 1, 2, 0, 2, 3]}
+                 },
+                 "materials": ["wall"], "translation": [0, 0, -2]},
+                {"type": "mesh", "name": "plume", "geometry": {"std": "sphere", "radius": 0.65},
+                 "materials": ["smoke"], "translation": [-0.7, 0, 0]}
+            ]
+        });
+        let scene = crate::test_scene(mixed, Path::new("."))?;
+        let installed = renderer.install_media_for_test(scene, Path::new("."))?;
+        let mut slot = installed.create_frame_slot(&renderer, Default::default())?;
+        slot.submit_outputs(&installed, &renderer, 0., crate::ReadbackOutputs::ALL)?;
+        let frame = slot.collect(&renderer)?;
+        let guides = {
+            let buf = slot.view.path_targets.as_ref().context("path targets")?
+                .denoising_guides.as_ref().context("OIDN guides")?;
+            let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mixed guide readback"),
+                size: buf.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = renderer.device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(buf, 0, &readback, 0, buf.size());
+            let (send, receive) = std::sync::mpsc::channel();
+            encoder.map_buffer_on_submit(&readback, wgpu::MapMode::Read, .., move |r| { let _ = send.send(r); });
+            let sub = renderer.queue.submit([encoder.finish()]);
+            renderer.device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: None })?;
+            receive.recv()??;
+            let mapped = readback.get_mapped_range(..);
+            bytemuck::cast_slice::<u8, [f32; 4]>(&mapped).to_vec()
+        };
+        // Unoccluded wall on right (x=25, y=12): intact red surface albedo and +Z normal.
+        let right = (12 * 32 + 25) * 2;
+        let rcov = guides[right][3];
+        assert!(rcov > 0., "unoccluded surface coverage");
+        let ralb = [0, 1, 2].map(|c| guides[right][c] / rcov);
+        let rnrm = [0, 1, 2].map(|c| guides[right + 1][c] / rcov);
+        assert!((ralb[0] - 0.9).abs() < 0.03 && ralb[1] < 0.15 && ralb[2] < 0.1,
+            "unoccluded wall albedo damaged: {ralb:?}");
+        assert!(rnrm[2] > 0.98, "unoccluded wall normal damaged: {rnrm:?}");
+
+        // Dense smoke on left (x=7, y=12): bright white+green volume albedo, wall normal occluded.
+        let left_px = 12 * 32 + 7;
+        let left = left_px * 2;
+        let lcov = guides[left][3];
+        assert!(lcov > 0., "smoke pixel coverage");
+        let lalb = [0, 1, 2].map(|c| guides[left][c] / lcov);
+        let lnrm = [0, 1, 2].map(|c| guides[left + 1][c] / lcov);
+        assert!(lalb[0] > 0.85 && lalb[1] > 0.9 && lalb[2] > 0.85,
+            "dense smoke pixel lost volume albedo (got wall leak?): {lalb:?}");
+        assert!(lnrm[2] < 0.1, "dense smoke pixel leaked hidden wall normal: {lnrm:?}");
+
+        // Depth and object-id controls on the smoke pixel still resolve to the wall behind it.
+        assert!(frame.depth_u16[left_px] < u16::MAX && frame.ids[left_px] != 0,
+            "controls behind scattered smoke were dropped: depth_u16={}, id={}",
+            frame.depth_u16[left_px], frame.ids[left_px]);
+        Ok(())
+    }
+
 }
 
 #[cfg(test)]
@@ -1217,5 +1508,86 @@ mod light_grid_tests {
                     * 4
             );
         }
+    }
+
+    #[test]
+    fn disjoint_views_allocate_only_their_requested_light_groups() -> Result<()> {
+        use serde_json::json;
+        let renderer = pollster::block_on(Renderer::create(
+            DeviceNeeds::ALL,
+            DeviceMode::Noop(NoopWork::Check { shaders: false }),
+        ))?;
+        let document = json!({
+            "version": 2,
+            "render": {"resolution": [16, 16], "background": [0, 0, 0]},
+            "buffers": {
+                "p": {"type": "vec3", "data": [[-2, -2, 0], [2, -2, 0], [2, 2, 0], [-2, -2, 0], [2, 2, 0], [-2, 2, 0]]},
+                "n": {"type": "vec3", "data": [[0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1], [0, 0, 1]]}
+            },
+            "geometry": {"wall": {"attributes": {"POSITION": "p", "NORMAL": "n"}}},
+            "programs": {
+                "read_group": {"source": "struct Inputs { Image lg; }; float4 composite(CompositeContext c, Inputs i) { return float4(compositor_sample(i.lg, c.uv).rgb, 1.); }"},
+                "combine": {"source": "struct Inputs { Image lg; Image a; Image b; Image plain; }; float4 composite(CompositeContext c, Inputs i) { return float4(compositor_sample(i.lg, c.uv).rgb + compositor_sample(i.a, c.uv).rgb + compositor_sample(i.b, c.uv).rgb + compositor_sample(i.plain, c.uv).rgb * 0., 1.); }"}
+            },
+            "materials": {
+                "white": {"program": "std/openpbr", "inputs": {"base_color": [0.8, 0.8, 0.8], "base_weight": 1.0, "specular_weight": 0.0}}
+            },
+            "images": {
+                "key_capture": {
+                    "render": {"camera": "cam", "resolution": [16, 16], "background": [0, 0, 0]},
+                    "composition": {"compositor": [{"material": {"program": "read_group", "inputs": {"lg": {"channel": "lightgroup:key"}}}}]}
+                },
+                "fill_capture": {
+                    "render": {"camera": "cam", "resolution": [16, 16], "background": [0, 0, 0]},
+                    "composition": {"compositor": [{"material": {"program": "read_group", "inputs": {"lg": {"channel": "lightgroup:fill"}}}}]}
+                },
+                "plain_capture": {
+                    "render": {"camera": "cam", "resolution": [16, 16], "background": [0, 0, 0]}
+                }
+            },
+            "composition": {
+                "space": "3d",
+                "compositor": [{
+                    "material": {
+                        "program": "combine",
+                        "inputs": {
+                            "lg": {"channel": "lightgroup:rim"},
+                            "a": {"image": "key_capture"},
+                            "b": {"image": "fill_capture"},
+                            "plain": {"image": "plain_capture"}
+                        }
+                    }
+                }]
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 2]},
+                {"type": "mesh", "name": "wall", "geometry": "wall", "materials": ["white"]},
+                {"type": "light", "name": "env", "shape": "environment", "energy": 0},
+                {"type": "light", "name": "key_light", "shape": "point", "translation": [-0.5, 0, 1.5], "color": [1, 0, 0], "energy": 40, "lightgroup": "key"},
+                {"type": "light", "name": "fill_light", "shape": "point", "translation": [0.5, 0, 1.5], "color": [0, 1, 0], "energy": 40, "lightgroup": "fill"},
+                {"type": "light", "name": "rim_light", "shape": "point", "translation": [0, 0.5, 1.5], "color": [0, 0, 1], "energy": 40, "lightgroup": "rim"}
+            ]
+        });
+        let mut scene = vork_scene::v2::Scene::from_json(&serde_json::to_vec(&document)?)?;
+        scene.render.settings = vork_scene::Profile::load("std/path")?
+            .resolve(json!({"samples": 4, "denoise": false}).as_object().unwrap())?;
+        let mut options = InstallOptions::default();
+        options.readback = ReadbackOutputs {
+            float: FloatOutputs { color: true, ..Default::default() },
+            ..Default::default()
+        };
+        let installed = renderer.install_with_options(scene, Path::new("."), options)?;
+        let slot = installed.create_frame_slot(&renderer, ReadbackPrecision::Float)?;
+        let allocations: std::collections::BTreeMap<String, (Vec<String>, u32, u64)> = slot
+            .view_light_group_allocations()
+            .into_iter()
+            .map(|(name, groups, count, bytes)| (name, (groups, count, bytes)))
+            .collect();
+        let one_group_scratch = 16u64 * 16 * 16;
+        assert_eq!(allocations["camera"], (vec!["rim".to_owned()], 1, one_group_scratch));
+        assert_eq!(allocations["image:key_capture"], (vec!["key".to_owned()], 1, one_group_scratch));
+        assert_eq!(allocations["image:fill_capture"], (vec!["fill".to_owned()], 1, one_group_scratch));
+        assert_eq!(allocations["image:plain_capture"], (Vec::<String>::new(), 0, 48));
+        Ok(())
     }
 }

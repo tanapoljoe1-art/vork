@@ -139,21 +139,29 @@ impl Drop for Preparation {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn load_or_encode(
+pub(crate) struct Plan {
+    path: std::path::PathBuf,
+    w: u32,
+    h: u32,
+    levels: u32,
+    format: wgpu::TextureFormat,
+    expected: usize,
+    preserve_alpha: bool,
+    gpu_bc7: bool,
+}
+
+pub(crate) fn plan(
     r: &Renderer,
-    preparation: &Preparation,
     hash: blake3::Hash,
     srgb: bool,
     preserve_alpha: bool,
     w: u32,
     h: u32,
-    pixels: Option<&mut Vec<u8>>,
-) -> Result<Option<wgpu::TextureView>> {
+) -> Option<Plan> {
     // wgpu requires block-aligned base dimensions. Preserve authored UVs and
     // filtering by retaining the RGBA path for other sizes and fallback texels.
     if w % EDGE != 0 || h % EDGE != 0 {
-        return Ok(None);
+        return None;
     }
     let astc = r
         .device
@@ -180,7 +188,7 @@ pub(crate) fn load_or_encode(
             wgpu::TextureFormat::Bc7RgbaUnorm
         }
     } else {
-        return Ok(None);
+        return None;
     };
     let levels = 32 - w.max(h).leading_zeros();
     let level_bytes = |mip: u32| {
@@ -216,73 +224,83 @@ pub(crate) fn load_or_encode(
     key.update(&crate::constants::TEXTURE_COMPRESSION_QUALITY.to_le_bytes());
     key.update(&crate::constants::TEXTURE_COMPRESSION_EFFORT.to_le_bytes());
     let path = r.disk_cache.path("compressed-texture", 2, key.finalize());
-    let cached = disk_cache::read_mapped(&path).filter(|bytes| bytes.len() == expected);
-    let fresh;
-    let data: &[u8] = if let Some(ref bytes) = cached {
-        bytes
-    } else {
-        let Some(pixels) = pixels else {
-            return Ok(None);
-        };
-        if gpu_bc7 {
-            return preparation
-                .push(
-                    r,
-                    path,
-                    pixels,
-                    w,
-                    h,
-                    levels,
-                    format,
-                    expected,
-                    preserve_alpha,
-                )
-                .map(Some);
-        }
-        #[cfg(target_arch = "x86_64")]
-        let native = (!matches!(format, wgpu::TextureFormat::Astc { .. }))
-            .then(|| native_bc7(pixels.as_slice(), w, h, srgb));
-        #[cfg(not(target_arch = "x86_64"))]
-        let native: Option<Vec<u8>> = None;
-        let data = if let Some(data) = native {
-            data
-        } else {
-            return preparation
-                .push_cpu(
-                    r,
-                    path,
-                    std::mem::take(pixels),
-                    w,
-                    h,
-                    levels,
-                    format,
-                    expected,
-                )
-                .map(Some);
-        };
-        ensure!(
-            data.len() == expected,
-            "native compressed texture mip layout mismatch"
+    Some(Plan {
+        path,
+        w,
+        h,
+        levels,
+        format,
+        expected,
+        preserve_alpha,
+        gpu_bc7,
+    })
+}
+
+pub(crate) fn load_cached(r: &Renderer, plan: &Plan) -> Option<wgpu::TextureView> {
+    let cached = disk_cache::read_mapped(&plan.path).filter(|bytes| bytes.len() == plan.expected)?;
+    Some(upload_cached(r, plan, &cached))
+}
+
+pub(crate) fn encode_and_store(
+    r: &Renderer,
+    preparation: &Preparation,
+    plan: Plan,
+    pixels: &mut Vec<u8>,
+) -> Result<wgpu::TextureView> {
+    if plan.gpu_bc7 {
+        return preparation.push(
+            r,
+            plan.path,
+            pixels,
+            plan.w,
+            plan.h,
+            plan.levels,
+            plan.format,
+            plan.expected,
+            plan.preserve_alpha,
         );
-        let _ = disk_cache::write(&path, &data);
-        fresh = data;
-        &fresh
+    }
+    #[cfg(target_arch = "x86_64")]
+    let native = (!matches!(plan.format, wgpu::TextureFormat::Astc { .. }))
+        .then(|| native_bc7(pixels.as_slice(), plan.w, plan.h, plan.format.is_srgb()));
+    #[cfg(not(target_arch = "x86_64"))]
+    let native: Option<Vec<u8>> = None;
+    let Some(data) = native else {
+        return preparation.push_cpu(
+            r,
+            plan.path,
+            std::mem::take(pixels),
+            plan.w,
+            plan.h,
+            plan.levels,
+            plan.format,
+            plan.expected,
+        );
     };
+    ensure!(
+        data.len() == plan.expected,
+        "native compressed texture mip layout mismatch"
+    );
+    let _ = disk_cache::write(&plan.path, &data);
+    Ok(upload_cached(r, &plan, &data))
+}
+
+fn upload_cached(r: &Renderer, plan: &Plan, data: &[u8]) -> wgpu::TextureView {
     let texture = crate::gpu_memory::texture(
         &r.device,
         &wgpu::TextureDescriptor {
             label: Some("cached compressed material mips"),
-            size: extent(w, h),
-            mip_level_count: levels,
+            size: extent(plan.w, plan.h),
+            mip_level_count: plan.levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format,
+            format: plan.format,
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         },
     );
-    upload_mips(&r.uploads, &texture, data, w, h, levels);
-    Ok(Some(texture.create_view(&Default::default())))
+    upload_mips(&r.uploads, &texture, data, plan.w, plan.h, plan.levels);
+    texture.create_view(&Default::default())
 }
 
 /// The SIMD RGBA search may trade opacity for RGB through shared p-bits in

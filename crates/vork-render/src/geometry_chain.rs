@@ -17,8 +17,16 @@ impl Geometry {
         let capacity_matches=if let Some(shape)=&draw.curves {
             output.output.size == shape.controls.size() && output.previous_output.size == 2 * shape.controls.size()
         } else if let Some((capacity,shape_vertices))=output.point_domain {
-            u64::from(capacity)*u64::from(shape_vertices)==u64::from(draw.vertex_count)
-                && output.output.size==(2+u64::from(capacity)*10+u64::from(shape_vertices)*5)*4
+            let (expected_vertices, extra_words) = if draw.adaptive_point_lod {
+                (
+                    u64::from(capacity) * crate::points::adaptive_template().rt_vtx_count as u64,
+                    crate::points::ADAPTIVE_LOD_HEADER_WORDS as u64 + u64::from(capacity),
+                )
+            } else {
+                (u64::from(capacity) * u64::from(shape_vertices), 0)
+            };
+            expected_vertices == u64::from(draw.vertex_count)
+                && output.output.size==(2+u64::from(capacity)*10+u64::from(shape_vertices)*5+extra_words)*4
                 && output.previous_output.size==u64::from(capacity)*80
         } else {
             output.output.size == bytes && (output.previous_output.size == bytes * 2

@@ -28,6 +28,9 @@ void compute(ComputeContext ctx, Inputs i) {
             upper[axis] += 1;
             uint index = domain.smoke_index(upper);
             if (index != 0xffffffffu) positive[axis] = velocity_load(index)[axis];
+#ifdef SMOKE_AMBIENT_EDGE
+            else positive[axis] = edge_load(sparse_tile_face_slot(id>>9,cell,int(axis)));
+#endif
         }
 #ifdef SMOKE_OPEN
         else {
@@ -36,9 +39,12 @@ void compute(ComputeContext ctx, Inputs i) {
 #endif
     }
 #ifdef SMOKE_SUBSTEPS
+#ifndef SMOKE_CFL
+#define SMOKE_CFL 1.
+#endif
     if (ctx.dt>0.) {
         float3 distance=max(abs(negative),abs(positive))*ctx.dt/i.cell;
-        float demand=max(distance.x,max(distance.y,distance.z));
+        float demand=max(distance.x,max(distance.y,distance.z))/SMOKE_CFL;
         if (demand>1.) substeps_atomic_max(0,uint(ceil(min(demand,2147483648.))));
         flame_store(id,flame_prior_load(id)+flame_load(id)*(ctx.dt/i.outer_dt));
     }

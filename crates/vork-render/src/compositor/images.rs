@@ -5,14 +5,20 @@ use vork_slang::registry::COV_RANKS;
 /// (`vork_scene` `validate_canvas`).
 #[derive(Clone, Copy)]
 pub(super) enum Sources<'a> {
-    World(&'a InstalledScene, &'a crate::view::Targets),
+    World(&'a InstalledScene, &'a crate::view::Targets, &'a wgpu::Buffer, Option<u32>, &'a [String], &'a wgpu::Buffer),
     /// Each image input's texture, and whether its colour is associated.
     Canvas { images: &'a std::collections::BTreeMap<String, (wgpu::TextureView, bool)>, group_picture: bool },
 }
 impl<'a> Sources<'a> {
     fn world(self, channel: &str) -> Result<(&'a InstalledScene, &'a crate::view::Targets)> {
         match self {
-            Self::World(scene, targets) => Ok((scene, targets)),
+            Self::World(scene, targets, _, _, _, _) => Ok((scene, targets)),
+            Self::Canvas { .. } => anyhow::bail!("compositor channel {channel} is a 3D world's; a 2D canvas has color"),
+        }
+    }
+    fn world_with_pixels(self, channel: &str) -> Result<(&'a InstalledScene, &'a crate::view::Targets, &'a wgpu::Buffer, Option<u32>, &'a [String], &'a wgpu::Buffer)> {
+        match self {
+            Self::World(scene, targets, pixels, lg_base, light_groups, noisy) => Ok((scene, targets, pixels, lg_base, light_groups, noisy)),
             Self::Canvas { .. } => anyhow::bail!("compositor channel {channel} is a 3D world's; a 2D canvas has color"),
         }
     }
@@ -20,7 +26,7 @@ impl<'a> Sources<'a> {
     fn image(self, name: &str) -> Result<(&'a wgpu::TextureView, bool, u32)> {
         match self {
             Self::Canvas { images, .. } => images.get(name).map(|(view, associated)| (view, *associated, 0)).context("uninstalled compositor image"),
-            Self::World(s, _) => {
+            Self::World(s, _, _, _, _, _) => {
                 if let Some(view) = s.file_images.get(name) {
                     return Ok((view, associated_file(&s.scene.images[name]), crate::materials::file_texture_channels(view)));
                 }
@@ -163,6 +169,10 @@ pub(super) fn pass(
         if !program.reads(slot) {continue;}
         let key = if channel.starts_with("aov:") {
             "aov:"
+        } else if channel.starts_with("lightgroup:") {
+            "lightgroup:"
+        } else if channel == "noisy_image" {
+            "noisy_image"
         } else if channel == "object_index_coverage" || channel.starts_with("coverage_ids:") || channel.starts_with("coverage_aov:") {
             "raster coverage"
         } else if matches!(channel.as_str(), "motion") {
@@ -177,11 +187,32 @@ pub(super) fn pass(
             next_binding += 1;
         }
         let name = existing.unwrap_or_else(|| format!("channel_{slot}"));
-        let (declaration, load, channel_size) = if channel=="color" {
+        let (declaration, load, channel_size) = if channel == "color" {
             if new {buffer(&mut layout,&mut bindings,binding,original,Storage {read_only:true});}
             (format!("var<storage,read> {name}:array<vec4<f32>>;"),
                 format!("return {name}[u32(q.y)*image_sizes[1].x+u32(q.x)]/{original_normalization};"),
                 "image_sizes[1].xy".to_owned())
+        } else if channel == "noisy_image" {
+            let (_, _, _, _, _, noisy_buf) = sources.world_with_pixels(channel)?;
+            if new {buffer(&mut layout,&mut bindings,binding,noisy_buf,Storage {read_only:true});}
+            (format!("var<storage,read> {name}:array<vec4<f32>>;"),
+                format!("return {name}[u32(q.y)*image_sizes[1].x+u32(q.x)]/frame.words[{temporal}].z;"),
+                "image_sizes[1].xy".to_owned())
+        } else if let Some(group) = channel.strip_prefix("lightgroup:") {
+            let (_, _, pixels, lg_base, view_light_groups, _) = sources.world_with_pixels(channel)?;
+            let base = lg_base.context("light group buffer missing")?;
+            let group_index = view_light_groups.iter().position(|g| g == group).context("unknown compositor lightgroup")? as u32;
+            if new {
+                buffer(&mut layout, &mut bindings, binding, pixels, Storage { read_only: true });
+            }
+            let r_plane = base + group_index * 3;
+            let g_plane = r_plane + 1;
+            let b_plane = r_plane + 2;
+            (
+                format!("var<storage,read> {name}:array<u32>;"),
+                format!("let count=image_sizes[1].x*image_sizes[1].y;let idx=u32(q.y)*image_sizes[1].x+u32(q.x);return vec4(bitcast<f32>({name}[{r_plane}u*count+idx]),bitcast<f32>({name}[{g_plane}u*count+idx]),bitcast<f32>({name}[{b_plane}u*count+idx]),1.);"),
+                "image_sizes[1].xy".to_owned(),
+            )
         } else if channel=="shadow_catcher" {
             let (s, targets) = sources.world(channel)?;
             if new {
@@ -432,7 +463,7 @@ fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>
     );
     let d = &r.device;
     let module=if r.check_only() {
-        crate::native::module(d,"check compositor image pass",None,Some(""),(group[0],group[1],1))
+        crate::native::module(d,"check compositor image pass",None,Some(""),(group[0],group[1],1),wgpu::ShaderMathMode::Fast)
     } else if r.adapter_info.backend==wgpu::Backend::Vulkan && !layout.iter().any(|entry|matches!(entry.ty,wgpu::BindingType::Sampler(_))) {
         // Vulkan HAL packs each group's sparse bindings in sorted order. Its
         // automatic shader remapping applies to Naga modules, not passthrough.
@@ -441,7 +472,7 @@ fn vork_sample_image(slot:u32,uv:vec2<f32>,dx:vec2<f32>,dy:vec2<f32>)->vec4<f32>
         let mut hash=blake3::Hasher::new();hash.update(b"native-image-10");let compiler=Compiler::discover();
         hash.update(programs::admit(&|key|r.disk_cache.path("slang-input",1,key),&compiler)?.version().as_bytes());hash.update(&serde_json::to_vec(&slots)?);hash.update(shader.as_bytes());
         let code:Vec<u8>=programs::cached_generated(r,hash.finalize(),||compiler.compile_image_spirv(&shader,&slots))?;
-        crate::native::module(d,"compositor image pass",Some(&code),None,(group[0],group[1],1))
+        crate::native::module(d,"compositor image pass",Some(&code),None,(group[0],group[1],1),wgpu::ShaderMathMode::Fast)
     } else {
         crate::timing::shader_module(d,wgpu::ShaderModuleDescriptor {label:Some("compositor image pass"),source:wgpu::ShaderSource::Wgsl(shader.into())})
     };

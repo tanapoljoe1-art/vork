@@ -64,6 +64,80 @@ public bool loop_exhausted(uint trips,uint limit,uint site,uint prior=0u) {
 #endif
 }
 
+// Diagnostic suffix tracker for bounded inline ray-query candidate walks.
+// Zero extra work while trips < limit - 64: normal rays never touch the window.
+// In the final 64 candidates before `limit`, records a 64-bit hash mask of
+// visited (instance, primitive) pairs as diagnostic evidence only. Distinct
+// identities in a suffix do not establish termination in either direction (finite
+// procedural or spatial-split traversals may repeat primitives and distinct
+// primitives may collide in the mask, while a small cycle can occupy four or
+// more buckets), so every AS-phase exhaustion follows the bounded replay path
+// up to the explicit replay ceiling and reports exhausted work budget there.
+public struct RayQueryProgress {
+    uint2 seen;
+    uint watch;
+};
+
+[ForceInline]
+public RayQueryProgress ray_query_progress(uint limit) {
+    RayQueryProgress p;
+    p.seen = uint2(0u, 0u);
+    p.watch = limit > 64u ? limit - 64u : 0u;
+    return p;
+}
+
+[ForceInline]
+public void ray_query_observe(inout RayQueryProgress p, uint trips, uint instance, uint primitive) {
+    if (trips < p.watch) return;
+    uint h = (instance * 0x9e3779b1u) ^ (primitive * 0x85ebca77u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    uint bucket = h & 63u;
+    if (bucket < 32u) p.seen.x |= 1u << bucket;
+    else p.seen.y |= 1u << (bucket - 32u);
+}
+
+[ForceInline]
+void ray_query_record_exhaustion(uint limit, uint site, RayQueryProgress progress, RWStructuredBuffer<uint> errors, bool as_phase) {
+    if (as_phase) {
+        InterlockedMax(errors[0], REG_RAY_QUERY_BUDGET_EXHAUSTED);
+        InterlockedMax(errors[REG_RAY_QUERY_BUDGET_SITE_WORD], site);
+        uint window = min(limit, 64u);
+        uint distinct = countbits(progress.seen.x) + countbits(progress.seen.y);
+        uint needed = window >= 16u ? 4u : max(2u, window / 4u);
+        if (window >= 2u && distinct < needed) {
+            InterlockedMax(errors[REG_RAY_QUERY_LOW_DIVERSITY_SITE_WORD], site);
+        }
+    } else {
+        InterlockedMax(errors[0], REG_LOOP_EXHAUSTED);
+        InterlockedMax(errors[REG_LOOP_SITE_WORD], site);
+    }
+}
+
+[ForceInline]
+public bool ray_query_exhausted(uint trips, uint limit, uint site, RayQueryProgress progress, RWStructuredBuffer<uint> errors, bool as_phase = true, uint prior = 0u) {
+    if (REG_LOOP_CENSUS_ENABLED != 0u) {
+        uint word = REG_LOOP_CENSUS_BASE + 2u * site;
+        uint shared_trips = prior + trips;
+        uint count = shared_trips + uint(shared_trips != 0xffffffffu);
+        InterlockedMax(errors[word], count);
+        InterlockedMax(errors[word + 1u], trips >= limit ? 0xffffffffu : 0xfffffffeu - (limit - trips - 1u));
+    }
+    bool ok = trips < limit;
+    if (!ok) ray_query_record_exhaustion(limit, site, progress, errors, as_phase);
+    return !ok;
+}
+
+[ForceInline]
+public bool ray_query_exhausted(uint trips, uint limit, uint site, RayQueryProgress progress, bool as_phase = true, uint prior = 0u) {
+#ifdef VORK_LOOP_ERROR_BINDING
+    return ray_query_exhausted(trips, limit, site, progress, loop_errors, as_phase, prior);
+#else
+    return ray_query_exhausted(trips, limit, site, progress, shader_errors, as_phase, prior);
+#endif
+}
+
 // The record alone, for a loop in a module without the diagnostics binding
 // (implicit_grid.slang): the loop tests its limit in its header the same way,
 // returns exhausted, and its caller reports the site here.

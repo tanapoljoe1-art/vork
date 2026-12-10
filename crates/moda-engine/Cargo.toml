@@ -17,7 +17,6 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 serde = { version = "1", features = ["derive"] }
 anyhow = "1"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
-base64 = "0.22"
 rustc-hash = "2"
 hashbrown = { version = "0.16", default-features = false }
 rayon = "1.12"
@@ -28,16 +27,13 @@ lyon_tessellation = "1"
 # Aligned (inside / outside) dashed or trimmed strokes: the centred stroke clipped
 # to the shape (tess::tessellator::clip_stroke_to_shape). Same pin as moda-scene.
 i_overlay = { version = "=9.0.0", default-features = false }
-moda-assets = { path = "../moda-assets", default-features = false }
+moda-assets = { path = "../moda-assets" }
 moda-scene = { path = "../moda-scene" }
 moda-color = { path = "../moda-color" }
 moda-shaders = { path = "../moda-shaders" }
+vork-scene = { path = "../vork-scene" }
 moda-text = { path = "../moda-text" }
 # Moda's text drawing (its GPU side and vector batch builder), ported once in vork as moda-text-draw.
 moda-text-draw = { path = "../moda-text-draw" }
 unicode-segmentation = "1"
 sysinfo = { version = "0.39.3", default-features = false, features = ["system"] }
-
-[features]
-default = ["native-io"]
-native-io = ["moda-assets/native-io"]

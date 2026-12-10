@@ -74,9 +74,110 @@ fn rigid_receipt(out: &Path) {
     fs::write(out.join("rigid_receipt.slang"), slang).expect("write Slang receipt offsets");
 }
 
+/// Generate bundled Slang module tables from the shared `libraries/modules.json` manifest.
+fn library_modules(out: &Path) {
+    use serde::Deserialize;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LibraryManifest {
+        #[serde(default)]
+        dir: Option<String>,
+        #[serde(default)]
+        root: Option<String>,
+        #[serde(default)]
+        modules: Vec<ModuleManifest>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ModuleManifest {
+        name: String,
+        #[serde(default)]
+        material: bool,
+        #[serde(default)]
+        exposure_input: Option<String>,
+    }
+
+    fn validate_relative(value: &str, label: &str, allow_slash: bool) {
+        assert!(!value.is_empty(), "{label} must not be empty");
+        assert!(
+            !value.starts_with('/') && !value.ends_with('/') && !value.contains(['\\', ':']),
+            "invalid {label}: {value:?}"
+        );
+        if !allow_slash {
+            assert!(!value.contains('/'), "{label} must be a single segment: {value:?}");
+        }
+        for segment in value.split('/') {
+            assert!(
+                !segment.is_empty() && !matches!(segment, "." | ".."),
+                "invalid {label}: {value:?}"
+            );
+        }
+    }
+
+    let path = "../../libraries/modules.json";
+    println!("cargo:rerun-if-changed={path}");
+    let manifest: BTreeMap<String, LibraryManifest> =
+        serde_json::from_slice(&fs::read(path).expect("read libraries/modules.json"))
+            .expect("parse libraries/modules.json");
+    let mut seen_modules = BTreeSet::new();
+    let mut arms = String::new();
+    let mut names = Vec::new();
+    for (library, entry) in &manifest {
+        validate_relative(library, "library name", false);
+        let dir = entry.dir.as_deref().unwrap_or(library);
+        validate_relative(dir, "library dir", true);
+        names.push(library.as_str());
+        let mut items = String::new();
+        if let Some(root) = &entry.root {
+            validate_relative(root, "root module", false);
+            assert!(seen_modules.insert(root.clone()), "duplicate bundled module {root:?}");
+            let source_suffix = format!("/../../libraries/{dir}/{root}.slang");
+            writeln!(
+                items,
+                "        Module {{ name: {root:?}, source: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {source_suffix:?})), material: false, exposure_input: None }},"
+            )
+            .unwrap();
+        }
+        for module in &entry.modules {
+            validate_relative(&module.name, "module name", true);
+            let full_name = format!("{library}/{}", module.name);
+            assert!(seen_modules.insert(full_name.clone()), "duplicate bundled module {full_name:?}");
+            let source_suffix = format!("/../../libraries/{dir}/{}.slang", module.name);
+            let exposure = match &module.exposure_input {
+                Some(input) => format!("Some({input:?})"),
+                None => "None".to_owned(),
+            };
+            writeln!(
+                items,
+                "        Module {{ name: {full_name:?}, source: include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {source_suffix:?})), material: {}, exposure_input: {exposure} }},",
+                module.material,
+            )
+            .unwrap();
+        }
+        let key_bytes = format!("{:?}", library.as_bytes());
+        writeln!(arms, "        {key_bytes} => &[\n{items}        ],").unwrap();
+    }
+    let generated = format!(
+        "// Generated from libraries/modules.json.\n\
+         const fn modules_for(library: &str) -> &'static [Module] {{\n\
+             match library.as_bytes() {{\n\
+         {arms}\
+                 _ => panic!(\"unknown library in libraries/modules.json\"),\n\
+             }}\n\
+         }}\n\
+         #[cfg(test)]\n\
+         const DECLARED_LIBRARY_NAMES: &[&str] = &{names:?};\n"
+    );
+    fs::write(out.join("library_modules.rs"), generated).expect("write library_modules.rs");
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(vork_switch_fixture)");
     let dir = Path::new(&env::var("OUT_DIR").unwrap()).to_path_buf();
+    library_modules(&dir);
     rigid_recipe(&dir);
     rigid_receipt(&dir);
     println!("cargo:rerun-if-changed=src/starter.json");

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """65 rate/destination contracts; requires FFmpeg. VORK_GPU selects a device (default: hardware)."""
 import argparse
+import concurrent.futures
 import csv
 from fractions import Fraction
 import hashlib
@@ -48,7 +49,7 @@ def metadata(path, rate, directory):
             assert frame.read_bytes().startswith(b'\x89PNG\r\n\x1a\n'), frame
 
 
-def run(binary, out):
+def run(binary, out, jobs=4):
     binary, out = binary.resolve(), out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     receipt = dict(protocol='exact-movie-rates-v1', passed=False, cells=[],
@@ -59,7 +60,10 @@ def run(binary, out):
     def save():
         (out / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
 
-    def cell(authored, kind, refused, collection, prefix=''):
+    # Keep total lavapipe threads within one CI job's 8-thread budget.
+    lp_threads = str(max(1, 8 // max(1, jobs)))
+
+    def cell(authored, kind, refused, prefix=''):
         rate = Fraction(authored)
         folder = out / (prefix + authored.replace('/', '_')) / kind
         folder.mkdir(parents=True, exist_ok=True)
@@ -90,7 +94,7 @@ def run(binary, out):
             start = time.monotonic()
             with (folder / 'stdout.log').open('w') as stdout, (folder / 'stderr.log').open('w') as stderr:
                 result = subprocess.run(command, stdout=stdout, stderr=stderr,
-                    env=dict(os.environ, LP_NUM_THREADS='4', VORK_NO_UPDATE_CHECK='1'), timeout=600)
+                    env=dict(os.environ, LP_NUM_THREADS=lp_threads, VORK_NO_UPDATE_CHECK='1'), timeout=600)
             row.update(exit=result.returncode, seconds=time.monotonic() - start)
             stderr = (folder / 'stderr.log').read_text()
             if refused:
@@ -112,17 +116,35 @@ def run(binary, out):
             row['passed'] = True
         except Exception as error:
             row.update(passed=False, error=str(error))
-        collection.append(row)
-        save()
-        print(json.dumps(row), flush=True)
+        return row
 
     with RATES.open() as stream:
         rates = list(csv.DictReader(stream, delimiter='\t'))
+    tasks = []
     for definition in rates:
         assert Fraction(definition['fps']) == Fraction(definition['reduced'])
         for kind in ('mp4', 'mov', 'png', 'webm', 'mkv'):
             refused = kind in ('webm', 'mkv') or (kind in ('mp4', 'mov') and definition['movie'] == 'refused')
-            cell(definition['fps'], kind, refused, receipt['cells'])
+            tasks.append((definition['fps'], kind, refused))
+    # Warm the shared shader cache with the first rendered cell before fanning out.
+    warm_index = next((i for i, (_, _, refused) in enumerate(tasks) if not refused), None)
+    results = [None] * len(tasks)
+    if warm_index is not None:
+        results[warm_index] = cell(*tasks[warm_index])
+        print(json.dumps(results[warm_index]), flush=True)
+    remaining = [i for i in range(len(tasks)) if i != warm_index]
+    if jobs <= 1:
+        for i in remaining:
+            results[i] = cell(*tasks[i])
+            print(json.dumps(results[i]), flush=True)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = {pool.submit(cell, *tasks[i]): i for i in remaining}
+            for future in concurrent.futures.as_completed(futures):
+                i = futures[future]
+                results[i] = future.result()
+                print(json.dumps(results[i]), flush=True)
+    receipt['cells'] = results
     receipt['passed'] = len(receipt['cells']) == 65 and all(r['passed'] for r in receipt['cells'])
     receipt['verdict'] = 'complete' if receipt['passed'] else 'failed'
     save()
@@ -133,8 +155,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
+    parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
-    return 0 if run(args.binary, args.out)['passed'] else 1
+    return 0 if run(args.binary, args.out, jobs=max(1, args.jobs))['passed'] else 1
 
 
 if __name__ == '__main__':

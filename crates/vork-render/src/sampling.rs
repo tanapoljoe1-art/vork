@@ -317,9 +317,9 @@ mod tests {
     fn path_filter_lookup_matches_blackman_harris_cdf() {
         let radius = vork_scene::v2::PathIntegrator::default().quality.film_filter.width;
         let table=path_filter_table(radius);
-        use sha2::Digest;
+        use crate::sha256::Sha256;
         let bytes: Vec<_> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(format!("{:x}", sha2::Sha256::digest(bytes)),
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)),
             "d59da0b8db22ab8b02925b65dcc53c18d309e0353f46d60eb7b47d9cfb01c6a3");
         let n=vork_slang::registry::PATH_FILTER_INTERVALS;
         let at=|i:usize| table[i];

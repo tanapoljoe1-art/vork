@@ -47,6 +47,7 @@ pub(crate) struct Mesh {
     id_count: u32,
     historical_attributes: bool,
     status_message: Option<String>,
+    has_point_velocity: bool,
 }
 /// One computed geometry's GPU bounds record, in u32 words. The host reads
 /// and the generated gather writes it only through these names (`wgsl`).
@@ -64,7 +65,13 @@ impl Bounds {
     pub(crate) const STATUS: u32 = 8;
     /// A pulled point draw's live vertex count (`PointDraws`).
     pub(crate) const POINT_VERTICES: u32 = 9;
-    const WORDS: u32 = 10;
+    /// A pulled point draw's live row count (for GPU adaptive LOD).
+    pub(crate) const LIVE_POINTS: u32 = 10;
+    /// Sub-tick shutter offset in seconds (f32 bits) for current simulated point pose.
+    const SHUTTER_ELAPSED: u32 = 11;
+    /// Sub-tick shutter offset in seconds (f32 bits) for previous simulated point pose.
+    const SHUTTER_PREVIOUS_ELAPSED: u32 = 12;
+    const WORDS: u32 = 13;
     pub(crate) const OVER_CAPACITY: u32 = 1;
     const NONFINITE: u32 = 2;
     const DUPLICATE_ID: u32 = 4;
@@ -80,7 +87,9 @@ impl Bounds {
     fn wgsl() -> String {
         [("BOUNDS_MIN", Self::MIN), ("BOUNDS_MAX", Self::MAX), ("BOUNDS_FLAGS", Self::FLAGS),
             ("BOUNDS_PREVIOUS_COUNT", Self::PREVIOUS_COUNT), ("BOUNDS_STATUS", Self::STATUS),
-            ("BOUNDS_POINT_VERTICES", Self::POINT_VERTICES), ("BOUNDS_OVER_CAPACITY", Self::OVER_CAPACITY),
+            ("BOUNDS_POINT_VERTICES", Self::POINT_VERTICES), ("BOUNDS_LIVE_POINTS", Self::LIVE_POINTS),
+            ("BOUNDS_SHUTTER_ELAPSED", Self::SHUTTER_ELAPSED), ("BOUNDS_SHUTTER_PREVIOUS_ELAPSED", Self::SHUTTER_PREVIOUS_ELAPSED),
+            ("BOUNDS_OVER_CAPACITY", Self::OVER_CAPACITY),
             ("BOUNDS_NONFINITE", Self::NONFINITE), ("BOUNDS_DUPLICATE_ID", Self::DUPLICATE_ID)]
             .map(|(name, value)| format!("const {name}:u32={value}u;\n")).concat()
     }
@@ -109,7 +118,7 @@ impl Mesh {
         names: &[String],
         buffers: &buffers::ProgramBuffers,
         historical_attributes: bool,
-        soft_visual: bool,
+        simulated_visual: bool,
     ) -> Result<Self> {
         let points = matches!(g.topology, v2::Topology::Points);
         let curves = matches!(g.topology, v2::Topology::Curves);
@@ -148,8 +157,21 @@ impl Mesh {
             .iter()
             .map(|&i| buffers.storage[i as usize].clone())
             .collect();
+        let point_velocity = points
+            .then(|| {
+                g.attributes
+                    .get("velocity")
+                    .filter(|name| buffers.bindings[*name].width == 3)
+                    .cloned()
+            })
+            .flatten();
         let history_sources: BTreeSet<_> = g.attributes.iter()
-            .filter(|(name,_)| historical_attributes || name.as_str()=="POSITION" || (!points && matches!(name.as_str(),"NORMAL"|"TANGENT")))
+            .filter(|(name,_)| {
+                historical_attributes
+                    || name.as_str() == "POSITION"
+                    || (point_velocity.is_some() && name.as_str() == "velocity")
+                    || (!points && matches!(name.as_str(),"NORMAL"|"TANGENT"))
+            })
             .map(|(_,buffer)|buffer.clone())
             .chain(g.widths.iter().cloned()).chain(g.count.iter().cloned()).chain(g.ids.iter().cloned()).chain(g.status.iter().map(|s| s.buffer.clone())).collect();
         let history_ranges: Vec<Vec<(u64,u64,u64)>> = pages.iter().map(|page| {
@@ -231,6 +253,15 @@ impl Mesh {
         let point_template=placed_points.then(|| {
             let mut words=vec![point_capacity,point_vertices];words.resize(2+point_capacity as usize*10,0);
             for vertex in &topology.unwrap().vertices[..point_vertices as usize] {words.extend(vertex.NORMAL.into_iter().chain(vertex.TEXCOORD_0).map(f32::to_bits));}
+            if draw.adaptive_point_lod {
+                let template = crate::points::adaptive_template();
+                let mut header = [0u32; crate::points::ADAPTIVE_LOD_HEADER_WORDS];
+                header[12..18].copy_from_slice(&template.lod_tris);
+                header[18..24].copy_from_slice(&template.lod_idx_start);
+                header[24..30].copy_from_slice(&template.lod_vtx_start);
+                words.extend_from_slice(&header);
+                words.resize(words.len() + point_capacity as usize, 0);
+            }
             words
         });
         if let Some(template)=&point_template {gpu_memory::storage_binding(&limits,"compact point geometry",template.len() as u64*4, "reduce the point pool size")?;}
@@ -239,7 +270,7 @@ impl Mesh {
         if !points && !curves {
             let mesh = topology.context("computed mesh requires retained topology")?;
             admit_triangle_incidents(&limits, count, mesh.indices.len() / 3, mesh.vertex_ids.len(),
-                if soft_visual { mesh.vertices.len() } else { 0 })?;
+                if simulated_visual { mesh.vertices.len() } else { 0 })?;
         }
         let mut incidents = vec![Vec::new(); if points || curves {0} else {count as usize}];
         if !points && !curves {
@@ -288,7 +319,7 @@ impl Mesh {
         } else {
             code.push_str("fn source_row(i:u32)->u32 {return i;}\n");
         }
-        if soft_visual {
+        if simulated_visual {
             let base = adjacency.len();
             for vertex in &topology.context("missing soft visual rest topology")?.vertices {
                 adjacency.extend(vertex.POSITION.into_iter().chain(vertex.NORMAL).chain(vertex.TANGENT).map(f32::to_bits));
@@ -349,6 +380,15 @@ impl Mesh {
             "fn position(i:u32)->vec3<f32> {{return {};}}",
             vector(position, if curves {"i"} else {"source_row(i)"})
         )?;
+        if let Some(velocity) = &point_velocity {
+            writeln!(
+                code,
+                "fn point_position(i:u32,previous:bool)->vec3<f32> {{var p=position(i);let sub_dt=bitcast<f32>(atomicLoad(&bounds[select(BOUNDS_SHUTTER_ELAPSED,BOUNDS_SHUTTER_PREVIOUS_ELAPSED,previous)]));if(sub_dt!=0.) {{let v={};if(finite3(v)) {{p+=v*sub_dt;}}}} return p;}}",
+                vector(velocity, "source_row(i)")
+            )?;
+        } else {
+            code.push_str("fn point_position(i:u32,previous:bool)->vec3<f32> {return position(i);}\n");
+        }
         if curves {
             writeln!(code,"fn diameter(i:u32)->f32 {{return {};}}",float(g.widths.as_ref().unwrap(),"i",0))?;
             code.push_str(include_str!("curves/positions_changed.wgsl"));
@@ -370,8 +410,11 @@ impl Mesh {
             writeln!(code,"if(index==0u) {{atomicMax(&bounds[BOUNDS_STATUS],{});}}",load(&status.buffer,"0u",0))?;
         }
         if draw.pulled_points {
-            let shape_indices = topology.unwrap().indices.len();
-            writeln!(code, "if(index==0u && !previous) {{atomicStore(&bounds[BOUNDS_POINT_VERTICES],live*{shape_indices}u);}}")?;
+            writeln!(code, "if(index==0u && !previous) {{atomicStore(&bounds[BOUNDS_LIVE_POINTS],live);}}")?;
+            if !draw.adaptive_point_lod {
+                let shape_indices = topology.unwrap().indices.len();
+                writeln!(code, "if(index==0u && !previous) {{atomicStore(&bounds[BOUNDS_POINT_VERTICES],live*{shape_indices}u);}}")?;
+            }
         }
         if curves {
             code.push_str("var p=curve_control(index);if(!finite4(p) || p.w<0.) {atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);p=vec4<f32>(0.);}
@@ -408,7 +451,7 @@ impl Mesh {
         }
         if let Some(ids)=g.ids.as_ref().filter(|_|identities) {
             let id=load(ids,"row",0);let width=float(g.widths.as_ref().unwrap(),"row",0);
-            writeln!(code,"if(previous) {{if(row<live) {{let o={pose_base}u+row*5u;let center=position(row);if(!finite3(center) || !finite_f32({width}) || {width}<0.) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} atomicStore(&identity[o],{id});atomicStore(&identity[o+1u],bitcast<u32>(center.x));atomicStore(&identity[o+2u],bitcast<u32>(center.y));atomicStore(&identity[o+3u],bitcast<u32>(center.z));atomicStore(&identity[o+4u],bitcast<u32>({width}));}} return;}} var prior_center=position(row);var prior_width={width};")?;
+            writeln!(code,"if(previous) {{if(row<live) {{let o={pose_base}u+row*5u;let center=point_position(row,true);if(!finite3(center) || !finite_f32({width}) || {width}<0.) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} atomicStore(&identity[o],{id});atomicStore(&identity[o+1u],bitcast<u32>(center.x));atomicStore(&identity[o+2u],bitcast<u32>(center.y));atomicStore(&identity[o+3u],bitcast<u32>(center.z));atomicStore(&identity[o+4u],bitcast<u32>({width}));}} return;}} var prior_center=point_position(row,false);var prior_width={width};")?;
             let saved = format!("{pose_base}u+(entry-1u)*5u");
             let read = format!("atomicLoad(&identity[{saved}])");
             let found = format!("let o={saved};prior_center=vec3<f32>(bitcast<f32>(atomicLoad(&identity[o+1u])),bitcast<f32>(atomicLoad(&identity[o+2u])),bitcast<f32>(atomicLoad(&identity[o+3u])));prior_width=bitcast<f32>(atomicLoad(&identity[o+4u]));");
@@ -420,7 +463,7 @@ impl Mesh {
         if placed_points {
             let guard="true";
             let diameter=float(g.widths.as_ref().unwrap(), "row", 0);
-            writeln!(code,"if({guard}) {{var pose=vec4<f32>(0.); if(row<live) {{let center=position(row);let diameter={diameter};if(finite3(center) && finite_f32(diameter) && diameter>=0.) {{pose=vec4<f32>(center,diameter);}}}} if(previous) {{point_poses[row*2u]=pose;}} else {{point_poses[row*2u+1u]=pose;")?;
+            writeln!(code,"if({guard}) {{var pose=vec4<f32>(0.); if(row<live) {{let center=point_position(row,previous);let diameter={diameter};if(finite3(center) && finite_f32(diameter) && diameter>=0.) {{pose=vec4<f32>(center,diameter);}}}} if(previous) {{point_poses[row*2u]=pose;}} else {{point_poses[row*2u+1u]=pose;")?;
             if identities {
                 code.push_str("point_poses[row*2u]=select(vec4<f32>(0.),vec4<f32>(prior_center,prior_width),row<live);\n");
             } else {
@@ -440,12 +483,12 @@ impl Mesh {
             let shape=topology.map_or(&[][..],|mesh|&mesh.vertices[..point_vertices as usize]);
             let (lo,hi)=if analytic {(-Vec3::ONE,Vec3::ONE)} else {shape.iter().fold((Vec3::splat(f32::INFINITY),Vec3::splat(f32::NEG_INFINITY)),|(lo,hi),v|(lo.min(Vec3::from(v.NORMAL)),hi.max(Vec3::from(v.NORMAL))))};
             let vector=|v:Vec3|format!("vec3<f32>({:?},{:?},{:?})",v.x,v.y,v.z);
-            writeln!(code,"if(row<live) {{let diameter={};let center=position(row);if(!finite_f32(diameter) || diameter<0. || !finite3(center) || !finite3(center+{}*diameter*0.5) || !finite3(center+{}*diameter*0.5)) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} else {{p=center;n=vec3<f32>(diameter,0.,0.);}}}}",float(g.widths.as_ref().unwrap(),"row",0),vector(lo),vector(hi))?;
+            writeln!(code,"if(row<live) {{let diameter={};let center=point_position(row,previous);if(!finite_f32(diameter) || diameter<0. || !finite3(center) || !finite3(center+{}*diameter*0.5) || !finite3(center+{}*diameter*0.5)) {{atomicOr(&bounds[BOUNDS_FLAGS],BOUNDS_NONFINITE);}} else {{p=center;n=vec3<f32>(diameter,0.,0.);}}}}",float(g.widths.as_ref().unwrap(),"row",0),vector(lo),vector(hi))?;
         } else {
             code.push_str("p=position(i);\n");
             if let Some(normal) = g.attributes.get("NORMAL") {
                 writeln!(code, "n={};", vector(normal, "row"))?;
-            } else if soft_visual {
+            } else if simulated_visual {
                 code.push_str(include_str!("soft_visual_frame.wgsl"));
             } else {
                 code.push_str("n=vec3<f32>(0.); for(var j=incidents[i];j<incidents[i+1u];j+=3u) {let a=position(incidents[j]);let b=position(incidents[j+1u]);let c=position(incidents[j+2u]);n+=cross(b-a,c-a);} if(dot(n,n)>0.) {n=normalize(n);} else {n=vec3<f32>(0.,1.,0.);}\n");
@@ -539,7 +582,7 @@ impl Mesh {
         // still overflow during reconstruction.
         let reduction = if points {
             let diameter=float(g.widths.as_ref().unwrap(), "row", 0);
-            format!("if(row<live) {{let center=position(row);let radius={diameter}*0.5;for(var c=0u;c<3u;c++) {{atomicMin(&bounds[BOUNDS_MIN+c],ordered(max(center[c]-radius,-3.402823466e+38)));atomicMax(&bounds[BOUNDS_MAX+c],ordered(min(center[c]+radius,3.402823466e+38)));}}}}")
+            format!("if(row<live) {{let center=point_position(row,previous);let radius={diameter}*0.5;for(var c=0u;c<3u;c++) {{atomicMin(&bounds[BOUNDS_MIN+c],ordered(max(center[c]-radius,-3.402823466e+38)));atomicMax(&bounds[BOUNDS_MAX+c],ordered(min(center[c]+radius,3.402823466e+38)));}}}}")
         } else {
             "if(row<live) {for(var c=0u;c<3u;c++) {atomicMin(&bounds[BOUNDS_MIN+c],ordered(p[c]));atomicMax(&bounds[BOUNDS_MAX+c],ordered(p[c]));}}".to_owned()
         };
@@ -628,6 +671,7 @@ impl Mesh {
             .attributes
             .get("POSITION")
             .into_iter()
+            .chain(point_velocity.iter())
             .chain(g.widths.iter())
             .chain(g.count.iter())
             .chain(g.status.iter().map(|s| &s.buffer))
@@ -636,6 +680,7 @@ impl Mesh {
         Ok(Self {
             historical_attributes,
             status_message: g.status.as_ref().map(|s| s.message.clone()),
+            has_point_velocity: point_velocity.is_some(),
             point_capacity: if placed_points {point_capacity} else {0},
             point_template,
             curve_attribute_bytes,
@@ -957,9 +1002,22 @@ pub(crate) fn evaluate(
     }
     let mut active = Vec::new();
     let mut receipts=Vec::new();
+    let mut sub_dts = Vec::with_capacity(frames.len());
     for (i, frame) in frames.iter().enumerate() {
-        let Some(frame) = frame else { continue };
+        let Some(frame) = frame else {
+            sub_dts.push((0.0f32, 0.0f32));
+            continue;
+        };
         let mesh = s.computed_geometry[i].as_ref().unwrap();
+        let (cur_sub_dt, prev_sub_dt) = if mesh.has_point_velocity {
+            (
+                compute.point_shutter_elapsed(&mesh.sources, time)?,
+                compute.point_shutter_elapsed(&mesh.sources, previous)?,
+            )
+        } else {
+            (0.0f32, 0.0f32)
+        };
+        sub_dts.push((cur_sub_dt, prev_sub_dt));
         let mut key = Vec::new();
         for n in &mesh.sources {
             key.extend(changes.stream_version(n).to_le_bytes());
@@ -968,16 +1026,39 @@ pub(crate) fn evaluate(
             compute.geometry_time_key(&mesh.sources,time)?.append(&mut key);
             compute.geometry_time_key(&mesh.sources,previous)?.append(&mut key);
         }
+        if mesh.has_point_velocity {
+            key.extend(cur_sub_dt.to_bits().to_le_bytes());
+            key.extend(prev_sub_dt.to_bits().to_le_bytes());
+        }
         let dirty =
             changes.changed(values::ChangeKey::ComputedGeometry(i), &key) || !frame.published.load(std::sync::atomic::Ordering::Relaxed);
         let mut geometry_key = Vec::new();
         for n in &mesh.position_sources {
             geometry_key.extend(changes.stream_version(n).to_le_bytes());
         }
+        if mesh.has_point_velocity {
+            geometry_key.extend(cur_sub_dt.to_bits().to_le_bytes());
+        }
         changes.changed(values::ChangeKey::ComputedPositions(i), &geometry_key);
         if dirty {
             active.push(i);
             encoder.copy_buffer_to_buffer(&frame.initial, 0, &frame.bounds, 0, frame.initial.size());
+            if cur_sub_dt != 0. || prev_sub_dt != 0. {
+                let words = [cur_sub_dt.to_bits(), prev_sub_dt.to_bits()];
+                let staging = init(
+                    &r.device,
+                    "point shutter elapsed",
+                    bytemuck::cast_slice(&words),
+                    wgpu::BufferUsages::COPY_SRC,
+                );
+                encoder.copy_buffer_to_buffer(
+                    &staging,
+                    0,
+                    &frame.bounds,
+                    Bounds::byte(Bounds::SHUTTER_ELAPSED),
+                    8,
+                );
+            }
             if let Some(identity)=&frame.identity {encoder.clear_buffer(identity,0,None);}
         }
     }
@@ -1036,6 +1117,7 @@ pub(crate) fn evaluate(
     }
     for &i in &active {
         let mesh = s.computed_geometry[i].as_ref().unwrap();
+        let (cur_sub_dt, prev_sub_dt) = sub_dts[i];
         let mut key = Vec::new();
         for n in &mesh.sources {
             key.extend(changes.stream_version(n).to_le_bytes());
@@ -1044,10 +1126,17 @@ pub(crate) fn evaluate(
             compute.geometry_time_key(&mesh.sources,time)?.append(&mut key);
             compute.geometry_time_key(&mesh.sources,previous)?.append(&mut key);
         }
+        if mesh.has_point_velocity {
+            key.extend(cur_sub_dt.to_bits().to_le_bytes());
+            key.extend(prev_sub_dt.to_bits().to_le_bytes());
+        }
         changes.changed(values::ChangeKey::ComputedGeometry(i), &key);
         let mut key = Vec::new();
         for n in &mesh.position_sources {
             key.extend(changes.stream_version(n).to_le_bytes());
+        }
+        if mesh.has_point_velocity {
+            key.extend(cur_sub_dt.to_bits().to_le_bytes());
         }
         changes.changed(values::ChangeKey::ComputedPositions(i), &key);
     }
@@ -1087,7 +1176,7 @@ fn decode(v:u32)->u32 {return select(~v,v^0x80000000u,(v&0x80000000u)!=0u);}
     if(index>=arrayLength(&addresses)) {return;}
     let base=addresses[index];
     for(var c=0u;c<6u;c++) {materials[base+c]=select(decode(bounds[c]),0u,bounds[0]==0xffffffffu);}
-    materials[base+6u]=bitcast<u32>(1.);
+    materials[base+6u]=select(bitcast<u32>(1.),0u,bounds[0]==0xffffffffu);
 }
 "#.replace("DISPATCH_WIDTH",&format!("{}u",width*64));
             let pipeline=crate::compute::pipeline_layout(r,&code,"computed bound publication",&[Some(true),Some(true),Some(false)],"main");
@@ -1134,6 +1223,7 @@ mod tests {
     fn oracle(mut value: Value, points: bool, time: f32) -> Value {
         value.as_object_mut().unwrap().remove("programs");
         value["materials"].as_object_mut().unwrap().remove("move");
+        value["materials"].as_object_mut().unwrap().remove("initialize");
         // Unreferenced stream geometry must not require an installed schedule.
         value["geometry"]["unused"] = json!({"topology":"points","attributes":{"POSITION":"p"},"widths":"width","count":"live"});
         value["buffers"]["p"]["data"] = json!([
@@ -1420,8 +1510,15 @@ void compute(ComputeContext c, Inputs i) {
         v2::replace_integrator(&mut physical, json!({"integrator":"path","samples":1,"denoiser":null}));
         physical["materials"]["m"] = json!({"program":"std/hair"});
         let physical = r.install(serde_json::from_value(physical)?, Path::new("."))?;
-        assert!(physical.objects.iter().any(|o| o.material_index[2] == 2));
-        physical.create_frame_slot(&r, Default::default())?;
+        assert!(physical.fibre.is_none());
+        assert!(physical.plan.draws.iter().any(|d| d.hair));
+        assert!(physical.draws.iter().any(|d| d.curves.is_some()));
+        assert!(physical.objects.iter().any(|o| o.material_index[1] == vork_slang::registry::PRIMITIVE_ID_STRAND));
+        assert!(physical.objects.iter().all(|o| o.material_index[2] == 0));
+        let mut physical_slot = physical.create_frame_slot(&r, Default::default())?;
+        assert!(physical_slot.deforms.iter().flatten().any(|d| d.curves.is_some()));
+        physical_slot.submit(&physical, &r, 0.125)?;
+        assert!(!physical_slot.collect(&r)?.rgba.is_empty());
         let moving = r.install(serde_json::from_value(value.clone())?, Path::new("."))?;
         let mut slot = moving.create_frame_slot(&r, Default::default())?;
         value.as_object_mut().unwrap().remove("programs");
@@ -1478,7 +1575,10 @@ void compute(ComputeContext c, Inputs i) {
                     } else {
                         assert_eq!(geometry.point_poses.as_ref().unwrap().size(),3*32);
                         let (capacity,shape_vertices)=geometry.point_domain.unwrap();
-                        assert_eq!(geometry.output.size,(2+u64::from(capacity)*10+u64::from(shape_vertices)*5)*4);
+                        let adaptive_words = if installed.draws[0].adaptive_point_lod {
+                            crate::points::ADAPTIVE_LOD_HEADER_WORDS as u64 + u64::from(capacity)
+                        } else { 0 };
+                        assert_eq!(geometry.output.size,(2+u64::from(capacity)*10+u64::from(shape_vertices)*5+adaptive_words)*4);
                         assert_eq!(installed.rays.as_ref().unwrap().instances.len(),3);
                     }
                     assert_eq!(geometry.previous_output.size,3*80);
@@ -1521,6 +1621,8 @@ void compute(ComputeContext c, Inputs i) {
         let mut value = scene(false);
         value["programs"]["move"]["schedule"] = json!("simulation");
         value["programs"]["initialize"] = value["programs"]["move"].clone();
+        value["materials"]["initialize"] = value["materials"]["move"].clone();
+        value["materials"]["initialize"]["program"] = json!("initialize");
         value["simulation"] = json!({"t0":0,"dt":0.125,"seed":0,"state":["p","color","uv","heat","width","live"],"init":["initialize"],"steps":["move"]});
         v2::replace_integrator(
             &mut value,
@@ -1747,6 +1849,8 @@ void compute(ComputeContext ctx,Inputs inputs) {
         value["materials"]["move"]["inputs"]["padding"]=json!({"buffer":"padding"});
         value["programs"]["move"]["schedule"]=json!("simulation");
         value["programs"]["initialize"]=value["programs"]["move"].clone();
+        value["materials"]["initialize"]=value["materials"]["move"].clone();
+        value["materials"]["initialize"]["program"]=json!("initialize");
         value["simulation"]=json!({"t0":0,"dt":0.125,"seed":0,"state":["p","color","uv","heat","width","live","padding"],"init":["initialize"],"steps":["move"]});
         v2::replace_integrator(&mut value,json!({"integrator":"raster","samples":1,"fast_gi":null,"reflections":"environment"}));
         let s=r.install(serde_json::from_value(value)?,Path::new("."))?;
@@ -1901,6 +2005,206 @@ void compute(ComputeContext ctx,Inputs inputs) {
                 ensure!(format!("{err:#}").contains(message), "{err:#}");
             }
         }
+        Ok(())
+    }
+
+    /// Issue #6096: velocity-carrying simulated points, recorded point takes, and
+    /// instanced simulated particles must extrapolate smoothly across sub-tick
+    /// shutter samples, while non-simulated install-only points must stay fixed.
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn velocity_shutter_interpolates_live_points_point_takes_and_instanced_particles() -> Result<()> {
+        let r = crate::test_renderer()?;
+        // 1. Live simulation with both a simulated point cloud AND an unrelated install-only
+        //    point cloud carrying velocity: at t = 0.375 (dt = 1/4, tick 1, elapsed = 0.125),
+        //    only the simulation-written cloud moves to p(1) + v * 0.125 = (-1 + 1 + 0.5) = 0.5.
+        let mut live_sim = json!({
+            "version": 2,
+            "render": {
+                "resolution": [64, 16], "fps": 4, "duration": 1.0,
+                "background": [0, 0, 0],
+                "motion_blur": {"shutter": 0.5, "position": "center"}
+            },
+            "buffers": {
+                "sim_p": {"type": "vec3", "data": [[-1.0, 0.0, 0.0]]},
+                "sim_v": {"type": "vec3", "data": [[4.0, 0.0, 0.0]]},
+                "sim_w": {"type": "f32", "data": [0.16]},
+                "sim_live": {"type": "u32", "data": [1]},
+                "static_p": {"type": "vec3", "data": [[0.0, 0.5, 0.0]]},
+                "static_v": {"type": "vec3", "data": [[4.0, 0.0, 0.0]]},
+                "static_w": {"type": "f32", "data": [0.16]}
+            },
+            "programs": {
+                "step": {
+                    "schedule": "simulation", "dispatch": 1,
+                    "source": "struct Inputs {}; void compute(ComputeContext ctx, Inputs i) { p_store(0u, p_load(0u) + float3(4.0 * ctx.dt, 0.0, 0.0)); v_store(0u, float3(4.0, 0.0, 0.0)); w_store(0u, 0.16); live_store(0u, 1u); }"
+                },
+                "seed": {
+                    "schedule": "install", "dispatch": 1,
+                    "source": "struct Inputs {}; void compute(ComputeContext ctx, Inputs i) { p_store(0u, float3(0.0, 0.5, 0.0)); v_store(0u, float3(4.0, 0.0, 0.0)); w_store(0u, 0.16); }"
+                }
+            },
+            "materials": {
+                "step": {"program": "step", "inputs": {"p": {"buffer": "sim_p"}, "v": {"buffer": "sim_v"}, "w": {"buffer": "sim_w"}, "live": {"buffer": "sim_live"}}},
+                "seed": {"program": "seed", "inputs": {"p": {"buffer": "static_p"}, "v": {"buffer": "static_v"}, "w": {"buffer": "static_w"}}},
+                "glow": {"inputs": {"base_color": [1, 1, 1], "emission_color": [1, 1, 1], "emission_luminance": 8.0}}
+            },
+            "simulation": {"t0": 0, "dt": "1/4", "seed": 1, "state": ["sim_p", "sim_v", "sim_w", "sim_live"], "init": ["step"], "steps": ["step"]},
+            "geometry": {
+                "sim_pts": {"topology": "points", "attributes": {"POSITION": "sim_p", "velocity": "sim_v"}, "widths": "sim_w", "count": "sim_live"},
+                "static_pts": {"topology": "points", "attributes": {"POSITION": "static_p", "velocity": "static_v"}, "widths": "static_w"}
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 1.0}}},
+                {"type": "mesh", "name": "sim_pts", "geometry": "sim_pts", "materials": ["glow"]},
+                {"type": "mesh", "name": "static_pts", "geometry": "static_pts", "materials": ["glow"]}
+            ]
+        });
+        v2::replace_integrator(&mut live_sim, json!({"integrator": "raster", "samples": 8, "denoiser": null}));
+        let installed = r.install(v2::from_test_value(live_sim)?, Path::new("."))?;
+        let compute = installed.compute.as_ref().unwrap();
+        let req_mid = vork_time::Request::Numeric(0.375);
+        assert!(
+            (compute.point_shutter_elapsed(&["sim_p".into(), "sim_v".into()], &req_mid)? - 0.125).abs() < 1e-6,
+            "simulated points must receive sub-tick elapsed offset"
+        );
+        assert_eq!(
+            compute.point_shutter_elapsed(&["static_p".into(), "static_v".into()], &req_mid)?,
+            0.0,
+            "install-only points must not borrow an unrelated simulation's sub-tick offset"
+        );
+        // Render at t = 0.25 with shutter = 0.5 (span = [0.1875, 0.3125] -> x in [-0.25, +0.25]).
+        // Ortho camera has ortho_scale = 1.0 across width 64 (x in [-0.5, +0.5]).
+        // A radius-0.08 sphere frozen at x = 0 covers only pixels [27..37]; pixels 20 (x=-0.1875)
+        // and 44 (x=+0.1875) are strictly dark without sub-tick velocity and lit with it.
+        let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        slot.submit(&installed, &r, 0.25)?;
+        let img = slot.collect(&r)?.linear_rgba.unwrap();
+        let row = 8 * 64;
+        let left_lit = img[row + 20][0];
+        let right_lit = img[row + 44][0];
+        assert!(
+            left_lit > 0.1 && right_lit > 0.1,
+            "live point shutter must smear across both sides of tick 1 (left={left_lit}, right={right_lit})"
+        );
+
+        // 2. Recorded point take (no live simulation) with velocity column:
+        //    must smear across [0.1875, 0.3125] just like the live simulation,
+        //    and clamp elapsed to 0 past the last recorded tick.
+        let dir = tempfile::tempdir()?;
+        let take_path = dir.path().join("rain.vtake");
+        let mut writer = vork_take::Writer::new(dir.path(), "g".into())?;
+        writer.set_clock("rain", vork_take::Clock { t0: vork_time::Time::ZERO, dt: vork_time::Time::new(1, 4)? })?;
+        let pos_arr = vork_take::Array { scalar: vork_take::Scalar::F32, components: 3, count: 1, semantic: "POSITION".into() };
+        let vel_arr = vork_take::Array { scalar: vork_take::Scalar::F32, components: 3, count: 1, semantic: "velocity".into() };
+        let wid_arr = vork_take::Array { scalar: vork_take::Scalar::F32, components: 1, count: 1, semantic: "widths".into() };
+        for (tick, x) in [(0i64, -1.0f32), (1, 0.0), (2, 1.0)] {
+            writer.append(
+                "rain",
+                vork_time::Time::new(tick, 4)?,
+                vork_take::Topology::Points,
+                &[
+                    (pos_arr.clone(), bytemuck::cast_slice(&[x, 0.0f32, 0.0])),
+                    (vel_arr.clone(), bytemuck::cast_slice(&[4.0f32, 0.0, 0.0])),
+                    (wid_arr.clone(), bytemuck::cast_slice(&[0.16f32])),
+                ],
+            )?;
+        }
+        writer.publish(&take_path)?;
+        let mut take_scene = json!({
+            "version": 2,
+            "render": {
+                "resolution": [64, 16], "fps": 4, "duration": 1.0,
+                "background": [0, 0, 0],
+                "motion_blur": {"shutter": 0.5, "position": "center"}
+            },
+            "buffers": {
+                "p": {"type": "vec3", "dims": [1, 1, 1]},
+                "v": {"type": "vec3", "dims": [1, 1, 1]},
+                "w": {"type": "f32", "dims": [1, 1, 1]}
+            },
+            "materials": {
+                "glow": {"inputs": {"base_color": [1, 1, 1], "emission_color": [1, 1, 1], "emission_luminance": 8.0}}
+            },
+            "geometry": {
+                "rain": {
+                    "topology": "points",
+                    "take": take_path.file_name().unwrap().to_str().unwrap(),
+                    "generation": "g",
+                    "output": "rain",
+                    "attributes": {"POSITION": "p", "velocity": "v"},
+                    "widths": "w"
+                }
+            },
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 1.0}}},
+                {"type": "mesh", "name": "rain", "geometry": "rain", "materials": ["glow"]}
+            ]
+        });
+        v2::replace_integrator(&mut take_scene, json!({"integrator": "raster", "samples": 8, "denoiser": null}));
+        let take_installed = r.install(v2::from_test_value(take_scene)?, dir.path())?;
+        let mut take_slot = take_installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        take_slot.submit(&take_installed, &r, 0.25)?;
+        let take_img = take_slot.collect(&r)?.linear_rgba.unwrap();
+        let take_left = take_img[row + 20][0];
+        let take_right = take_img[row + 44][0];
+        assert!(
+            take_left > 0.1 && take_right > 0.1,
+            "recorded point take shutter must smear across both sides of tick 1 (left={take_left}, right={take_right})"
+        );
+
+        // 3. Instanced simulated particle geometry (the `geometry:` control on sim/particles):
+        //    must also extrapolate along `velocity` across sub-tick shutter samples.
+        let mut inst_sim = json!({
+            "version": 2,
+            "render": {
+                "resolution": [64, 16], "fps": 4, "duration": 1.0,
+                "background": [0, 0, 0],
+                "motion_blur": {"shutter": 0.5, "position": "center"}
+            },
+            "buffers": {
+                "quad_p": {"type": "vec3", "data": [[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]]},
+                "quad_i": {"type": "u32", "data": [0, 1, 2, 0, 2, 3]},
+                "sim_p": {"type": "vec3", "data": [[-1.0, 0.0, 0.0]]},
+                "sim_v": {"type": "vec3", "data": [[4.0, 0.0, 0.0]]},
+                "sim_s": {"type": "vec3", "data": [[0.16, 0.16, 0.16]]},
+                "sim_live": {"type": "u32", "data": [1]},
+                "sim_id": {"type": "u32", "data": [1]}
+            },
+            "geometry": {
+                "quad": {"attributes": {"POSITION": "quad_p"}, "indices": "quad_i"}
+            },
+            "programs": {
+                "step": {
+                    "schedule": "simulation", "dispatch": 1,
+                    "source": "struct Inputs {}; void compute(ComputeContext ctx, Inputs i) { p_store(0u, p_load(0u) + float3(4.0 * ctx.dt, 0.0, 0.0)); v_store(0u, float3(4.0, 0.0, 0.0)); s_store(0u, float3(0.16)); live_store(0u, 1u); id_store(0u, 1u); }"
+                }
+            },
+            "materials": {
+                "step": {"program": "step", "inputs": {"p": {"buffer": "sim_p"}, "v": {"buffer": "sim_v"}, "s": {"buffer": "sim_s"}, "live": {"buffer": "sim_live"}, "id": {"buffer": "sim_id"}}},
+                "glow": {"inputs": {"base_color": [1, 1, 1], "emission_color": [1, 1, 1], "emission_luminance": 8.0}}
+            },
+            "simulation": {"t0": 0, "dt": "1/4", "seed": 1, "state": ["sim_p", "sim_v", "sim_s", "sim_live", "sim_id"], "init": ["step"], "steps": ["step"]},
+            "nodes": [
+                {"type": "camera", "name": "cam", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 1.0}}},
+                {"type": "mesh", "name": "inst_pts", "geometry": "quad", "materials": ["glow"],
+                 "instances": {"attributes": {"TRANSLATION": "sim_p", "SCALE": "sim_s", "velocity": "sim_v"}, "count": "sim_live", "ids": "sim_id"}}
+            ]
+        });
+        v2::replace_integrator(&mut inst_sim, json!({"integrator": "raster", "samples": 8, "denoiser": null}));
+        let inst_installed = r.install(v2::from_test_value(inst_sim)?, Path::new("."))?;
+        let mut inst_slot = inst_installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        inst_slot.submit(&inst_installed, &r, 0.25)?;
+        let inst_img = inst_slot.collect(&r)?.linear_rgba.unwrap();
+        let inst_left = inst_img[row + 20][0];
+        let inst_right = inst_img[row + 44][0];
+        assert!(
+            inst_left > 0.1 && inst_right > 0.1,
+            "instanced simulated particle shutter must smear across both sides of tick 1 (left={inst_left}, right={inst_right})"
+        );
         Ok(())
     }
 }

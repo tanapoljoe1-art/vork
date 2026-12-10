@@ -123,6 +123,292 @@ pub(crate) fn reflection_read_entries()->Vec<wgpu::BindGroupLayoutEntry> {
     vec![hit_buffers_entry(0,wgpu::ShaderStages::COMPUTE),crate::passes::reflections::record_fields_entry(1,true)]
 }
 
+/// Group 0 for per-material secondary `hit_program_eval`: scene globals plus `ray_alpha`.
+pub(crate) fn hit_eval_global_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let mut entries = pipelines::global_entries();
+    entries.push(pipelines::buffer_entry(11, compute, wgpu::BufferBindingType::Storage { read_only: true }));
+    for e in &mut entries {
+        e.visibility = compute;
+    }
+    entries
+}
+
+/// Group 4 shared by GI/reflections wavefront stages and `hit_program_eval` (and Group 0 of `hit_eval_scatter`).
+pub(crate) fn hit_eval_wavefront_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let mut config = pipelines::buffer_entry(0, compute, wgpu::BufferBindingType::Uniform);
+    if let wgpu::BindingType::Buffer { has_dynamic_offset, .. } = &mut config.ty {
+        *has_dynamic_offset = true;
+    }
+    vec![
+        config,
+        pipelines::buffer_entry(1, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(2, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(3, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(4, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+    ]
+}
+
+/// Group 0 for `hit_eval_prefix` (`reset`, `prefix`, `prepare_continue`): holds `hit_eval_args`
+/// separately from Group 4 so `dispatch_workgroups_indirect` never conflicts with STORAGE_READ_WRITE.
+pub(crate) fn hit_eval_prefix_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    vec![
+        pipelines::buffer_entry(0, compute, wgpu::BufferBindingType::Uniform),
+        pipelines::buffer_entry(1, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(2, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+    ]
+}
+
+pub(crate) fn hit_eval_global_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
+    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("secondary hit_program_eval globals"),
+        entries: &hit_eval_global_entries(),
+    })
+}
+
+pub(crate) fn hit_eval_wavefront_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
+    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("secondary hit wavefront buffers"),
+        entries: &hit_eval_wavefront_entries(),
+    })
+}
+
+pub(crate) fn hit_eval_prefix_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
+    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("secondary hit wavefront prefix buffers"),
+        entries: &hit_eval_prefix_entries(),
+    })
+}
+
+/// Group 0 for shipped `hit_eval_gi_resolve`.
+pub(crate) fn hit_eval_gi_resolve_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let mut sources = pipelines::buffer_entry(3, compute, wgpu::BufferBindingType::Uniform);
+    if let wgpu::BindingType::Buffer { has_dynamic_offset, .. } = &mut sources.ty {
+        *has_dynamic_offset = true;
+    }
+    vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: compute,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba32Float,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: compute,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: wgpu::TextureFormat::Rgba32Float,
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: compute,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        sources,
+        pipelines::buffer_entry(4, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(5, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(6, compute, wgpu::BufferBindingType::Uniform),
+        pipelines::buffer_entry(7, compute, wgpu::BufferBindingType::Storage { read_only: true }),
+        pipelines::buffer_entry(8, compute, wgpu::BufferBindingType::Storage { read_only: true }),
+        pipelines::buffer_entry(9, compute, wgpu::BufferBindingType::Storage { read_only: true }),
+    ]
+}
+
+pub(crate) fn hit_eval_gi_resolve_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
+    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("secondary hit wavefront GI resolve"),
+        entries: &hit_eval_gi_resolve_entries(),
+    })
+}
+
+/// Group 0 for shipped `hit_eval_refl_resolve`.
+pub(crate) fn hit_eval_refl_resolve_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
+    let compute = wgpu::ShaderStages::COMPUTE;
+    let mut dispatch = pipelines::buffer_entry(1, compute, wgpu::BufferBindingType::Uniform);
+    if let wgpu::BindingType::Buffer { has_dynamic_offset, .. } = &mut dispatch.ty {
+        *has_dynamic_offset = true;
+    }
+    vec![
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: compute,
+            ty: wgpu::BindingType::StorageTexture {
+                access: wgpu::StorageTextureAccess::WriteOnly,
+                format: crate::passes::reflections::OUTPUT_FORMAT,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+            },
+            count: None,
+        },
+        dispatch,
+        pipelines::buffer_entry(2, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+        pipelines::buffer_entry(3, compute, wgpu::BufferBindingType::Uniform),
+        pipelines::buffer_entry(4, compute, wgpu::BufferBindingType::Storage { read_only: true }),
+        pipelines::buffer_entry(5, compute, wgpu::BufferBindingType::Storage { read_only: true }),
+        pipelines::buffer_entry(6, compute, wgpu::BufferBindingType::Uniform),
+        pipelines::buffer_entry(7, compute, wgpu::BufferBindingType::Storage { read_only: false }),
+    ]
+}
+
+pub(crate) fn hit_eval_refl_resolve_layout(d: &wgpu::Device) -> wgpu::BindGroupLayout {
+    d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("secondary hit wavefront reflections resolve"),
+        entries: &hit_eval_refl_resolve_entries(),
+    })
+}
+
+pub(crate) struct WavefrontBuffers {
+    pub(crate) config_stride: u32,
+    pub(crate) prefix_bind: wgpu::BindGroup,
+    pub(crate) wf_bind: wgpu::BindGroup,
+    pub(crate) eval_globals: wgpu::BindGroup,
+    pub(crate) eval_hits: wgpu::BindGroup,
+    pub(crate) args: wgpu::Buffer,
+    pub(crate) config: wgpu::Buffer,
+    pub(crate) requests: wgpu::Buffer,
+    pub(crate) bins: wgpu::Buffer,
+    pub(crate) pending: wgpu::Buffer,
+}
+
+pub(crate) fn secondary_wavefront_max_hits(d: &wgpu::Device) -> u32 {
+    let base: u32 = if d.adapter_info().backend == wgpu::Backend::Metal {
+        65_536
+    } else {
+        262_144
+    };
+    let planes = u64::from(crate::programs::hit_transfer_planes());
+    let limit = d.limits().max_storage_buffer_binding_size.min(d.limits().max_buffer_size);
+    let max_by_limit = (limit / (planes * 16)).min(u64::from(base)) as u32;
+    max_by_limit.max(4096)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn secondary_wavefront_buffers(
+    d: &wgpu::Device,
+    s: &InstalledScene,
+    frame_rays: &FrameRays,
+    uniform: &wgpu::Buffer,
+    objects: &wgpu::Buffer,
+    lights: &wgpu::Buffer,
+    cluster_config: &wgpu::Buffer,
+    cluster_lights: &wgpu::Buffer,
+    light_tree: &wgpu::Buffer,
+    max_hits: u32,
+    pixel_slots: u32,
+    pending_vec4s: u32,
+    extra_pending_vec4s: u32,
+    has_continue: bool,
+) -> Result<WavefrontBuffers> {
+    let authored_bins = u32::try_from(s.hit_eval_units.len())?;
+    let total_bins = authored_bins + 1;
+    let stride = d.limits().min_uniform_buffer_offset_alignment.max(16);
+    let words_per_entry = (stride as usize) / 4;
+    let mut config_words = vec![0u32; (authored_bins as usize + 1) * words_per_entry];
+    config_words[0..4].copy_from_slice(&[0, max_hits, total_bins, pixel_slots]);
+    for b in 0..authored_bins {
+        let at = (b as usize + 1) * words_per_entry;
+        config_words[at..at + 4].copy_from_slice(&[b + 1, max_hits, total_bins, pixel_slots]);
+    }
+    let config = crate::init(
+        d,
+        "secondary hit wavefront config",
+        bytemuck::cast_slice(&config_words),
+        wgpu::BufferUsages::UNIFORM,
+    );
+    let requests_bytes = u64::from(max_hits) * 4 * 16;
+    let bins_words = 3u64
+        + 3 * u64::from(total_bins)
+        + u64::from(max_hits)
+        + u64::from(pixel_slots)
+        + if has_continue { u64::from(max_hits) } else { 0 };
+    let bins_bytes = bins_words * 4;
+    let transfer_bytes = u64::from(max_hits) * u64::from(crate::programs::hit_transfer_planes()) * 16;
+    let pending_bytes = (u64::from(max_hits) * u64::from(pending_vec4s) + u64::from(extra_pending_vec4s)) * 16;
+    let args_bytes = (8 + 4 * u64::from(total_bins)) * 4;
+
+    let limits = d.limits();
+    crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront transfer", transfer_bytes, "reduce resolution")?;
+    crate::gpu_memory::storage_binding(&limits, "secondary hit wavefront pending", pending_bytes, "reduce resolution")?;
+
+    let requests = s.transients.buffer(d, "secondary hit wavefront requests", requests_bytes, wgpu::BufferUsages::STORAGE);
+    let bins = s.transients.buffer(d, "secondary hit wavefront bins", bins_bytes, wgpu::BufferUsages::STORAGE);
+    let transfer = s.transients.buffer(d, "secondary hit wavefront transfer", transfer_bytes, wgpu::BufferUsages::STORAGE);
+    let pending = s.transients.buffer(d, "secondary hit wavefront pending", pending_bytes, wgpu::BufferUsages::STORAGE);
+    let args = s.transients.buffer(
+        d,
+        "secondary hit wavefront indirect args",
+        args_bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+    );
+
+    let config_binding = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+        buffer: &config,
+        offset: 0,
+        size: std::num::NonZeroU64::new(16),
+    });
+    let prefix_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("secondary hit wavefront prefix"),
+        layout: &hit_eval_prefix_layout(d),
+        entries: &[
+            entry(0, config_binding.clone()),
+            entry(1, bins.as_entire_binding()),
+            entry(2, args.as_entire_binding()),
+        ],
+    });
+    let wf_bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("secondary hit wavefront buffers"),
+        layout: &hit_eval_wavefront_layout(d),
+        entries: &[
+            entry(0, config_binding),
+            entry(1, requests.as_entire_binding()),
+            entry(2, bins.as_entire_binding()),
+            entry(3, transfer.as_entire_binding()),
+            entry(4, pending.as_entire_binding()),
+        ],
+    });
+    let installed_rays = s.rays.as_ref().context("secondary wavefront needs installed rays")?;
+    let mut global_entries = pipelines::ray_globals(s, uniform, objects, lights, cluster_config, cluster_lights, light_tree);
+    global_entries.push(entry(11, installed_rays.alpha.as_entire_binding()));
+    let eval_globals = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("secondary hit_program_eval globals"),
+        layout: &hit_eval_global_layout(d),
+        entries: &global_entries,
+    });
+    let geometry = frame_rays.hit_bindings();
+    let eval_hits = d.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("secondary hit_program_eval hit buffers"),
+        layout: &hits_layout(d),
+        entries: &[entry(0, wgpu::BindingResource::BufferArray(&geometry))],
+    });
+    Ok(WavefrontBuffers {
+        config_stride: stride,
+        prefix_bind,
+        wf_bind,
+        eval_globals,
+        eval_hits,
+        args,
+        config,
+        requests,
+        bins,
+        pending,
+    })
+}
+
 
 /// Raster geometry buffers double as BLAS inputs only in scenes that trace rays.
 pub(crate) fn geometry_usage(rays: bool) -> wgpu::BufferUsages {
@@ -231,7 +517,7 @@ fn hit_record(
         positions,
         base,
         // HIT_TRIANGLE_ADDRESS, by the points field below.
-        if draw.pulled_points { (draw.indices.size() / 4) as u32 } else { stride },
+        if draw.adaptive_point_lod { u32::MAX } else if draw.pulled_points { (draw.indices.size() / 4) as u32 } else { stride },
         indices,
         (draw.index_offset / 4) as u32,
         attributes,
@@ -675,8 +961,13 @@ pub(crate) fn blas_triangle_budget(limits: &wgpu::Limits) -> u32 {
         .min(u64::from(u32::MAX / 3)) as u32
 }
 
+fn draw_no_duplicate(draw: &install::Draw, material: &Material) -> bool {
+    draw.ray_nonopaque || !material.opaque_blocker || material.medium_boundary || material.subsurface
+}
+
 fn triangles(
     alpha_tested: bool,
+    no_duplicate: bool,
     vertex_count: u32,
     index_count: u32,
 ) -> wgpu::BlasTriangleGeometrySizeDescriptor {
@@ -685,14 +976,17 @@ fn triangles(
         vertex_count,
         index_format: Some(wgpu::IndexFormat::Uint32),
         index_count: Some(index_count),
-        // Alpha-tested draws yield candidates the shaders test against the
-        // material cutoff. Object-filtered queries can also force opaque
-        // triangles to become candidates; require single delivery in both cases.
+        // Alpha-tested draws and non-idempotent candidate surfaces (thin/null
+        // sheets, medium boundaries, subsurface reservoirs) require single
+        // delivery. Pure opaque blockers omit NO_DUPLICATE_ANY_HIT_INVOCATION
+        // so backends can enable spatial splits (SBVH).
         flags: if alpha_tested {
             wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION
-        } else {
+        } else if no_duplicate {
             wgpu::AccelerationStructureGeometryFlags::OPAQUE
                 | wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION
+        } else {
+            wgpu::AccelerationStructureGeometryFlags::OPAQUE
         },
     }
 }
@@ -766,9 +1060,6 @@ pub(crate) struct Rays {
     /// Per draw; None for deformed draws, whose BLAS are frame-private.
     blas: Vec<Option<wgpu::Blas>>,
     hit_record_words: Vec<Option<u32>>,
-    /// Primitives every TLAS instance's BLAS holds, summed: what one ray query
-    /// can deliver as candidates (see candidate_allowance).
-    candidate_primitives: u64,
     edited_slots: std::collections::HashMap<usize, [Option<usize>; 3]>,
     visibility_groups: Vec<VisibilityGroup>,
     walk_slots: Vec<(usize,u32)>,
@@ -781,8 +1072,8 @@ pub(crate) struct Rays {
     pub(crate) instances: Vec<(usize,u32)>,
     /// Every frame slot uses the installed topology and descriptor ABI.
     placement_pipeline: crate::gpu_tlas::Pipelines,
-    /// Per draw: candidates are alpha-tested (non-opaque BLAS geometry).
-    alpha_tested: Vec<bool>,
+    /// Per draw: `(alpha_tested, no_duplicate_any_hit)` for deformed BLAS geometry.
+    alpha_tested: Vec<(bool, bool)>,
     shadow_solids: Vec<bool>,
     shadow_bounds: Option<crate::shadow_containment::Plan>,
     pub(crate) alpha: wgpu::Buffer,
@@ -794,6 +1085,7 @@ pub(crate) struct Rays {
 /// be static; simulation writers cannot create an implicit read/write AS cycle.
 pub(crate) struct ComputeSnapshot {
     pub has_curves: bool,
+    pub has_hidden_colliders: bool,
     pub objects: wgpu::Buffer,
     pub rays: Rays,
     pub tlas: wgpu::Tlas,
@@ -801,6 +1093,8 @@ pub(crate) struct ComputeSnapshot {
 impl ComputeSnapshot {
     pub(crate) fn new(r:&Renderer,filters:&[vork_slang::QueryFilter],source:&vork_scene::v2::Scene,nodes:&[install::EvalNode],roots:&[install::MeshRoot],draws:&[install::Draw],objects:&[Object],materials:&[Material],integrator:&vork_scene::Integrator)->Result<Self> {
         let mut selected=Vec::new();
+        let mut hidden_objects=std::collections::BTreeSet::new();
+        let mut matched_objects=std::collections::BTreeSet::new();
         let solids=crate::passes::path::solids(draws,roots,materials)?;
         let absorbing:std::collections::BTreeSet<_>=draws.iter().filter(|d|d.implicit.is_none() && materials[d.material].solid_absorption)
             .flat_map(|d|d.instances.clone()).filter_map(|object|solids.owners.get(object as usize).copied().filter(|&id|id!=u32::MAX)).collect();
@@ -810,7 +1104,7 @@ impl ComputeSnapshot {
                 let public=record.opacity[1] as u32;
                 // An animated mask may enter any category; only exact identity
                 // proves that a changing object is outside the read set.
-                let reads=filters.iter().any(|f|f.mask!=0 && f.object.is_none_or(|id|id==public));
+                let reads=filters.iter().any(|f|(f.mask!=0 || f.include_hidden) && f.object.is_none_or(|id|id==public));
                 if !reads {continue;}
                 let node=&nodes[roots[object as usize].node];
                 ensure!(!node.dynamic && !draw.evaluated() && !crate::compute::places_instances(source,&node.node),
@@ -820,15 +1114,33 @@ impl ComputeSnapshot {
                 // Match transport's installed mask, including its auxiliary
                 // opaque/solid categories, without evaluating a hit material.
                 let determinant=record.model.determinant();
-                let mut mask=if determinant==0. || !determinant.is_finite() || !record.model.is_finite() {0} else {record.metadata[1]};
+                let valid_transform=determinant!=0. && determinant.is_finite() && record.model.is_finite();
+                let mut mask=if !valid_transform {0} else {record.metadata[1] & 255};
                 if gi_occluder(draw, &materials[draw.material], false) && mask&constants::RAY_DIFFUSE!=0 {mask|=constants::RAY_GI_OCCLUDER;}
                 if solids.owners.get(object as usize).is_some_and(|id|absorbing.contains(id)) && mask&constants::RAY_SHADOW!=0 {mask|=constants::RAY_SHADOW_SOLID;}
-                if filters.iter().any(|f|f.mask as u32&mask!=0 && f.object.is_none_or(|id|id==public)) {
+                let matched_visible=filters.iter().any(|f|f.mask as u32&mask!=0 && f.object.is_none_or(|id|id==public));
+                let matched_hidden=valid_transform && mask==0
+                    && filters.iter().any(|f|f.include_hidden && f.object==Some(public));
+                if matched_visible || matched_hidden {
                     selected.push((draw_id,object));
+                    matched_objects.insert(public);
+                    if matched_hidden {hidden_objects.insert(object);}
                 }
             }
         }
-        let rays=Rays::new(r,draws,&selected,objects,&[],true,false,materials,integrator,integrator.path().map(|p| p.quality.film_filter.width),&[],&[],&[],&[],false,None)?;
+        let unmatched_colliders:std::collections::BTreeSet<u32>=filters.iter()
+            .filter(|f|f.include_hidden)
+            .filter_map(|f|f.object)
+            .filter(|id|!matched_objects.contains(id))
+            .collect();
+        for id in unmatched_colliders {
+            crate::warnings::dropped(
+                "particle_collider_unmatched",
+                serde_json::json!({"object": id}),
+                format!("warning: sim/particles collider object {id} matched zero static collider meshes; assign pass_index {id} to a static mesh with non-zero scale"),
+            );
+        }
+        let rays=Rays::new(r,draws,&selected,objects,&[],true,false,false,materials,integrator,integrator.path().map(|p| p.quality.film_filter.width),&[],&[],&[],&[],&[],false,None)?;
         let packed=gpu_objects(objects);
         let object_buffer=init(&r.device,"compute query objects",bytemuck::cast_slice(&packed),wgpu::BufferUsages::STORAGE);
         let tlas=r.device.create_tlas(&wgpu::CreateTlasDescriptor {label:Some("compute query snapshot"),max_instances:rays.instances.len().max(1) as u32,flags:BUILD_FLAGS,update_mode:wgpu::AccelerationStructureUpdateMode::Build});
@@ -836,7 +1148,14 @@ impl ComputeSnapshot {
         if rays.instances.is_empty() {
             encoder.build_acceleration_structures(std::iter::empty(),std::iter::once(&tlas));
         } else {
-            let instances:Vec<_>=rays.instances.iter().enumerate().map(|(slot,&(draw,object))|(object,!materials[draws[draw].material].transparent,255,rays.shadow_solids[slot],rays.blas[draw].as_ref().expect("static query BLAS").clone())).collect();
+            let instances:Vec<_>=rays.instances.iter().enumerate().map(|(slot,&(draw,object))| {
+                let visibility = if hidden_objects.contains(&object) {
+                    255 | crate::gpu_tlas::FORCE_HIDDEN_MASK
+                } else {
+                    255
+                };
+                (object,!materials[draws[draw].material].transparent,visibility,rays.shadow_solids[slot],rays.blas[draw].as_ref().expect("static query BLAS").clone())
+            }).collect();
             let poses:Vec<_>=rays.instances.iter().zip(&rays.point_rows).map(|(&(draw,_),row)|row.map(|row| {
                 let shape=rays.points[draw].as_ref().unwrap();
                 shape.pose(shape.rest_poses.clone(),row*8+4,row)
@@ -846,7 +1165,8 @@ impl ComputeSnapshot {
         }
         crate::command_finish::Segments::submit(&r.queue,encoder);
         let has_curves = selected.iter().any(|&(draw, _)| draws[draw].curves.is_some());
-        Ok(Self {objects:object_buffer,rays,tlas,has_curves})
+        let has_hidden_colliders = !hidden_objects.is_empty();
+        Ok(Self {objects:object_buffer,rays,tlas,has_curves,has_hidden_colliders})
     }
 }
 
@@ -922,6 +1242,8 @@ struct PointShape {
     blas: wgpu::Blas,
     count: u32,
     indices: u32,
+    vtx_start: u32,
+    idx_start: u32,
     rest_poses: wgpu::Buffer,
     /// Disc rows: u, v and normal per row, three vec4s each.
     frames: Option<wgpu::Buffer>,
@@ -931,22 +1253,31 @@ impl PointShape {
         crate::gpu_tlas::PointPose {poses, word, frame: self.frames.as_ref().map(|frames| (frames.clone(), row * 3))}
     }
 }
-fn point_shapes(r: &Renderer, draws: &[install::Draw]) -> Result<Vec<Option<PointShape>>> {
+fn point_shapes(r: &Renderer, draws: &[install::Draw], materials: &[Material]) -> Result<Vec<Option<PointShape>>> {
     let mut shared=std::collections::HashMap::new();
     draws.iter().map(|draw| {
         if draw.procedural_points.is_some() {return Ok(None);}
         let Some(mesh)=draw.exit_geometry.as_ref().filter(|mesh|!mesh.point_centers.is_empty()) else {return Ok(None)};
         let count=mesh.point_centers.len();
-        let repeats = if mesh.shared_point_shape { 1 } else { count };
-        ensure!(mesh.vertices.len()%repeats==0 && mesh.indices.len()%repeats==0,"invalid repeated point topology");
-        let vertices=mesh.vertices.len()/repeats;
-        let indices=mesh.indices.len()/repeats;
-        let positions:Vec<_>=crate::points::template(mesh,vertices)?.into_iter().map(|(offset,_)|offset).collect();
-        let connectivity=&mesh.indices[..indices];
-        let mut hash=blake3::Hasher::new();hash.update(bytemuck::cast_slice(&positions));hash.update(bytemuck::cast_slice(connectivity));hash.update(&[u8::from(draw.ray_nonopaque)]);
+        let (vtx_start, vertices, idx_start, indices) = if mesh.adaptive_point_lod {
+            let template = crate::points::adaptive_template();
+            (template.rt_vtx_start, template.rt_vtx_count, template.rt_idx_start, template.rt_idx_count)
+        } else {
+            let repeats = if mesh.shared_point_shape { 1 } else { count };
+            ensure!(mesh.vertices.len()%repeats==0 && mesh.indices.len()%repeats==0,"invalid repeated point topology");
+            (0, mesh.vertices.len()/repeats, 0, mesh.indices.len()/repeats)
+        };
+        let positions:Vec<_>=if mesh.adaptive_point_lod {
+            mesh.vertices[vtx_start..vtx_start+vertices].iter().map(|v|v.NORMAL).collect()
+        } else {
+            crate::points::template(mesh,vertices)?.into_iter().map(|(offset,_)|offset).collect()
+        };
+        let connectivity=&mesh.indices[idx_start..idx_start+indices];
+        let no_duplicate = draw_no_duplicate(draw, &materials[draw.material]);
+        let mut hash=blake3::Hasher::new();hash.update(bytemuck::cast_slice(&positions));hash.update(bytemuck::cast_slice(connectivity));hash.update(&[u8::from(draw.ray_nonopaque), u8::from(no_duplicate)]);
         let key=hash.finalize();
         let built=if let Some(built)=shared.get(&key) {wgpu::Blas::clone(built)} else {
-            let size=triangles(draw.ray_nonopaque,vertices.try_into()?,indices.try_into()?);
+            let size=triangles(draw.ray_nonopaque,no_duplicate,vertices.try_into()?,indices.try_into()?);
             let built=blas(&r.device,"shared point shape BLAS",&size);
             let usage=wgpu::BufferUsages::BLAS_INPUT;
             let positions=init(&r.device,"shared point shape positions",bytemuck::cast_slice(&positions),usage);
@@ -967,7 +1298,7 @@ fn point_shapes(r: &Renderer, draws: &[install::Draw]) -> Result<Vec<Option<Poin
             }).collect();
             init(&r.device,"authored point disc frames",bytemuck::cast_slice(&frames),wgpu::BufferUsages::STORAGE)
         });
-        Ok(Some(PointShape {blas:built,count:count.try_into()?,indices:indices.try_into()?,rest_poses,frames}))
+        Ok(Some(PointShape {blas:built,count:count.try_into()?,indices:indices.try_into()?,vtx_start:vtx_start.try_into()?,idx_start:idx_start.try_into()?,rest_poses,frames}))
     }).collect()
 }
 
@@ -1147,6 +1478,7 @@ fn alpha_table(
     instances: &[(usize, u32)],
     hits: bool,
     full_coverage: bool,
+    motion_history: bool,
     point_rows: &[Option<u32>],
     points: &[Option<PointShape>],
     film_radius: Option<f32>,
@@ -1155,6 +1487,7 @@ fn alpha_table(
     implicit_sources: &[u32],
     boundary_ids: &[u32],
     subsurface_ids: &[u32],
+    subsurface_bounds: &[[f32; 6]],
     walk_slots: &[(usize,u32)],
     solids: &[crate::passes::path::PathSolid],
     shadow_solids: &[bool],
@@ -1208,7 +1541,8 @@ fn alpha_table(
                     // Resolve its pose and attribute row once, when building the hit table.
                     let poses=record[1]+2;
                     record[1]=poses+row*10;
-                    record[vork_slang::registry::HIT_TRIANGLE_ADDRESS]=poses+shape.count*10;
+                    record[vork_slang::registry::HIT_TRIANGLE_ADDRESS]=poses+shape.count*10+shape.vtx_start*5;
+                    record[4]+=shape.idx_start;
                     record[6]+=row*record[7];
                 } else {
                     record[4]+=first;
@@ -1220,6 +1554,26 @@ fn alpha_table(
                 record[vork_slang::registry::HIT_PRIMITIVE_START]=first/3;
             }
             words.extend(record);
+            if motion_history {
+                // Four-word history tail matching draw_table_with_history; u32::MAX
+                // marks static local geometry so motion reuses the hit's local point.
+                let vertex_words = DeformedVertex::WORDS as u32;
+                let row_offset = point_rows[slot]
+                    .filter(|_| draws[draw].layout.points)
+                    .map_or(0, |row| row * 2 * vertex_words);
+                let tail = if draws[draw].curves.is_some() {
+                    [u32::MAX, 0, 0, 0]
+                } else if let Some((page, offset)) = pages[draw] {
+                    let buffer = intern_buffer(buffers, HitBuffer::PreviousPage(page));
+                    [buffer, (offset / 4) as u32 * 2 + row_offset, 2 * vertex_words, vertex_words]
+                } else if let Some(leader) = leader {
+                    let buffer = intern_buffer(buffers, HitBuffer::Previous(leader));
+                    [buffer, row_offset, 2 * vertex_words, vertex_words]
+                } else {
+                    [u32::MAX, 0, 0, 0]
+                };
+                words.extend(tail);
+            }
             start
         });
         words[slot_words * slot + 2] = start;
@@ -1274,12 +1628,19 @@ fn alpha_table(
     }
     let object_boundary_offset=words.len() as u32;
     words.extend_from_slice(boundary_ids);
+    let walk_bounds = if subsurface_bounds.is_empty() {
+        NO_ALPHA
+    } else {
+        let at = u32::try_from(words.len())?;
+        words.extend(subsurface_bounds.iter().flatten().map(|v| v.to_bits()));
+        at
+    };
     // Compact walk slots address the original hit records through this mapping.
     let walk_mapping = u32::try_from(words.len())?;
     words.extend(walk_slots.iter().map(|&(slot,_)|slot as u32));
     let walk_identities = u32::try_from(words.len())?;
     words.extend(walk_slots.iter().map(|&(slot,_)|subsurface_ids[instances[slot].1 as usize]));
-    words.extend([walk_mapping, walk_identities]);
+    words.extend([walk_bounds, walk_mapping, walk_identities]);
     let subsurface_offset=words.len() as u32;
     if !subsurface_ids.is_empty() {
         words.extend(instances.iter().map(|&(_,object)|subsurface_ids[object as usize]));
@@ -1291,6 +1652,8 @@ fn alpha_table(
     words.extend(solids.iter().flat_map(|s| -> [u32; constants::PATH_SOLID_WORDS] {
         [s.lo.x.to_bits(), s.lo.y.to_bits(), s.lo.z.to_bits(), s.hi.x.to_bits(), s.hi.y.to_bits(), s.hi.z.to_bits(), s.row]
     }));
+    words.extend(crate::passes::path::contact_clearances(solids).into_iter().map(f32::to_bits));
+    words.extend(crate::passes::path::contact_neighbor_errors(solids).into_iter().map(f32::to_bits));
     if solids.len()<=8 {
         words.extend(solids.iter().flat_map(|s|s.contact_bounds.0.to_array().into_iter().chain(s.contact_bounds.1.to_array())).map(f32::to_bits));
     }
@@ -1340,40 +1703,42 @@ fn alpha_table(
 }
 // Intern geometry sets independently of their instance transforms. Repeated
 // opaque assemblies retain shared BLAS instead of duplicating geometry per instance.
-type GeometryKey = (wgpu::Buffer,wgpu::Buffer,u64,u64,u32,u32,u64,bool);
+type GeometryKey = (wgpu::Buffer,wgpu::Buffer,u64,u64,u32,u32,u64,bool,bool);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum StaticTriangles {
     Buffers(GeometryKey),
-    Source { digest: blake3::Hash, first_triangle: u32, indices: u32, vertices: u32, stride: u64, nonopaque: bool },
+    Source { digest: blake3::Hash, first_triangle: u32, indices: u32, vertices: u32, stride: u64, nonopaque: bool, no_duplicate: bool },
 }
 
 pub(crate) type StaticBlas = std::collections::HashMap<Vec<StaticTriangles>, wgpu::Blas>;
 
-fn static_triangles(draw: &install::Draw) -> StaticTriangles {
+fn static_triangles(draw: &install::Draw, materials: &[Material]) -> StaticTriangles {
+    let no_duplicate = draw_no_duplicate(draw, &materials[draw.material]);
     match draw.triangle_source {
         Some(digest) => StaticTriangles::Source {
             digest, first_triangle: draw.primitive_start, indices: draw.count,
-            vertices: draw.vertex_count, stride: draw.layout.vertex_stride(), nonopaque: draw.ray_nonopaque,
+            vertices: draw.vertex_count, stride: draw.layout.vertex_stride(), nonopaque: draw.ray_nonopaque, no_duplicate,
         },
-        None => StaticTriangles::Buffers(geometry_key(draw)),
+        None => StaticTriangles::Buffers(geometry_key(draw, materials)),
     }
 }
 
-fn geometry_key(draw: &install::Draw) -> GeometryKey {
+fn geometry_key(draw: &install::Draw, materials: &[Material]) -> GeometryKey {
     (draw.vertices.clone(),draw.indices.clone(),draw.vertex_offset,draw.index_offset,
-        draw.count,draw.vertex_count,draw.layout.vertex_stride(),draw.ray_nonopaque)
+        draw.count,draw.vertex_count,draw.layout.vertex_stride(),draw.ray_nonopaque,
+        draw_no_duplicate(draw, &materials[draw.material]))
 }
 /// A shared position stream still needs separate BLAS for distinct topology or
 /// coverage flags. Static geometry retains its installed ownership separately.
-fn evaluated_owners(draws: &[install::Draw]) -> Vec<usize> {
+fn evaluated_owners(draws: &[install::Draw], materials: &[Material]) -> Vec<usize> {
     let mut geometries = std::collections::HashMap::new();
     draws.iter().enumerate().map(|(i, draw)| {
         if !draw.evaluated() { return i; }
-        *geometries.entry((draw.evaluation_leader().unwrap_or(i), geometry_key(draw))).or_insert(i)
+        *geometries.entry((draw.evaluation_leader().unwrap_or(i), geometry_key(draw, materials))).or_insert(i)
     }).collect()
 }
-fn triangles_size(draw: &install::Draw) -> wgpu::BlasTriangleGeometrySizeDescriptor {
-    triangles(draw.ray_nonopaque,draw.vertex_count,draw.count)
+fn triangles_size(draw: &install::Draw, materials: &[Material]) -> wgpu::BlasTriangleGeometrySizeDescriptor {
+    triangles(draw.ray_nonopaque, draw_no_duplicate(draw, &materials[draw.material]), draw.vertex_count, draw.count)
 }
 /// GPU allocations for one rigid triangle draw, prepared before publishing the edit.
 pub(crate) struct TriangleEdit {
@@ -1386,22 +1751,25 @@ pub(crate) struct TriangleEdit {
     weight_slot: Option<crate::emitter_weights::Slot>,
     emissive: bool,
     emitters: Option<(Vec<u32>, Option<crate::emitter_weights::Plan>)>,
-    candidate_primitives: u64,
 }
 
-/// Ray primitives one TLAS instance of `draw` holds, rounded up: curve
-/// primitives, one point row's shape triangles, or triangles and procedural
-/// boxes (one per vertex; their index count is zero).
-fn ray_candidate_primitives(draw: &install::Draw, point_shape: Option<&PointShape>) -> u64 {
-    if let Some(curves) = &draw.curves { return curves.ray_primitive_bound(); }
-    u64::from(point_shape.map_or((draw.count / 3).max(draw.vertex_count), |shape| shape.indices / 3).max(1))
+/// Active per-submission hang-watchdog candidate budget for inline ray queries.
+/// Starts at RAY_QUERY_CANDIDATE_ALLOWANCE (65,536) and grows across submissions
+/// via Reservations::ray_query_candidates up to the explicit replay ceiling when
+/// an AS-phase query consumes it, avoiding an unprovable fixed primitive
+/// multiplier for repeated procedural boxes or spatial splits.
+pub(crate) fn candidate_allowance(reserved: u32, initial: Option<u32>, ceiling: Option<u32>) -> u32 {
+    let floor = initial.unwrap_or(vork_slang::registry::RAY_QUERY_CANDIDATE_ALLOWANCE);
+    let active = reserved.max(floor);
+    let maximum = ceiling.unwrap_or(vork_slang::registry::RAY_QUERY_MAX_CANDIDATE_ALLOWANCE);
+    active.min(maximum)
 }
-/// Headroom for repeated candidate delivery, including repeated references from
-/// spatial splits. Vulkan specifies no maximum repetition for procedural boxes.
-const RAY_QUERY_REPEATED_DELIVERY: u64 = 4;
-fn candidate_allowance(primitives: u64) -> u32 {
-    let scene = primitives.saturating_mul(RAY_QUERY_REPEATED_DELIVERY);
-    u32::try_from(scene).unwrap_or(u32::MAX).max(vork_slang::registry::RAY_QUERY_CANDIDATE_ALLOWANCE)
+
+/// Next per-submission candidate budget after an AS-phase query exhausts
+/// `current`, or None once at the ceiling.
+pub(crate) fn next_candidate_allowance(current: u32, ceiling: Option<u32>) -> Option<u32> {
+    let maximum = ceiling.unwrap_or(vork_slang::registry::RAY_QUERY_MAX_CANDIDATE_ALLOWANCE);
+    (current < maximum).then(|| current.saturating_mul(4).max(current.saturating_add(1)).min(maximum))
 }
 
 fn emitter_primitive_count(draw: &install::Draw, point_shape: Option<&PointShape>, row: Option<u32>) -> u32 {
@@ -1444,7 +1812,7 @@ impl Rays {
             let weights = plan.resized(r, words[1])?;
             Some((words, weights))
         } else { None };
-        let size = triangles_size(replacement);
+        let size = triangles_size(replacement, materials);
         let blas = blas(&r.device, "edited triangle BLAS", &size);
         let mut encoder = r.device.create_command_encoder(&Default::default());
         encoder.build_acceleration_structures([&wgpu::BlasBuildEntry { blas: &blas,
@@ -1468,12 +1836,7 @@ impl Rays {
                 r.errors.check()?;
             }
         }
-        // Point shapes are refused above, so every slot of this draw holds one copy of its triangles.
-        let copies = self.instances.iter().filter(|(draw, _)| *draw == index).count() as u64;
-        let candidate_primitives = self.candidate_primitives
-            - copies * ray_candidate_primitives(&draws[index], None)
-            + copies * ray_candidate_primitives(replacement, None);
-        Ok(Some(TriangleEdit { draw: index, blas, buffers, slots, record, emitters, placements, weight_slot, emissive, candidate_primitives }))
+        Ok(Some(TriangleEdit { draw: index, blas, buffers, slots, record, emitters, placements, weight_slot, emissive }))
     }
 
     pub(crate) fn publish_triangles(&mut self, mut edit: TriangleEdit, history: Option<&mut FrameRays>, uploads: &crate::upload::Uploads) {
@@ -1500,11 +1863,7 @@ impl Rays {
             uploads.write_buffer(&self.alpha, u64::from(self.emitters) * 4, bytemuck::cast_slice(&words));
             if let Some(plan) = weights { self.emitter_weights = Some(plan); }
         }
-        self.candidate_primitives = edit.candidate_primitives;
     }
-    /// Scene-sized work allowance in frame.integrator.y. Procedural repeats
-    /// beyond the budget refuse the frame by site.
-    pub(crate) fn candidate_allowance(&self) -> u32 { candidate_allowance(self.candidate_primitives) }
 }
 impl Rays {
     pub(crate) fn new(
@@ -1515,12 +1874,14 @@ impl Rays {
         static_casters: &[(usize, u32)],
         hits: bool,
         full_coverage: bool,
+        motion_history: bool,
         materials: &[Material],
         integrator: &vork_scene::Integrator,
         film_radius: Option<f32>,
         boundary_ids: &[u32],
         solid_owners: &[u32],
         subsurface_ids: &[u32],
+        subsurface_bounds: &[[f32; 6]],
         solids: &[crate::passes::path::PathSolid],
         shared_emitter_sources: bool,
         mut retained: Option<(&StaticBlas, &mut std::sync::Arc<StaticBlas>)>,
@@ -1531,14 +1892,14 @@ impl Rays {
             "{} object instances exceed the 24-bit ray instance index", objects.len()
         );
         let d = &r.device;
-        let points=point_shapes(r,draws)?;
+        let points=point_shapes(r,draws,materials)?;
         let mut pending = Vec::new();
         let mut planned = std::collections::HashSet::new();
         // Only the buffers and ranges consumed by a static BLAS determine its
         // shape. Placement and all per-instance hit records belong to this install.
         let mut unique = StaticBlas::new();
         let mut schedule = |records: Vec<(usize, wgpu::BlasTriangleGeometrySizeDescriptor)>| {
-            let key: Vec<_> = records.iter().map(|(draw,_)| static_triangles(&draws[*draw])).collect();
+            let key: Vec<_> = records.iter().map(|(draw,_)| static_triangles(&draws[*draw], materials)).collect();
             if planned.insert(key.clone()) {
                 if let Some(old) = retained.as_ref().and_then(|(old,_)| old.get(&key)) {
                     unique.insert(key.clone(), old.clone());
@@ -1574,7 +1935,7 @@ impl Rays {
                     }
                     let records:Vec<_>=members[start..end].iter().map(|&(slot,draw,_)| {
                         grouped_instances[slot]=true;
-                        (draw,triangles_size(&draws[draw]))
+                        (draw,triangles_size(&draws[draw], materials))
                     }).collect();
                     group_keys.push((members[start].0, schedule(records)));
                     start=end;
@@ -1585,7 +1946,7 @@ impl Rays {
         for (slot,&(draw,_)) in instances.iter().enumerate() {primitive_needed[draw]|=!grouped_instances[slot];}
         let draw_keys: Vec<_> = draws.iter().enumerate().map(|(index,draw)| {
             (draw.curves.is_none() && draw.procedural_points.is_none() && points[index].is_none() && !draw.evaluated() && primitive_needed[index])
-                .then(|| schedule(vec![(index, triangles_size(draw))]))
+                .then(|| schedule(vec![(index, triangles_size(draw, materials))]))
         }).collect();
         let descriptor = |flags| wgpu::CreateBlasDescriptor {
             label: Some("static triangle BLAS"), flags, update_mode: wgpu::AccelerationStructureUpdateMode::Build,
@@ -1763,7 +2124,7 @@ impl Rays {
         let mut shadow_bounds=crate::shadow_containment::Plan::new(r,solids,&absorbing,objects,draws,solid_owners)?;
         let walk_slots = subsurface_walk_slots(&ray_instances, subsurface_ids,
             |draw| materials[draws[draw].material].subsurface);
-        let (alpha, emitters, boundaries, subsurface, occupancy_solids, film_filter, object_boundaries, implicit, hit_record_words) = alpha_table(r, draws, materials, &ray_instances, hits, full_coverage, &point_rows, &points, film_radius, &mut hit_buffers, &topology, &crate::emitters::implicit_sources(draws,&ray_instances,materials), boundary_ids, subsurface_ids, &walk_slots, solids, &shadow_solids, solid_owners, shadow_bounds.as_mut())?;
+        let (alpha, emitters, boundaries, subsurface, occupancy_solids, film_filter, object_boundaries, implicit, hit_record_words) = alpha_table(r, draws, materials, &ray_instances, hits, full_coverage, motion_history, &point_rows, &points, film_radius, &mut hit_buffers, &topology, &crate::emitters::implicit_sources(draws,&ray_instances,materials), boundary_ids, subsurface_ids, subsurface_bounds, &walk_slots, solids, &shadow_solids, solid_owners, shadow_bounds.as_mut())?;
         let instance_options=ray_instances.iter().map(|&(draw,object)| {
             let material=&materials[draws[draw].material];
             let solid_exit=boundary_ids.get(object as usize).is_some_and(|&id| id!=NO_ALPHA)
@@ -1771,17 +2132,21 @@ impl Rays {
                     && solid_owners.get(object as usize).is_some_and(|&id| id!=NO_ALPHA));
             let curve_acceptance = r.adapter_info.backend == wgpu::Backend::Metal
                 && draws[draw].curves.is_some()
-                && material.closest_coverage != materials::ClosestCoverage::Full;
+                && (!material.opaque_blocker || material.medium_boundary);
             crate::gpu_tlas::InstanceOptions {
                 disable_culling: material.double_sided || solid_exit,
-                force_non_opaque: curve_acceptance || (solid_exit && !material.double_sided),
+                force_non_opaque: curve_acceptance
+                    || (solid_exit && !material.double_sided)
+                    || (path && r.adapter_info.backend != wgpu::Backend::Metal
+                        && draws[draw].curves.is_none()
+                        && draws[draw].procedural_points.is_none()
+                        && (!material.opaque_blocker || material.medium_boundary))
+                    || (!path
+                        && (material.transmissive
+                            || material.medium_boundary
+                            || crate::proofs::Group::Coverage.disabled())),
             }
         }).collect();
-        // Over the authored instances: a visibility group's one slot holds all its members.
-        let candidate_primitives = instances.iter().map(|&(draw, _)| match &points[draw] {
-            Some(shape) => u64::from(shape.count) * ray_candidate_primitives(&draws[draw], Some(shape)),
-            None => ray_candidate_primitives(&draws[draw], None),
-        }).sum();
         Ok(Self {
             walk_slots,
             instance_options,
@@ -1802,14 +2167,16 @@ impl Rays {
             film_filter,
             blas,
             hit_record_words,
-            candidate_primitives,
             edited_slots: Default::default(),
             visibility_groups,
             #[cfg(test)]
             grouped_instances:ray_grouped,
             instances:ray_instances,
             placement_pipeline: Default::default(),
-            alpha_tested: draws.iter().map(|d| d.ray_nonopaque || d.procedural_points.is_some() || d.curves.is_some()).collect(),
+            alpha_tested: draws.iter().map(|d| (
+                d.ray_nonopaque || d.procedural_points.is_some() || d.curves.is_some(),
+                draw_no_duplicate(d, &materials[d.material]),
+            )).collect(),
             alpha,
             hit_buffers,
             implicit,
@@ -1850,6 +2217,13 @@ impl Rays {
 }
 impl FrameRays {
     pub(crate) fn begin_exposure(&mut self) { self.rebuilt_exposure = false; }
+    pub(crate) fn invalidate_aborted(&mut self) {
+        self.rebuilt_exposure = false;
+        self.placement_revision = 0;
+        self.motion_bytes = 0;
+        self.topology_changed = true;
+        self.emitter_geometry_changed = true;
+    }
     pub(crate) fn prepare_shadow_bounds(&self,s:&InstalledScene,local:&[(Vec3,Vec3)],changes:&mut values::ChangeTracker) {
         if let (Some(plan),Some(slot))=(&s.rays.as_ref().unwrap().shadow_bounds,&self.shadow_bounds) {plan.upload(slot,local,changes);}
     }
@@ -1875,7 +2249,7 @@ impl FrameRays {
         let Some(installed) = s.rays.as_ref() else {return Ok(None);};
         // Evaluated positions can be shared by draws with different index ranges.
         // Own BLAS by the complete geometry identity, not just the pose leader.
-        let owners = evaluated_owners(&s.draws);
+        let owners = evaluated_owners(&s.draws, &s.materials);
         let sphere_blas:Vec<_>=s.draws.iter().map(|draw|{
             if !draw.evaluated() || !draw.procedural_points.as_ref().is_some_and(|shape|shape.primitive.analytic()) {return None;}
             let size=wgpu::BlasAabbGeometrySizeDescriptor {count:draw.vertex_count,flags:wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION};
@@ -1888,9 +2262,9 @@ impl FrameRays {
             .iter()
             .zip(&installed.alpha_tested)
             .enumerate()
-            .map(|(i, (draw, &alpha_tested))| {
+            .map(|(i, (draw, &(alpha_tested, no_duplicate)))| {
                 if draw.curves.is_some() || sphere_blas[i].is_some() || !draw.evaluated() || owners[i] != i || installed.points[i].is_some() {return None;}
-                let size = triangles(alpha_tested, draw.vertex_count, draw.count);
+                let size = triangles(alpha_tested, no_duplicate, draw.vertex_count, draw.count);
                 let built = d.create_blas(&wgpu::CreateBlasDescriptor {
                     label: Some("deformed primitive BLAS"), flags: BUILD_FLAGS,
                     update_mode: if draw.refit_indices.is_some() {wgpu::AccelerationStructureUpdateMode::PreferUpdate} else {wgpu::AccelerationStructureUpdateMode::Build},
@@ -1898,11 +2272,20 @@ impl FrameRays {
                 Some((size, built))
             })
             .collect();
+        let dynamic_tlas = s.compute.is_some()
+            || s.take_instances.is_some()
+            || s.draws.iter().any(|d| d.evaluated())
+            || s.nodes.iter().any(|n| n.dynamic && !matches!(n.node.kind, vork_scene::NodeKind::Camera { .. } | vork_scene::NodeKind::Light { .. }));
+        let tlas_update = if dynamic_tlas {
+            wgpu::AccelerationStructureUpdateMode::PreferUpdate
+        } else {
+            wgpu::AccelerationStructureUpdateMode::Build
+        };
         let tlas = d.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("scene TLAS"),
             max_instances: installed.instances.len().max(1) as u32,
             flags: BUILD_FLAGS,
-            update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,
+            update_mode: tlas_update,
         });
         let mut walk_tlas = None;
         let placement=(!installed.instances.is_empty()).then(|| {
@@ -1916,7 +2299,8 @@ impl FrameRays {
                     let visibility = if s.draws[draw].implicit.is_some() {
                         0
                     } else if !s.plan.effects.trace && material.closest_coverage == materials::ClosestCoverage::Empty && s.draws[draw].procedural_points.is_none() {
-                        constants::RAY_SHADOW | if material.medium_boundary { constants::RAY_VOLUME } else { 0 }
+                        (if installed.shadow_solids[slot] { constants::RAY_SHADOW } else { 0 })
+                            | if material.medium_boundary { constants::RAY_VOLUME } else { 0 }
                     } else {
                         255
                     };
@@ -1939,7 +2323,7 @@ impl FrameRays {
                     let local = crate::gpu_tlas::Placement::with_points(r,objects,&placements,&installed.placement_pipeline,&poses,&sides)?;
                     let hierarchy = d.create_tlas(&wgpu::CreateTlasDescriptor {
                         label: Some("subsurface walk TLAS"), max_instances: slots.len() as u32,
-                        flags: BUILD_FLAGS, update_mode: wgpu::AccelerationStructureUpdateMode::PreferUpdate,
+                        flags: BUILD_FLAGS, update_mode: tlas_update,
                     });
                     walk_tlas = Some((hierarchy,local));
                 }
@@ -2161,6 +2545,22 @@ mod default_shadow_tests {
         assert!(checked_placement_count([96,96,1],192).is_err());
         assert!(checked_placement_count([u32::MAX,1],u32::MAX).is_err());
         assert_eq!(checked_placement_count([],0).unwrap(),0);
+    }
+
+    #[test]
+    fn adaptive_candidate_allowance_bounds_each_submission() {
+        let floor = vork_slang::registry::RAY_QUERY_CANDIDATE_ALLOWANCE;
+        let max = vork_slang::registry::RAY_QUERY_MAX_CANDIDATE_ALLOWANCE;
+        assert_eq!(super::candidate_allowance(0, None, None), floor);
+        assert_eq!(super::candidate_allowance(floor * 4, None, None), floor * 4);
+        assert_eq!(super::candidate_allowance(u32::MAX, None, None), max);
+        assert_eq!(super::candidate_allowance(0, Some(64), None), 64);
+        assert_eq!(super::candidate_allowance(256, Some(64), None), 256);
+        assert_eq!(super::candidate_allowance(0, None, Some(100)), 100);
+        assert_eq!(super::next_candidate_allowance(floor, None), Some(floor * 4));
+        assert_eq!(super::next_candidate_allowance(max / 2, None), Some(max));
+        assert_eq!(super::next_candidate_allowance(max, None), None);
+        assert_eq!(super::next_candidate_allowance(100, Some(100)), None);
     }
 
     #[test]

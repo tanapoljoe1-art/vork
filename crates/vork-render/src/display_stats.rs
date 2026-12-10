@@ -346,7 +346,7 @@ mod tests {
                 assert_eq!((e.clipped, e.near_black), (Some(clipped / coverage), black / coverage), "counters reset between exposures");
                 let luma = |c: [u8; 4]| {
                     let c = if format == wgpu::TextureFormat::Bgra8Unorm { [c[2], c[1], c[0]] } else { [c[0], c[1], c[2]] };
-                    let y = (0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2])) / 255.;
+                    let y = vork_scene::v2::luminance_rec709_f64(c.map(f64::from)) / 255.;
                     (y * 65535.).round() / 65535.
                 };
                 let mean = texels.iter().map(|&t| luma(t) * f64::from(t[3])).sum::<f64>() / coverage;

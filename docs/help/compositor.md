@@ -27,7 +27,8 @@ The group resolves antialiasing before parent blending. Overlapping edges can
 change with an identity graph, and rotating the result resamples its pixels.
 resolution: [width,height] or positive output scale (floor, min 1); default output
 size. Last image is resampled to output size.
-Bindings: {step:earlier-name}, {image:name}, {channel:color|depth|view_normal|object_index|motion|shadow_catcher}, {aov:name}.
+Bindings: {step:earlier-name}, {image:name}, {channel:color|noisy_image|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher|aov:<name>|lightgroup:<name>}.
+Light group channels (`{channel:"lightgroup:NAME"}`, `{channel:"lightgroup:ungrouped"}`) require `std/path` and return raw scene-linear RGB that partition the rendered `noisy_image.rgb` (`sum(groups) = noisy_image.rgb`, up to float rounding). Scaling or tinting stored groups matches a new render with changed group intensity or colour only for unclamped transport: bundled `std/path` clamps indirect contributions (`secondary.indirect_clamp: 10`) before storage, so post-render scaling diverges from re-rendering when indirect samples hit the clamp (derive a profile with `secondary.indirect_clamp: 0` for unclamped relighting; moving a light, changing its size, shape or `spread`, or changing geometry or materials always needs a new render).
 Step names are graph-local. No temporal history.
 Canvas accepts only channel color, no AOV or rendered-image input. Camera fields
 are identity/zero and ctx.samples is 1. Canvas images are premultiplied in
@@ -52,7 +53,7 @@ Raster compositor programs can bind an Image to `{"coverage":{"object_index":[12
 Its first component is the fraction of camera sample weight belonging to either object.
 Transparent layers contribute in front-to-back order. Misses count toward the total
 sample weight. The selection includes IDs even when more than four objects cover a pixel.
-Use `{"aov":"ink","resolve":"coverage"}` for a scalar material AOV. Read either mask
+Use `{"channel":"aov:ink","resolve":"coverage"}` for a scalar material AOV. Read either mask
 with `compositor_load` or filter it with `compositor_sample`.
 
 For a selection made in the compositor, bind `{"channel":"object_index_coverage"}`

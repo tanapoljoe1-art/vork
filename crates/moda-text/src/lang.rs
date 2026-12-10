@@ -1,6 +1,5 @@
 //! A text run's language (`--nf-lang`, or an element's `lang` attribute; the document's `locale` for text that sets
-//! none) and what it decides: which regional face draws Han characters. Mirrored by `utils/richtext/lang.ts` (same
-//! parse, same canonical form, same chains).
+//! none) and what it decides: which regional face draws Han characters.
 //!
 //! Han characters are shared by Chinese, Japanese and Korean, but each region draws many of them differently (直, 骨,
 //! 写, 誤 …), so a CJK fallback picks the face of the text's region: `ja` → Noto Sans JP, `ko` → Noto Sans KR,
@@ -93,16 +92,6 @@ impl CjkRegion {
             CjkRegion::Korean => "Noto Sans KR",
             CjkRegion::SimplifiedChinese => "Noto Sans SC",
             CjkRegion::TraditionalChinese => "Noto Sans TC",
-        }
-    }
-
-    /// The region's Noto Serif face.
-    pub fn serif_family(self) -> &'static str {
-        match self {
-            CjkRegion::Japanese => "Noto Serif JP",
-            CjkRegion::Korean => "Noto Serif KR",
-            CjkRegion::SimplifiedChinese => "Noto Serif SC",
-            CjkRegion::TraditionalChinese => "Noto Serif TC",
         }
     }
 

@@ -534,15 +534,40 @@ fn previs_clay_ignores_material_lighting() {
 #[test]
 #[ignore = "renders images; requires a real GPU and pinned Slang"]
 fn openpbr_scatter_uses_path_transport_and_warns_on_raster() {
-    let dir = std::env::temp_dir().join(format!("vork-openpbr-approximation-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let scene = dir.join("scene.json");
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let binary = std::env::var("VORK_TEST_BIN")
+        .or_else(|_| std::env::var("VORK_BIN"))
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_vork").into());
+    let stderr_path = dir.join("session.stderr");
+    let mut child = Command::new(&binary)
+        .arg("session")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&stderr_path).unwrap())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |request: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
     let mut value = serde_json::json!({"version":2,
         "materials":{"paint":{"inputs":{"base_color":[0.6,0.2,0.1],"transmission_weight":0.3,"transmission_depth":1}}},
         "nodes":[{"type":"camera","translation":[0,0,5]},
             {"type":"light","shape":"environment"},
             {"name":"box","type":"mesh","geometry":{"std":"rounded_box","size":[2,2,2],"radius":0.2},"materials":["paint"]}],
         "render":{"resolution":[32,32]}});
+    let mut req_id = 1u64;
+    let mut stderr_offset = 0usize;
     for profile in ["std/previs", "std/draft", "std/final", "std/path"] {
         let mut reference = None;
         for (case, additions, warn) in [
@@ -555,13 +580,19 @@ fn openpbr_scatter_uses_path_transport_and_warns_on_raster() {
         ] {
             value["materials"]["paint"]["inputs"] = serde_json::json!({"base_color":[0.6,0.2,0.1],"transmission_weight":0.3,"transmission_depth":1});
             value["materials"]["paint"]["inputs"].as_object_mut().unwrap().extend(additions.as_object().unwrap().clone());
-            std::fs::write(&scene, value.to_string()).unwrap();
+            let opened = send(serde_json::json!({"id": req_id, "op": "open", "document": value, "base": dir}));
+            req_id += 1;
+            assert_eq!(opened["ok"], true, "{profile} {case}: {opened}");
             let image = dir.join(format!("{}-{case}.png", profile.replace('/', "-")));
-            let output = Command::new(std::env::var("VORK_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_vork").into()))
-                .arg("render").arg(&scene).args(["--profile", profile, "--at", "0", "--set", "samples=4", "--set", "seed=42", "--set", "denoise=false", "--out"])
-                .arg(&image).output().unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success() && image.exists(), "{profile} {case}: {stderr}");
+            let reply = send(serde_json::json!({
+                "id": req_id, "op": "render", "profile": profile, "at": 0,
+                "set": {"samples": 4, "seed": 42, "denoise": false}, "out": image
+            }));
+            req_id += 1;
+            let all_stderr = std::fs::read(&stderr_path).unwrap();
+            let stderr = String::from_utf8_lossy(&all_stderr[stderr_offset..]);
+            stderr_offset = all_stderr.len();
+            assert!(reply["ok"] == true && image.exists(), "{profile} {case}: {reply} {stderr}");
             let warn = warn && (profile != "std/path" || matches!(case, "rough" | "combined"));
             let diagnostic = if profile == "std/path" {
                 "WARNING: material paint: base_diffuse_roughness uses Lambert diffuse"
@@ -585,7 +616,8 @@ fn openpbr_scatter_uses_path_transport_and_warns_on_raster() {
             else { assert!(pixels.chunks_exact(4).any(|p| p[0] > 0), "empty fixture"); reference = Some(pixels); }
         }
     }
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(send(serde_json::json!({"id": req_id, "op": "close"}))["ok"], true);
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -863,7 +895,8 @@ fn rigid_take_reports_each_uncertified_island_in_stderr_and_index() {
     assert!(!stderr.contains("rigid_unresolved_impact"), "{stderr}");
 
     let reader = vork_take::Reader::open_archive(&take).unwrap();
-    let entry = reader.rigid_intervals().iter().find(|entry| entry.tick == 1).unwrap();
+    let intervals = reader.rigid_intervals().unwrap();
+    let entry = intervals.iter().find(|entry| entry.tick == 1).unwrap();
     assert_eq!(entry.solver, "rig");
     assert_eq!(entry.outputs, ["rig_pieces_0"]);
     assert_eq!(entry.islands.iter().map(|island| island.id).collect::<Vec<_>>(), [0, 1]);
@@ -877,4 +910,220 @@ fn rigid_take_reports_each_uncertified_island_in_stderr_and_index() {
         vork_take::RigidNotice::RigidSweepsExhausted { island: 0 },
         vork_take::RigidNotice::RigidSweepsExhausted { island: 1 },
     ]), "{:?}", entry.notices);
+}
+
+#[test]
+#[ignore = "renders pictures; requires a supported GPU and pinned Slang"]
+fn matched_panes_warn_only_when_a_crossing_is_truncated() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let scene = dir.path().join("scene.json");
+    let mut control = None;
+    // Each closed pane presents two interfaces. The two thin-walled box
+    // faces use transparent depth independently of the six solid panes.
+    for (solids, thin, limited) in [(1,0,false), (5,0,false), (6,0,false), (7,0,true), (6,1,false)] {
+        let mut nodes = vec![
+            json!({"type":"camera","translation":[0,0,5],"material":{"program":"std/camera","inputs":{"projection":"ortho","ortho_scale":2.5}}}),
+            json!({"type":"light","shape":"environment","energy":1}),
+        ];
+        for i in 0..(solids + thin) {
+            nodes.push(json!({"type":"mesh","name":format!("pane-{i}"),"geometry":{"std":"box","size":[3,3,0.03]},
+                "translation":[0,0,1.0-0.15*f64::from(i)],"materials":[{"inputs":{"base_color":[1,1,1],
+                "transmission_weight":1,"transmission_color":[1,1,1],"specular_roughness":0,"specular_ior":1,
+                "geometry_thin_walled":i < thin}}]}));
+        }
+        std::fs::write(&scene, json!({"version":2,"render":{"resolution":[32,32],"background":[1,1,1]},"nodes":nodes}).to_string()).unwrap();
+        let image = dir.path().join(format!("panes-{solids}-{thin}.png"));
+        let output = Command::new(support::binary()).arg("render").arg(&scene)
+            .args(["--profile","std/path","--at","0","--out"]).arg(&image).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let meta: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(image.with_extension("png.meta.json")).unwrap()).unwrap();
+        let warning = meta["warnings"].as_array().unwrap().iter().find(|w| w["code"] == "transparent_crossing_limit");
+        assert_eq!(warning.is_some(), limited, "{meta}");
+        if let Some(warning) = warning { assert_eq!(warning["requested"]["node"], "pane-6"); }
+        let picture = decode_rgba(&image);
+        assert_eq!(picture.len(), 32 * 32 * 4);
+        let expected = control.get_or_insert_with(|| picture.clone());
+        assert_eq!(picture == *expected, !limited, "{solids} solid and {thin} thin panes");
+    }
+}
+
+#[test]
+#[ignore = "renders pictures; requires a supported GPU and pinned Slang"]
+fn animation_crossing_limit_warnings_deduplicate_stderr_and_summary() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let scene = dir.path().join("scene.json");
+    // 33 lower-priority liquid slabs inside a higher-priority glass shell produce
+    // 66 submerged crossings (> the internal 64-crossing transparent/submerged limit)
+    // on every frame of the animation while staying below the 12-crossing solid limit.
+    let slabs: Vec<_> = (0..33)
+        .map(|i| [0.0, 0.0, 0.8 - 0.05 * f64::from(i)])
+        .collect();
+    let doc = json!({
+        "version": 2,
+        "render": {"resolution": [32, 32], "fps": 4, "duration": 1, "background": [1, 1, 1]},
+        "materials": {
+            "glass": {
+                "priority": 2,
+                "inputs": {
+                    "base_color": [1, 1, 1],
+                    "transmission_weight": 1,
+                    "transmission_color": [1, 1, 1],
+                    "specular_roughness": 0,
+                    "specular_ior": 1
+                }
+            },
+            "liquid": {
+                "priority": 1,
+                "inputs": {
+                    "base_color": [1, 1, 1],
+                    "transmission_weight": 1,
+                    "transmission_color": [1, 1, 1],
+                    "specular_roughness": 0,
+                    "specular_ior": 1.33
+                }
+            }
+        },
+        "nodes": [
+            {"type": "camera", "translation": [0, 0, 5], "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 2.5}}},
+            {"type": "light", "shape": "environment", "energy": 1},
+            {"type": "mesh", "name": "wine_bottle", "geometry": {"std": "box", "size": [4, 4, 2]}, "materials": ["glass"]},
+            {
+                "type": "mesh",
+                "name": "wine_liquid",
+                "geometry": {"std": "box", "size": [3, 3, 0.01]},
+                "materials": ["liquid"],
+                "instances": {"attributes": {"TRANSLATION": {"type": "vec3", "data": slabs}}}
+            }
+        ]
+    });
+    std::fs::write(&scene, doc.to_string()).unwrap();
+    let frames = dir.path().join("frames");
+    let output = Command::new(support::binary()).arg("render").arg(&scene)
+        .args(["--profile", "std/path", "--frame-start", "0", "--frame-end", "3", "--out"]).arg(&frames)
+        .output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("REQUESTED EFFECT DROPPED [transparent_crossing_limit]").count(),
+        1,
+        "per-frame crossing warning should print detailed block once, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("internal 64-crossing per-path limit")
+            && stderr.contains("submerged lower-priority overlapping dielectric boundaries")
+            && stderr.contains("12-crossing solid limit from min(secondary.bounces, secondary.transmission.bounces)"),
+        "warning should clarify both crossing limits:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(r#"WARNING: 1 RENDER WARNING(S): transparent_crossing_limit (4 frames: 0-3 at node "wine_liquid")."#),
+        "summary line should deduplicate per-frame codes and preserve range + node:\n{stderr}"
+    );
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(frames.join("000000-000003.meta.json")).unwrap(),
+    ).unwrap();
+    let crossing_warnings: Vec<_> = meta["warnings"].as_array().unwrap().iter()
+        .filter(|w| w["code"] == "transparent_crossing_limit")
+        .collect();
+    assert_eq!(crossing_warnings.len(), 4, "{meta}");
+    for (frame, warning) in crossing_warnings.iter().enumerate() {
+        assert_eq!(warning["requested"]["frame"], frame as u64, "{meta}");
+        assert_eq!(warning["requested"]["node"], "wine_liquid", "{meta}");
+    }
+}
+
+#[test]
+#[ignore = "renders pictures; requires a supported GPU, pinned Slang and FFmpeg"]
+fn ranged_mp4_take_render_leaves_no_private_tmpdir_entries() {
+    use serde_json::json;
+    use vork_take::{Array, Scalar, Topology, Writer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let take_path = dir.path().join("hero.vtake");
+    let mut writer = Writer::new(dir.path(), "gen-6313".into()).unwrap();
+    let positions: Vec<u8> = [0.0f32, 0.0, 0.0].into_iter().flat_map(f32::to_le_bytes).collect();
+    let widths = 0.25f32.to_le_bytes();
+    writer.append("embers", vork_time::Time::ZERO, Topology::Points, &[
+        (Array { semantic: "POSITION".into(), scalar: Scalar::F32, components: 3, count: 1 }, &positions),
+        (Array { semantic: "widths".into(), scalar: Scalar::F32, components: 1, count: 1 }, &widths),
+    ]).unwrap();
+    writer.publish(&take_path).unwrap();
+
+    // Minimal valid stereo 16-bit PCM WAV (0.1s at 48 kHz) so audio also exercises PrivateInput.
+    let wav_path = dir.path().join("tone.wav");
+    let data_bytes: u32 = 4800 * 4;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&2u16.to_le_bytes()); // stereo
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for _ in 0..4800 {
+        wav.extend_from_slice(&3000i16.to_le_bytes());
+        wav.extend_from_slice(&(-3000i16).to_le_bytes());
+    }
+    std::fs::write(&wav_path, wav).unwrap();
+
+    let scene_path = dir.path().join("scene.json");
+    std::fs::write(&scene_path, json!({
+        "version": 2,
+        "render": {"resolution": [32, 32], "fps": 24, "duration": "1/12"},
+        "buffers": {
+            "pos": {"type": "vec3", "data": [[0, 0, 0]]},
+            "wid": {"type": "f32", "data": [0.25]}
+        },
+        "geometry": {
+            "embers": {
+                "topology": "points",
+                "attributes": {"POSITION": "pos"},
+                "widths": "wid",
+                "take": "hero.vtake",
+                "generation": "gen-6313",
+                "output": "embers"
+            }
+        },
+        "nodes": [
+            {"type": "camera", "name": "cam", "translation": [0, 0, 3]},
+            {"type": "light", "shape": "environment", "energy": 1},
+            {"type": "mesh", "name": "embers_mesh", "geometry": "embers"},
+            {"name": "music", "audio": {"file": "tone.wav"}}
+        ]
+    }).to_string()).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out_mp4 = dir.path().join("clip.mp4");
+    let output = Command::new(support::binary())
+        .arg("render").arg(&scene_path)
+        .args(["--profile", "std/final", "--set", "samples=1", "--set", "denoise=false",
+            "--frame-start", "0", "--frame-end", "1", "--out"])
+        .arg(&out_mp4)
+        .env("TMPDIR", tmp.path())
+        .env("TEMP", tmp.path())
+        .env("TMP", tmp.path())
+        .output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("clip.mp4.meta.json")).unwrap(),
+    ).unwrap();
+    assert!(meta["picture_identity"].as_str().is_some_and(|s| s.starts_with("v3:picture:")), "{meta}");
+    assert!(meta["audio_identity"].as_str().is_some_and(|s| s.starts_with("v3:audio:")), "{meta}");
+
+    let leaked: Vec<_> = std::fs::read_dir(tmp.path()).unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".tmp"))
+        .collect();
+    assert!(leaked.is_empty(), "private export temp dirs leaked in TMPDIR: {leaked:?}");
 }

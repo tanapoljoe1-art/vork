@@ -1,176 +1,7 @@
-// #include "working-color.wgsl"
-// Common constants
+// #include "quad-position.wgsl"
+// #include "premultiply-alpha.wgsl"
 
-// Mathematical constants
-const INVERSE_SQRT_2: f32 = 0.7071067811865476;
-
-// Shader constants
-const AA_PIXEL_EXPANSION: f32 = 0.5;
-const MIN_BLUR_RADIUS: f32 = 0.01;
-const MIN_GRADIENT_STOP_DIFF: f32 = 0.0001;
-
-
-// Common geometry utilities
-
-// Generate a unit quad (0,0) to (1,1) - used for fill rendering
-fn getUnitQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(0.0, 0.0); }
-    case 1u: { pos = vec2<f32>(1.0, 0.0); }
-    case 2u: { pos = vec2<f32>(0.0, 1.0); }
-    case 3u: { pos = vec2<f32>(0.0, 1.0); }
-    case 4u: { pos = vec2<f32>(1.0, 0.0); }
-    default: { pos = vec2<f32>(1.0, 1.0); }
-  }
-  return pos;
-}
-
-// Generate a normalized quad (-1,-1) to (1,1) - used for stroke rendering
-fn getNormalizedQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(-1.0, -1.0); }
-    case 1u: { pos = vec2<f32>( 1.0, -1.0); }
-    case 2u: { pos = vec2<f32>(-1.0,  1.0); }
-    case 3u: { pos = vec2<f32>(-1.0,  1.0); }
-    case 4u: { pos = vec2<f32>( 1.0, -1.0); }
-    default: { pos = vec2<f32>( 1.0,  1.0); }
-  }
-  return pos;
-}
-
-// Simple 2x2 rotation helper
-fn rotate2(p: vec2<f32>, angle: f32) -> vec2<f32> {
-  let s = sin(angle);
-  let c = cos(angle);
-  return vec2<f32>(c * p.x - s * p.y, s * p.x + c * p.y);
-}
-
-// Generate UV coordinates for a quad (0,0) to (1,1)
-fn getQuadUV(vertexIndex: u32) -> vec2<f32> {
-  var uv: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { uv = vec2<f32>(0.0, 0.0); }
-    case 1u: { uv = vec2<f32>(1.0, 0.0); }
-    case 2u: { uv = vec2<f32>(0.0, 1.0); }
-    case 3u: { uv = vec2<f32>(0.0, 1.0); }
-    case 4u: { uv = vec2<f32>(1.0, 0.0); }
-    default: { uv = vec2<f32>(1.0, 1.0); }
-  }
-  return uv;
-}
-
-// Generate a centered unit quad (-0.5,-0.5) to (0.5,0.5)
-fn getCenteredQuadPosition(vertexIndex: u32) -> vec2<f32> {
-  var pos: vec2<f32>;
-  switch (vertexIndex) {
-    case 0u: { pos = vec2<f32>(-0.5, -0.5); }
-    case 1u: { pos = vec2<f32>( 0.5, -0.5); }
-    case 2u: { pos = vec2<f32>(-0.5,  0.5); }
-    case 3u: { pos = vec2<f32>(-0.5,  0.5); }
-    case 4u: { pos = vec2<f32>( 0.5, -0.5); }
-    default: { pos = vec2<f32>( 0.5,  0.5); }
-  }
-  return pos;
-}
-
-// Common color utilities
-
-// Premultiply RGB by alpha for correct blending with premultiplied alpha mode
-fn premultiplyAlpha(color: vec4<f32>) -> vec4<f32> {
-    return vec4<f32>(workingRgb(color.rgb) * color.a, color.a);
-}
-
-// Convert from sRGB to linear color space
-fn srgbToLinear(srgb: vec3<f32>) -> vec3<f32> {
-    return pow(srgb, vec3<f32>(2.2));
-}
-
-// Convert from linear to sRGB color space
-fn linearToSrgb(linear: vec3<f32>) -> vec3<f32> {
-    return pow(linear, vec3<f32>(1.0 / 2.2));
-}
-
-// Luminance calculation using standard weights
-fn luminance(color: vec3<f32>) -> f32 {
-    return dot(color, vec3<f32>(0.299, 0.587, 0.114));
-}
-
-// Desaturate a color by a given amount (0 = full color, 1 = grayscale)
-fn desaturate(color: vec3<f32>, amount: f32) -> vec3<f32> {
-    let gray = vec3<f32>(luminance(color));
-    return mix(color, gray, amount);
-}
-
-// Apply opacity to a color (non-premultiplied)
-fn applyOpacity(color: vec4<f32>, opacity: f32) -> vec4<f32> {
-    return vec4<f32>(color.rgb, color.a * opacity);
-}
-
-// Blend two colors using normal blend mode
-fn blendNormal(base: vec4<f32>, blend: vec4<f32>) -> vec4<f32> {
-    let alpha = blend.a + base.a * (1.0 - blend.a);
-    let rgb = (blend.rgb * blend.a + base.rgb * base.a * (1.0 - blend.a)) / alpha;
-    return vec4<f32>(rgb, alpha);
-}
-
-
-// Common SDF utilities
-
-// SDF for a rounded rectangle with different corner radii
-fn sdRoundedBoxNonUniform(p: vec2<f32>, halfSize: vec2<f32>, radii: vec4<f32>) -> f32 {
-  // radii: x=top-left, y=top-right, z=bottom-right, w=bottom-left
-  
-  // Determine which quadrant we're in
-  let signX = sign(p.x);
-  let signY = sign(p.y);
-  
-  // Select the appropriate corner radius based on quadrant
-  var radius: f32;
-  if (signX < 0.0 && signY < 0.0) {
-    radius = radii.x; // top-left
-  } else if (signX > 0.0 && signY < 0.0) {
-    radius = radii.y; // top-right
-  } else if (signX > 0.0 && signY > 0.0) {
-    radius = radii.z; // bottom-right
-  } else {
-    radius = radii.w; // bottom-left
-  }
-  
-  // Calculate distance using the selected radius
-  let q = abs(p) - halfSize + radius;
-  return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
-
-// SDF for a rounded rectangle with uniform corner radius
-fn sdRoundedBox(p: vec2<f32>, halfSize: vec2<f32>, radius: f32) -> f32 {
-  let q = abs(p) - halfSize + radius;
-  return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-}
-
-// SDF for a regular rectangle (no rounded corners)
-fn sdBox(p: vec2<f32>, halfSize: vec2<f32>) -> f32 {
-  let q = abs(p) - halfSize;
-  return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
-}
-
-// SDF for a circle
-fn sdCircle(p: vec2<f32>, radius: f32) -> f32 {
-  return length(p) - radius;
-}
-
-// SDF for an ellipse.
-// Guards against degenerate radii and a zero-length p (which would otherwise
-// produce NaN from the k1 divide) so callers can safely sample every pixel
-// inside the bounding box, including the exact ellipse center.
-fn sdEllipse(p: vec2<f32>, radii: vec2<f32>) -> f32 {
-  if (radii.x < 1e-4 || radii.y < 1e-4) { return 1.0; }
-  let k0 = length(p / radii);
-  let k1 = length(p / (radii * radii));
-  if (k1 < 1e-4) { return -min(radii.x, radii.y); }
-  return k0 * (k0 - 1.0) / k1;
-}
+// #include "rounded-box-sdf.wgsl"
 
 
 // Main shader code
@@ -275,6 +106,7 @@ fn sdEllipse(p: vec2<f32>, radii: vec2<f32>) -> f32 {
       // real Gaussian blur for rounded
       // corners, ellipses and shapes smaller than the blur, where an SDF falloff
       // (smoothstep of the distance) is too dark.
+      const INVERSE_SQRT_2: f32 = 0.7071067811865476;
       const SHADOW_ROWS: i32 = 12;
 
       // erf for two lanes (Abramowitz & Stegun 7.1.27, |error| < 5e-4).
@@ -482,6 +314,6 @@ fn sdfCoverage(dist: f32, edgeWidth: f32) -> f32 {
 
           // Return shadow color with calculated alpha
           let shadowColor = vec4<f32>(shadow.shadowColor.rgb, shadow.shadowColor.a * shadowAlpha);
-          return premultiplyAlpha(shadowColor);
+          return premultiplyAuthoredAlpha(shadowColor);
         }
       

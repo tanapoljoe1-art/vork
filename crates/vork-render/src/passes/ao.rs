@@ -7,6 +7,8 @@ thread_local! {
     static TEST_GI_BUDGET: std::cell::Cell<Option<u32>> = const {std::cell::Cell::new(None)};
     static TEST_GI_LIMIT: std::cell::Cell<Option<u64>> = const {std::cell::Cell::new(None)};
     static TEST_GI_BYTES: std::cell::Cell<u64> = const {std::cell::Cell::new(0)};
+    static TEST_GI_CAPTURE_ENABLED: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    static TEST_GI_GUIDE_CAPTURE: std::cell::RefCell<Option<(wgpu::Buffer, u32, u32)>> = const {std::cell::RefCell::new(None)};
 }
 
 // Match gi_guide.slang: one float4 per receiver and two per 2x2 tile.
@@ -37,16 +39,25 @@ pub(super) fn default_query_budget(backend: wgpu::Backend) -> Option<u32> {
     (backend == wgpu::Backend::Metal).then_some(8192)
 }
 
-fn query_budget(backend: wgpu::Backend) -> Result<Option<u32>> {
+// Scale GI pilot per-group cost to a conservative beauty GI ceiling on Metal:
+// pilots trace a sparse 1-ray proposal per guide cell while beauty dispatches
+// full GI ray batches with mid-frame spatial spikes (~2.5x average). Scaling
+// observed pilot rate by 20x keeps fast scenes (M2 Pro Kitchen ~0.025 ms/g,
+// M4 Classroom ~0.038 ms/g) at full 120-group dispatches while capping heavy
+// software-RT interiors (M2 Pro Classroom >=0.08 ms/g) to <=32 groups so easy
+// ceiling rows cannot ramp above a mid-frame spike and trip macOS's watchdog (#6107).
+const METAL_GI_PILOT_TO_BEAUTY_SCALE: f64 = 20.0;
+
+fn query_budget(backend: wgpu::Backend) -> Result<(Option<u32>, bool)> {
     #[cfg(test)]
-    if let Some(budget) = TEST_GI_BUDGET.with(|cap|cap.get()) { return Ok(Some(budget)); }
+    if let Some(budget) = TEST_GI_BUDGET.with(|cap|cap.get()) { return Ok((Some(budget), true)); }
     let budget = match std::env::var("VORK_GI_QUERIES_PER_SUBMISSION") {
         Ok(value) => value.parse::<u32>().context("VORK_GI_QUERIES_PER_SUBMISSION must be a positive integer")?,
-        Err(std::env::VarError::NotPresent) => return Ok(default_query_budget(backend)),
+        Err(std::env::VarError::NotPresent) => return Ok((default_query_budget(backend), false)),
         Err(error) => return Err(error.into()),
     };
     anyhow::ensure!(budget > 0, "VORK_GI_QUERIES_PER_SUBMISSION must be positive");
-    Ok(Some(budget))
+    Ok((Some(budget), true))
 }
 
 fn query_tiles(width: u32, height: u32, budget: u32) -> Vec<[u32; 4]> {
@@ -61,12 +72,28 @@ fn query_tiles(width: u32, height: u32, budget: u32) -> Vec<[u32; 4]> {
     tiles
 }
 
+#[derive(Clone)]
+struct GiResolveResources {
+    layout: wgpu::BindGroupLayout,
+    output: wgpu::TextureView,
+    incident: wgpu::TextureView,
+    demand: wgpu::TextureView,
+    accumulation: wgpu::Buffer,
+    guide: wgpu::Buffer,
+    config: wgpu::Buffer,
+    requests: wgpu::Buffer,
+    bins: wgpu::Buffer,
+    pending: wgpu::Buffer,
+}
+
 // Each tile owns a disjoint output rectangle. Stage inputs remain immutable
 // until every tile finishes; ray accumulation keeps its original band indices.
+#[allow(clippy::too_many_arguments)]
 fn tiled_dispatches(
     d: &wgpu::Device, pipeline: &wgpu::ComputePipeline, label: &'static str,
     entries: &[wgpu::BindGroupEntry<'_>], binding: u32, prefix: &[u32],
     extent: [u32; 2], budget: u32, in_workgroups: bool,
+    resolve: Option<&GiResolveResources>,
 ) -> Vec<crate::graph::Dispatch> {
     let [width, height] = extent;
     let tiles = if in_workgroups {
@@ -84,6 +111,32 @@ fn tiled_dispatches(
     let parameters = d.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label), contents: bytemuck::cast_slice(&words), usage: wgpu::BufferUsages::UNIFORM,
     });
+    let resolve_bind = resolve.map(|res| {
+        d.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("secondary hit wavefront GI resolve"),
+            layout: &res.layout,
+            entries: &[
+                entry(0, wgpu::BindingResource::TextureView(&res.output)),
+                entry(1, wgpu::BindingResource::TextureView(&res.incident)),
+                entry(2, wgpu::BindingResource::TextureView(&res.demand)),
+                entry(3, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &parameters,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new((prefix.len() as u64 + 4) * 4),
+                })),
+                entry(4, res.accumulation.as_entire_binding()),
+                entry(5, res.guide.as_entire_binding()),
+                entry(6, wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &res.config,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(16),
+                })),
+                entry(7, res.requests.as_entire_binding()),
+                entry(8, res.bins.as_entire_binding()),
+                entry(9, res.pending.as_entire_binding()),
+            ],
+        })
+    });
     tiles.iter().enumerate().map(|(i,tile)| {
         let mut entries = entries.to_vec();
         entries.iter_mut().find(|entry|entry.binding==binding).unwrap().resource =
@@ -94,7 +147,12 @@ fn tiled_dispatches(
         let bind = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label), layout: &pipeline.get_bind_group_layout(0), entries: &entries,
         });
-        crate::graph::Dispatch::new(pipeline, bind, [tile[2].div_ceil(8),tile[3].div_ceil(8),1])
+        let dispatch = crate::graph::Dispatch::new(pipeline, bind, [tile[2].div_ceil(8),tile[3].div_ceil(8),1]);
+        if let Some(res_bind) = &resolve_bind {
+            dispatch.with_resolve_bind(res_bind.clone(), i as u32 * 256)
+        } else {
+            dispatch
+        }
     }).collect()
 }
 
@@ -125,7 +183,8 @@ impl Resources {
         recorder: &mut crate::graph::Recorder,
     ) -> Result<Self> {
         let [w, h] = extent;
-        let configured_budget = query_budget(d.adapter_info().backend)?;
+        let backend = d.adapter_info().backend;
+        let (configured_budget, budget_overridden) = query_budget(backend)?;
         let budget = configured_budget.unwrap_or(u32::MAX);
         let divisor = constants::GI_RESOLUTION_DIVISOR;
         let (iw, ih) = if enabled && s.plan.effects.indirect {
@@ -180,15 +239,33 @@ impl Resources {
             let (band_rows, accumulation_bytes) = accumulation_band(&limits, aw, ah, budget)?;
             let bands = ah.div_ceil(band_rows);
             let guide_bytes = gi_guide_bytes(&d.limits(), aw, ah)?;
-            let guide=s.transients.buffer(d,"GI independent pilot guide",guide_bytes,wgpu::BufferUsages::STORAGE);
-            let hits={
-                let accumulation=s.transients.buffer(d,"GI prepared queries and accumulation",accumulation_bytes,wgpu::BufferUsages::STORAGE);
-                #[cfg(test)]
-                TEST_GI_BYTES.with(|bytes|bytes.set(accumulation.size()));
-                let geometry=frame_rays.hit_bindings();
+            #[cfg(not(test))]
+            let guide_usage = wgpu::BufferUsages::STORAGE;
+            #[cfg(test)]
+            let guide_usage = if TEST_GI_CAPTURE_ENABLED.with(|enabled| enabled.get()) {
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC
+            } else {
+                wgpu::BufferUsages::STORAGE
+            };
+            let guide=s.transients.buffer(d,"GI independent pilot guide",guide_bytes,guide_usage);
+            #[cfg(test)]
+            if TEST_GI_CAPTURE_ENABLED.with(|enabled| enabled.get()) {
+                TEST_GI_GUIDE_CAPTURE.with(|slot| *slot.borrow_mut() = Some((guide.clone(), aw, ah)));
+            }
+            let accumulation = s.transients.buffer(d, "GI prepared queries and accumulation", accumulation_bytes, wgpu::BufferUsages::STORAGE);
+            #[cfg(test)]
+            TEST_GI_BYTES.with(|bytes| bytes.set(accumulation.size()));
+            let hits = {
+                let geometry = frame_rays.hit_bindings();
                 d.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label:Some("GI hit and accumulation buffers"),layout:&crate::rt::gi_read_layout(d),
-                    entries:&[entry(0,wgpu::BindingResource::BufferArray(&geometry)),entry(1,accumulation.as_entire_binding()),entry(2,guide.as_entire_binding()),entry(3,light_tree.context("GI light tree")?.as_entire_binding())],
+                    label: Some("GI hit and accumulation buffers"),
+                    layout: &crate::rt::gi_read_layout(d),
+                    entries: &[
+                        entry(0, wgpu::BindingResource::BufferArray(&geometry)),
+                        entry(1, accumulation.as_entire_binding()),
+                        entry(2, guide.as_entire_binding()),
+                        entry(3, light_tree.context("GI light tree")?.as_entire_binding()),
+                    ],
                 })
             };
             let source_records=u64::from(bands)*(u64::from(batches)+1);
@@ -224,7 +301,7 @@ impl Resources {
                 let table = &installed_rays.alpha;
                 let weights = frame_rays.emitter_weights_binding(installed_rays)?;
                 (
-                    s.gi.as_ref().map(|pipeline|pipeline.current(false)),
+                    s.gi_wavefront.as_ref().map(|wf| wf.trace.current(false)).or_else(|| s.gi.as_ref().map(|pipeline|pipeline.current(false))),
                     "ray GI plan",
                     // rt::gi_entries: the scene globals, then GI's images and rays.
                     { let mut entries=pipelines::ray_globals(s,uniform,objects,lights,cluster_config,cluster_lights,light_tree.context("analytic light tree")?);
@@ -278,44 +355,121 @@ impl Resources {
                 stages.push((reconstruction(s.pipelines.ao_blur_horizontal_pipeline.get(),"GI horizontal reconstruction",false,level as u64),false));
                 stages.push((reconstruction(s.pipelines.ao_blur_vertical_pipeline.get(),"GI vertical reconstruction",true,level as u64),false));
             }
+            let pilot_budget = if retain_budget { s.gi_budget[1].clone() } else { Default::default() };
+            let beauty_budget = if retain_budget { s.gi_budget[0].clone() } else { Default::default() };
+            let gi_wavefront = if let Some(gi_wf) = &s.gi_wavefront {
+                let max_hits = crate::rt::secondary_wavefront_max_hits(d);
+                let pixel_slots = max_hits.min(aw.saturating_mul(band_rows).max(64));
+                let bufs = crate::rt::secondary_wavefront_buffers(
+                    d,
+                    s,
+                    frame_rays,
+                    uniform,
+                    objects,
+                    lights,
+                    cluster_config,
+                    cluster_lights,
+                    light_tree.context("analytic light tree")?,
+                    max_hits,
+                    pixel_slots,
+                    3,
+                    0,
+                    false,
+                )?;
+                let wf = std::sync::Arc::new(crate::graph::SecondaryWavefront {
+                    reset: s.pipelines.hit_eval_reset_pipeline.get().context("secondary hit wavefront reset pipeline")?.clone(),
+                    prefix: s.pipelines.hit_eval_prefix_pipeline.get().context("secondary hit wavefront prefix pipeline")?.clone(),
+                    scatter: s.pipelines.hit_eval_scatter_pipeline.get().context("secondary hit wavefront scatter pipeline")?.clone(),
+                    prepare_continue: None,
+                    eval_globals: bufs.eval_globals,
+                    eval_hits: bufs.eval_hits,
+                    eval_units: s.hit_eval_units.clone(),
+                    shade: gi_wf.shade.clone(),
+                    continue_trace: None,
+                    resolve: s.pipelines.hit_eval_gi_resolve_pipeline.get().context("secondary hit wavefront GI resolve pipeline")?.clone(),
+                    prefix_bind: bufs.prefix_bind,
+                    wf_bind: bufs.wf_bind,
+                    args: bufs.args,
+                    config_stride: bufs.config_stride,
+                    max_continue_rounds: 0,
+                });
+                let resolve_res = GiResolveResources {
+                    layout: crate::rt::hit_eval_gi_resolve_layout(d),
+                    output: raw_ao.clone(),
+                    incident: incident.clone(),
+                    demand: demand[demand_ping].clone(),
+                    accumulation: accumulation.clone(),
+                    guide: guide.clone(),
+                    config: bufs.config,
+                    requests: bufs.requests,
+                    bins: bufs.bins,
+                    pending: bufs.pending,
+                };
+                Some((wf, gi_wf.trace.clone(), max_hits, pixel_slots, resolve_res))
+            } else {
+                None
+            };
             for ((pipeline, label, entries, material), pilot) in stages {
                 let pipeline = pipeline.context("incomplete installed AO plan")?;
                 if let Some(material) = material {
-                    let groups = (aw.div_ceil(8) * band_rows.div_ceil(8)).min(configured_budget.map_or(u32::MAX, |b| (b/64).max(1)));
-                    let budget = if retain_budget { s.gi_budget[usize::from(pilot)].clone() } else { Default::default() };
+                    let full_groups = aw.div_ceil(8) * band_rows.div_ceil(8);
+                    let mut groups = configured_budget.map_or(full_groups, |b| full_groups.min((b / 64).max(1)));
+                    let max_batch_rays = (visibility_samples.max(1) * constants::GI_RAYS_PER_SAMPLE).min(batch);
+                    let wf_tile_pixels = gi_wavefront.as_ref().map(|(_, _, max_hits, pixel_slots, _)| {
+                        let hits_per_pixel = if pilot { 1 } else if s.hit_mesh_emitters { 2 * max_batch_rays } else { max_batch_rays };
+                        (max_hits / hits_per_pixel).max(64).min(*pixel_slots)
+                    });
+                    if let Some(tile_pixels) = wf_tile_pixels {
+                        groups = groups.min((tile_pixels / 64).max(1));
+                    }
+                    let budget = if pilot { pilot_budget.clone() } else { beauty_budget.clone() };
                     let span = if pilot { "gi pilots" } else { "gi beauty" };
                     let device = d.clone();
                     let pipeline = pipeline.clone();
-                    let variant = s.gi.as_ref().unwrap().clone();
+                    let variant = gi_wavefront.as_ref().map(|(_, trace, _, _, _)| trace.clone()).unwrap_or_else(|| s.gi.as_ref().unwrap().clone());
+                    let wavefront = gi_wavefront.as_ref().map(|(wf, _, _, _, _)| wf.clone());
+                    let resolve_res = gi_wavefront.as_ref().map(|(_, _, _, _, res)| res.clone());
                     let material = material.clone();
                     let hits = hits.clone();
                     let probes = s.plan.effects.ray_indirect.then(|| s.probes.as_ref().map(|p| p.read_bind(d))).flatten();
                     let bindings = crate::raster_budget::Bindings::new(&entries);
                     let sources = source_words.clone();
-                    let work = crate::raster_budget::Work::new(groups, budget, crate::raster_budget::GI_COLD_MS, configured_budget.is_some(), move |size| {
-                        let split = size < groups;
-                        let limit = if split { size } else { configured_budget.unwrap_or(u32::MAX) };
+                    let mut work = crate::raster_budget::Work::new(groups, budget, crate::raster_budget::GI_COLD_MS, configured_budget.is_some(), move |size| {
+                        let in_workgroups = size < full_groups;
+                        let wf_groups = wf_tile_pixels.map(|px| (px / 64).max(1));
+                        let limit = if in_workgroups {
+                            wf_groups.map_or(size, |cap| size.min(cap))
+                        } else {
+                            let base = configured_budget.unwrap_or(u32::MAX);
+                            wf_tile_pixels.map_or(base, |cap| base.min(cap))
+                        };
                         let entries = bindings.entries();
-                        let mut dispatches = Vec::new();
+                        let mut units = Vec::new();
                         for band in 0..bands {
                             let tile_extent = [aw, (ah-band*band_rows).min(band_rows)];
                             for batch in 0..if pilot { 1 } else { batches } {
                                 let at = (if pilot { bands*batches+band } else { band*batches+batch }) as usize*64;
-                                let tiles = tiled_dispatches(&device, &pipeline, label, &entries, 18, &sources[at..at+8], tile_extent, limit, split);
-                                dispatches.extend(tiles.into_iter().map(|dispatch| dispatch
-                                    .with_pipeline(variant.clone()).with_hits(hits.clone())
-                                    .with_read_table(probes.clone()).with_material(&material)));
+                                let tiles = tiled_dispatches(&device, &pipeline, label, &entries, 18, &sources[at..at+8], tile_extent, limit, in_workgroups, resolve_res.as_ref());
+                                units.push(tiles.into_iter().map(|dispatch| {
+                                    let dispatch = dispatch
+                                        .with_pipeline(variant.clone()).with_hits(hits.clone())
+                                        .with_read_table(probes.clone()).with_material(&material);
+                                    if let Some(wf) = &wavefront { dispatch.with_wavefront(wf.clone()) } else { dispatch }
+                                }).collect());
                             }
                         }
-                        dispatches
+                        units
                     });
+                    if !pilot && !budget_overridden && backend == wgpu::Backend::Metal {
+                        work = work.with_ceiling_hint(pilot_budget.clone(), METAL_GI_PILOT_TO_BEAUTY_SCALE);
+                    }
                     recorder.compute_raster(crate::graph::Pass::Ao, label, span, work);
                 } else {
                     let offset = match entries.iter().find(|e| e.binding == 7).unwrap().resource {
                         wgpu::BindingResource::Buffer(ref b) => b.offset as usize / 4,
                         _ => unreachable!(),
                     };
-                    let dispatches = tiled_dispatches(d, pipeline, label, &entries, 7, &scale_words[offset..offset+4], [aw, ah], budget, false);
+                    let dispatches = tiled_dispatches(d, pipeline, label, &entries, 7, &scale_words[offset..offset+4], [aw, ah], budget, false, None);
                     recorder.compute(crate::graph::Pass::Ao, label, "gi reconstruction", false, dispatches);
                     if configured_budget.is_some() { recorder.separate_last_every(1); }
                 }
@@ -385,7 +539,7 @@ fn demand_dispatches(
                 })),
             ];
         dispatches.extend(tiled_dispatches(d,pipeline,"GI exact consumer demand",&entries,6,&steps[i],
-            [extent[0].div_ceil(constants::GI_RESOLUTION_DIVISOR),extent[1].div_ceil(constants::GI_RESOLUTION_DIVISOR)],budget,false));
+            [extent[0].div_ceil(constants::GI_RESOLUTION_DIVISOR),extent[1].div_ceil(constants::GI_RESOLUTION_DIVISOR)],budget,false,None));
         ping=next;
     }
     (dispatches,ping)
@@ -771,6 +925,242 @@ export float3 ray_eye() {return float3(0.);}
         }
         limits.max_buffer_size=1920*constants::GI_QUERY_BYTES-1;
         assert!(accumulation_band(&limits,1920,1080,u32::MAX).unwrap_err().to_string().contains("GI prepared queries"));
+        Ok(())
+    }
+
+    fn measure_gi_budget_counts(r: &Renderer, scene: vork_scene::Scene, dir: &Path) -> Result<(usize, usize, f32, f32)> {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_GI_CAPTURE_ENABLED.with(|c| c.set(false));
+                TEST_GI_GUIDE_CAPTURE.with(|s| *s.borrow_mut() = None);
+            }
+        }
+        TEST_GI_GUIDE_CAPTURE.with(|s| *s.borrow_mut() = None);
+        TEST_GI_CAPTURE_ENABLED.with(|c| c.set(true));
+        let _reset = Reset;
+        let samples = scene.render.settings.samples.max(1);
+        let max_rays = (constants::GI_RAYS_PER_SAMPLE * samples) as f32;
+        let base_rays = ((constants::GI_RAYS_PER_SAMPLE / vork_slang::renderer_registry::REG_GI_ADAPTIVE_RATIO).max(1) * samples) as f32;
+        let mut installed = r.install_with_options(scene, dir, InstallOptions {
+            variants: crate::pipelines::VariantCompile::Inline, ..Default::default()
+        })?;
+        assert!(installed.plan.effects.ray_indirect);
+        let mut slot = installed.create_frame_slot(r, ReadbackPrecision::Float)?;
+        let _ = installed.render_frame(r, &mut slot, 0.)?;
+        let (guide, aw, ah) = TEST_GI_GUIDE_CAPTURE
+            .with(|s| s.borrow_mut().take())
+            .context("GI guide buffer not captured")?;
+        let cells = (aw * ah) as usize;
+        let bytes = (cells * 16) as u64;
+        let readback = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("GI guide budget readback"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&guide, 0, &readback, 0, bytes);
+        let submission = r.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+        r.wait(Some(submission))?;
+        rx.recv()??;
+        let mapped = readback.get_mapped_range(..);
+        let records: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        let mut active = 0usize;
+        let mut promoted = 0usize;
+        for rec in records {
+            let rays = rec[2].abs();
+            if rays > 0. {
+                active += 1;
+                if rays > base_rays + 0.5 {
+                    promoted += 1;
+                }
+            }
+        }
+        Ok((active, promoted, base_rays, max_rays))
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn gi_adaptive_budget_avoids_false_promotion_on_lit_scenes_and_promotes_concentrated_bounce() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+
+        // #5825 controls fixture: directly sun-lit box/sphere/plane in open sky.
+        let controls_json = vork_scene::v2::with_test_settings(
+            include_str!("../../tests/fixtures/analytic.json"),
+            include_str!("../../tests/presets/analytic-7fefd52a.json"),
+        )?;
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, vork_scene::v2::from_test_value(controls_json.clone())?, &base)?;
+        assert!(active > 100, "expected active GI receivers on analytic controls, got {active}");
+        assert!(promoted * 20 <= active, "analytic controls falsely promoted {promoted}/{active} GI receivers");
+
+        // #5822/#5823/#5824 clocks rig: sun-lit box + plane with sky borders.
+        let mut clocks_json = controls_json;
+        let nodes = clocks_json["nodes"].as_array_mut().unwrap();
+        nodes.retain(|n| n["name"] != "box" && n["name"] != "sphere");
+        nodes.push(serde_json::json!({"name":"box","type":"mesh","geometry":"shape_box","pass_index":7}));
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, vork_scene::v2::from_test_value(clocks_json)?, &base)?;
+        assert!(active > 100, "expected active GI receivers on clocks rig, got {active}");
+        assert!(promoted * 20 <= active, "clocks rig falsely promoted {promoted}/{active} GI receivers");
+
+        // #5376 concentrated indirect bounce: narrow spot illuminates floor only,
+        // wall receives purely indirect bounce (environment energy = 0).
+        let mut spot_scene = crate::test_scene(serde_json::json!({
+            "version": 2,
+            "render": {"resolution": [64, 48]},
+            "nodes": [
+                {"type": "light", "shape": "environment", "energy": 0},
+                {"type": "mesh", "name": "floor", "geometry": crate::test_geometry::plane([20., 20.], [1, 1]),
+                 "materials": [{"inputs": {"base_color": [0.6, 0.6, 0.6]}}]},
+                {"type": "mesh", "name": "wall", "translation": [0, 2, -2],
+                 "geometry": {"std": "box", "size": [10., 4., 0.1]},
+                 "materials": [{"inputs": {"base_color": [0.6, 0.6, 0.6]}}]},
+                {"type": "light", "shape": "spot", "name": "beam", "translation": [0, 3, 0],
+                 "target": [0, 0, -1], "energy": 300, "spot_size": 0.4},
+                {"type": "camera", "translation": [0, 2, 5], "target": [0, 1, -1]}
+            ]
+        }), Path::new("."))?;
+        spot_scene.render.settings = vork_scene::v2::Profile::load(vork_scene::v2::DEFAULT_PROFILE)?
+            .resolve(&serde_json::from_value(serde_json::json!({"samples": 4, "denoise": false}))?)?;
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, spot_scene, Path::new("."))?;
+        assert!(active > 100, "expected active GI receivers on spot bounce, got {active}");
+        assert!(promoted > 0, "spot bounce failed to promote concentrated indirect receivers ({promoted}/{active})");
+
+        // #5376 occluded narrow ellipse inside opaque enclosure: zero false promotions.
+        let mut enclosed_scene = crate::test_scene(serde_json::json!({
+            "version": 2,
+            "render": {"resolution": [64, 48]},
+            "nodes": [
+                {"type": "light", "shape": "environment", "energy": 0},
+                {"type": "mesh", "name": "floor", "geometry": crate::test_geometry::plane([20., 20.], [1, 1]),
+                 "materials": [{"inputs": {"base_color": [0.6, 0.6, 0.6]}}]},
+                {"type": "mesh", "name": "wall", "translation": [0, 2, -2],
+                 "geometry": {"std": "box", "size": [10., 4., 0.1]},
+                 "materials": [{"inputs": {"base_color": [0.6, 0.6, 0.6]}}]},
+                {"type": "light", "shape": "ellipse", "name": "beam", "translation": [0, 2, -8],
+                 "target": [0, 2, -10], "energy": 300, "size": 0.5, "spread": 0.4},
+                {"type": "mesh", "name": "enclosure", "translation": [0, 2, -8],
+                 "geometry": {"std": "box", "size": [2., 2., 2.]}},
+                {"type": "camera", "translation": [0, 2, 5], "target": [0, 1, -1]}
+            ]
+        }), Path::new("."))?;
+        enclosed_scene.render.settings = vork_scene::v2::Profile::load(vork_scene::v2::DEFAULT_PROFILE)?
+            .resolve(&serde_json::from_value(serde_json::json!({"samples": 4, "denoise": false}))?)?;
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, enclosed_scene, Path::new("."))?;
+        assert_eq!(promoted, 0, "enclosed narrow ellipse falsely promoted {promoted}/{active} GI receivers");
+
+        r.errors.check()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn gi_adaptive_budget_ignores_fully_blocked_lights() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let settings = vork_scene::v2::Profile::load(vork_scene::v2::DEFAULT_PROFILE)?
+            .resolve(&serde_json::from_value(serde_json::json!({"samples": 4, "denoise": false}))?)?;
+        let make_scene = |extra_nodes: Vec<serde_json::Value>| -> Result<vork_scene::Scene> {
+            let mut nodes = vec![
+                serde_json::json!({"type": "light", "shape": "environment", "energy": 0}),
+                serde_json::json!({"type": "mesh", "name": "floor", "geometry": crate::test_geometry::plane([20., 20.], [1, 1]),
+                 "materials": [{"inputs": {"base_color": [0.6, 0.6, 0.6]}}]}),
+                serde_json::json!({"type": "mesh", "name": "wall", "translation": [0, 2, -2],
+                 "geometry": {"std": "box", "size": [10., 4., 0.1]},
+                 "materials": [{"inputs": {"base_color": [0.6, 0.6, 0.6]}}]}),
+                serde_json::json!({"type": "light", "shape": "spot", "name": "beam", "translation": [0, 3, 0],
+                 "target": [0, 0, -1], "energy": 300, "spot_size": 0.4}),
+                serde_json::json!({"type": "camera", "translation": [0, 2, 5], "target": [0, 1, -1]}),
+            ];
+            nodes.extend(extra_nodes);
+            let mut scene = crate::test_scene(serde_json::json!({
+                "version": 2,
+                "render": {"resolution": [64, 48]},
+                "nodes": nodes,
+            }), Path::new("."))?;
+            scene.render.settings = settings.clone();
+            Ok(scene)
+        };
+
+        // #5868: bright point light behind an opaque enclosure must not suppress
+        // promotion on the indirectly lit wall (proven-opaque shadow path).
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, make_scene(vec![
+            serde_json::json!({"type": "light", "shape": "point", "name": "blocked_lamp", "translation": [0, 2, 8], "energy": 50000}),
+            serde_json::json!({"type": "mesh", "name": "blocker", "translation": [0, 2, 8],
+                "geometry": {"std": "box", "size": [1.5, 1.5, 1.5]}}),
+        ])?, Path::new("."))?;
+        assert!(active > 100 && promoted > 0, "blocked point light suppressed GI promotion ({promoted}/{active})");
+
+        // #5868: bright sun light behind a single-sided plane whose front
+        // face points away from the wall (+z) must also be treated as occluded.
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, make_scene(vec![
+            serde_json::json!({"type": "light", "shape": "sun", "name": "blocked_sun", "rotation": [0, 0, 0, 1], "energy": 200}),
+            serde_json::json!({"type": "mesh", "name": "blocker_plane", "translation": [0, 2, 8],
+                "rotation": [s, 0., 0., s],
+                "geometry": crate::test_geometry::plane([40., 40.], [1, 1])}),
+        ])?, Path::new("."))?;
+        assert!(active > 100 && promoted > 0, "blocked sun light behind back-facing plane suppressed GI promotion ({promoted}/{active})");
+
+        // #5868: non-opaque scene (with a transmissive glass sphere off-screen)
+        // exercises the SurfaceQuery fallback path for the opaque blocker.
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, make_scene(vec![
+            serde_json::json!({"type": "light", "shape": "point", "name": "blocked_lamp", "translation": [0, 2, 8], "energy": 50000}),
+            serde_json::json!({"type": "mesh", "name": "blocker", "translation": [0, 2, 8],
+                "geometry": {"std": "box", "size": [1.5, 1.5, 1.5]}}),
+            serde_json::json!({"type": "mesh", "name": "glass", "translation": [8, 2, 8],
+                "geometry": {"std": "sphere", "radius": 0.5},
+                "materials": [{"inputs": {"transmission_weight": 1.0, "specular_roughness": 0.05}}]}),
+        ])?, Path::new("."))?;
+        assert!(active > 100 && promoted > 0, "blocked point light in non-opaque scene suppressed GI promotion ({promoted}/{active})");
+
+        // Control: when the bright point light IS visible to the wall, direct
+        // illumination still suppresses unnecessary GI promotions.
+        let (active, promoted, _, _) = measure_gi_budget_counts(&r, make_scene(vec![
+            serde_json::json!({"type": "light", "shape": "point", "name": "visible_lamp", "translation": [0, 2, 3], "energy": 50000}),
+        ])?, Path::new("."))?;
+        assert!(active > 100, "expected active GI receivers with visible lamp, got {active}");
+        assert!(promoted * 20 <= active, "visible bright lamp failed to suppress GI promotions ({promoted}/{active})");
+
+        r.errors.check()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn gi_area_only_specialization_matches_unspecialized_light_kinds() -> Result<()> {
+        let r = crate::test_renderer()?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let mut scene = vork_scene::v2::Scene::from_json(&std::fs::read(root.join("jitter-aa.json"))?)?;
+        scene.render.resolution = [64, 64];
+        scene.render.settings = vork_scene::v2::from_test_value(serde_json::json!({"samples": 1, "fast_gi": {}}))?;
+        for material in scene.materials.values_mut().filter(|m| m.program == "std/openpbr") {
+            material.inputs.insert("transmission_weight".into(), vork_scene::Input::Number(0.));
+            material.inputs.insert("geometry_opacity".into(), vork_scene::Input::Number(1.));
+        }
+        let render = |scene: vork_scene::Scene, expected_light_types: crate::forward_variant::FeatureMask| -> Result<Vec<[f32; 4]>> {
+            r.compiler.hit_selections.lock().unwrap().clear();
+            let mut installed = r.install_with_options(scene, &root, InstallOptions {
+                variants: crate::pipelines::VariantCompile::Inline,
+                ..Default::default()
+            })?;
+            let gi_features = r.compiler.hit_selections.lock().unwrap().iter().find_map(|(_, selected)| match *selected {
+                crate::pipelines::ProgramKernel::Gi { features, .. } => Some(features),
+                _ => None,
+            }).context("GI pipeline selection was not recorded")?;
+            assert_eq!(gi_features & crate::forward_variant::FEATURE_LIGHT_TYPES, expected_light_types);
+            let mut slot = installed.create_frame_slot(&r, ReadbackPrecision::Float)?;
+            Ok(installed.render_frame(&r, &mut slot, 0.)?.linear_rgba.context("linear readback")?)
+        };
+        let area_only = render(scene.clone(), crate::forward_variant::FEATURE_LIGHT_AREA)?;
+        scene.nodes.push(vork_scene::v2::from_test_value(serde_json::json!({
+            "type": "light", "name": "zero_point", "shape": "point", "energy": 0.0, "translation": [0, 10, 0]
+        }))?);
+        let multi_kind = render(scene, crate::forward_variant::FEATURE_LIGHT_TYPES)?;
+        crate::test_linear::assert_linear_eq(&area_only, &multi_kind);
+        r.errors.check()?;
         Ok(())
     }
 }

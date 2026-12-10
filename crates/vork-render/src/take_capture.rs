@@ -1,8 +1,9 @@
 //! Read evaluated implicit fields directly from the pages consumed by the draw.
 use std::io::Write as _;
-use crate::{InstalledScene, Renderer, rigid_publication::TakeReceipt};
+use crate::{InstalledScene, Renderer};
 use anyhow::{Context, Result, ensure};
-use std::{collections::{BTreeMap, BTreeSet}, ops::Range, sync::mpsc, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet}, ops::Range, sync::{Mutex, mpsc}, time::{Duration, Instant}};
+use vork_std::sim::{TakeObserver, TakeTickStatus};
 
 pub(crate) fn scalar_type(element: vork_scene::BufferType) -> vork_take::Scalar {
     use vork_scene::BufferType::*;
@@ -28,6 +29,8 @@ pub(crate) fn triangle_indices(
 #[derive(serde::Serialize)]
 pub struct TakePublishResult {
     pub generation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events: Option<vork_take::EventStreams>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub rigid_uncertified: BTreeMap<String, vork_take::UncertifiedSummary>,
 }
@@ -182,11 +185,21 @@ fn advance(
     compute: Option<&crate::compute::Compute>,
     encoder: &mut wgpu::CommandEncoder,
     request: vork_time::Request,
-    rigid: Option<&RigidCapture>,
+    instances: Option<&InstanceTakeCapture>,
+) -> Result<()> {
+    advance_with_receipt(compute, encoder, request, instances, None)
+}
+
+fn advance_with_receipt(
+    compute: Option<&crate::compute::Compute>,
+    encoder: &mut wgpu::CommandEncoder,
+    request: vork_time::Request,
+    instances: Option<&InstanceTakeCapture>,
+    piggyback: Option<&mut crate::compute::PiggybackReceipt<'_>>,
 ) -> Result<()> {
     let mut cursor = compute.map(|c| c.cursor.lock().unwrap());
     if let (Some(compute), Some(cursor)) = (compute, cursor.as_mut()) {
-        compute.advance_take(encoder, cursor, &request, rigid.map(|r| &r.status_buffers))?;
+        compute.advance_take_with_receipt(encoder, cursor, &request, instances.map(|r| &r.status_buffers), piggyback)?;
     }
     Ok(())
 }
@@ -246,6 +259,7 @@ impl InstalledScene {
             let vork_scene::NodeKind::Mesh { geometry, .. } = &node.kind else {
                 continue;
             };
+            let geometry = self.native_simulated_visuals.get(&node.name).unwrap_or(geometry);
             let g = &self.scene.geometry[geometry];
             if !matches!(
                 g.topology,
@@ -289,7 +303,7 @@ impl InstalledScene {
         }
         ensure!(
             !volumes.is_empty() || !fields.is_empty() || !streams.is_empty() || self.take_instances.is_some(),
-            "scene has no evaluated fields, triangles, points or rigid instances to publish"
+            "scene has no evaluated fields, triangles, points or simulated instances to publish"
         );
         let rate = self.render.fps;
         let frames = crate::shot::clip_frame_count(&self.render)?;
@@ -339,17 +353,22 @@ impl InstalledScene {
                 }
             }
         }
-        let rigid = self.take_instances.as_ref();
-        if let Some(capture) = rigid {
-            writer.compact_instances();
-            for output in &capture.outputs {
-                ensure!(!fields.contains(&output.name) && !streams.contains_key(&output.name),
-                    "take output {} has both evaluated mesh and rigid instance columns", output.name);
+        let instances = self.take_instances.as_ref();
+        let has_rigid = instances.is_some_and(|c| !c.outputs.is_empty());
+        let mut observers_guard = instances.map(|c| c.observers.lock().unwrap());
+        if let Some(capture) = instances {
+            if has_rigid {
+                writer.compact_instances();
+            }
+            for name in capture.outputs.iter().map(|o| &o.name).chain(capture.rows.iter().map(|r| &r.name)) {
+                ensure!(!fields.contains(name) && !streams.contains_key(name)
+                    && !volumes.iter().any(|(index, _)| &self.nodes[*index].node.name == name),
+                    "take output {name} has both evaluated mesh and computed instance columns");
             }
         }
         let sim = self.scene.simulation.as_ref();
         let mut ticks = std::collections::BTreeSet::new();
-        let mut rigid_ticks = std::collections::BTreeSet::new();
+        let mut instance_ticks = std::collections::BTreeSet::new();
         let mut last_tick = 0;
         let request = |time: vork_time::Time| {
             vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact()))
@@ -368,12 +387,12 @@ impl InstalledScene {
             if tick_time(last_tick)?.exact() < end {
                 last_tick += 1;
             }
-            if rigid.is_some() && !every_tick {
-                rigid_ticks.extend([0, last_tick]);
+            if has_rigid && !every_tick {
+                instance_ticks.extend([0, last_tick]);
                 for &time in &times {
                     let tick = crate::compute::simulation_tick(sim, request(time))?;
-                    rigid_ticks.insert(tick);
-                    if tick_time(tick)? < time { rigid_ticks.insert(tick + 1); }
+                    instance_ticks.insert(tick);
+                    if tick_time(tick)? < time { instance_ticks.insert(tick + 1); }
                 }
             }
             for tick in 0..=last_tick {
@@ -395,11 +414,17 @@ impl InstalledScene {
                 let vork_scene::NodeKind::Mesh { geometry, .. } = &node.node.kind else {
                     anyhow::bail!("take output {name} is not geometry");
                 };
+                let geometry = self.native_simulated_visuals.get(name).unwrap_or(geometry);
                 if compute.is_some_and(|c| c.holds_between_ticks(&self.scene.geometry[geometry])) {
                     writer.set_clock(name, clock)?;
                 }
             }
-            for output in rigid.iter().flat_map(|capture| &capture.outputs) {
+            for output in instances.iter().flat_map(|capture| &capture.rows) {
+                if output.holds_between_ticks {
+                    writer.set_clock(&output.name, clock)?;
+                }
+            }
+            for output in instances.iter().flat_map(|capture| &capture.outputs) {
                 writer.set_clock(&output.name, clock)?;
             }
         }
@@ -408,26 +433,39 @@ impl InstalledScene {
         if let Some(&time) = ticks.first() {
             let _ = writeln!(std::io::stderr(), "take publish: tick 0/{last_tick}, t={}s, ETA estimating", time.as_f64());
         }
-        let output_count = fields.len() + volumes.len() + streams.len() + rigid.map_or(0, |r| r.outputs.len());
+        let output_count = fields.len() + volumes.len() + streams.len()
+            + instances.map_or(0, |r| r.outputs.len() + r.rows.len());
         let warnings = crate::warnings::Collector::default();
         let _scope = warnings.enter();
         let mut seen_warnings = 0;
-        let mut uncertified_runs = UncertifiedRuns::default();
         let frame_seconds = rate.as_f64().recip();
         let mut prefix_end = None;
-        let mut rigid_report = RigidReport::default();
+        let mut pending_instances = instances.map(|_| PendingInstances::new());
         for &time in times.union(&ticks) {
             let tick = sim.map(|sim| crate::compute::simulation_tick(sim, request(time))).transpose()?;
             let canonical = ticks.contains(&time);
-            let keep_rigid = canonical && (every_tick || tick.is_some_and(|tick| rigid_ticks.contains(&tick)));
-            // Non-rigid geometry keeps its original solver and render sampling.
+            let keep_rigid = canonical && has_rigid && (every_tick || tick.is_some_and(|tick| instance_ticks.contains(&tick)));
+            let has_rows_this_time = instances.is_some_and(|capture| capture.has_rows_at(canonical));
+            // Non-instanced geometry keeps its original solver and render sampling.
             let keep_geometry = canonical || times.contains(&time);
-            let mut rigid_intervals = Vec::new();
+            let has_non_instanced = !volumes.is_empty() || !streams.is_empty() || !fields.is_empty();
+            let mut intervals = Vec::new();
             let interval = writer.interval(time, |interval| {
-                if let Some(capture) = rigid.filter(|_| canonical) {
-                    let tick = tick.context("rigid take has no simulation clock")?;
-                    rigid_intervals = capture.capture(renderer, self.compute.as_ref(), time,
-                        tick, keep_rigid, interval, &mut rigid_report)?;
+                if let (Some(capture), Some(observers), Some(pending)) = (
+                    instances,
+                    observers_guard.as_deref_mut(),
+                    pending_instances.as_mut(),
+                ) {
+                    if canonical && (has_rigid || has_rows_this_time) {
+                        let tick = tick.context("instanced take has no simulation clock")?;
+                        intervals = capture.capture(renderer, self.compute.as_ref(), time,
+                            tick, keep_rigid, !has_non_instanced, interval, observers, pending)?;
+                    } else if has_rows_this_time {
+                        capture.flush_pending(renderer, interval, observers, pending)?;
+                        capture.capture_frame_rows(renderer, self.compute.as_ref(), time, interval)?;
+                    } else if has_non_instanced {
+                        capture.flush_pending(renderer, interval, observers, pending)?;
+                    }
                 }
                 for (index, geometry) in &volumes {
                     let node = &self.nodes[*index].node.name;
@@ -462,7 +500,11 @@ impl InstalledScene {
             let wrote_samples = match interval {
                 Ok(wrote_samples) => wrote_samples,
                 Err(error) => {
-                    uncertified_runs.update(&[], frame_seconds, &rigid_report);
+                    if let Some(observers) = observers_guard.as_deref_mut() {
+                        for observer in observers.iter_mut() {
+                            observer.update_degraded_runs(&[], frame_seconds);
+                        }
+                    }
                     let clock = tick.map_or_else(String::new, |tick| format!("tick {tick}, "));
                     let error = error.context(format!("take publish refused at {clock}t={}s", time.as_f64()));
                     if let Some(end) = prefix_end {
@@ -478,27 +520,27 @@ impl InstalledScene {
                     return Err(error);
                 }
             };
-            if wrote_samples && (rigid.is_none() || keep_rigid) && writer.output_count() == output_count {
+            if wrote_samples && (!has_rigid || keep_rigid) && writer.output_count() == output_count {
                 prefix_end = Some(time.as_f64());
             }
-            if canonical {
-                uncertified_runs.update(&rigid_intervals, frame_seconds, &rigid_report);
+            if canonical
+                && let Some(observers) = observers_guard.as_deref_mut()
+            {
+                for observer in observers.iter_mut() {
+                    observer.update_degraded_runs(&intervals, frame_seconds);
+                }
             }
             let warnings = warnings.snapshot();
             let new_warnings = warnings.len();
             let notices = warnings.into_iter().skip(seen_warnings).filter_map(|warning| {
-                match warning.code {
-                    "invalid_rigid_callback" | "invalid_smoke_callback"
-                    | "rigid_diagnostic_readback_failed" | "smoke_diagnostic_readback_failed" => {
-                        Some(vork_take::SimulationNotice {
-                            code: warning.code.into(), details: warning.requested, message: warning.dropped,
-                        })
-                    }
-                    _ => None,
-                }
+                (vork_scene::v2::SimCallback::is_diagnostic_code(warning.code)
+                    || vork_scene::v2::SimReceipt::is_readback_error_code(warning.code))
+                .then(|| vork_take::SimulationNotice {
+                    code: warning.code.into(), details: warning.requested, message: warning.dropped,
+                })
             }).collect();
             seen_warnings = new_warnings;
-            writer.record_diagnostics(rigid_intervals, notices);
+            writer.record_diagnostics(intervals, notices)?;
             if let Some(tick) = tick.filter(|_| canonical) {
                 let now = Instant::now();
                 if tick == 1 || tick == last_tick || now.duration_since(last_progress) >= Duration::from_secs(5) {
@@ -509,13 +551,43 @@ impl InstalledScene {
                 }
             }
         }
-        uncertified_runs.update(&[], frame_seconds, &rigid_report);
+        if let (Some(capture), Some(observers), Some(pending)) = (
+            instances,
+            observers_guard.as_deref_mut(),
+            pending_instances.as_mut(),
+        ) && pending.has_work()
+            && let Some(&last_time) = times.union(&ticks).last()
+        {
+            writer.interval(last_time, |interval| {
+                capture.flush_pending(renderer, interval, observers, pending)
+            })?;
+        }
+        if let Some(observers) = observers_guard.as_deref_mut() {
+            for observer in observers.iter_mut() {
+                observer.update_degraded_runs(&[], frame_seconds);
+            }
+        }
         let rigid_uncertified = writer.rigid_uncertified().clone();
+        let has_events = writer.has_event_sources();
         writer.publish(path)?;
-        if let Some(summary) = rigid_report.summary(&rigid_uncertified, &uncertified_runs) {
+        let events = has_events.then(|| vork_take::Reader::open(path, &generation).map(vork_take::EventStreams)).transpose()?;
+        if let Some(observers) = observers_guard.as_deref()
+            && !observers.is_empty()
+        {
+            let mut segments: Vec<(&str, String)> = observers
+                .iter()
+                .map(|o| (o.solver_name(), o.summary_segment(&rigid_uncertified)))
+                .collect();
+            segments.sort_by(|a, b| a.0.cmp(b.0));
+            let mut summary = "take publish summary:".to_owned();
+            for (_, segment) in segments {
+                summary.push_str(&segment);
+                summary.push(';');
+            }
+            summary.pop();
             let _ = writeln!(std::io::stderr(), "{summary}");
         }
-        Ok(TakePublishResult { generation, rigid_uncertified })
+        Ok(TakePublishResult { generation, events, rigid_uncertified })
     }
 }
 
@@ -609,11 +681,23 @@ impl InstalledScene {
         let vork_scene::NodeKind::Mesh { geometry, .. } = &node.kind else {
             anyhow::bail!("expected geometry on {}", node.name);
         };
-        let g = &self.scene.geometry[geometry];
         let compute = self.compute.as_ref().context("geometry producer missing")?;
-        let buffers = compute
-            .geometry_buffers(draw.object)
-            .context("geometry columns missing")?;
+        let (geometry, buffers) = if let Some(visual) = self.native_simulated_visuals.get(&node.name) {
+            (
+                visual,
+                self.simulated_visual_buffers
+                    .as_ref()
+                    .context("simulated visual geometry columns missing")?,
+            )
+        } else {
+            (
+                geometry,
+                compute
+                    .geometry_buffers(draw.object)
+                    .context("geometry columns missing")?,
+            )
+        };
+        let g = &self.scene.geometry[geometry];
         let mut encoder = renderer.device.create_command_encoder(&Default::default());
         advance(
             Some(compute),
@@ -725,26 +809,81 @@ impl InstalledScene {
     }
 }
 
-struct RigidOutput {
+struct InstanceOutput {
     name: String,
     solver: usize,
     columns: Vec<(vork_take::Array, Range<usize>)>,
 }
 
-struct RigidSolver {
-    name: String,
-    receipt: TakeReceipt<usize>,
-    columns: [Range<usize>; 5],
-    colliders: Vec<(Range<u32>, String)>,
+struct EventStreamCapture {
+    solver: String,
+    solver_index: usize,
+    count: Range<usize>,
+    epoch_copies: TakeCopies,
+    epoch_bytes: u64,
+    payload: (usize, u64, u64),
+    row_bytes: u64,
 }
 
 type TakeCopies = Vec<(wgpu::Buffer, u64, u64, u64)>;
-pub(crate) struct RigidCapture {
-    outputs: Vec<RigidOutput>,
+struct InstanceRowOutput {
+    name: String,
+    count: Option<usize>,
+    holds_between_ticks: bool,
+    columns: Vec<(vork_take::Array, Range<usize>)>,
+}
+
+struct PendingEventSlice {
+    stream_index: usize,
+    tick: u32,
+    start_time: f64,
+    payload: Range<usize>,
+    epochs: Option<Range<usize>>,
+}
+
+struct PendingInstances {
+    encoder: Option<wgpu::CommandEncoder>,
+    event_staging: Option<(wgpu::Buffer, u64)>,
+    event_cursor: u64,
+    event_slices: Vec<PendingEventSlice>,
+    receipt_bytes: Vec<u8>,
+}
+
+impl PendingInstances {
+    fn new() -> Self {
+        Self {
+            encoder: None,
+            event_staging: None,
+            event_cursor: 0,
+            event_slices: Vec::new(),
+            receipt_bytes: Vec::new(),
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        self.encoder.is_some() || !self.event_slices.is_empty()
+    }
+
+    fn clear_pending(&mut self) {
+        self.encoder = None;
+        self.event_cursor = 0;
+        self.event_slices.clear();
+    }
+}
+
+pub(crate) struct InstanceTakeCapture {
+    rows: Vec<InstanceRowOutput>,
+    outputs: Vec<InstanceOutput>,
     status_buffers: BTreeSet<String>,
-    solvers: Vec<RigidSolver>,
-    copies: TakeCopies,
-    staging: wgpu::Buffer,
+    observers: Mutex<Vec<Box<dyn TakeObserver>>>,
+    events: Vec<EventStreamCapture>,
+    dt: Option<f64>,
+    receipt_copies: TakeCopies,
+    receipt_staging: Option<wgpu::Buffer>,
+    output_copies: TakeCopies,
+    output_staging: Option<wgpu::Buffer>,
+    diagnostic_copies: TakeCopies,
+    diagnostic_staging: Option<wgpu::Buffer>,
 }
 
 fn stage_column(
@@ -767,11 +906,33 @@ fn stage_column(
     Ok(start.try_into()?..(*size).try_into()?)
 }
 
+fn stage_instance_columns(
+    scene: &vork_scene::Scene,
+    buffers: &crate::buffers::ProgramBuffers,
+    inst: &vork_scene::v2::Instances,
+    copies: &mut TakeCopies,
+    size: &mut u64,
+) -> Result<Vec<(vork_take::Array, Range<usize>)>> {
+    let mut columns = Vec::new();
+    for (semantic, name) in inst.take_columns() {
+        let binding = buffers.bindings.get(name)
+            .with_context(|| format!("missing instance take column {name}"))?;
+        let range = stage_column(buffers, name, binding.count, copies, size)?;
+        columns.push((vork_take::Array {
+            scalar: scalar_type(scene.buffers[name].element_type),
+            components: binding.width.try_into()?,
+            count: binding.count.into(),
+            semantic: semantic.into(),
+        }, range));
+    }
+    Ok(columns)
+}
+
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
 
-impl RigidCapture {
+impl InstanceTakeCapture {
     pub(crate) fn install(
         renderer: &Renderer,
         scene: &vork_scene::Scene,
@@ -779,77 +940,325 @@ impl RigidCapture {
         nodes: &[crate::install::EvalNode],
         roots: &[crate::install::MeshRoot],
         draws: &[crate::install::Draw],
-        owners: &BTreeMap<String, crate::programs::solvers::RigidReceiptOwner>,
     ) -> Result<Option<Self>> {
         use vork_scene::NodeKind;
-        let groups = crate::rigid_publication::groups(scene);
+        let groups = vork_std::sim::published_pose_groups(scene);
         let drawn: std::collections::BTreeSet<_> = draws.iter()
             .map(|draw| roots[draw.object as usize].node).collect();
         let mut outputs = Vec::new();
-        let mut copies = Vec::new();
-        let mut size = 0u64;
+        let mut receipt_copies = Vec::new();
+        let mut receipt_size = 0u64;
+        let mut output_copies = Vec::new();
+        let mut output_size = 0u64;
+        let mut diagnostic_copies = Vec::new();
+        let mut diagnostic_size = 0u64;
+        let mut rows = Vec::new();
         let mut solver_indices = BTreeMap::new();
-        let mut solvers = Vec::new();
+        let mut observers: Vec<Box<dyn TakeObserver>> = Vec::new();
+        let mut events = Vec::new();
         for index in drawn {
             let node = &nodes[index].node;
             let NodeKind::Mesh { instances: Some(inst), .. } = &node.kind else { continue; };
-            let Some(group) = inst.attributes.get("TRANSLATION").and_then(|name| groups.get(name)) else { continue; };
-            ensure!(inst.count.is_none() && inst.ids.is_some()
-                && inst.attributes.get("ROTATION") == Some(&group.rotation)
-                && inst.attributes.get("POSITION") == Some(&group.centre)
-                && inst.attributes.get("turn") == Some(&group.turn),
-                "rigid take output {} needs its published pose and identity columns", node.name);
-            let mut columns = Vec::new();
-            for (semantic, name) in inst.take_columns() {
-                let binding = &buffers.bindings[name];
-                let range = stage_column(buffers, name, binding.count, &mut copies, &mut size)?;
-                columns.push((vork_take::Array {
-                    scalar: scalar_type(scene.buffers[name].element_type),
-                    components: binding.width.try_into()?,
-                    count: binding.count.into(),
-                    semantic: semantic.into(),
-                }, range));
-            }
-            let solver = match solver_indices.entry(&group.status) {
-                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let index = solvers.len();
-                    let receipt = group.stage_take_receipt(|name, row| {
-                        let binding = &buffers.bindings[name];
-                        let span = binding.spans.iter().find(|s| row >= s.first && row - s.first < s.count)
-                            .context("missing rigid interval receipt")?;
-                        let offset = size.try_into()?;
-                        copies.push((buffers.storage[span.page as usize].clone(),
-                            u64::from(span.offset + row - span.first) * 4, size, 4));
-                        size += 4;
-                        Ok(offset)
-                    })?;
-                    let mut columns = std::array::from_fn(|_| 0..0);
-                    // Only active bodies have island membership. The solver's
-                    // later collider rows can still appear as witness IDs.
-                    let owner = owners.get(&group.status).with_context(|| {
-                        format!("rigid take output {:?} has no admitted solver record", node.name)
-                    })?;
-                    for (range, name) in columns.iter_mut().zip(&group.interval_columns) {
-                        *range = stage_column(buffers, name, owner.bodies, &mut copies, &mut size)?;
+            if let Some((translation, group)) = inst.attributes.get("TRANSLATION")
+                .and_then(|name| groups.get(name).map(|g| (name, g)))
+            {
+                ensure!(inst.count.is_none() && inst.ids.is_some()
+                    && inst.attributes.get("ROTATION") == Some(&group.rotation)
+                    && inst.attributes.get("POSITION") == Some(&group.centre)
+                    && inst.attributes.get("turn") == Some(&group.turn),
+                    "instanced take output {} needs its published pose and identity columns", node.name);
+                let columns = stage_instance_columns(scene, buffers, inst, &mut output_copies, &mut output_size)?;
+                let solver = match solver_indices.entry(&group.status) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let index = observers.len();
+                        let mut observer = (group.make_observer)(scene, translation)?;
+                        observer.stage_receipt(&mut |name, row| {
+                            let binding = &buffers.bindings[name];
+                            let span = binding.spans.iter().find(|s| row >= s.first && row - s.first < s.count)
+                                .context("missing simulation interval receipt")?;
+                            let offset = receipt_size.try_into()?;
+                            receipt_copies.push((buffers.storage[span.page as usize].clone(),
+                                u64::from(span.offset + row - span.first) * 4, receipt_size, 4));
+                            receipt_size += 4;
+                            Ok(offset)
+                        })?;
+                        observer.stage_diagnostics(&mut |name, rows| {
+                            stage_column(buffers, name, rows, &mut diagnostic_copies, &mut diagnostic_size)
+                        })?;
+                        if let Some(stream) = &group.events {
+                            let count = stage_column(buffers, &stream.count, 1, &mut receipt_copies, &mut receipt_size)?;
+                            let mut epoch_copies = Vec::new();
+                            let mut epoch_bytes = 0u64;
+                            let rows = group.element_count.with_context(|| {
+                                format!("instanced take output {:?} has no admitted element count", node.name)
+                            })?;
+                            let _ = stage_column(buffers, &stream.epochs, rows, &mut epoch_copies, &mut epoch_bytes)?;
+                            let words = &buffers.bindings[&stream.payload];
+                            let [span] = words.spans.as_slice() else {
+                                anyhow::bail!("invalid event seed column for {}", observer.solver_name())
+                            };
+                            events.push(EventStreamCapture {
+                                solver: observer.solver_name().to_owned(),
+                                solver_index: index,
+                                count,
+                                epoch_copies,
+                                epoch_bytes,
+                                payload: (span.page as usize, u64::from(span.offset) * 4, u64::from(span.count) * u64::from(words.width) * 4),
+                                row_bytes: stream.row_bytes,
+                            });
+                        }
+                        observers.push(observer);
+                        *entry.insert(index)
                     }
-                    solvers.push(RigidSolver { name: owner.name.clone(), receipt, columns, colliders: group.colliders.clone() });
-                    *entry.insert(index)
-                }
+                };
+                outputs.push(InstanceOutput { name: node.name.clone(), solver, columns });
+                continue;
+            }
+            if inst.take.is_some() {
+                continue;
+            }
+            let compute_written = inst.count.as_ref().is_some_and(|name| scene.compute_writes_buffer(name, |_| true))
+                || inst.take_columns().any(|(_, name)| scene.compute_writes_buffer(name, |_| true));
+            if !compute_written {
+                continue;
+            }
+            let is_frame_written = |name: &str| {
+                scene.compute_writes_buffer(name, |program| program.schedule == Some(vork_scene::v2::ComputeSchedule::Frame))
             };
-            outputs.push(RigidOutput { name: node.name.clone(), solver, columns });
+            let take_dests = scene.take_destinations();
+            let holds_between_ticks = scene.simulation.is_some()
+                && inst.take_columns().all(|(_, name)| !is_frame_written(name) && !take_dests.contains(name))
+                && inst.count.as_ref().is_none_or(|name| !is_frame_written(name) && !take_dests.contains(name));
+            let columns = stage_instance_columns(scene, buffers, inst, &mut output_copies, &mut output_size)?;
+            let count = inst.count.as_ref()
+                .map(|count| Ok::<_, anyhow::Error>(stage_column(buffers, count, 1, &mut output_copies, &mut output_size)?.start))
+                .transpose()?;
+            rows.push(InstanceRowOutput { name: node.name.clone(), count, holds_between_ticks, columns });
         }
-        if outputs.is_empty() {
+        if outputs.is_empty() && rows.is_empty() {
             return Ok(None);
         }
-        ensure!(size <= renderer.device.limits().max_buffer_size, "rigid take staging exceeds GPU buffer limit");
-        let staging = renderer.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rigid take tick and interval receipts"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        Ok(Some(Self { outputs, status_buffers: solver_indices.into_keys().cloned().collect(), solvers, copies, staging }))
+        let max_buf = renderer.device.limits().max_buffer_size;
+        let make_staging = |label, size: u64| -> Result<Option<wgpu::Buffer>> {
+            if size == 0 { return Ok(None); }
+            ensure!(size <= max_buf, "instance take staging exceeds GPU buffer limit");
+            Ok(Some(renderer.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })))
+        };
+        let receipt_staging = make_staging("instance take interval receipts", receipt_size)?;
+        let output_staging = make_staging("instance take output columns", output_size)?;
+        let diagnostic_staging = make_staging("instance take degraded diagnostics", diagnostic_size)?;
+        let dt = (!outputs.is_empty())
+            .then(|| Ok::<_, anyhow::Error>(scene.simulation.as_ref().context("missing simulation clock")?.dt.as_f64()))
+            .transpose()?;
+        Ok(Some(Self {
+            rows,
+            outputs,
+            status_buffers: solver_indices.into_keys().cloned().collect(),
+            observers: Mutex::new(observers),
+            events,
+            dt,
+            receipt_copies,
+            receipt_staging,
+            output_copies,
+            output_staging,
+            diagnostic_copies,
+            diagnostic_staging,
+        }))
+    }
+
+    fn has_rows_at(&self, canonical: bool) -> bool {
+        self.rows.iter().any(|row| canonical || !row.holds_between_ticks)
+    }
+
+    fn capture_frame_rows(
+        &self,
+        renderer: &Renderer,
+        compute: Option<&crate::compute::Compute>,
+        time: vork_time::Time,
+        interval: &mut vork_take::Interval<'_>,
+    ) -> Result<()> {
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        advance(
+            compute,
+            &mut encoder,
+            vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact())),
+            Some(self),
+        )?;
+        let staging = self.output_staging.as_ref().context("missing instance take output staging")?;
+        for (page, offset, start, size) in &self.output_copies {
+            encoder.copy_buffer_to_buffer(page, *offset, staging, *start, *size);
+        }
+        let (tx, rx) = mpsc::channel();
+        encoder.map_buffer_on_submit(staging, wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+        let submission = renderer.queue.submit([encoder.finish()]);
+        renderer.wait(Some(submission))?;
+        rx.recv()??;
+        let result = {
+            let mapped = staging.get_mapped_range(..);
+            self.write_row_samples(&mapped, false, interval)
+        };
+        staging.unmap();
+        result
+    }
+
+    fn write_row_samples(
+        &self,
+        mapped: &[u8],
+        canonical: bool,
+        interval: &mut vork_take::Interval<'_>,
+    ) -> Result<()> {
+        for output in &self.rows {
+            if !canonical && output.holds_between_ticks {
+                continue;
+            }
+            let live = output.count.map(|offset| word(mapped, offset));
+            let mut arrays = Vec::with_capacity(output.columns.len());
+            for (column, range) in &output.columns {
+                if let Some(live) = live {
+                    ensure!(u64::from(live) <= column.count, "take {} live count exceeds {}", output.name, column.semantic);
+                    let mut column = column.clone();
+                    column.count = live.into();
+                    let bytes = live as usize * usize::from(column.components) * 4;
+                    arrays.push((column, &mapped[range.start..range.start + bytes]));
+                } else {
+                    arrays.push((column.clone(), &mapped[range.clone()]));
+                }
+            }
+            check_sample(interval, &output.name, vork_take::Topology::InstanceRows, &arrays, true)
+                .with_context(|| format!("output {:?}", output.name))?;
+        }
+        Ok(())
+    }
+
+    fn stage_events_for_tick(
+        &self,
+        renderer: &Renderer,
+        compute: Option<&crate::compute::Compute>,
+        tick: u32,
+        start_time: f64,
+        statuses: &[TakeTickStatus],
+        encoder: &mut wgpu::CommandEncoder,
+        pending: &mut PendingInstances,
+    ) -> Result<bool> {
+        let mut needed = 0u64;
+        for stream in &self.events {
+            let count = word(&pending.receipt_bytes, stream.count.start);
+            if count == 0 { continue; }
+            let payload_bytes = u64::from(count).checked_mul(stream.row_bytes).context("simulation event extent overflow")?;
+            let epoch_bytes = if statuses[stream.solver_index].needs_event_epochs { stream.epoch_bytes } else { 0 };
+            needed = needed.checked_add(payload_bytes).and_then(|n| n.checked_add(epoch_bytes))
+                .context("batched event staging overflow")?;
+        }
+        if needed == 0 {
+            return Ok(true);
+        }
+        let capacity = pending.event_staging.as_ref().map_or(0, |(_, cap)| *cap);
+        if pending.event_cursor + needed > capacity {
+            if !pending.event_slices.is_empty() {
+                // Caller must flush queued event slices before reusing the ring buffer.
+                return Ok(false);
+            }
+            let alloc = needed.max(4 * 1024 * 1024);
+            ensure!(alloc <= renderer.device.limits().max_buffer_size, "simulation event staging exceeds GPU buffer limit");
+            let buf = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("batched simulation events"),
+                size: alloc,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            pending.event_staging = Some((buf, alloc));
+            pending.event_cursor = 0;
+        }
+        let (staging, _) = pending.event_staging.as_ref().unwrap();
+        let compute = compute.context("missing event producer")?;
+        for (stream_index, stream) in self.events.iter().enumerate() {
+            let count = word(&pending.receipt_bytes, stream.count.start);
+            if count == 0 { continue; }
+            let (buffer, offset, available) = compute.take_column(stream.payload);
+            let payload_bytes = u64::from(count).checked_mul(stream.row_bytes).context("simulation event extent overflow")?;
+            ensure!(payload_bytes <= available, "simulation event extent exceeds committed arena");
+            let payload_start = pending.event_cursor;
+            encoder.copy_buffer_to_buffer(&buffer, offset, staging, payload_start, payload_bytes);
+            pending.event_cursor += payload_bytes;
+            let epochs = if statuses[stream.solver_index].needs_event_epochs && stream.epoch_bytes > 0 {
+                let epoch_start = pending.event_cursor;
+                for (page, src_off, rel_dst, len) in &stream.epoch_copies {
+                    encoder.copy_buffer_to_buffer(page, *src_off, staging, epoch_start + *rel_dst, *len);
+                }
+                pending.event_cursor += stream.epoch_bytes;
+                Some(usize::try_from(epoch_start)?..usize::try_from(pending.event_cursor)?)
+            } else {
+                None
+            };
+            pending.event_slices.push(PendingEventSlice {
+                stream_index,
+                tick,
+                start_time,
+                payload: usize::try_from(payload_start)?..usize::try_from(payload_start + payload_bytes)?,
+                epochs,
+            });
+        }
+        Ok(true)
+    }
+
+    fn decode_pending_events(
+        &self,
+        mapped_events: &[u8],
+        pending: &mut PendingInstances,
+        interval: &mut vork_take::Interval<'_>,
+        observers: &mut [Box<dyn TakeObserver>],
+    ) -> Result<()> {
+        for slice in pending.event_slices.drain(..) {
+            let stream = &self.events[slice.stream_index];
+            let epochs = slice.epochs.as_ref().map_or(&[][..], |r| &mapped_events[r.clone()]);
+            let rows = observers[stream.solver_index].decode_events(
+                &mapped_events[slice.payload],
+                epochs,
+                slice.tick,
+                slice.start_time,
+            )?;
+            interval.events(&stream.solver, &rows)?;
+        }
+        pending.event_cursor = 0;
+        Ok(())
+    }
+
+    fn flush_pending(
+        &self,
+        renderer: &Renderer,
+        interval: &mut vork_take::Interval<'_>,
+        observers: &mut [Box<dyn TakeObserver>],
+        pending: &mut PendingInstances,
+    ) -> Result<()> {
+        let Some(encoder) = pending.encoder.take() else { return Ok(()); };
+        let has_events = !pending.event_slices.is_empty();
+        let event_ready = if has_events {
+            let (staging, _) = pending.event_staging.as_ref().unwrap();
+            let (tx, rx) = mpsc::channel();
+            encoder.map_buffer_on_submit(staging, wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+            Some(rx)
+        } else {
+            None
+        };
+        let submission = renderer.queue.submit([encoder.finish()]);
+        if let Some(rx) = event_ready {
+            renderer.wait(Some(submission))?;
+            rx.recv()??;
+            let result = {
+                let (staging, _) = pending.event_staging.as_ref().unwrap();
+                let mapped = staging.get_mapped_range(..);
+                self.decode_pending_events(&mapped, pending, interval, observers)
+            };
+            pending.event_staging.as_ref().unwrap().0.unmap();
+            result?;
+        }
+        Ok(())
     }
 
     fn capture(
@@ -859,291 +1268,338 @@ impl RigidCapture {
         time: vork_time::Time,
         tick: u32,
         store: bool,
+        can_defer: bool,
         interval: &mut vork_take::Interval<'_>,
-        report: &mut RigidReport,
+        observers: &mut [Box<dyn TakeObserver>],
+        pending: &mut PendingInstances,
     ) -> Result<Vec<vork_take::RigidInterval>> {
-        let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        advance(compute, &mut encoder,
-            vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact())), Some(self))?;
-        for (page, offset, start, size) in &self.copies {
-            encoder.copy_buffer_to_buffer(page, *offset, &self.staging, *start, *size);
-        }
-        let (tx, ready) = mpsc::channel();
-        encoder.map_buffer_on_submit(&self.staging, wgpu::MapMode::Read, .., move |value| {
-            let _ = tx.send(value);
+        let mut encoder = pending.encoder.take()
+            .unwrap_or_else(|| renderer.device.create_command_encoder(&Default::default()));
+        let mut piggyback = self.receipt_staging.as_ref().map(|staging| crate::compute::PiggybackReceipt {
+            copies: &self.receipt_copies,
+            staging,
+            bytes: std::mem::take(&mut pending.receipt_bytes),
+            captured: false,
         });
+        advance_with_receipt(
+            compute,
+            &mut encoder,
+            vork_time::Request::Exact(vork_time::exact::Germ::point(time.exact())),
+            Some(self),
+            piggyback.as_mut(),
+        )?;
+        let piggyback_captured = match piggyback {
+            Some(p) => {
+                pending.receipt_bytes = p.bytes;
+                p.captured
+            }
+            None => false,
+        };
+        let mut statuses = Vec::with_capacity(observers.len());
+        let mut any_exhausted = false;
+        if piggyback_captured {
+            for observer in observers.iter() {
+                match observer.check_fast_tick(&pending.receipt_bytes) {
+                    Ok(status) => {
+                        if status.needs_diagnostics { any_exhausted = true; }
+                        statuses.push(status);
+                    }
+                    Err(error) => {
+                        pending.clear_pending();
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        // Fast path: non-stored tick with clean piggybacked receipt — keep the GPU running
+        // without copying output/diagnostic buffers or calling renderer.wait().
+        if can_defer && !store && piggyback_captured && !any_exhausted && self.rows.is_empty() {
+            for (observer, &status) in observers.iter_mut().zip(&statuses) {
+                observer.record_fast_tick(&pending.receipt_bytes, tick, status);
+            }
+            let tick_start = time.as_f64() - self.dt.unwrap_or(0.);
+            if !self.stage_events_for_tick(
+                renderer,
+                compute,
+                tick,
+                tick_start,
+                &statuses,
+                &mut encoder,
+                pending,
+            )? {
+                // Event staging ring is full: flush queued ticks first, then stage this tick's events.
+                pending.encoder = Some(encoder);
+                self.flush_pending(renderer, interval, observers, pending)?;
+                let mut next_encoder = renderer.device.create_command_encoder(&Default::default());
+                let staged = self.stage_events_for_tick(
+                    renderer,
+                    compute,
+                    tick,
+                    tick_start,
+                    &statuses,
+                    &mut next_encoder,
+                    pending,
+                )?;
+                ensure!(staged, "failed to stage simulation events after ring flush");
+                pending.encoder = Some(next_encoder);
+            } else {
+                pending.encoder = Some(encoder);
+            }
+            return Ok(Vec::new());
+        }
+
+        // Sync path: stored tick, tick 0, degraded tick, or non-piggybacked scene.
+        let need_receipt_copy = self.receipt_staging.is_some() && (!piggyback_captured || any_exhausted);
+        let need_output_copy = (store || !self.rows.is_empty()) && self.output_staging.is_some();
+        let need_diag_copy = self.diagnostic_staging.is_some() && (any_exhausted || (!piggyback_captured && tick > 0));
+        // If we already know event counts from piggyback, stage this tick's events on the same submit!
+        let mut events_staged_on_sync = false;
+        let tick_start = time.as_f64() - self.dt.unwrap_or(0.);
+        if piggyback_captured && !any_exhausted {
+            if !self.stage_events_for_tick(
+                renderer,
+                compute,
+                tick,
+                tick_start,
+                &statuses,
+                &mut encoder,
+                pending,
+            )? {
+                pending.encoder = Some(encoder);
+                self.flush_pending(renderer, interval, observers, pending)?;
+                encoder = renderer.device.create_command_encoder(&Default::default());
+                let staged = self.stage_events_for_tick(
+                    renderer,
+                    compute,
+                    tick,
+                    tick_start,
+                    &statuses,
+                    &mut encoder,
+                    pending,
+                )?;
+                ensure!(staged, "failed to stage simulation events after ring flush");
+            }
+            events_staged_on_sync = true;
+        }
+        if need_receipt_copy {
+            let staging = self.receipt_staging.as_ref().unwrap();
+            for (page, offset, start, size) in &self.receipt_copies {
+                encoder.copy_buffer_to_buffer(page, *offset, staging, *start, *size);
+            }
+        }
+        if need_output_copy {
+            let staging = self.output_staging.as_ref().unwrap();
+            for (page, offset, start, size) in &self.output_copies {
+                encoder.copy_buffer_to_buffer(page, *offset, staging, *start, *size);
+            }
+        }
+        if need_diag_copy {
+            let staging = self.diagnostic_staging.as_ref().unwrap();
+            for (page, offset, start, size) in &self.diagnostic_copies {
+                encoder.copy_buffer_to_buffer(page, *offset, staging, *start, *size);
+            }
+        }
+        let map_buf = |encoder: &mut wgpu::CommandEncoder, buf: &wgpu::Buffer| {
+            let (tx, rx) = mpsc::channel();
+            encoder.map_buffer_on_submit(buf, wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+            rx
+        };
+        let receipt_rx = need_receipt_copy.then(|| map_buf(&mut encoder, self.receipt_staging.as_ref().unwrap()));
+        let output_rx = need_output_copy.then(|| map_buf(&mut encoder, self.output_staging.as_ref().unwrap()));
+        let diag_rx = need_diag_copy.then(|| map_buf(&mut encoder, self.diagnostic_staging.as_ref().unwrap()));
+        let event_rx = (!pending.event_slices.is_empty())
+            .then(|| map_buf(&mut encoder, &pending.event_staging.as_ref().unwrap().0));
+        let mapped_events = event_rx.is_some();
         let submission = renderer.queue.submit([encoder.finish()]);
         renderer.wait(Some(submission))?;
-        ready.recv()??;
-        let mapped = self.staging.get_mapped_range(..);
-        let result = self.write_samples(&mapped, tick, store, interval, report);
-        drop(mapped);
-        self.staging.unmap();
+        if let Some(rx) = receipt_rx { rx.recv()??; }
+        if let Some(rx) = output_rx { rx.recv()??; }
+        if let Some(rx) = diag_rx { rx.recv()??; }
+        if let Some(rx) = event_rx { rx.recv()??; }
+
+        let result = (|| -> Result<Vec<vork_take::RigidInterval>> {
+            let receipt_guard = need_receipt_copy.then(|| self.receipt_staging.as_ref().unwrap().get_mapped_range(..));
+            let output_guard = need_output_copy.then(|| self.output_staging.as_ref().unwrap().get_mapped_range(..));
+            let output_bytes: Option<&[u8]> = output_guard.as_deref();
+            let diag_guard = need_diag_copy.then(|| self.diagnostic_staging.as_ref().unwrap().get_mapped_range(..));
+            let diag_bytes: Option<&[u8]> = diag_guard.as_deref();
+
+            let (intervals, sync_statuses) = {
+                let receipt_bytes: &[u8] = match &receipt_guard {
+                    Some(guard) => guard,
+                    None => &pending.receipt_bytes,
+                };
+                self.write_samples(receipt_bytes, output_bytes, diag_bytes, tick, store, interval, observers)?
+            };
+            if !pending.event_slices.is_empty() {
+                let event_guard = pending.event_staging.as_ref().unwrap().0.get_mapped_range(..);
+                self.decode_pending_events(&event_guard, pending, interval, observers)?;
+            }
+            if !events_staged_on_sync {
+                let receipt_bytes: &[u8] = match &receipt_guard {
+                    Some(guard) => guard,
+                    None => &pending.receipt_bytes,
+                };
+                for stream in &self.events {
+                    stream.capture_into(
+                        renderer,
+                        compute,
+                        receipt_bytes,
+                        sync_statuses[stream.solver_index].needs_event_epochs,
+                        tick,
+                        tick_start,
+                        interval,
+                        &mut *observers[stream.solver_index],
+                    )?;
+                }
+            } else {
+                // Ensure quiet solvers still register their event stream key.
+                for stream in &self.events {
+                    interval.events::<serde_json::Value>(&stream.solver, &[])?;
+                }
+            }
+            Ok(intervals)
+        })();
+        if need_receipt_copy { self.receipt_staging.as_ref().unwrap().unmap(); }
+        if need_output_copy { self.output_staging.as_ref().unwrap().unmap(); }
+        if need_diag_copy { self.diagnostic_staging.as_ref().unwrap().unmap(); }
+        if mapped_events { pending.event_staging.as_ref().unwrap().0.unmap(); }
+        if result.is_err() {
+            pending.clear_pending();
+        }
         result
     }
 
     fn write_samples(
         &self,
-        mapped: &[u8],
+        receipt_bytes: &[u8],
+        output_bytes: Option<&[u8]>,
+        diag_bytes: Option<&[u8]>,
         tick: u32,
         store: bool,
         interval: &mut vork_take::Interval<'_>,
-        report: &mut RigidReport,
-    ) -> Result<Vec<vork_take::RigidInterval>> {
-        let mut certified = Vec::with_capacity(self.solvers.len());
+        observers: &mut [Box<dyn TakeObserver>],
+    ) -> Result<(Vec<vork_take::RigidInterval>, Vec<TakeTickStatus>)> {
+        let mut certified = Vec::with_capacity(observers.len());
+        let mut statuses = Vec::with_capacity(observers.len());
         let mut intervals = Vec::new();
-        for (index, solver) in self.solvers.iter().enumerate() {
+        for (index, observer) in observers.iter_mut().enumerate() {
             let outputs = || self.outputs.iter().filter(|output| output.solver == index);
-            let TakeReceipt { sweeps, exhausted, initial_overlap, .. } = solver.check_receipt(mapped, outputs())?;
-            let can_interpolate = tick == 0 || (sweeps == 1 && exhausted == 0);
+            let resolve_output = |body: u32| -> Option<String> {
+                let mapped = output_bytes?;
+                let id = body.to_le_bytes();
+                outputs()
+                    .find(|candidate| {
+                        candidate.columns.iter().any(|(column, range)| {
+                            column.semantic == "id"
+                                && mapped[range.clone()].chunks_exact(4).any(|word| word == id)
+                        })
+                    })
+                    .map(|owner| owner.name.clone())
+            };
+            let status = observer.check_sync_tick(receipt_bytes, &resolve_output)?;
+            statuses.push(status);
+            let can_interpolate = tick == 0 || status.certified;
             certified.push(can_interpolate);
-            let captured = (!can_interpolate).then(|| {
-                let mut interval = solver.interval(mapped, tick, sweeps);
-                interval.outputs = outputs().map(|output| output.name.clone()).collect();
-                interval
-            });
-            let summary = report.solvers.entry(solver.name.clone()).or_insert_with(|| SolverReport {
-                colliders: solver.colliders.clone(),
-                ..Default::default()
-            });
-            summary.advances += u64::from(tick != 0);
-            summary.uncertified += u64::from(!can_interpolate);
-            summary.record(initial_overlap, outputs(), mapped);
-            intervals.extend(captured);
-        }
-        for output in &self.outputs {
-            let certified = certified[output.solver];
-            let topology = vork_take::Topology::Instances { certified };
-            let arrays: Vec<_> = output.columns.iter().map(|(array, range)| {
-                (array.clone(), &mapped[range.clone()])
-            }).collect();
-            check_sample(interval, &output.name, topology, &arrays, store)
-                .with_context(|| format!("output {:?}", output.name))?;
-        }
-        Ok(intervals)
-    }
-}
-
-impl RigidSolver {
-    fn check_receipt<'a>(
-        &self,
-        mapped: &[u8],
-        mut outputs: impl Iterator<Item = &'a RigidOutput>,
-    ) -> Result<TakeReceipt<u32>> {
-        let receipt = self.receipt.decode(mapped);
-        let tick = receipt.fail_tick;
-        if tick == u32::MAX {
-            return Ok(receipt);
-        }
-        let detail = crate::compute::rigid_failure_reason(receipt.fail_code, receipt.required);
-        let body = receipt.fail_body;
-        if body == u32::MAX {
-            anyhow::bail!(
-                "rigid solver group {:?} refused the advance from tick {tick}: {detail}. No single element is at fault.",
-                self.name
-            );
-        }
-        let id = body.to_le_bytes();
-        if let Some(owner) = outputs.find(|candidate| candidate.columns.iter().any(|(column, range)| {
-            column.semantic == "id" && mapped[range.clone()].chunks_exact(4).any(|word| word == id)
-        })) {
-            anyhow::bail!(
-                "node {:?} (instance ID {body}): rigid solver refused the advance from tick {tick}: {detail}",
-                owner.name
-            );
-        }
-        if let Some(node) = collider_label(&self.colliders, body) {
-            anyhow::bail!(
-                "collider node {node:?}: rigid solver refused the advance from tick {tick}: {detail}"
-            );
-        }
-        anyhow::bail!(
-            "rigid solver group {:?} refused the advance from tick {tick}, instance ID {body}: {detail}",
-            self.name
-        );
-    }
-
-    fn interval(&self, bytes: &[u8], tick: u32, sweeps: u32) -> vork_take::RigidInterval {
-        use vork_take::{RigidInterval, RigidIsland, RigidNotice};
-        let [parent, local_sweeps, uncertified, limit_a, limit_b] = self.columns.each_ref().map(|range| &bytes[range.clone()]);
-        let read = |column: &[u8], row: u32| word(column, row as usize * 4);
-        let mut groups = BTreeMap::<u32, Vec<u32>>::new();
-        for (body, root) in parent.chunks_exact(4).enumerate() {
-            let root = u32::from_le_bytes(root.try_into().unwrap());
-            if read(local_sweeps, root) != 0 {
-                groups.entry(root).or_default().push(body as u32);
-            }
-        }
-        let mut notices = Vec::new();
-        let islands: Vec<_> = groups.into_iter().filter_map(|(id, bodies)| {
-            let sweeps = read(local_sweeps, id);
-            let seconds = f32::from_bits(read(uncertified, id));
-            if sweeps <= 1 && seconds <= 0. && bodies.len() == 1 {
-                return None;
-            }
-            let limiting_elements = if seconds > 0. {
-                notices.push(RigidNotice::RigidSweepsExhausted { island: id });
-                [read(limit_a, id), read(limit_b, id)].into_iter().filter(|&row| row != u32::MAX).collect()
+            let captured = (tick != 0 && status.needs_diagnostics).then(|| {
+                let diag = diag_bytes.expect("degraded tick must stage diagnostic columns");
+                observer.decode_interval(
+                    diag,
+                    tick,
+                    status.sweeps,
+                    outputs().map(|output| output.name.clone()).collect(),
+                )
+            }).flatten();
+            let output_slices: Vec<(&str, Option<&[u8]>, Option<&[u8]>)> = if let Some(mapped) = output_bytes {
+                outputs()
+                    .map(|output| {
+                        let col = |semantic| {
+                            output.columns.iter()
+                                .find(|(column, _)| column.semantic == semantic)
+                                .map(|(_, range)| &mapped[range.clone()])
+                        };
+                        (output.name.as_str(), col("id"), col("velocity"))
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
-            Some(RigidIsland { id, bodies, sweeps, uncertified_seconds: (seconds > 0.).then_some(seconds), limiting_elements })
-        }).collect();
-        RigidInterval { tick, solver: self.name.clone(), outputs: Vec::new(), sweeps, islands, notices }
-    }
-}
-
-#[derive(Default)]
-struct RigidReport {
-    solvers: BTreeMap<String, SolverReport>,
-}
-
-#[derive(Default)]
-struct SolverReport {
-    bodies: BTreeMap<u32, BodyReport>,
-    colliders: Vec<(Range<u32>, String)>,
-    advances: u64,
-    uncertified: u64,
-    initial_overlap: Option<(u32, [u32; 2])>,
-    worst_gain: Option<(f64, u32)>,
-}
-
-struct BodyReport {
-    output: String,
-    lowest_speed: f64,
-}
-
-impl SolverReport {
-    fn record<'a>(
-        &mut self,
-        [overlaps, a, b]: [u32; 3],
-        outputs: impl Iterator<Item = &'a RigidOutput>,
-        mapped: &[u8],
-    ) {
-        if overlaps != u32::MAX {
-            self.initial_overlap = Some((overlaps, [a, b]));
+            observer.record_sync_tick(receipt_bytes, tick, status, &output_slices);
+            if let Some(captured) = captured {
+                intervals.push(captured);
+            }
         }
-        for output in outputs {
-            let column = |semantic| output.columns.iter()
-                .find(|(column, _)| column.semantic == semantic)
-                .map(|(_, range)| &mapped[range.clone()]);
-            let (Some(ids), Some(velocities)) = (column("id"), column("velocity")) else { continue };
-            for (id, velocity) in ids.chunks_exact(4).zip(velocities.chunks_exact(12)) {
-                let id = word(id, 0);
-                let xyz = [0, 4, 8].map(|offset| f64::from(f32::from_bits(word(velocity, offset))));
-                let speed = glam::DVec3::from_array(xyz).length();
-                let body = self.bodies.entry(id).or_insert_with(|| BodyReport {
-                    output: output.name.clone(),
-                    lowest_speed: speed,
-                });
-                body.lowest_speed = body.lowest_speed.min(speed);
-                let gain = speed - body.lowest_speed;
-                if self.worst_gain.is_none_or(|(worst, _)| gain > worst) {
-                    self.worst_gain = Some((gain, id));
+        if let Some(mapped) = output_bytes {
+            self.write_row_samples(mapped, true, interval)?;
+            if store {
+                for output in &self.outputs {
+                    let certified = certified[output.solver];
+                    let topology = vork_take::Topology::Instances { certified };
+                    let arrays: Vec<_> = output.columns.iter().map(|(array, range)| {
+                        (array.clone(), &mapped[range.clone()])
+                    }).collect();
+                    check_sample(interval, &output.name, topology, &arrays, true)
+                        .with_context(|| format!("output {:?}", output.name))?;
                 }
             }
         }
+        Ok((intervals, statuses))
     }
+}
 
-    fn label(&self, id: u32) -> String {
-        if let Some(body) = self.bodies.get(&id) {
-            format!("{} (instance ID {id})", body.output)
-        } else if let Some(node) = collider_label(&self.colliders, id) {
-            node.to_owned()
-        } else {
-            format!("instance ID {id}")
+impl EventStreamCapture {
+    fn read(&self, renderer: &Renderer, compute: &crate::compute::Compute, count: u32, read_epochs: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+        let (buffer, offset, available) = compute.take_column(self.payload);
+        let payload_size = u64::from(count).checked_mul(self.row_bytes).context("simulation event extent overflow")?;
+        ensure!(payload_size <= available, "simulation event extent exceeds committed arena");
+        let epoch_size = if read_epochs { self.epoch_bytes } else { 0 };
+        let total = payload_size.checked_add(epoch_size).context("simulation event staging overflow")?;
+        let staging = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("committed simulation events"), size: total,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        encoder.copy_buffer_to_buffer(&buffer, offset, &staging, 0, payload_size);
+        if read_epochs && epoch_size > 0 {
+            for (page, src_off, rel_dst, len) in &self.epoch_copies {
+                encoder.copy_buffer_to_buffer(page, *src_off, &staging, payload_size + *rel_dst, *len);
+            }
         }
+        let (send, ready) = mpsc::channel();
+        encoder.map_buffer_on_submit(&staging, wgpu::MapMode::Read, .., move |v| { let _ = send.send(v); });
+        let submission = renderer.queue.submit([encoder.finish()]);
+        renderer.wait(Some(submission))?;
+        ready.recv()??;
+        let mapped = staging.get_mapped_range(..);
+        let split = usize::try_from(payload_size)?;
+        let payload = mapped[..split].to_vec();
+        let epochs = mapped[split..].to_vec();
+        drop(mapped);
+        staging.unmap();
+        Ok((payload, epochs))
     }
 
-    fn labels(&self, ids: &[u32]) -> Vec<String> {
-        ids.iter().map(|&id| self.label(id)).collect()
-    }
-}
-
-fn collider_label(colliders: &[(Range<u32>, String)], id: u32) -> Option<&str> {
-    colliders.iter().find(|(range, _)| range.contains(&id)).map(|(_, node)| node.as_str())
-}
-
-impl RigidReport {
-    fn summary(
+    fn capture_into(
         &self,
-        totals: &BTreeMap<String, vork_take::UncertifiedSummary>,
-        runs: &UncertifiedRuns,
-    ) -> Option<String> {
-        use std::fmt::Write;
-        if self.solvers.is_empty() {
-            return None;
-        }
-        let mut summary = "take publish summary:".to_owned();
-        for (name, solver) in &self.solvers {
-            let SolverReport { advances, uncertified, .. } = solver;
-            let percent = if *advances == 0 { 0. } else { 100. * *uncertified as f64 / *advances as f64 };
-            let total = totals.get(name).map_or(0., vork_take::UncertifiedSummary::seconds);
-            let longest = runs.longest.get(name);
-            let seconds = longest.map_or(0., |(seconds, _)| *seconds);
-            write!(summary, " solver {name:?}: {total:.9} s degraded, longest degraded run {seconds:.9} s").unwrap();
-            if let Some((_, body)) = longest {
-                write!(summary, " on {:?}", solver.label(*body)).unwrap();
-            }
-            write!(summary, ", {uncertified}/{advances} uncertified advances ({percent:.1}%)").unwrap();
-            if let Some((gain, body)) = solver.worst_gain {
-                write!(summary, ", worst speed gained {gain:.6} m/s on {:?}", solver.label(body)).unwrap();
-            } else {
-                summary.push_str(", worst speed gained unavailable");
-            }
-            if let Some((overlaps, [a, b])) = solver.initial_overlap.filter(|(count, _)| *count > 0) {
-                write!(summary, ", {overlaps} initial overlaps, first {:?} and {:?}", solver.label(a), solver.label(b)).unwrap();
-            }
-            summary.push(';');
-        }
-        summary.pop();
-        Some(summary)
-    }
-}
-
-// Track body identities across island splits and merges. Bodies whose
-// uncertified runs end together with the same history share a warning. The
-// take retains each tick.
-#[derive(Default)]
-struct UncertifiedRuns {
-    active: BTreeMap<(String, u32), (u32, u32, f64)>,
-    longest: BTreeMap<String, (f64, u32)>,
-}
-
-impl UncertifiedRuns {
-    fn update(&mut self, intervals: &[vork_take::RigidInterval], frame_seconds: f64, report: &RigidReport) {
-        for ((solver, start, end, bits), bodies) in self.finished(intervals) {
-            let seconds = f64::from_bits(bits);
-            let longest = self.longest.entry(solver.clone()).or_insert((seconds, bodies[0]));
-            if seconds > longest.0 {
-                *longest = (seconds, bodies[0]);
-            }
-            let bodies = report.solvers[&solver].labels(&bodies);
-            let severity = if seconds > frame_seconds { "WARNING: " } else { "" };
-            let _ = writeln!(std::io::stderr(), "{severity}rigid_sweeps_exhausted: solver {solver:?}, bodies {bodies:?}, ticks {start} through {end}: advanced {seconds:.9} seconds uncertified");
-        }
-    }
-
-    fn finished(&mut self, intervals: &[vork_take::RigidInterval])
-        -> BTreeMap<(String, u32, u32, u64), Vec<u32>>
-    {
-        let mut previous = std::mem::take(&mut self.active);
-        for interval in intervals {
-            let tick = interval.tick;
-            for island in &interval.islands {
-                let Some(uncertified) = island.uncertified_seconds else { continue };
-                for &body in &island.bodies {
-                    let key = (interval.solver.clone(), body);
-                    let (start, _, seconds) = previous.remove(&key).unwrap_or((tick, tick, 0.));
-                    self.active.insert(key, (start, tick, seconds + f64::from(uncertified)));
-                }
-            }
-        }
-        let mut ended = BTreeMap::<_, Vec<u32>>::new();
-        for ((solver, body), (start, end, seconds)) in previous {
-            ended.entry((solver, start, end, seconds.to_bits())).or_default().push(body);
-        }
-        ended
+        renderer: &Renderer,
+        compute: Option<&crate::compute::Compute>,
+        receipt_bytes: &[u8],
+        read_epochs: bool,
+        tick: u32,
+        start: f64,
+        interval: &mut vork_take::Interval<'_>,
+        observer: &mut dyn TakeObserver,
+    ) -> Result<()> {
+        let count = word(receipt_bytes, self.count.start);
+        let rows: Vec<serde_json::Value> = if count == 0 {
+            Vec::new()
+        } else {
+            let compute = compute.context("missing event producer")?;
+            let (bytes, epochs) = self.read(renderer, compute, count, read_epochs)?;
+            observer.decode_events(&bytes, &epochs, tick, start)?
+        };
+        interval.events(&self.solver, &rows)
     }
 }
 
@@ -1151,165 +1607,8 @@ impl UncertifiedRuns {
 mod tests {
     use super::*;
     use crate::test_heap;
-    use vork_take::{Array, Reader, RigidNotice, Scalar, Topology, Writer};
+    use vork_take::{Array, Reader, Scalar, Topology, Writer};
     use vork_time::{Time, exact::Germ};
-
-    #[test]
-    fn rigid_receipt_names_the_solver_for_capacity_and_the_node_for_a_body() {
-        let solver = RigidSolver {
-            name: "crowd".into(),
-            colliders: vec![(20..25, "paddle".into())],
-            columns: std::array::from_fn(|_| 0..0),
-            receipt: TakeReceipt {
-                sweeps: 0, exhausted: 20, fail_tick: 4, fail_body: 16, fail_code: 12,
-                required: 8, initial_overlap: [0; 3],
-            },
-        };
-        let output = |index, offset| RigidOutput {
-            name: format!("crowd_pieces_{index}"),
-            solver: 0,
-            columns: vec![(Array {
-                scalar: Scalar::U32,
-                components: 1,
-                count: 1,
-                semantic: "id".into(),
-            }, offset..offset + 4)],
-        };
-        let outputs = [output(0, 24), output(1, 28)];
-        let bytes = |words: [u32; 8]| words.map(u32::to_le_bytes).concat();
-        let capacity = bytes([2, 41, 96, 0, u32::MAX, 1, 1, 17]);
-        let error = solver.check_receipt(&capacity, outputs.iter()).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "rigid solver group \"crowd\" refused the advance from tick 41: rigid contact storage needs 96 pairs. No single element is at fault."
-        );
-        let bad_body = bytes([2, 41, 0, 4, 17, 0, 1, 17]);
-        let error = solver.check_receipt(&bad_body, outputs.iter()).unwrap_err();
-        assert!(error.to_string().starts_with(
-            "node \"crowd_pieces_1\" (instance ID 17): rigid solver refused the advance from tick 41: integrated velocity is nonfinite"
-        ));
-        let bad_collider = bytes([2, 41, 0, 2, 23, 0, 1, 17]);
-        let error = solver.check_receipt(&bad_collider, outputs.iter()).unwrap_err();
-        assert!(error.to_string().starts_with(
-            "collider node \"paddle\": rigid solver refused the advance from tick 41:"
-        ));
-        let success = bytes([1, u32::MAX, 0, 0, u32::MAX, 0, 1, 17]);
-        let receipt = solver.check_receipt(&success, outputs.iter()).unwrap();
-        assert_eq!((receipt.sweeps, receipt.exhausted), (1, 0));
-    }
-
-    #[test]
-    fn rigid_interval_names_uncertified_members_and_leaves_out_free_islands() {
-        let none = u32::MAX;
-        let columns = [
-            [0, 0, 2, 3, 3, 5],
-            [255, 0, 1, 2, 0, 0],
-            [0.003f32.to_bits(), 0, 0, 0, 0, 0],
-            [1, none, none, none, none, none],
-            [5, none, none, none, none, none],
-        ];
-        let bytes: Vec<_> = columns.into_iter().flatten().flat_map(u32::to_le_bytes).collect();
-        let capture = RigidSolver {
-            name: "rig".into(),
-            colliders: Vec::new(),
-            receipt: TakeReceipt {
-                sweeps: 0, exhausted: 20, fail_tick: 4, fail_body: 16, fail_code: 12,
-                required: 8, initial_overlap: [0; 3],
-            },
-            columns: [0..24, 24..48, 48..72, 72..96, 96..120],
-        };
-        let interval = capture.interval(&bytes, 7, 257);
-        assert_eq!(interval.tick, 7);
-        assert_eq!(interval.islands.len(), 2);
-        assert_eq!(interval.islands[0].bodies, [0, 1]);
-        assert_eq!(interval.islands[0].limiting_elements, [1, 5]);
-        assert!((interval.islands[0].uncertified_seconds.unwrap() - 0.003).abs() < 1e-7);
-        assert_eq!(interval.islands[1].bodies, [3, 4]);
-        assert!(interval.islands[1].uncertified_seconds.is_none());
-        assert!(matches!(&interval.notices[..], [RigidNotice::RigidSweepsExhausted { island: 0 }]));
-    }
-
-    #[test]
-    fn rigid_take_summary_measures_continuous_uncertified_runs() {
-        use vork_take::{RigidInterval, RigidIsland, RigidNotice};
-
-        let output = RigidOutput {
-            name: "marbles".into(),
-            solver: 0,
-            columns: [
-                ("id", Scalar::U32, 1, 0..4),
-                ("velocity", Scalar::F32, 3, 4..16),
-            ].into_iter().map(|(semantic, scalar, components, range)| {
-                (Array { scalar, components, count: 1, semantic: semantic.into() }, range)
-            }).collect(),
-        };
-        let mut summary = SolverReport {
-            colliders: vec![(12..13, "press".into())],
-            ..Default::default()
-        };
-        let tick = |tick| RigidInterval {
-            tick,
-            solver: "rig".into(),
-            outputs: vec!["marbles".into()],
-            sweeps: 255,
-            islands: vec![RigidIsland {
-                id: 0, bodies: vec![0], sweeps: 255, uncertified_seconds: Some(0.002),
-                limiting_elements: vec![0, 12],
-            }],
-            notices: vec![RigidNotice::RigidSweepsExhausted { island: 0 }],
-        };
-        let sample = |vx: f32| [0, vx.to_bits(), 0, 0].map(u32::to_le_bytes).concat();
-        summary.record([u32::MAX, 0, 0], [&output].into_iter(), &sample(10.));
-        for index in 1..=110 {
-            summary.record([1, 0, 12], [&output].into_iter(), &sample(10. + index as f32));
-        }
-        // Gain includes free advances and is measured from an earlier speed.
-        summary.record([1, 0, 12], [&output].into_iter(), &sample(200.));
-        summary.record([1, 0, 12], [&output].into_iter(), &sample(203.));
-        assert_eq!(summary.worst_gain, Some((193., 0)));
-        assert_eq!(summary.initial_overlap, Some((1, [0, 12])));
-        assert_eq!(summary.labels(&[0, 12]), ["marbles (instance ID 0)", "press"]);
-
-        // A reversal at the same speed is not a speed gain.
-        summary.record([1, 0, 12], [&output].into_iter(), &sample(-203.));
-        assert_eq!(summary.worst_gain, Some((193., 0)));
-
-        summary.advances = 112;
-        summary.uncertified = 111;
-        let report = RigidReport { solvers: BTreeMap::from([("rig".into(), summary)]) };
-        let dir = tempfile::tempdir().unwrap();
-        let mut writer = Writer::new(dir.path(), "g".into()).unwrap();
-        let mut runs = UncertifiedRuns::default();
-        for i in 1..=110 {
-            let intervals = vec![tick(i)];
-            runs.update(&intervals, 1. / 24., &report);
-            writer.record_diagnostics(intervals, Vec::new());
-        }
-        runs.update(&[], 1. / 24., &report);
-        let summary = report.summary(writer.rigid_uncertified(), &runs).unwrap();
-        assert_eq!(summary.lines().count(), 1);
-        assert!(summary.contains(r#"0.220000010 s degraded, longest degraded run 0.220000010 s on "marbles (instance ID 0)""#), "{summary}");
-        assert!(summary.contains("111/112 uncertified advances (99.1%)"), "{summary}");
-        assert!(summary.contains(r#"worst speed gained 193.000000 m/s on "marbles (instance ID 0)""#), "{summary}");
-        assert!(summary.contains(r#"first "marbles (instance ID 0)" and "press""#), "{summary}");
-    }
-
-    #[test]
-    fn exhausted_warning_accumulates_each_bodys_uncertified_time_across_an_island_split() {
-        let interval = |tick, bodies| vork_take::RigidInterval {
-            tick, solver: "pile".into(), outputs: vec![], sweeps: 64, notices: vec![],
-            islands: vec![vork_take::RigidIsland {
-                id: 1, bodies, sweeps: 64, uncertified_seconds: Some(0.03125), limiting_elements: vec![],
-            }],
-        };
-        let mut runs = UncertifiedRuns::default();
-        assert!(runs.finished(&[interval(10, vec![1, 2, 3])]).is_empty());
-        let released = runs.finished(&[interval(11, vec![1, 3])]);
-        assert_eq!(released[&("pile".into(), 10, 10, 0.03125_f64.to_bits())], [2]);
-        let released = runs.finished(&[]);
-        assert_eq!(released[&("pile".into(), 10, 11, 0.0625_f64.to_bits())], [1, 3]);
-        assert!(runs.finished(&[]).is_empty());
-    }
 
     #[test]
     fn publication_streams_borrowed_outputs_and_discards_a_rejected_interval() -> Result<()> {

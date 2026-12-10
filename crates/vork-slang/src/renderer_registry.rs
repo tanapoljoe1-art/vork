@@ -5,7 +5,7 @@ use std::fmt::Write;
 
 // The dielectric atlas reduction assigns one row element to each workgroup lane.
 const _: () = assert!(common::BRDF_ALBEDO_SIZE == REG_COMPUTE_TILE * REG_COMPUTE_TILE);
-trait Value {
+trait Value: Sync {
     fn shader(&self, ty: &str, slang: bool) -> String;
 }
 impl Value for f32 {
@@ -65,6 +65,11 @@ fn shader_type(ty: &str, slang: bool) -> String {
 macro_rules! constants {
     ($($name:ident: $ty:ty = $value:expr => $shader:literal;)*) => {
         $(pub const $name: $ty = $value;)*
+        // Keep generated formatting in a loop over a static table rather than unrolling
+        // hundreds of format! temporaries onto one unoptimized stack frame.
+        const RENDERER_ENTRIES: &[(&str, &str, &dyn Value)] = &[
+            $((stringify!($name), $shader, &$name),)*
+        ];
         pub fn generate(slang: bool) -> String {
             let shared = common::wgsl();
             let mut out = if slang { common::slang() } else { shared.clone() };
@@ -72,18 +77,27 @@ macro_rules! constants {
             // generics have none. Slang SPIR-V cannot lower live zero-length arrays;
             // one unused element keeps types valid, while CHANNELS folds work away.
             if slang {out.push_str("#ifndef VORK_AOV_COUNT\n#define VORK_AOV_COUNT 0\n#endif\npublic static const uint VORK_AOV_CHANNELS = VORK_AOV_COUNT;\npublic static const uint VORK_AOV_SLOTS = VORK_AOV_COUNT > 0 ? VORK_AOV_COUNT : 1;\n");}
-            $(
-                if !shared.lines().any(|line| line.starts_with(concat!("const ", stringify!($name), ":"))) {
-                let value = $name.shader($shader, slang);
-                if slang {
-                    let declaration = if let Some(array) = $shader.strip_prefix("array<") {
-                        let (element, count) = array.strip_suffix('>').unwrap().rsplit_once(',').unwrap();
-                        format!("{} {}[{}]", shader_type(element.trim(), true), stringify!($name), count.trim())
-                    } else { format!("{} {}", shader_type($shader, true), stringify!($name)) };
-                    writeln!(out, "public static const {declaration} = {value};").unwrap();
-                } else { writeln!(out, "const {}:{}={value};", stringify!($name), $shader).unwrap(); }
+            for &(name, shader, constant) in RENDERER_ENTRIES {
+                let in_shared = shared.lines().any(|line| {
+                    line.strip_prefix("const ")
+                        .and_then(|rest| rest.strip_prefix(name))
+                        .is_some_and(|rest| rest.starts_with(':'))
+                });
+                if !in_shared {
+                    let value = constant.shader(shader, slang);
+                    if slang {
+                        let declaration = if let Some(array) = shader.strip_prefix("array<") {
+                            let (element, count) = array.strip_suffix('>').unwrap().rsplit_once(',').unwrap();
+                            format!("{} {}[{}]", shader_type(element.trim(), true), name, count.trim())
+                        } else {
+                            format!("{} {}", shader_type(shader, true), name)
+                        };
+                        writeln!(out, "public static const {declaration} = {value};").unwrap();
+                    } else {
+                        writeln!(out, "const {name}:{shader}={value};").unwrap();
+                    }
                 }
-            )*
+            }
             if slang {
                 out.push_str("public float vork_ggx_normal_inverse(int index) {switch(index) {");
                 for (index,value) in REG_GGX_NORMAL_INVERSE.iter().enumerate() {
@@ -109,6 +123,12 @@ constants! {
     REG_PATH_ROULETTE_START: u32 = 3 => "u32";
     REG_PATH_ROULETTE_MIN: f32 = 0.05 => "f32";
     REG_PATH_ROULETTE_MAX: f32 = 0.95 => "f32";
+    // Post-hit bounce-2 roulette on proven non-emissive opaque surfaces.
+    // Scaling sqrt(energy) by 1.5 keeps bright continuations (energy >= 4/9)
+    // lossless while pruning dim double-diffuse tails before shading.
+    REG_PATH_ROULETTE_EARLY_BOUNCE: u32 = 2 => "u32";
+    REG_PATH_ROULETTE_EARLY_SCALE: f32 = 1.5 => "f32";
+    REG_PATH_ROULETTE_EARLY_MIN: f32 = 0.10 => "f32";
     // Bound scalarized dielectric descriptors to 56 words; larger stacks stay indexed.
     REG_PATH_BOUNDED_BOUNDARIES: u32 = 16 => "u32";
     REG_PATH_REGISTER_BOUNDARIES: u32 = 8 => "u32";
@@ -286,6 +306,8 @@ constants! {
     REG_OUTPUT_FLOAT_DEPTH: u32 = common::OUTPUT_FLOAT_DEPTH as u32 => "u32";
     REG_OUTPUT_FLOAT_NORMALS: u32 = common::OUTPUT_FLOAT_NORMALS as u32 => "u32";
     REG_OUTPUT_FLOAT_MOTION: u32 = common::OUTPUT_FLOAT_MOTION as u32 => "u32";
+    REG_OUTPUT_FLOAT_NOISY: u32 = common::OUTPUT_FLOAT_NOISY as u32 => "u32";
+    REG_LIGHT_GROUP_WORD: u32 = common::LIGHT_GROUP_WORD as u32 => "u32";
     // Blender Z pass background sentinel, metres (finite infinity for EXR).
     REG_FLOAT_COLOR_PLANE: u32 = common::FLOAT_COLOR_PLANE as u32 => "u32";
     REG_FLOAT_DEPTH_PLANE: u32 = common::FLOAT_DEPTH_PLANE as u32 => "u32";
@@ -312,6 +334,7 @@ constants! {
     REG_LIGHT_RAY_LINK_WORD: u32 = common::LIGHT_RAY_LINK_WORD as u32 => "u32";
     REG_LIGHT_RAY_OPAQUE: u32 = common::LIGHT_RAY_OPAQUE as u32 => "u32";
     REG_LIGHT_RAY_PHOTON: u32 = common::LIGHT_RAY_PHOTON as u32 => "u32";
+    REG_LIGHT_RAY_PHOTON_CANDIDATE: u32 = common::LIGHT_RAY_PHOTON_CANDIDATE as u32 => "u32";
     REG_LIGHT_RAY_SHADOWED: u32 = common::LIGHT_RAY_SHADOWED as u32 => "u32";
     REG_LIGHT_RAY_SHADOWED_BY_ALL: u32 = common::LIGHT_RAY_SHADOWED_BY_ALL as u32 => "u32";
     // Retained diffusion gets this many probes in addition to the exposure budget:
@@ -411,7 +434,47 @@ constants! {
         1.85457945e-08,
         4.15156251e-09
     ] => "array<f32,19>";
-    REG_LUMINANCE: [f32; 3] = [0.2126,0.7152,0.0722] => "vec3<f32>";
+    REG_LUMINANCE: [f32; 3] = vork_scene::v2::LUMINANCE_REC709 => "vec3<f32>";
+    REG_SRGB_DECODE_CURVE: [f32; 5] = vork_scene::v2::SRGB_DECODE_CURVE => "array<f32,5>";
+    REG_SRGB_ENCODE_CUTOFF: f32 = vork_scene::v2::SRGB_ENCODE_CUTOFF => "f32";
 }
 
 // Fixed quadrature tables must cover every dynamic tap budget.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_generation_fits_a_small_stack() {
+        // Unoptimized builds must not unroll hundreds of format! temporaries onto one
+        // stack frame; keep registry emission well inside a 256 KiB thread stack.
+        std::thread::Builder::new()
+            .name("registry-stack-check".into())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let wgsl = common::wgsl();
+                let slang = common::slang();
+                let renderer_wgsl = generate(false);
+                let renderer_slang = generate(true);
+                assert!(wgsl.contains("const "));
+                assert!(slang.contains("public static const "));
+                assert!(renderer_wgsl.starts_with(&wgsl));
+                assert!(renderer_slang.starts_with(&slang));
+            })
+            .expect("spawn registry stack test thread")
+            .join()
+            .expect("registry generation overflowed or panicked");
+    }
+
+    #[test]
+    fn early_opaque_roulette_policy_is_disjoint_from_surface_scatter_roulette() {
+        // survive_opaque_hit runs at REG_PATH_ROULETTE_EARLY_BOUNCE using vertex
+        // (EARLY_BOUNCE - 1); survive_surface_scatter with early_surface_gate()
+        // starts at bounce = (REG_PATH_ROULETTE_START - 1). Keep them disjoint.
+        assert!(REG_PATH_ROULETTE_EARLY_BOUNCE >= 1);
+        assert!(REG_PATH_ROULETTE_EARLY_BOUNCE < REG_PATH_ROULETTE_START);
+        assert!(REG_PATH_ROULETTE_EARLY_MIN > 0.0 && REG_PATH_ROULETTE_EARLY_MIN < 1.0);
+        assert!(REG_PATH_ROULETTE_EARLY_SCALE >= 1.0);
+    }
+}

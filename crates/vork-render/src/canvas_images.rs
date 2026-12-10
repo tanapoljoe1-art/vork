@@ -79,8 +79,7 @@ impl Sources {
     ) -> Result<Arc<ImageFrame>> {
         let pixels = match &image.external {
             Some(e) => BrushPixels::Device(Arc::downgrade(
-                e.texture
-                    .as_ref()
+                e.texture()
                     .context("missing published glyph brush texture")?,
             )),
             None => BrushPixels::Prepared(Arc::downgrade(&image.rgba_premultiplied)),

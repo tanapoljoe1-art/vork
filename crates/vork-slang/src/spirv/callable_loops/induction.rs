@@ -182,6 +182,17 @@ impl<'a> Induction<'a> {
                 .iter()
                 .any(|&value| self.guarded(value, truth, counter, step, signed_rank));
         }
+        // If one arm cannot produce the observed branch value, the selector
+        // must have chosen the other arm (e.g. select(counter < n, live, false)).
+        if let (Op::Select, &[selector, yes, no]) = (op, operands) {
+            for (excluded, selected_true) in [(no, true), (yes, false)] {
+                if self.graph.bool_literals.get(&excluded) == Some(&!truth)
+                    && self.guarded(selector, selected_true, counter, step, signed_rank)
+                {
+                    return true;
+                }
+            }
+        }
         let &[left, right] = operands else {
             return false;
         };

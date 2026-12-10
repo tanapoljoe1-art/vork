@@ -60,7 +60,7 @@ fn diagnostics_preserve_glass_only_and_empty_depth_renders() -> Result<()> {
             let mut installed = r.install(crate::test_scene(doc, std::path::Path::new("."))?, std::path::Path::new("."))?;
             if kind == "glass" {
                 assert!(!installed.plan.draws.is_empty() && installed.plan.draws.iter().all(|draw| draw.transparent), "glass fixture must leave the depth bundle empty");
-                assert_eq!(installed.plan.screen_refraction, refraction == "screen");
+                assert!(!installed.plan.screen_refraction, "no opaque receivers require a screen capture");
             }
             let mut frame = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
             let plain = installed.render_frame(&r, &mut frame, 0.)?;

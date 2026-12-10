@@ -1060,3 +1060,131 @@ fn fbx_load_enforces_allocator_memory_limit() -> Result<()> {
     assert_eq!(load_memory_limit(32 << 20, 128 << 20), Some(64 << 20));
     Ok(())
 }
+
+#[test]
+fn smooth_mesh_with_non_polygon_faces_does_not_abort_or_fabricate_quads() -> Result<()> {
+    // Issue #5871: a smooth mesh with only point or line faces used to abort
+    // inside ufbx's ufbxi_finalize_mesh assertion (stale num_*_faces copied
+    // from the source mesh). Non-polygon-only meshes skip subdivision cleanly
+    // and mixed meshes fall back to the control cage while omitting point/line
+    // faces.
+    let point_repro = br#"Objects:{Geometry: 42,"","Mesh"{ Smoothness: 2
+RenderDivisionLevels:1 Vertices: *1{ a:0,0,0,0,0,0,10,1,0,0,0,0 }
+ PolygonVertexIndex:-4 }
+Model:73,"rt","" }Connections: {C: "OO",42,73"#;
+
+    // Direct ufbx::subdivide_mesh must also not abort on point-face-only meshes.
+    let scene = load(point_repro, Path::new("point_repro.fbx"), false, false)?;
+    assert_eq!(scene.meshes[0].num_point_faces, 1);
+    assert_eq!(scene.meshes[0].num_triangles, 0);
+    let subdivided = ufbx::subdivide_mesh(
+        &scene.meshes[0],
+        1,
+        ufbx::SubdivideOpts {
+            temp_allocator: allocator_opts(1 << 20),
+            result_allocator: allocator_opts(1 << 20),
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("direct ufbx::subdivide_mesh failed: {e:?}"))?;
+    assert_eq!(subdivided.num_empty_faces, 0);
+    assert_eq!(subdivided.num_point_faces, 0);
+    assert_eq!(subdivided.num_line_faces, 0);
+    assert_eq!(subdivided.max_face_triangles, 2);
+
+    // Full FBX lowering omits point-only and line-only smooth meshes cleanly.
+    let line_only = r#"; FBX 7.4.0 project file
+Objects: {
+  Geometry: 42,"Geometry::Line","Mesh" {
+    Smoothness: 2
+    RenderDivisionLevels: 1
+    Vertices: *6 { a: 0,0,0,100,0,0 }
+    PolygonVertexIndex: *2 { a: 0,-2 }
+  }
+  Model: 73,"Model::Line","Mesh" { }
+}
+Connections: {
+  C: "OO",42,73
+  C: "OO",73,0
+}
+"#;
+    for (name, bytes) in [
+        ("point_repro.fbx", point_repro.as_slice()),
+        ("line_only.fbx", line_only.as_bytes()),
+    ] {
+        let warnings = crate::warnings::Collector::quiet();
+        let _scope = warnings.enter();
+        let asset = open(bytes, Path::new(name))?;
+        assert_eq!(
+            asset.document.meshes().count(),
+            0,
+            "{name} should omit point/line faces instead of fabricating quads"
+        );
+        let snapshot = warnings.snapshot();
+        assert!(
+            snapshot.iter().any(|w| w.code == "fbx_import" && w.requested["field"] == "mesh faces"),
+            "{name} should warn about omitting point/line faces"
+        );
+        assert!(
+            !snapshot.iter().any(|w| w.requested["field"] == "subdivision"),
+            "{name} has no polygon faces and should not emit a control-cage fallback warning"
+        );
+    }
+
+    // Mixed smooth meshes (valid quad plus a stray point or line face) must
+    // fall back to the control cage, keeping only the quad's 2 triangles.
+    for (name, indices) in [
+        ("mixed_point.fbx", "0,1,2,-4,-1"),
+        ("mixed_line.fbx", "0,1,2,-4,0,-2"),
+    ] {
+        let count = indices.split(',').count();
+        let mixed = format!(
+            r#"; FBX 7.4.0 project file
+Objects: {{
+  Geometry: 42,"Geometry::Mixed","Mesh" {{
+    Smoothness: 2
+    RenderDivisionLevels: 1
+    Vertices: *12 {{ a: 0,0,0,100,0,0,100,100,0,0,100,0 }}
+    PolygonVertexIndex: *{count} {{ a: {indices} }}
+  }}
+  Model: 73,"Model::Mixed","Mesh" {{ }}
+}}
+Connections: {{
+  C: "OO",42,73
+  C: "OO",73,0
+}}
+"#
+        );
+        let mixed_scene = load(mixed.as_bytes(), Path::new(name), false, false)?;
+        let err = subdivide_mesh(&mixed_scene.meshes[0], &Budget::new(1 << 20))
+            .err()
+            .context("mixed non-polygon mesh should refuse subdivision")?;
+        assert!(
+            err.contains("non-polygon faces"),
+            "{name} should explain non-polygon fallback, got: {err}"
+        );
+        let warnings = crate::warnings::Collector::quiet();
+        let _scope = warnings.enter();
+        let asset = open(mixed.as_bytes(), Path::new(name))?;
+        let primitive = asset
+            .document
+            .meshes()
+            .next()
+            .context("mixed control cage mesh")?
+            .primitives()
+            .next()
+            .context("mixed control cage primitive")?;
+        assert_eq!(
+            primitive.indices().context("mixed indices")?.count(),
+            6,
+            "{name} should fall back to the 2-triangle quad control cage and omit point/line faces"
+        );
+        assert!(
+            warnings.snapshot().iter().any(|w| {
+                w.code == "fbx_import" && w.requested["field"] == "mesh faces"
+            }),
+            "{name} should warn about omitting point/line faces"
+        );
+    }
+    Ok(())
+}

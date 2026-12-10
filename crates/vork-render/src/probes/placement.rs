@@ -446,7 +446,7 @@ impl Field {
             cache.budget.saturating_sub(cache.charged_bytes())
         });
         for draw in draws {
-            let Some(geometry) = draw.exit_geometry.as_ref() else {
+            let Some(geometry) = draw.exit_geometry.as_ref().filter(|g| !g.shared_point_shape) else {
                 continue;
             };
             let start = draw.primitive_start as usize * 3;
@@ -970,6 +970,7 @@ mod tests {
             curve_attribute_stride: 0,
             procedural_points: None,
             pulled_points: false,
+            adaptive_point_lod: false,
             point_placement: None,
             implicit: None,
             sort_order: 0,

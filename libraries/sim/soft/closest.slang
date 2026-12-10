@@ -1,4 +1,16 @@
 float3 cloth_unit(float3 x) {float l=length(x);if(l>0&&isfinite(l))return x/l;float scale=max(abs(x.x),max(abs(x.y),abs(x.z)));if(scale==0)return float3(0,1,0);x/=scale;return x/length(x);}
+float cloth_vec_length(float3 v) {
+ float magnitude=length(v);
+ // Below 2^-51 the squared norm is under 2^-102: still a normal float, but
+ // within 2^24 of the subnormal boundary (2^-126), where a square keeps
+ // fewer than a float's digits before it reaches zero. Normalise by the
+ // largest component first.
+ if((magnitude<4.4408921e-16||!isfinite(magnitude))&&any(v!=float3(0))) {
+  float scale=max(abs(v.x),max(abs(v.y),abs(v.z)));
+  magnitude=scale*length(v/scale);
+ }
+ return magnitude;
+}
 float3 cloth_closest(float3 p,float3 a,float3 b,float3 c,out float3 bary) {
  float3 ab=b-a,ac=c-a,ap=p-a;
  float ab2=dot(ab,ab),ac2=dot(ac,ac),bc2=dot(c-b,c-b),abac=dot(ab,ac);

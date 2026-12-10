@@ -23,9 +23,10 @@ pub(crate) struct ViewId(pub usize);
 pub(crate) struct ViewDesc {
     pub kind: ViewKind,
     pub extent: [u32; 2],
-    pub path_budget: crate::raster_budget::Budget,
+    pub path_probe: crate::graph::SharedPathProbe,
     pub passes: PassSet,
     pub outputs: crate::compositor::Dependencies,
+    pub light_groups: crate::install::ViewLightGroups,
     pub studio_workspace: Option<[u64; 2]>,
     pub output_resolve: wgpu::ComputePipeline,
     /// Producer views, always earlier in the table. Only image outputs cross views.
@@ -50,7 +51,7 @@ impl ViewTable {
         let dependencies = |root: Option<&str>, compositor: &[vork_scene::v2::CompositeEntry], d:crate::compositor::Dependencies,
                             producers: &std::collections::HashMap<String, ViewId>|
          -> Result<Vec<ViewId>> {
-            let scene_reads=if d.beauty || d.controls() || d.aovs || d.catcher {s.scene.image_reads(root)} else {Default::default()};
+            let scene_reads=if d.beauty || d.controls() || d.aovs || d.catcher || d.light_groups || d.noisy_image || d.crypto {s.scene.image_reads(root)} else {Default::default()};
             let image_reads=if d.color {crate::compositor::image_reads(&s.compositor,compositor)} else {Default::default()};
             scene_reads.into_iter().chain(image_reads)
                 .filter(|name| {
@@ -79,17 +80,19 @@ impl ViewTable {
             (outputs.beauty && settings.studio_contact_enabled())
                 .then(|| crate::passes::resolve::studio_workspace(&r.device.limits(), extent, s.pipelines.raster_samples)).transpose()
         };
-        for (name, render) in order.iter().zip(image_renders) {
+        for (index, (name, render)) in order.iter().zip(image_renders).enumerate() {
             let settings = s.scene.images[name]
                 .render
                 .as_ref()
                 .context("image view has no render source")?;
             let graph = s.scene.images[name].compositor();
             let outputs = crate::compositor::dependencies(&s.compositor, graph).0;
+            let light_groups = s.image_light_groups[index].clone();
+            debug_assert_eq!(outputs.light_groups, !light_groups.names.is_empty());
             let reads = dependencies(settings.root.as_deref(), graph, outputs, &producers)?;
             let id = ViewId(entries.len());
             entries.push(ViewDesc {
-                path_budget: Default::default(),
+                path_probe: Default::default(),
                 studio_workspace: workspace(&render.settings.settings, outputs, settings.resolution)?,
                 kind: ViewKind::Image {
                     name: name.clone(),
@@ -98,6 +101,7 @@ impl ViewTable {
                 extent: settings.resolution,
                 passes: PassSet::Image,
                 outputs,
+                light_groups,
                 output_resolve: install_resolve(outputs)?,
                 reads,
             });
@@ -105,13 +109,16 @@ impl ViewTable {
         }
         let images = 0..entries.len();
         let camera = entries.len();
+        let main_light_groups = s.main_light_groups.clone();
+        debug_assert_eq!(s.main_outputs.light_groups, !main_light_groups.names.is_empty());
         entries.push(ViewDesc {
-                path_budget: Default::default(),
+                path_probe: Default::default(),
             studio_workspace: workspace(&s.render.settings, s.main_outputs, s.render.resolution)?,
             kind: ViewKind::Camera(s.camera),
             extent: s.render.resolution,
             passes: PassSet::Camera,
             outputs: s.main_outputs,
+            light_groups: main_light_groups,
             output_resolve: install_resolve(s.main_outputs)?,
             reads: dependencies(s.render.root.as_deref(), &s.render.compositor, s.main_outputs, &producers)?,
         });

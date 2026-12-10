@@ -14,7 +14,7 @@ float3 specular_quadrature_sample(Closure c, float3 view, float2 u, out float3 d
     direction=reflect(-view,h);let nl=dot(c.geometry_normal,direction);
     if (vh<=0. || nl<=0. || nh<=0.) {return float3(0.);}
 
-    return compensated_surface_reflection(c,view,vh,compensation)*microfacet_visibility(c,view,direction)*nl*(4.*vh/nh);
+    return surface_reflection(c,vh,compensation)*microfacet_visibility(c,view,direction)*nl*(4.*vh/nh);
 }
 
 struct ReflectionBsdf { float4 data[REG_REFLECTION_BSDF_VECTORS]; };
@@ -109,7 +109,7 @@ float3 reflection_bsdf_evaluate(ReflectionBsdf r,float3 view,float3 light,out fl
         let h=normalize(view+light);let vh=dot(view,h);
         let d=microfacet_distribution(c,h);
 
-        value+=compensated_surface_reflection(c,view,vh,i==0u ? r.data[10].xyz : float3(0.))*d*microfacet_visibility(c,view,light)*nl*scale;
+        value+=surface_reflection(c,vh,i==0u ? r.data[10].xyz : float3(0.))*d*microfacet_visibility(c,view,light)*nl*scale;
     }
     return value*r.data[8].xyz;
 }

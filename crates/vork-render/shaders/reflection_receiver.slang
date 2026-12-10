@@ -74,6 +74,7 @@ struct ReflectionSlots {
     bool merged;
     uint first_word;
     uint last_word;
+    bool baseline_pending;
     __init(StructuredBuffer<uint> slots,uint2 size,int2 selected,Frame frame,uint world_class,uint begin=0u,uint end=0xffffffffu,bool merged=true,uint packet_pixels=0u,uint first_pixel=0u) {
         this.merged=merged;
         first_word=begin/32u;last_word=min((end==0xffffffffu ? frame.sampling.w : end)+31u,frame.sampling.w+31u)/32u;
@@ -83,8 +84,9 @@ struct ReflectionSlots {
         // views retain all merged receivers even with a single camera sample.
         dense=0u;pool=0u;slot_limit=1u;
         if (merged) {pool=slots[layout.head(pixel)];slot_limit=REG_VISIBILITY_SLOTS+layout.pool_size(slots);}at=0u;word=layout.masks;bits=0u;
-        site=(ReflectionSite)0;distance=0.;camera=ReflectionCamera(frame);
+        site=(ReflectionSite)0;distance=0.;camera=ReflectionCamera(frame);baseline_pending=false;
     }
+    [mutating] bool consume_baseline() {let due=baseline_pending;baseline_pending=false;return due;}
     [mutating] bool next(StructuredBuffer<uint> slots,StructuredBuffer<uint> records[REG_VISIBILITY_REFLECTION_WORDS],StructuredBuffer<uint> sampling,Frame frame,out ReflectionSite receiver,out uint index) {
         receiver=(ReflectionSite)0;index=0u;
         for(uint scanned=0u;;scanned++) {
@@ -117,12 +119,20 @@ struct ReflectionSlots {
             if (surface_world_specular(payload.x)!=(world_class==0u) || !surface_reflection_traceable(payload)) {continue;}
             site.receiver=reflection_response(payload);
             for(uint i=0u;i<REG_REFLECTION_BSDF_VECTORS-1u;i++) {site.bsdf.data[i]=float4(unpackHalf2x16ToFloat(records[6u+i*2u][base]),unpackHalf2x16ToFloat(records[7u+i*2u][base]));}
-            site.bsdf.data[11]=float4(unpackHalf2x16ToFloat(records[REG_VISIBILITY_REFLECTION_WORDS-1u][base]),site.bsdf.data[9].w,site.bsdf.data[10].w);
+            site.bsdf.data[11]=float4(unpackHalf2x16ToFloat(records[28u][base]),site.bsdf.data[9].w,site.bsdf.data[10].w);
             site.bsdf.data[9].w=0.;site.bsdf.data[10].w=0.;
+            reflection_bsdf_set_environment(site.bsdf,asfloat(uint3(records[29u][base],records[30u][base],records[31u][base])));
             site.geometric=asfloat(uint3(records[0u][base],records[1u][base],records[2u][base]));
             distance=asfloat(records[3u][base]);
             site.normal=decode_octahedron(unpackHalf2x16ToFloat(records[4u][base]));
             site.world_specular=world_class==0u;
+            var earlier=false;
+            if (merged) {
+                for(uint w=0u;w<first_word;w++) {
+                    if (slots[at+REG_VISIBILITY_KEY_WORDS+w]!=0u) {earlier=true;break;}
+                }
+            }
+            baseline_pending=!earlier;
             word=first_word;
         }
     }

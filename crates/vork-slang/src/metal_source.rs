@@ -5,22 +5,30 @@
 use anyhow::{Result, bail};
 use std::ffi::OsStr;
 
+/// Whether Slang compiler arguments request precise floating-point semantics
+/// (Metal `MTLMathMode::Safe` and precise FP32 library functions).
+pub fn requests_safe_math<S: AsRef<OsStr>>(args: &[S]) -> bool {
+    args.windows(2).any(|pair| {
+        (pair[0].as_ref() == "-fp-mode" || pair[0].as_ref() == "-floating-point-mode")
+            && pair[1].as_ref() == "precise"
+    })
+}
+
 /// Finish the code Slang emitted for `args`. Every Metal module vork compiles,
 /// shipped or at runtime, passes through here; other targets are returned as is.
 ///
-/// Locals are initialised first (see [`initialize_locals`]). Then, because Slang
-/// emits source and its fp-mode flag cannot configure the later Metal compile in
-/// a passthrough API, `-fp-mode precise` becomes standard source directives,
-/// independent of shader names.
+/// Locals are initialised first (see [`initialize_locals`]). For `-fp-mode precise`,
+/// standard MSL directives (`math_mode(safe)` and `contract(off)`) are prepended
+/// alongside the explicit `ShaderMathMode::Safe` metadata passed to Metal's compiler.
 ///
 /// This file is hashed into the compiled-shader identity (`VORK_SHADER_ID`,
 /// vork-render's build.rs), so a change here never meets an older cache entry.
 pub fn finalize<S: AsRef<OsStr>>(args: &[S], code: Vec<u8>) -> Result<Vec<u8>> {
-    let pair = |names: &[&str], value: &str| args.windows(2)
-        .any(|pair| names.iter().any(|name| pair[0].as_ref() == *name) && pair[1].as_ref() == value);
-    if !pair(&["-target"], "metal") { return Ok(code); }
+    let is_metal = args.windows(2)
+        .any(|pair| pair[0].as_ref() == "-target" && pair[1].as_ref() == "metal");
+    if !is_metal { return Ok(code); }
     let mut source = String::new();
-    if pair(&["-fp-mode", "-floating-point-mode"], "precise") {
+    if requests_safe_math(args) {
         source.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n");
     }
     source.push_str(&initialize_locals(std::str::from_utf8(&code)?));

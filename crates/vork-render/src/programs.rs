@@ -39,37 +39,91 @@ pub(crate) fn program_source(
         _ => anyhow::bail!("program {name}: exactly one of file/source required"),
     }
 }
+/// Look up a program by name, checking bundled library modules before scene programs.
+/// Returns `(source, origin, is_bundled)`.
+pub(crate) fn resolve_program_source(
+    scene: &v2::Scene,
+    base: &Path,
+    name: &str,
+    missing: &str,
+) -> Result<(String, PathBuf, bool)> {
+    if let Some(source) = vork_slang::module_source(name) {
+        // Bundled modules own their imports. A scene's directory must not
+        // multiply their reflection/native tags or invalidate setup's artifacts.
+        Ok((source.to_owned(), PathBuf::from(format!("{name}.slang")), true))
+    } else {
+        let program = scene
+            .programs
+            .get(name)
+            .with_context(|| format!("{missing}: unknown program {name}"))?;
+        let (source, origin) = program_source(base, name, program)?;
+        Ok((source, origin, false))
+    }
+}
+
+/// Consistent length-framed cache key for any compiled Slang stage program.
+pub(crate) fn stage_key(
+    tag: &[u8],
+    extra: &[u8],
+    abi: &Abi,
+    source: &str,
+    origin: &Path,
+) -> Result<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    for part in [
+        tag,
+        extra,
+        abi.cache_identity()?.as_bytes(),
+        source.as_bytes(),
+        origin.to_string_lossy().as_bytes(),
+    ] {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    Ok(hash.finalize())
+}
+
 // Bundled and custom materials keep the same closure semantics across integrators.
 pub(crate) fn material_source(scene: &v2::Scene, base: &Path, name: &str) -> Result<(String, PathBuf)> {
     material_source_for(scene, base, name, &[])
 }
 
 fn material_source_for(scene: &v2::Scene, base: &Path, name: &str, selected: &[(&str, &str)]) -> Result<(String, PathBuf)> {
-    if let Some(source) = vork_slang::module_source(name) {
-        // Bundled modules own their imports. A scene's directory must not
-        // multiply their reflection/native tags or invalidate setup's artifacts.
-        Ok((source.to_owned(), PathBuf::from(format!("{name}.slang"))))
+    let (source, origin, bundled) = resolve_program_source(scene, base, name, "material")?;
+    if bundled {
+        return Ok((source, origin));
+    }
+    let program = &scene.programs[name];
+    // Slang checks unused entry bodies too. A matching compute declaration of
+    // this authored module supplies its API, but no implementation that a
+    // surface could accidentally execute.
+    let compute = if program.is_compute() {
+        Some(name)
     } else {
-        let program=&scene.programs[name];
-        let (source,origin)=program_source(base,name,program)?;
-        // Slang checks unused entry bodies too. A matching compute declaration of
-        // this authored module supplies its API, but no implementation that a
-        // surface could accidentally execute.
-        let compute=if program.is_compute() {Some(name)} else {
-            scene.programs.iter().find(|(_, candidate)|candidate.is_compute()
-                && ((program.file.is_some() && candidate.file==program.file)
-                    || (program.source.is_some() && candidate.source==program.source))).map(|(name, _)| name.as_str())
-        };
-        if let Some(material) = compute.and_then(|compute| {
-            let instances = || scene.compute_materials().filter_map(|(_, m, _)| (m.program == compute).then_some(m));
-            instances().find(|m| m.buffer_inputs().map(|(k,v)| (k.as_str(),v.as_str())).eq(selected.iter().copied()))
-                .or_else(|| instances().next())
-        }) {
-            let declarations = crate::compute::stage_declarations(scene, material)?;
-            Ok((format!("{declarations}\n#line 1\n{source}"),origin))
-        } else {Ok((source,origin))}
+        scene
+            .programs
+            .iter()
+            .find(|(_, candidate)| {
+                candidate.is_compute()
+                    && ((program.file.is_some() && candidate.file == program.file)
+                        || (program.source.is_some() && candidate.source == program.source))
+            })
+            .map(|(name, _)| name.as_str())
+    };
+    if let Some(material) = compute.and_then(|compute| {
+        let instances = || scene.compute_materials().filter_map(|(_, m, _)| (m.program == compute).then_some(m));
+        instances()
+            .find(|m| m.buffer_inputs().map(|(k, v)| (k.as_str(), v.as_str())).eq(selected.iter().copied()))
+            .or_else(|| instances().next())
+    }) {
+        let declarations = crate::compute::stage_declarations(scene, material)?;
+        Ok((format!("{declarations}\n#line 1\n{source}"), origin))
+    } else {
+        Ok((source, origin))
     }
 }
+
+pub(crate) type SurfaceSourceKey = (String, Vec<String>, Vec<(String, String)>);
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct SurfaceSource<'a> {
@@ -79,6 +133,17 @@ pub(crate) struct SurfaceSource<'a> {
 }
 
 impl<'a> SurfaceSource<'a> {
+    pub(crate) fn key(&self) -> SurfaceSourceKey {
+        (
+            self.program.to_owned(),
+            self.attribute_switches.clone(),
+            self.buffers
+                .iter()
+                .map(|&(alias, buffer)| (alias.to_owned(), buffer.to_owned()))
+                .collect(),
+        )
+    }
+
     pub(crate) fn new(program: &'a str, attributes: impl Iterator<Item = &'a str>) -> Self {
         let attribute_switches = vork_slang::module_source(program).map_or_else(Vec::new, |source| {
             attributes.filter_map(|input| vork_scene::libraries::attribute_input_switch(source, input)).collect()
@@ -284,7 +349,14 @@ impl ProgramFacts {
                 capabilities,
                 fractional_coverage: upper < 1.,
                 zero_coverage: upper == 0.,
-                coverage: [false, true].map(|live| probe.coverage_varies(words, live)),
+                // When capabilities proves opacity == false across all unknown inputs,
+                // time, camera, and texels, geometry_opacity is identically 1.0 and
+                // coverage cannot vary between frames.
+                coverage: if capabilities.opacity {
+                    [false, true].map(|live| probe.coverage_varies(words, live))
+                } else {
+                    [false, false]
+                },
                 spectral: probe.spectral_requirement(words),
             },
         }
@@ -319,20 +391,152 @@ impl Programs {
             aovs: self.aovs.clone(), bound:self.bound.clone(), instances:self.instances.clone(), ..Default::default() }
     }
 
+    pub(crate) fn compiled_programs(&self) -> &[std::sync::Arc<Program>] {
+        &self.compiled
+    }
+
     pub(crate) fn replace_surface(&mut self, old: &std::sync::Arc<Program>, new: std::sync::Arc<Program>) -> Option<Vec<usize>> {
         let index = self.compiled.iter().position(|p| std::sync::Arc::ptr_eq(p, old))?;
-        // An in-place callable swap can only publish the canonical table if
-        // the new identity still belongs strictly between its neighbours.
-        let identity = &new.install_identity.as_ref()?.identity;
-        if index > 0 && self.compiled[index - 1].install_identity.as_ref()?.identity >= *identity
-            || index + 1 < self.compiled.len() && self.compiled[index + 1].install_identity.as_ref()?.identity <= *identity
-        {
-            return None;
-        }
         let slots = self.callable_slots()[index];
         self.compiled[index] = new;
         Some(std::iter::once(index + 1).chain(slots.into_iter().filter(|&slot| slot != u32::MAX)
             .map(|slot| slot as usize + 1)).collect())
+    }
+
+    /// Per-stage callable reachability mask (0-based into callable units `0..callable_count()`).
+    /// Unreachable slots are left empty in the stage's SBT / visible function table so
+    /// stages do not link or re-link unrelated material programs.
+    pub(crate) fn stage_callable_mask(
+        &self,
+        shader_mode: u32,
+        queues: crate::passes::path::StageQueues,
+        procedural_hits: bool,
+        has_aovs: bool,
+        inline_first_guides: bool,
+        shadow_programs: &[u32],
+        solid_programs: &[u32],
+        endpoint_programs: &[u32],
+    ) -> Vec<bool> {
+        use crate::passes::path::MediumFirstOutputs;
+        use crate::passes::path::stages::FIRST_OUTPUTS_STAGE;
+        use crate::slang_forward::{AUTHORED_SURFACE_STAGE, CLOSEST_STAGE, SHADOW_SHADING_STAGE};
+        let count = self.callable_count() as usize;
+        if count == 0 {
+            return Vec::new();
+        }
+        let slots = self.callable_slots();
+        let mut keep = vec![false; count];
+        let coverage_disabled = crate::proofs::Group::Coverage.disabled();
+        if let Some(variant) = MediumFirstOutputs::from_stage(shader_mode) {
+            match variant {
+                MediumFirstOutputs::Coverage => {
+                    // MediumFirstOutputs::Coverage can run an independent camera walk for pending hits.
+                    for i in 0..self.compiled.len() {
+                        keep[i] = true;
+                        if slots[i][0] != u32::MAX {
+                            keep[slots[i][0] as usize] = true;
+                        }
+                    }
+                }
+                MediumFirstOutputs::TriangleGuides => {
+                    // MediumFirstOutputs::TriangleGuides evaluates pending hits with Coverage = NoPrograms.
+                    for i in 0..self.compiled.len() {
+                        keep[i] = true;
+                    }
+                }
+                MediumFirstOutputs::Opaque => {}
+            }
+            return keep;
+        }
+        match shader_mode {
+            AUTHORED_SURFACE_STAGE => {
+                for (i, program) in self.compiled.iter().enumerate() {
+                    keep[i] = true;
+                    if (program.capabilities.lobes || queues.fields) && slots[i][1] != u32::MAX {
+                        keep[slots[i][1] as usize] = true;
+                    }
+                }
+            }
+            CLOSEST_STAGE => {
+                for i in 0..self.compiled.len() {
+                    if slots[i][0] != u32::MAX {
+                        keep[slots[i][0] as usize] = true;
+                    }
+                    if procedural_hits || queues.fields {
+                        keep[i] = true;
+                    }
+                }
+            }
+            3 => {
+                for i in 0..self.compiled.len() {
+                    if slots[i][0] != u32::MAX {
+                        keep[slots[i][0] as usize] = true;
+                    }
+                    if procedural_hits {
+                        keep[i] = true;
+                    }
+                }
+            }
+            SHADOW_SHADING_STAGE => {
+                for i in 0..self.compiled.len() {
+                    if slots[i][0] != u32::MAX {
+                        keep[slots[i][0] as usize] = true;
+                    }
+                    if coverage_disabled || queues.fields || shadow_programs.contains(&(i as u32 + 1)) {
+                        keep[i] = true;
+                    }
+                }
+            }
+            13 | 14 => {
+                for i in 0..self.compiled.len() {
+                    if coverage_disabled || queues.fields || solid_programs.contains(&(i as u32 + 1)) {
+                        keep[i] = true;
+                    }
+                }
+            }
+            22 => {
+                for i in 0..self.compiled.len() {
+                    if slots[i][1] != u32::MAX {
+                        keep[slots[i][1] as usize] = true;
+                    }
+                }
+            }
+            27 => {
+                for i in 0..self.compiled.len() {
+                    if endpoint_programs.contains(&(i as u32 + 1)) {
+                        keep[i] = true;
+                    }
+                }
+            }
+            FIRST_OUTPUTS_STAGE => {
+                if !inline_first_guides || has_aovs {
+                    // publish_first_outputs only marks FilmBit::InlineFirstOutputs when
+                    // VORK_INLINE_FIRST_GUIDES is enabled and path_settings.environment.z == 0.
+                    // Otherwise any authored hit falls through to path_closure -> CallShader(tag - 1).
+                    for i in 0..self.compiled.len() {
+                        keep[i] = true;
+                    }
+                }
+            }
+            8 => {
+                for (i, program) in self.compiled.iter().enumerate() {
+                    if program.capabilities.lit {
+                        keep[i] = true;
+                    }
+                }
+            }
+            26 => {
+                for i in 0..self.compiled.len() {
+                    if slots[i][2] != u32::MAX {
+                        keep[slots[i][2] as usize] = true;
+                    }
+                }
+            }
+            _ => {
+                keep.fill(true);
+            }
+        }
+        keep
     }
     pub(crate) fn binding_signature(&self, instance: &Instance, id: u32) -> Result<crate::materials::BindingSignature> {
         let program = self.compiled_surface(id);
@@ -357,6 +561,9 @@ impl Programs {
     }
     pub(crate) fn compiled_surface(&self, id: u32) -> std::sync::Arc<Program> {
         self.compiled[id as usize - 1].clone()
+    }
+    pub(crate) fn compiled_surface_count(&self) -> usize {
+        self.compiled.len()
     }
     pub(crate) fn dependencies(&self) -> vork_slang::ProgramDependencies {
         self.compiled.iter().fold(vork_slang::ProgramDependencies::default(), |mut d, p| {
@@ -459,6 +666,8 @@ impl Programs {
             capabilities.spatial_subsurface &= bound.spatial_subsurface;
             capabilities.emission &= bound.emission;
             capabilities.constant_emission = bound.constant_emission;
+            capabilities.no_front_emission |= bound.no_front_emission;
+            capabilities.no_back_emission |= bound.no_back_emission;
             capabilities.anisotropy &= bound.anisotropy;
             capabilities.coat_anisotropy &= bound.coat_anisotropy;
             capabilities.film &= bound.film;
@@ -649,32 +858,110 @@ pub(crate) fn normalize_launch_bindings(r:&Renderer, scene:&mut v2::Scene, base:
     // remain serial. Slang admission bounds concurrent compiler memory.
     struct LaunchProof {
         inputs: vork_slang::InputLayout,
-        probe: vork_slang::EffectProbe,
+        capabilities: vork_slang::ProgramCapabilities,
+        probe: std::sync::Arc<vork_slang::EffectProbe>,
         dropped_stages: Vec<String>,
         origin: PathBuf,
     }
+    const SLANG_FRONTEND_WORKERS: usize = 16;
+    struct LaunchShared {
+        inputs: vork_slang::InputLayout,
+        capabilities: vork_slang::ProgramCapabilities,
+        probe: std::sync::Arc<vork_slang::EffectProbe>,
+        dropped_stages: Vec<String>,
+    }
     let names = launch_analysis_programs(scene, stages, computed);
-    let analyzed = parallel_map(&names, |name| {
-        Ok(name.source(scene, base).and_then(|(source, origin)| {
-            let compiler = name.compiler(scene, &compiler)?;
-            let unit = MaterialProgram::resolve(&r.disk_cache, &compiler, &abi, &source, &origin)?;
-            if scene.render.settings.object_grey {
-                // Opaque clay only needs a proof. Do not build an evaluator to obtain it.
-                let (inputs, _) = unit.reflection(&r.disk_cache, &compiler, None)?;
-                let effects = unit.cached(&r.disk_cache, &compiler, b"clay-surface-effects-v2",
-                    |compiler, abi, source, origin, _| {
-                        let abi = Abi { aov_count: inputs.aov_count(), ..abi.clone() };
-                        compiler.surface_effects(&abi, source, origin, false, &inputs).map(|(_, effects)| effects)
-                    })?;
-                return Ok(LaunchProof { inputs, probe: vork_slang::EffectProbe::parse(&effects, false)?,
-                    dropped_stages: Vec::new(), origin });
+    let resolved: Vec<Result<(String, PathBuf, String, vork_slang::InputIdentity)>> =
+        parallel_map_with_limit(&names, SLANG_FRONTEND_WORKERS, |name| {
+            Ok(name.source(scene, base).and_then(|(source, origin)| {
+                let header = name.buffer_header(scene)?;
+                let inputs = MaterialProgram::resolve(
+                    &r.disk_cache,
+                    &compiler.with_surface_bindings(&header),
+                    &abi,
+                    &source,
+                    &origin,
+                )?
+                .inputs;
+                session_inputs::record(&inputs)?;
+                Ok((source, origin, header, inputs))
+            }))
+        })?;
+    let mut unique_groups: Vec<(String, PathBuf, String, vork_slang::InputIdentity)> = Vec::new();
+    let mut group_index: std::collections::HashMap<(Vec<u8>, String), usize> = HashMap::new();
+    let mut mapping: Vec<Result<(usize, PathBuf)>> = Vec::with_capacity(resolved.len());
+    for entry in resolved {
+        match entry {
+            Ok((source, origin, header, identity)) => {
+                let key = (identity.identity.clone(), header.clone());
+                let idx = if let Some(&existing) = group_index.get(&key) {
+                    existing
+                } else {
+                    let idx = unique_groups.len();
+                    unique_groups.push((source, origin.clone(), header, identity));
+                    group_index.insert(key, idx);
+                    idx
+                };
+                mapping.push(Ok((idx, origin)));
             }
-            let program = unit.compile(r, &compiler)?;
-            let probe = program.effect_probe()?;
-            Ok(LaunchProof { inputs: program.inputs, probe, dropped_stages: program.dropped_stages, origin })
-        }))
-    })?;
-    let mut analyses = names.into_iter().zip(analyzed).collect::<std::collections::BTreeMap<_, _>>();
+            Err(error) => mapping.push(Err(error)),
+        }
+    }
+    let shared: Vec<Result<LaunchShared>> =
+        parallel_map_with_limit(&unique_groups, SLANG_FRONTEND_WORKERS, |(source, origin, header, identity)| {
+            Ok((|| -> Result<LaunchShared> {
+                let compiler = compiler.with_surface_bindings(header);
+                let unit = MaterialProgram {
+                    abi: &abi,
+                    source,
+                    origin,
+                    inputs: identity.clone(),
+                    reflection: None,
+                };
+                if scene.render.settings.object_grey {
+                    // Opaque clay only needs a proof. Do not build an evaluator to obtain it.
+                    let (inputs, _) = unit.reflection(&r.disk_cache, &compiler, None)?;
+                    let effects = unit.cached(&r.disk_cache, &compiler, b"clay-surface-effects-v2",
+                        |compiler, abi, source, origin, _| {
+                            let abi = Abi { aov_count: inputs.aov_count(), ..abi.clone() };
+                            compiler.surface_effects(&abi, source, origin, false, &inputs).map(|(_, effects)| effects)
+                        })?;
+                    let probe = std::sync::Arc::new(vork_slang::EffectProbe::parse(&effects, false)?);
+                    let capabilities = probe.capabilities(&[]);
+                    return Ok(LaunchShared {
+                        inputs,
+                        capabilities,
+                        probe,
+                        dropped_stages: Vec::new(),
+                    });
+                }
+                let program = unit.compile_shared(r, &compiler)?;
+                let probe = program.effect_probe_shared()?;
+                Ok(LaunchShared {
+                    inputs: program.inputs.clone(),
+                    capabilities: program.capabilities,
+                    probe,
+                    dropped_stages: program.dropped_stages.clone(),
+                })
+            })())
+        })?;
+    let mut analyses = std::collections::BTreeMap::new();
+    for (name, entry) in names.into_iter().zip(mapping) {
+        let proof = match entry {
+            Ok((idx, origin)) => match &shared[idx] {
+                Ok(group) => Ok(LaunchProof {
+                    inputs: group.inputs.clone(),
+                    capabilities: group.capabilities,
+                    probe: std::sync::Arc::clone(&group.probe),
+                    dropped_stages: group.dropped_stages.clone(),
+                    origin,
+                }),
+                Err(error) => Err(anyhow::anyhow!("{error:#}")),
+            },
+            Err(error) => Err(error),
+        };
+        analyses.insert(name, proof);
+    }
     let mut proof=std::collections::BTreeMap::new();
     fn visit<'a>(scene:&'a v2::Scene,nodes:&mut [v2::Node],parent:&str,parent_address:&str,
         analyses:&mut std::collections::BTreeMap<SurfaceSource<'a>,Result<LaunchProof>>,
@@ -729,9 +1016,22 @@ pub(crate) fn normalize_launch_bindings(r:&Renderer, scene:&mut v2::Scene, base:
                         let dynamic=scene.animation.iter().flat_map(|l|l.tracks.iter().flatten()).filter_map(|t|match t.path.as_slice(){[root,name,inputs,field] if root=="materials" && name.as_str()==binding.as_str() && inputs=="inputs"=>Some(field.clone()),_=>None}).collect();
                         let values=input_values(material)?;
                         let words=program.inputs.effect_words(&values,&dynamic)?;
-                        let c=program.probe.capabilities(&words);
+                        // Unbound `program.capabilities` is a sound upper bound over all
+                        // bindings; only run per-material abstract interpretation when
+                        // a capability that affects launch normalization could be active.
+                        let needs_bound_probe = (scene.render.settings.object_grey
+                            && (program.capabilities.opacity || program.capabilities.hair))
+                            || (!curves && program.capabilities.hair)
+                            || (implicit && program.capabilities.subsurface);
+                        let c = if needs_bound_probe {
+                            let c = program.probe.capabilities(&words);
+                            proof.insert(binding.clone(), c);
+                            c
+                        } else {
+                            program.capabilities
+                        };
                         analyses.insert(source, Ok(program));
-                        proof.insert(binding.clone(),c);c
+                        c
                     };
                     if scene.render.settings.object_grey && !capability.opacity
                         && (!stages[binding.as_str()].displacement || capability.hair) {
@@ -840,7 +1140,7 @@ fn launch_analysis_programs<'a>(scene: &'a v2::Scene, stages: &std::collections:
 }
 
 /// Independently routed stages of materials actually bound to meshes/assets.
-#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Stages {
     pub surface: bool,
     pub medium: bool,
@@ -866,13 +1166,77 @@ pub(crate) fn mesh_stages(r: &Renderer, scene: &v2::Scene, base: &Path) -> Resul
     discover_mesh_stages(&r.disk_cache, scene, base, Some(&r.device))
 }
 
-// A scheduled program only shades when one of its instances is used on geometry.
+/// Materials that may shade a mesh surface before program stage discovery.
+/// Materials bound solely to non-surface roles (compute/simulation, camera,
+/// environment/world medium, compositor/view, or 2D canvas paint) are excluded
+/// unless also referenced on a mesh or asset. Unreferenced materials stay
+/// included so minimal scenes without mesh nodes remain conservative.
 pub(crate) fn candidate_surface_materials(scene: &v2::Scene) -> impl Iterator<Item = (&String, &v2::Material)> {
+    let non_surface = non_surface_material_names(scene);
     let mut mesh_materials = None;
     scene.materials.iter().filter(move |(name, material)| {
-        !scene.programs.get(&material.program).is_some_and(v2::Program::is_compute)
-            || mesh_materials.get_or_insert_with(|| mesh_material_names(scene)).contains(name.as_str())
+        let excluded = scene.programs.get(&material.program).is_some_and(v2::Program::is_compute)
+            || non_surface.contains(name.as_str());
+        !excluded || mesh_materials.get_or_insert_with(|| mesh_material_names(scene)).contains(name.as_str())
     })
+}
+
+fn non_surface_material_names(scene: &v2::Scene) -> std::collections::BTreeSet<&str> {
+    fn collect_paint<'a>(paint: &'a v2::Paint, names: &mut std::collections::BTreeSet<&'a str>) {
+        if let v2::Paint::Material(material) = paint {
+            names.insert(material.material.as_str());
+        }
+    }
+    fn collect_composition<'a>(comp: &'a v2::Composition, names: &mut std::collections::BTreeSet<&'a str>) {
+        if let Some(v2::NameOr::Name(name)) = &comp.view {
+            names.insert(name.as_str());
+        }
+        names.extend(comp.compositor.iter().map(|entry| entry.material().as_str()));
+    }
+    fn visit<'a>(nodes: &'a [v2::Node], names: &mut std::collections::BTreeSet<&'a str>) {
+        for node in nodes {
+            if let Some(comp) = &node.composition {
+                collect_composition(comp, names);
+            }
+            match &node.kind {
+                v2::NodeKind::Camera { material, .. } => {
+                    names.extend(material.as_deref());
+                }
+                v2::NodeKind::Light { material, medium, .. } => {
+                    names.extend(material.as_deref());
+                    names.extend(medium.as_deref());
+                }
+                v2::NodeKind::Path { fill, stroke, .. } => {
+                    collect_paint(fill, names);
+                    collect_paint(stroke, names);
+                }
+                v2::NodeKind::Text { fill, stroke, content, .. } => {
+                    collect_paint(fill, names);
+                    collect_paint(stroke, names);
+                    if let v2::Content::Runs(runs) = content {
+                        for run in runs {
+                            if let Some(paint) = &run.fill { collect_paint(paint, names); }
+                            if let Some(paint) = &run.stroke { collect_paint(paint, names); }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            visit(&node.children, names);
+        }
+    }
+    let mut names = std::collections::BTreeSet::new();
+    if let Some(comp) = &scene.composition {
+        collect_composition(comp, &mut names);
+    }
+    names.extend(scene.render.compositor.iter().map(|entry| entry.material().as_str()));
+    for image in scene.images.values() {
+        if let Some(comp) = &image.composition {
+            names.extend(comp.compositor.iter().map(|entry| entry.material().as_str()));
+        }
+    }
+    visit(&scene.nodes, &mut names);
+    names
 }
 
 pub(crate) fn mesh_material_names(scene: &v2::Scene) -> std::collections::BTreeSet<String> {
@@ -996,8 +1360,9 @@ fn discover_mesh_stages(store: &disk_cache::Store, scene: &v2::Scene, base: &Pat
         let programs:Vec<_>=groups.into_iter().collect();
         // Inline aliases have distinct diagnostic filenames. Resolve each origin,
         // then compile once for origins with the same executable and import closure.
-        let units = parallel_map(&programs.iter().collect::<Vec<_>>(), |&((source, origin, header), names)| {
-            MaterialProgram::resolve(store, &compiler.with_surface_bindings(header), &abi, source, origin).map_err(|error| {
+        let units = parallel_map_with_limit(&programs.iter().collect::<Vec<_>>(), 16, |&((source, origin, header), names)| {
+            let timing = device.map(|device| (device, scene.materials[&names[0]].program.as_str()));
+            MaterialProgram::resolve_timed(store, &compiler.with_surface_bindings(header), &abi, source, origin, timing).map_err(|error| {
                 if error.is::<vork_slang::MissingDependency>() {
                     error.context(format!("program {} on materials {}", scene.materials[&names[0]].program, names.join(", ")))
                 } else { error }
@@ -1011,6 +1376,9 @@ fn discover_mesh_stages(store: &disk_cache::Store, scene: &v2::Scene, base: &Pat
             } else {
                 unique[index].1.extend(names.iter().cloned());
                 unique[index].0.inputs.merge_alias(unit.inputs)?;
+                if unique[index].0.reflection.is_none() {
+                    unique[index].0.reflection = unit.reflection;
+                }
             }
         }
         let probe = |(unit, names, header): &(MaterialProgram<'_>, Vec<String>, String)| -> Result<Vec<(String, Stages)>> {
@@ -1020,7 +1388,7 @@ fn discover_mesh_stages(store: &disk_cache::Store, scene: &v2::Scene, base: &Pat
             ensure!(stages.surface || stages.medium, "program {}: mesh program must export surface or medium; lit() and displace() supplement surface(), they do not replace it; see vork help programs --all",scene.materials[&names[0]].program);
             Ok(names.iter().map(|name|(name.clone(),stages)).collect())
         };
-        parallel_map(&unique, probe)?.into_iter().flatten().collect::<std::collections::BTreeMap<_,_>>()
+        parallel_map_with_limit(&unique, 16, probe)?.into_iter().flatten().collect::<std::collections::BTreeMap<_,_>>()
     };
     let animated = crate::materials::animated_inputs(scene)?;
     Ok(names.into_iter().map(|name| {
@@ -1059,17 +1427,6 @@ fn mesh_stage_compile<T>(timing: Option<(&wgpu::Device, &str)>, compile: impl Fn
         crate::timing::creation(device, &format!("mesh stages {name}"), "Slang", start.elapsed().as_secs_f64() * 1000., 0.);
     }
     result
-}
-
-pub(crate) fn mesh_stage_proof(store: &disk_cache::Store, compiler: &Compiler, abi: &Abi, source: &str,
-    origin: &Path, identity: &vork_slang::InputIdentity, name: &str, device: Option<&wgpu::Device>) -> Result<Stages> {
-    cached_proof(store, input_key(b"mesh-stages-v6", abi, &identity.identity)?.finalize(), &compiler.with_identity(identity), abi, source, origin, |compiler| {
-        let (declarations, _) = mesh_stage_compile(device.map(|device| (device, name)),
-            || compiler.stages(abi, source, origin))?;
-        let stages = Stages::from_declarations(&declarations);
-        ensure!(stages.surface || stages.medium, "program {}: mesh program must export surface or medium; lit() and displace() supplement surface(), they do not replace it; see vork help programs --all",name);
-        Ok(stages)
-    })
 }
 
 /// Whether any authored material is a program instance. Used only to avoid
@@ -1184,8 +1541,8 @@ pub(crate) fn install<'a>(
         return Ok(None);
     }
     let compiler = Compiler::discover();
-    let compiled: Vec<Program> = parallel_map(&sources, |(source, origin, header)| {
-        compile(r, &compiler.with_surface_bindings(header), &abi, source, origin).map_err(|error| {
+    let compiled: Vec<std::sync::Arc<Program>> = parallel_map_with_limit(&sources, 16, |(source, origin, header)| {
+        compile_shared(r, &compiler.with_surface_bindings(header), &abi, source, origin).map_err(|error| {
             if error.downcast_ref::<vork_slang::CompilerUnavailable>().is_some() { return error; }
             let users = named.iter().filter(|(_, p)| p.source.as_ref() == Some(source) || p.file.as_ref().is_some_and(|file| base.join(file) == *origin))
                 .map(|(name, p)| format!("material {name}, program {}", p.name)).collect::<Vec<_>>();
@@ -1201,15 +1558,17 @@ pub(crate) fn install<'a>(
     // Check their observations while both receipts are still available.
     vork_slang::InputIdentity::verify_all(receipts.iter().copied())?;
     let remap = semantic_indices(receipts.into_iter().map(|receipt| receipt.identity.as_slice()));
-    let mut unique=Vec::<Program>::new();
+    let mut unique=Vec::<std::sync::Arc<Program>>::new();
     let mut unique_sources=Vec::new();
     for (index,(program,source)) in compiled.into_iter().zip(sources).enumerate() {
         if remap[index] == unique.len() {
             unique.push(program);
             unique_sources.push(source);
         } else {
-            let representative = unique[remap[index]].install_identity.as_mut().context("material input identity")?;
-            representative.merge_alias(program.install_identity.context("alias input identity")?)?;
+            let alias_identity = program.install_identity.as_ref().context("alias input identity")?.clone();
+            let representative = std::sync::Arc::make_mut(&mut unique[remap[index]])
+                .install_identity.as_mut().context("material input identity")?;
+            representative.merge_alias(alias_identity)?;
         }
     }
     for index in ids.values_mut() {*index=remap[*index];}
@@ -1254,7 +1613,7 @@ pub(crate) fn install<'a>(
     let program_ids: std::collections::BTreeSet<_> = bindings.iter().map(|(key, _)| ids[key]).collect();
     let program_ids: Vec<_> = program_ids.into_iter().collect();
     let probes: HashMap<_, _> = parallel_map(&program_ids, |&index| {
-        Ok((index, compiled[index].effect_probe()?))
+        Ok((index, compiled[index].effect_probe_shared()?))
     })?.into_iter().collect();
     let mut bound: HashMap<_, _> = parallel_map(&bindings, |(instance, (name, p))| {
         let index = ids[instance];
@@ -1302,22 +1661,24 @@ pub(crate) fn install<'a>(
             None
         } else {
             Some(std::sync::Arc::new({
-                let mut all=native(&abi, &compiled, physical_hair, false)?;
-                all.receivers=Some(Box::new(native(&abi,&compiled,physical_hair,true)?));
-                all.camera=compiled.iter().zip(&sources).map(|(p,(_,origin,_))| {
-                    let mut one=native(&abi,std::slice::from_ref(p),physical_hair,false)?;
-                    one.name=origin.display().to_string();
+                let base_modules = abi.native_modules();
+                let mut all = native_subset_with_base(&abi, Some(&base_modules), compiled.iter().map(std::sync::Arc::as_ref), physical_hair, |_, _| true)?;
+                all.receivers = Some(Box::new(native_subset_with_base(&abi, Some(&base_modules), compiled.iter().map(std::sync::Arc::as_ref), physical_hair, |_, p| p.capabilities.opacity || p.capabilities.hair)?));
+                let pairs: Vec<_> = compiled.iter().zip(&sources).collect();
+                all.camera = parallel_map(&pairs, |&(p, (_, origin, _))| {
+                    let mut one = native_subset_with_base(&abi, Some(&base_modules), std::iter::once(p.as_ref()), physical_hair, |_, _| true)?;
+                    one.name = origin.display().to_string();
                     // Primary evaluation is dispatched by bin, so program ids never
                     // enter its source or cache key. Secondary hits use the full table.
-                    one.code=one.code.replace("record.tag.x", "1u")
+                    one.code = one.code.replace("record.tag.x", "1u")
                         .replace("material_records[material_record(v.object)].tag.x", "1u");
                     one.primary_modules();
                     Ok(one)
-                }).collect::<Result<_>>()?;
+                })?;
                 all
             }))
         },
-        compiled: compiled.into_iter().map(std::sync::Arc::new).collect(),
+        compiled,
         bound,
         physical_hair,
         aovs: scene.render.aovs.iter().enumerate().map(|(i,a)|(a.name.clone(),i as u32)).collect(),
@@ -1336,6 +1697,7 @@ pub(crate) fn install<'a>(
 
 /// One cached compile. The key includes compiler tokens and resolved imports;
 /// proof subprocesses verify their captured imports before publication.
+#[cfg(test)]
 pub(crate) fn compile(
     r: &Renderer,
     compiler: &Compiler,
@@ -1348,6 +1710,101 @@ pub(crate) fn compile(
     Ok(program)
 }
 
+/// Shared cached compile, reusing in-memory programs within an installation.
+pub(crate) fn compile_shared(
+    r: &Renderer,
+    compiler: &Compiler,
+    abi: &Abi,
+    source: &str,
+    origin: &Path,
+) -> Result<std::sync::Arc<Program>> {
+    let program = MaterialProgram::resolve(&r.disk_cache, compiler, abi, source, origin)?.compile_shared(r, compiler)?;
+    emit_dropped_stages(&program, origin);
+    Ok(program)
+}
+
+/// Per-install in-memory reuse for program identities, reflections, and
+/// compiled proofs across the multiple phases of a single `Renderer::install`.
+pub(crate) mod install_cache {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use vork_slang::{InputIdentity, Program};
+
+    type MaterialReflection = (vork_slang::InputLayout, std::collections::BTreeSet<String>);
+
+    #[derive(Default)]
+    pub(crate) struct Cache {
+        identities: Mutex<HashMap<blake3::Hash, InputIdentity>>,
+        reflections: Mutex<HashMap<blake3::Hash, MaterialReflection>>,
+        programs: Mutex<HashMap<blake3::Hash, Arc<Program>>>,
+    }
+
+    thread_local! {
+        static CURRENT: std::cell::RefCell<Option<Arc<Cache>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) struct Scope(Option<Arc<Cache>>);
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CURRENT.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+
+    pub(crate) fn current() -> Option<Arc<Cache>> {
+        CURRENT.with(|slot| slot.borrow().clone())
+    }
+
+    pub(crate) fn enter(cache: Option<Arc<Cache>>) -> Scope {
+        Scope(CURRENT.with(|slot| slot.replace(cache)))
+    }
+
+    pub(crate) fn begin_if_none() -> Option<Scope> {
+        current().is_none().then(|| enter(Some(Arc::new(Cache::default()))))
+    }
+
+    pub(super) fn get_identity(key: blake3::Hash) -> Option<InputIdentity> {
+        CURRENT.with(|slot| {
+            slot.borrow().as_ref().and_then(|c| c.identities.lock().unwrap().get(&key).cloned())
+        })
+    }
+
+    pub(super) fn insert_identity(key: blake3::Hash, identity: &InputIdentity) {
+        CURRENT.with(|slot| {
+            if let Some(c) = slot.borrow().as_ref() {
+                c.identities.lock().unwrap().insert(key, identity.clone());
+            }
+        });
+    }
+
+    pub(super) fn get_reflection(key: blake3::Hash) -> Option<MaterialReflection> {
+        CURRENT.with(|slot| {
+            slot.borrow().as_ref().and_then(|c| c.reflections.lock().unwrap().get(&key).cloned())
+        })
+    }
+
+    pub(super) fn insert_reflection(key: blake3::Hash, reflection: &MaterialReflection) {
+        CURRENT.with(|slot| {
+            if let Some(c) = slot.borrow().as_ref() {
+                c.reflections.lock().unwrap().insert(key, reflection.clone());
+            }
+        });
+    }
+
+    pub(super) fn get_program(key: blake3::Hash) -> Option<Arc<Program>> {
+        CURRENT.with(|slot| {
+            slot.borrow().as_ref().and_then(|c| c.programs.lock().unwrap().get(&key).cloned())
+        })
+    }
+
+    pub(super) fn insert_program(key: blake3::Hash, program: &Arc<Program>) {
+        CURRENT.with(|slot| {
+            if let Some(c) = slot.borrow().as_ref() {
+                c.programs.lock().unwrap().insert(key, Arc::clone(program));
+            }
+        });
+    }
+}
+
 /// The authored unit and interface against which its imports were resolved.
 /// Consumers share the validated receipt even when producing different artifacts.
 pub(crate) struct MaterialProgram<'a> {
@@ -1355,14 +1812,27 @@ pub(crate) struct MaterialProgram<'a> {
     source: &'a str,
     origin: &'a Path,
     inputs: vork_slang::InputIdentity,
+    reflection: Option<MaterialReflection>,
 }
 
 type MaterialReflection = (vork_slang::InputLayout, BTreeSet<String>);
 
 impl<'a> MaterialProgram<'a> {
     pub(crate) fn resolve(store: &disk_cache::Store, compiler: &Compiler, abi: &'a Abi, source: &'a str, origin: &'a Path) -> Result<Self> {
-        let inputs = program_identity(store, compiler, abi, source, origin)?;
-        Ok(Self { abi, source, origin, inputs })
+        Self::resolve_timed(store, compiler, abi, source, origin, None)
+    }
+
+    fn resolve_timed(
+        store: &disk_cache::Store,
+        compiler: &Compiler,
+        abi: &'a Abi,
+        source: &'a str,
+        origin: &'a Path,
+        timing: Option<(&wgpu::Device, &str)>,
+    ) -> Result<Self> {
+        let (inputs, reflection) =
+            bound_program_identity_timed(store, compiler, abi, source, origin, compiler.surface_bindings(), timing)?;
+        Ok(Self { abi, source, origin, inputs, reflection })
     }
 
     pub(crate) fn artifact_key(&self, family: &[u8]) -> Result<blake3::Hash> {
@@ -1381,12 +1851,25 @@ impl<'a> MaterialProgram<'a> {
     pub(crate) fn reflection(&self, store: &disk_cache::Store, compiler: &Compiler, timing: Option<(&wgpu::Device, &str)>)
         -> Result<MaterialReflection>
     {
-        self.cached(store, compiler, b"reflected-program-v1", |compiler, abi, source, origin, _| {
+        if let Some(reflection) = &self.reflection {
+            session_inputs::record(&self.inputs)?;
+            return Ok(reflection.clone());
+        }
+        let key = self.artifact_key(b"reflected-program-v1")?;
+        let proof_key = input_key(key.as_bytes(), self.abi, &self.inputs.identity)?.finalize();
+        let mem_key = blake3::hash(store.path("slang-program", 2, proof_key).as_os_str().as_encoded_bytes());
+        if let Some(cached) = install_cache::get_reflection(mem_key) {
+            session_inputs::record(&self.inputs)?;
+            return Ok(cached);
+        }
+        let reflection = self.cached(store, compiler, b"reflected-program-v1", |compiler, abi, source, origin, _| {
             mesh_stage_compile(timing, || compiler.reflect_program(abi, source, origin))
-        })
+        })?;
+        install_cache::insert_reflection(mem_key, &reflection);
+        Ok(reflection)
     }
 
-    fn mesh_declarations(
+    pub(crate) fn mesh_declarations(
         &self,
         store: &disk_cache::Store,
         compiler: &Compiler,
@@ -1407,9 +1890,48 @@ impl<'a> MaterialProgram<'a> {
         Ok((Stages::from_declarations(names), reflection))
     }
 
+    pub(crate) fn compile_with_reflection(
+        self,
+        r: &Renderer,
+        compiler: &Compiler,
+        reflection: MaterialReflection,
+    ) -> Result<Program> {
+        let origin = self.origin;
+        let program = self.compile_reflected(&r.disk_cache, Some(&r.device), compiler, reflection)?;
+        emit_dropped_stages(&program, origin);
+        Ok(program)
+    }
+
+    #[cfg(test)]
     fn compile(self, r: &Renderer, compiler: &Compiler) -> Result<Program> {
         let reflection = self.reflection(&r.disk_cache, compiler, None)?;
         self.compile_reflected(&r.disk_cache, Some(&r.device), compiler, reflection)
+    }
+
+    fn compile_shared(self, r: &Renderer, compiler: &Compiler) -> Result<std::sync::Arc<Program>> {
+        let family = b"program-v16-hit-reconstruction";
+        let key = self.artifact_key(family)?;
+        let proof_key = input_key(key.as_bytes(), self.abi, &self.inputs.identity)?.finalize();
+        let path = r.disk_cache.path("slang-program", 2, proof_key);
+        let mut cache_key = blake3::Hasher::new();
+        for part in [
+            path.as_os_str().as_encoded_bytes(),
+            compiler.surface_bindings().as_bytes(),
+            self.origin.as_os_str().as_encoded_bytes(),
+            self.source.as_bytes(),
+        ] {
+            cache_key.update(&(part.len() as u64).to_le_bytes());
+            cache_key.update(part);
+        }
+        let cache_key = cache_key.finalize();
+        if let Some(program) = install_cache::get_program(cache_key) {
+            session_inputs::record(&self.inputs)?;
+            return Ok(program);
+        }
+        let reflection = self.reflection(&r.disk_cache, compiler, None)?;
+        let program = std::sync::Arc::new(self.compile_reflected(&r.disk_cache, Some(&r.device), compiler, reflection)?);
+        install_cache::insert_program(cache_key, &program);
+        Ok(program)
     }
 
     fn compile_reflected(
@@ -1419,8 +1941,8 @@ impl<'a> MaterialProgram<'a> {
         compiler: &Compiler,
         reflection: MaterialReflection,
     ) -> Result<Program> {
-        // This proof artifact includes the raw coverage output of the surface probe.
-        let family = b"program-v15-shadow-depth";
+        // This proof artifact includes raw coverage, hit-reconstruction, zero-footprint and blend-emission proofs.
+        let family = b"program-v17-blend-emission";
         let mut program = self.cached(store, compiler, family,
             |compiler, abi, source, origin, key| {
                 let start = std::time::Instant::now();
@@ -1455,13 +1977,13 @@ fn emit_dropped_stage_names(stages: &[String], origin: &Path) {
 fn validate_bound_geometry(
     scene: &v2::Scene,
     ids: &HashMap<String, usize>,
-    compiled: &mut [Program],
+    compiled: &mut [std::sync::Arc<Program>],
 ) -> Result<()> {
     fn visit(
         scene: &v2::Scene,
         nodes: &[v2::Node],
         ids: &HashMap<String, usize>,
-        compiled: &mut [Program],
+        compiled: &mut [std::sync::Arc<Program>],
     ) -> Result<()> {
         for node in nodes {
             let (materials, curves): (Vec<&String>, bool) = match &node.kind {
@@ -1493,7 +2015,7 @@ fn validate_bound_geometry(
                         for image in &instance.images {
                             if compiled[i].capabilities.displacement && compiled[i].displacement_images.contains(&image.input) && image.source.changes_between_frames() {
                                 crate::warnings::dropped("displacement_image", serde_json::json!({"material":name,"program":scene.materials[name].program,"image":image.input,"inputs":scene.materials[name].inputs}), format!("warning: material {name}: ignored displacement sampling a changing/render image before geometry evaluation"));
-                                compiled[i].capabilities.displacement=false;
+                                std::sync::Arc::make_mut(&mut compiled[i]).capabilities.displacement=false;
                             }
                         }
 
@@ -1535,6 +2057,7 @@ pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Resu
 pub(crate) fn parallel_map_with_limit<T: Sync, R: Send>(items: &[T], limit: usize, f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
     let revision = vork_slang::RevisionFiles::current();
     let capture = session_inputs::current();
+    let cache = install_cache::current();
     let warning_collector = crate::warnings::Collector::current();
     let cursor = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -1542,6 +2065,7 @@ pub(crate) fn parallel_map_with_limit<T: Sync, R: Send>(items: &[T], limit: usiz
         let jobs: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
             let _revision = revision.enter();
             let _inputs = session_inputs::enter(capture.clone());
+            let _cache = install_cache::enter(cache.clone());
             let _warning_scope = warning_collector.as_ref().map(|c| c.enter());
             let mut results = Vec::new();
             loop {
@@ -1564,13 +2088,7 @@ pub(crate) fn parallel_map_with_limit<T: Sync, R: Send>(items: &[T], limit: usiz
                 Err(error) => errors.push(error),
             }
         }
-        if !errors.is_empty() {
-            if errors.len() == 1 {
-                return Err(errors.remove(0));
-            }
-            let messages = errors.iter().map(|error| format!("{error:#}")).collect::<Vec<_>>().join("\n");
-            return Err(errors.remove(0).context(messages));
-        }
+        vork_scene::v2::diagnostics::joined(errors)?;
         Ok(values)
     })
 }
@@ -1651,6 +2169,14 @@ pub(crate) fn bound_program_identity(
     store: &disk_cache::Store, compiler: &Compiler, abi: &Abi,
     source: &str, origin: &Path, bindings: &str,
 ) -> Result<vork_slang::InputIdentity> {
+    bound_program_identity_timed(store, compiler, abi, source, origin, bindings, None).map(|(identity, _)| identity)
+}
+
+fn bound_program_identity_timed(
+    store: &disk_cache::Store, compiler: &Compiler, abi: &Abi,
+    source: &str, origin: &Path, bindings: &str,
+    timing: Option<(&wgpu::Device, &str)>,
+) -> Result<(vork_slang::InputIdentity, Option<MaterialReflection>)> {
     let admitted=admit(&|key|store.path("slang-input",1,key),compiler)?;
     let mut raw=input_key(if bindings.is_empty() { b"program-input-receipt-v2" } else { b"program-input-receipt-v3" },abi,source.as_bytes())?;
     raw.update(&(bindings.len() as u64).to_le_bytes());raw.update(bindings.as_bytes());
@@ -1658,7 +2184,12 @@ pub(crate) fn bound_program_identity(
         raw.update(&(part.len() as u64).to_le_bytes());raw.update(part.as_bytes());
     }
     let path=store.path("slang-input",1,raw.finalize());
-    if let Some(identity) = read_native_input_receipt(&path) { return Ok(identity); }
+    let mem_key = blake3::hash(path.as_os_str().as_encoded_bytes());
+    if let Some(identity) = install_cache::get_identity(mem_key) { return Ok((identity, None)); }
+    if let Some(identity) = read_native_input_receipt(&path) {
+        install_cache::insert_identity(mem_key, &identity);
+        return Ok((identity, None));
+    }
     let roots=compiler.program_input_roots(origin)?;
     let mut portable=input_key(if bindings.is_empty() { b"closed-program-input-v1" } else { b"closed-program-input-v2" },abi,source.as_bytes())?;
     let policy=admitted.portable_input_policy();
@@ -1669,7 +2200,8 @@ pub(crate) fn bound_program_identity(
     let closed=closed_receipt_path(&store.path("slang-program",2,portable.finalize()))?;
     if let Some(identity)=read_closed_input_receipt(&closed,&roots) {
         write_input_receipt(&path,&identity)?;
-        return Ok(identity);
+        install_cache::insert_identity(mem_key, &identity);
+        return Ok((identity, None));
     }
     // A closed receipt rechecks absence in every receiving search root.
     // Keep origin-specific receipts for directives, diagnostics and open graphs.
@@ -1687,19 +2219,44 @@ pub(crate) fn bound_program_identity(
     let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
     if safe_spelling && let Some(identity) = read_closed_input_receipt(&alias_path, &roots) {
         write_input_receipt(&path, &identity)?;
-        return Ok(identity);
+        install_cache::insert_identity(mem_key, &identity);
+        return Ok((identity, None));
     }
+    let start = std::time::Instant::now();
     let prepared=compiler.prepare_bound_program(abi,source,origin,bindings).map_err(|error| {
         if error.is::<vork_slang::MissingDependency>() { error }
         else { error.context(format!("program source {}", origin.display())) }
     })?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
     let identity=prepared.receipt();
+    let mut reflected = None;
+    if bindings == compiler.surface_bindings()
+        && let Some(reflection) = prepared.reflection()
+        && let Ok(refl_key) = input_key(b"reflected-program-v1", abi, &identity.identity)
+    {
+        let refl_key = refl_key.finalize();
+        if let Ok(proof_key) = input_key(refl_key.as_bytes(), abi, &identity.identity) {
+            let refl_path = store.path("slang-program", 2, proof_key.finalize());
+            let refl_mem_key = blake3::hash(refl_path.as_os_str().as_encoded_bytes());
+            install_cache::insert_reflection(refl_mem_key, reflection);
+            if identity.valid()
+                && let Ok(bytes) = serde_json::to_vec(reflection)
+            {
+                let _ = disk_cache::write(&refl_path, &bytes);
+            }
+            if let Some((device, name)) = timing {
+                crate::timing::creation(device, &format!("mesh stages {name}"), "Slang", elapsed_ms, 0.);
+            }
+            reflected = Some(reflection.clone());
+        }
+    }
     write_input_receipt(&path, &identity)?;
     if safe_spelling && prepared.can_relocate_origin() {
         write_closed_input_receipt(&alias_path, &identity, &roots)?;
     }
     write_closed_input_receipt(&closed,&identity,&roots)?;
-    Ok(identity)
+    install_cache::insert_identity(mem_key, &identity);
+    Ok((identity, reflected))
 }
 
 /// Exact-input receipts and normalized identities use the same native artifact
@@ -1710,6 +2267,27 @@ pub(crate) fn native_input_identity(
     identities: &std::collections::BTreeMap<String,Vec<u8>>,
     inputs: &[vork_slang::InputIdentity],
 ) -> Result<(vork_slang::InputIdentity,Option<vork_slang::PreparedModules>)> {
+    native_input_identity_with_work(
+        cache,
+        compiler,
+        modules,
+        main,
+        entries,
+        args,
+        identities,
+        inputs,
+        vork_slang::compile_memory::SlangStage::Default,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn native_input_identity_with_work(
+    cache: &dyn Fn(blake3::Hash)->PathBuf, compiler: &Compiler,
+    modules: &[(&str,&str)], main: &str, entries: &[(&str,&str)], args: &[&str],
+    identities: &std::collections::BTreeMap<String,Vec<u8>>,
+    inputs: &[vork_slang::InputIdentity],
+    stage: vork_slang::compile_memory::SlangStage,
+) -> Result<(vork_slang::InputIdentity,Option<vork_slang::PreparedModules>)> {
     let path=native_input_receipt_path(cache,compiler,modules,main,entries,args,identities,inputs)?;
     if let Some(identity)=read_native_input_receipt(&path)
         && inputs.iter().all(|input| identity.verify(input).is_ok()) {return Ok((identity,None));}
@@ -1719,7 +2297,7 @@ pub(crate) fn native_input_identity(
         write_input_receipt(&path,&identity)?;
         return Ok((identity,None));
     }
-    let prepared=compiler.prepare_identified_modules(modules,main,entries,args,identities)?;
+    let prepared=compiler.prepare_identified_modules_with_work(modules,main,entries,args,identities,stage)?;
     let identity=prepared.receipt();
     for input in inputs { identity.verify(input)?; }
     write_input_receipt(&path, &identity)?;
@@ -1955,7 +2533,7 @@ pub(crate) fn cached_generated<T: serde::Serialize + serde::de::DeserializeOwned
 }
 
 /// Constants the primary evaluator exposes to IProgram consumers.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) struct CameraCapabilities {
     pub(crate) coverage: bool,
     pub(crate) lobes: bool,
@@ -1964,13 +2542,12 @@ pub(crate) struct CameraCapabilities {
     lit_reflects: bool,
 }
 
-/// A scene's programs linked into the Slang colour passes (docs/design/shaders.md,
-/// Programs). Each program is its own module, so its identifiers need no tags;
+/// A scene's programs linked into the Slang colour passes (docs/design/shader-rules.md). Each program is its own module, so its identifiers need no tags;
 /// `program_dispatch` is the only module that imports them, and the variant module
 /// applies its result through `struct Programs : IProgram`. Context and closure
 /// cross as packed vec4s: one module cannot see both `vork` and the renderer's
 /// Closure, and the packing inlines away.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct Native {
     pub(crate) requires_trace: bool,
     pub(crate) aov_count: usize,
@@ -1978,7 +2555,7 @@ pub(crate) struct Native {
     pub(crate) camera: Vec<Native>,
     /// Volume receiver depth needs opacity, including fibre extinction, not
     /// unrelated opaque material bodies. Tags and the shared Blend ABI stay global.
-    receivers: Option<Box<Native>>,
+    pub(crate) receivers: Option<Box<Native>>,
     pub(crate) capabilities: CameraCapabilities,
     /// Modules a variant compile adds: native `vork` and its std modules, each
     /// program, and the dispatch.
@@ -1993,14 +2570,44 @@ pub(crate) struct Native {
     pub(crate) name: String,
 }
 impl Native {
-    pub(crate) fn primary_modules(&mut self) {
-        for name in ["program_dispatch","hair_dispatch","lobe_dispatch","lit_dispatch","displacement_dispatch","aov_dispatch"] {
-            self.code=self.code.replace(name,&format!("primary_{name}"));
-            for (module,text) in &mut self.modules {
-                if module==name {*module=format!("primary_{name}");}
-                *text=text.replace(name,&format!("primary_{name}"));
+    pub(crate) fn prefix_modules(&mut self, prefix: &str, struct_name: Option<&str>) {
+        const DISPATCHES: [&str; 6] = [
+            "program_dispatch",
+            "hair_dispatch",
+            "lobe_dispatch",
+            "lit_dispatch",
+            "displacement_dispatch",
+            "aov_dispatch",
+        ];
+        if let Some(name) = struct_name {
+            self.code = self.code.replace("struct Programs :", &format!("struct {name} :"));
+        }
+        for name in DISPATCHES {
+            if self.code.contains(name) {
+                self.code = self.code.replace(name, &format!("{prefix}{name}"));
             }
         }
+        for (module, text) in &mut self.modules {
+            if DISPATCHES.contains(&module.as_str()) {
+                *module = format!("{prefix}{module}");
+            }
+            if text.contains("_dispatch") {
+                for name in DISPATCHES {
+                    if text.contains(name) {
+                        *text = text.replace(name, &format!("{prefix}{name}"));
+                    }
+                }
+            }
+        }
+    }
+    pub(crate) fn primary_modules(&mut self) {
+        self.prefix_modules("primary_", None);
+    }
+    pub(crate) fn retained_program_count(&self) -> usize {
+        self.modules
+            .iter()
+            .filter(|(name, _)| name.starts_with("program_") && name != "program_dispatch")
+            .count()
     }
     pub(crate) fn for_coverage(&self)->&Self {self.receivers.as_deref().unwrap_or(self)}
 }
@@ -2047,7 +2654,28 @@ fn pack_surface_context(abi: &Abi) -> String {
     })
 }
 
+fn pack_direct_bank_context(abi: &Abi) -> String {
+    abi.pack_context_slang(|name, _| {
+        let value = match name {
+            "POSITION" => "data.bank[8].xyz",
+            "NORMAL" => "data.bank[6].xyz",
+            "incoming" => "-data.bank[2].xyz",
+            "time" => "frame.scene.x",
+            "wavelength" => "vork_path_wavelength",
+            "object_id" => "uint(objects[id.z].opacity.y)",
+            "object_index" => "id.z",
+            "instance_index" => "objects[id.z].padding.y",
+            "front_facing" => "data.bank[8].w!=0.",
+            "sample_spread" => "data.bank[7].xyz",
+            "rest_position" => "float3(data.bank[3].w,data.bank[4].w,data.bank[5].w)",
+            _ => return None,
+        };
+        Some(value.to_owned())
+    })
+}
+
 pub(crate) mod callable;
+pub(crate) mod memoize;
 /// Path kernels keep each material dispatch out of line in Slang (docs/design/implementation.md).
 const PATH_NOINLINE: &str = "#ifdef VORK_PATH_SLANG_OUTLINE\n[noinline]\n#endif\n";
 const CLAMPS: &str = "o.closure.geometry_opacity=clamp(o.closure.geometry_opacity,0.,1.);o.closure.transmission_weight=clamp(o.closure.transmission_weight,0.,1.);\n";
@@ -2056,15 +2684,486 @@ pub(crate) fn native(abi: &Abi, programs: &[Program], physical_hair: bool, cover
 }
 
 impl Programs {
+    pub(crate) fn camera_group_facts(&self, tag: u32) -> (bool, bool) {
+        let compiled = &self.compiled[tag as usize - 1];
+        (compiled.capabilities.hair, compiled.aov.is_some())
+    }
+
+    pub(crate) fn control_group_facts(&self, tag: u32) -> (bool, bool, bool, usize) {
+        let compiled = &self.compiled[tag as usize - 1];
+        (compiled.capabilities.lobes, compiled.capabilities.lit, compiled.capabilities.hair, compiled.slang.len())
+    }
+
+    pub(crate) fn program_requires_trace(&self, tag: u32) -> bool {
+        self.compiled[tag as usize - 1].capabilities.dependencies.trace
+    }
+
+    pub(crate) fn program_blend_lobes(&self, tag: u32) -> Option<u32> {
+        let caps = self.compiled[tag as usize - 1].capabilities;
+        if caps.lobes {
+            caps.blend_lobes.map(|n| n.max(1))
+        } else {
+            Some(1)
+        }
+    }
+
+    pub(crate) fn program_has_aov(&self, tag: u32) -> bool {
+        self.compiled[tag as usize - 1].aov.is_some()
+    }
+
+    pub(crate) fn program_uses_attributes(&self, tag: u32) -> bool {
+        self.compiled[tag as usize - 1]
+            .inputs
+            .fields
+            .iter()
+            .any(|f| matches!(f.ty, vork_slang::Type::Attribute(..)))
+    }
+
+    fn prepare_eval_unit(&self, tag: u32, aov_count: usize) -> Result<PreparedEvalUnit<'_>> {
+        let program = &self.compiled[tag as usize - 1];
+        let aov_count = if program.aov.is_some() { aov_count } else { 0 };
+        let mut abi = abi();
+        abi.aov_count = aov_count;
+        let (c, k) = (abi.context_vec4s(), abi.closure_vec4s());
+        let mut modules = abi.native_modules();
+        let constants = crate::native::SOURCES
+            .iter()
+            .find(|(name, _)| *name == "vork_constants")
+            .unwrap()
+            .1;
+        modules.push((
+            "vork_constants".into(),
+            format!("#ifndef VORK_AOV_COUNT\n#define VORK_AOV_COUNT {aov_count}\n#endif\n{constants}"),
+        ));
+        if program.capabilities.hair {
+            modules.push((
+                "hair_lighting".into(),
+                include_str!("../shaders/programs/hair_lighting.slang").into(),
+            ));
+        }
+        let prog_tag = program
+            .surface
+            .strip_prefix("vork_surface_")
+            .and_then(|s| s.split("_0_").next())
+            .context("program surface name")?;
+        modules.push((format!("program_{prog_tag}"), program.slang.clone()));
+        let mut inputs = Vec::new();
+        let mut identities = std::collections::BTreeMap::new();
+        if let Some(identity) = &program.install_identity {
+            inputs.push(identity.clone());
+            identities.insert(format!("program_{prog_tag}"), identity.identity.clone());
+        }
+        let mut include = program.include.clone();
+        include.sort();
+        include.dedup();
+        let pack = pack_surface_context(&abi);
+        let canon = vork_slang::openpbr_canonicalize_dead_lobes_slang("r");
+        Ok(PreparedEvalUnit {
+            program,
+            abi,
+            aov_count,
+            c,
+            k,
+            prog_tag,
+            pack,
+            canon,
+            modules,
+            include,
+            inputs,
+            identities,
+        })
+    }
+
+    pub(crate) fn camera_eval_unit(&self, tag: u32, aovs: usize) -> Result<Native> {
+        let unit = self.prepare_eval_unit(tag, aovs)?;
+        let (p, prog_tag, c, k, pack, canon) =
+            (unit.program, unit.prog_tag, unit.c, unit.k, &unit.pack, &unit.canon);
+        let aov_slots = unit.aov_count.max(1);
+        let aov_body = if p.aov.is_some() && unit.aov_count > 0 {
+            format!(
+                "    float4 aovs[{aov_slots}] = {{}};\n\
+                     vork_aov_{prog_tag}(a, site.input_base, aovs);\n\
+                     let aov_plane = max_lobes * record_vec4s;\n\
+                     let aov_slots = camera_config.transfer_layout.z & 0xffffu;\n\
+                     for (uint ai = 0u; ai < aov_slots; ai++) {{\n\
+                         camera_transfer_store(aov_plane + ai, site.local_eval, aovs[ai]);\n\
+                     }}\n"
+            )
+        } else {
+            String::new()
+        };
+        let eval_body = if p.capabilities.hair {
+            format!(
+                "    float4 h[{hair_k}] = {{}};\n\
+                     vork_surface_{prog_tag}(a, site.input_base, h);\n\
+                     camera_transfer_store(0u, site.local_eval, float4(1., 1., asfloat(2u), 1.));\n\
+                     camera_transfer_store(1u, site.local_eval, h[0]);\n\
+                     camera_transfer_store(2u, site.local_eval, h[1]);\n\
+                     camera_transfer_store(3u, site.local_eval, h[2]);\n",
+                hair_k = vork_slang::HAIR_VEC4S
+            )
+        } else if p.capabilities.lobes {
+            format!(
+                "    uint lobe_count = 1u;\n\
+                     for (uint li = 0u; li < lobe_count; li++) {{\n\
+                         float4 r[{k}];\n\
+                         [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{ r[ri] = float4(0.); }}\n\
+                         float4 lobes = float4(1., 1., -1., 1.);\n\
+                         vork_surface_{prog_tag}(a, site.input_base, li, 0., r, lobes);\n\
+                         if (li == 0u) {{ lobe_count = min(max(uint(lobes.y), 1u), max_lobes); }}\n\
+                         {canon}\n\
+                         let lobe_plane = li * record_vec4s;\n\
+                         uint mask = 0u;\n\
+                         [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{\n\
+                             if (any(asuint(r[ri]) != CAMERA_CLOSURE_DEFAULT_U4[ri])) {{\n\
+                                 mask |= 1u << ri;\n\
+                                 camera_transfer_store(lobe_plane + 1u + ri, site.local_eval, r[ri]);\n\
+                             }}\n\
+                         }}\n\
+                         camera_transfer_store(lobe_plane, site.local_eval, float4(lobes.x, float(lobe_count), asfloat(1u | (mask << 2u)), lobes.w));\n\
+                     }}\n"
+            )
+        } else {
+            format!(
+                "    float4 r[{k}];\n\
+                     [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{ r[ri] = float4(0.); }}\n\
+                     vork_surface_{prog_tag}(a, site.input_base, r);\n\
+                     {canon}\n\
+                     uint mask = 0u;\n\
+                     [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{\n\
+                         if (any(asuint(r[ri]) != CAMERA_CLOSURE_DEFAULT_U4[ri])) {{\n\
+                             mask |= 1u << ri;\n\
+                             camera_transfer_store(1u + ri, site.local_eval, r[ri]);\n\
+                         }}\n\
+                     }}\n\
+                     camera_transfer_store(0u, site.local_eval, float4(1., 1., asfloat(mask << 2u), 1.));\n"
+            )
+        };
+        let code = format!(
+            "// Generated by programs.rs: standalone per-material camera evaluation unit.\n\
+             import vork_constants;\n\
+             import camera_config;\n\
+             import frame;\n\
+             import stream;\n\
+             import material;\n\
+             import closure;\n\
+             import surface;\n\
+             import camera_program_eval;\n\
+             import program_{prog_tag};\n\
+             [shader(\"compute\")]\n\
+             [numthreads(REG_CAMERA_BIN_GROUP_WIDTH, 1, 1)]\n\
+             void camera_program_eval(uint3 gid : SV_DispatchThreadID) {{\n\
+                 PreparedEvalSite site;\n\
+                 if (!camera_eval_prepare(gid, site)) {{ return; }}\n\
+                 let v = site.v;\n\
+                 let s = site.s;\n\
+                 let k = site.k;\n\
+                 let true_normal = coordinates_true_normal(k, s.geometric) * select(s.front_facing, 1., -1.);\n\
+                 float4 a[{c}] = {{}};\n\
+             {pack}\
+                 let max_lobes = max(camera_config.transfer_layout.x, 1u);\n\
+                 let record_vec4s = camera_config.transfer_layout.y;\n\
+             {aov_body}\
+             {eval_body}\
+             }}\n"
+        );
+        Ok(unit.finish(code))
+    }
+
     pub(crate) fn camera_subset(&self, tags: &std::collections::BTreeSet<u32>, aovs: usize) -> Result<Native> {
         let mut abi = abi();
         abi.aov_count = aovs;
         native_subset(&abi, self.compiled.iter().map(std::sync::Arc::as_ref), self.physical_hair, |i, _| tags.contains(&(i as u32 + 1)))
     }
+
+    /// Opacity-only subset for Metal's native closest-hit coverage callback.
+    /// Bypasses `surface_at`, `material_closure`, and full `Closure` unpacking.
+    pub(crate) fn coverage_subset(&self, tags: &std::collections::BTreeSet<u32>, aovs: usize) -> Result<Native> {
+        let mut abi = abi();
+        abi.aov_count = aovs;
+        let mut subset = native_subset(&abi, self.compiled.iter().map(std::sync::Arc::as_ref), self.physical_hair, |i, _| tags.contains(&(i as u32 + 1)))?;
+        if subset.capabilities.lobes {
+            if let Some((_, src)) = subset.modules.iter_mut().find(|(name, _)| name == "vork") {
+                *src = abi.emission_native_module();
+            }
+        }
+        let (c, k) = (abi.context_vec4s(), abi.closure_vec4s());
+        let opacity = callable::closure_field_expr(&abi, "geometry_opacity")?;
+        let pack = pack_surface_context(&abi)
+            .replace("s.closure.geometry_normal", "geometric")
+            .replace("s.geometric", "geometric")
+            .replace("s.front_facing", "entering");
+        let lobe_import = if subset.capabilities.lobes { "import lobe_dispatch;\n" } else { "" };
+        let lobe_branch = if subset.capabilities.lobes {
+            format!(
+                "        float4 lobes;\n        \
+                 if (lobe_dispatch(record.tag.x,a,record.tag.w,0u,0.,r,lobes)) {{ return clamp({opacity},0.,1.); }}\n"
+            )
+        } else {
+            String::new()
+        };
+        let coverage = subset.capabilities.coverage;
+        subset.code = format!(
+            "import vork_constants;\nimport material;\nimport frame;\nimport stream;\nimport surface;\nimport program_dispatch;\n{lobe_import}\
+             struct ClosestCoverage {{\n\
+                 static const bool coverage = {coverage};\n\
+                 static bool gradient_material(uint object) {{ return (material_records[material_record(object)].tag.z & REG_FLAG_SURFACE_DIFFERENTIALS) != 0u; }}\n\
+                 static float coverage_opacity(Varying v, bool entering, Coordinates k) {{\n\
+                     surface_material_context(v,k);\n\
+                     let geometric=surface_geometric(v,entering);\n\
+                     let true_normal=coordinates_true_normal(k,geometric)*select(entering,1.,-1.);\n\
+                     let record=material_records[material_record(v.object)];\n\
+                     if (record.tag.x==0u) {{ return authored_base_opacity(material_record(v.object),v.COLOR_0.a); }}\n\
+                     float4 a[{c}]={{}};\n{pack}\
+                     float4 r[{k}];\n{lobe_branch}\
+                     if (program_dispatch(record.tag.x,a,record.tag.w,r)) {{ return clamp({opacity},0.,1.); }}\n\
+                     return authored_base_opacity(material_record(v.object),v.COLOR_0.a);\n\
+                 }}\n\
+             }};\n"
+        );
+        Ok(subset)
+    }
+
+    pub(crate) fn has_hair(&self) -> bool {
+        self.compiled.iter().any(|p| p.capabilities.hair)
+    }
+
+    /// Standalone per-material secondary-hit evaluation compute unit for GI and
+    /// reflections wavefronts. Links only `hit_program_eval` and `program_<tag>`
+    /// (plus `bsdf` only for emissive multi-lobe Blends) and writes one sparse
+    /// SoA closure into `hit_eval_transfer`.
+    pub(crate) fn hit_eval_unit(&self, tag: u32) -> Result<Native> {
+        let unit = self.prepare_eval_unit(tag, 0)?;
+        let (p, prog_tag, c, k, pack, canon) =
+            (unit.program, unit.prog_tag, unit.c, unit.k, &unit.pack, &unit.canon);
+        let emissive_blend = p.capabilities.lobes && p.capabilities.emission;
+        let extra_imports = if emissive_blend { "import bsdf;\nimport variant;\n" } else { "" };
+        let eval_body = if p.capabilities.hair {
+            format!(
+                "    float4 h[{hair_k}] = {{}};\n\
+                     vork_surface_{prog_tag}(a, site.input_base, h);\n\
+                     let flags = (s.discarded ? HIT_TRANSFER_DISCARDED : 0u) | HIT_TRANSFER_IS_HAIR;\n\
+                     hit_transfer_store(0u, site.pos, asfloat(uint4(0u, flags, asuint(1.), asuint(s.closure.geometry_opacity))));\n\
+                     hit_transfer_store(1u, site.pos, h[0]);\n\
+                     hit_transfer_store(2u, site.pos, h[1]);\n\
+                     hit_transfer_store(3u, site.pos, h[2]);\n",
+                hair_k = vork_slang::HAIR_VEC4S
+            )
+        } else if p.capabilities.lobes {
+            let emission_code = if emissive_blend {
+                let unpack_lc = unit.abi.unpack_closure_slang("lc", "v.object");
+                format!(
+                    "    var emitted_sum = float3(0.);\n\
+                         if (!s.discarded) {{\n\
+                             let lobe_count = max(uint(lobes.y), 1u);\n\
+                             for (uint li = 0u; li < lobe_count; li++) {{\n\
+                                 float4 er[{k}];\n\
+                                 [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{ er[ri] = float4(0.); }}\n\
+                                 float4 elobes = float4(1., 1., -1., 1.);\n\
+                                 vork_surface_{prog_tag}(a, site.input_base, li, 0., er, elobes);\n\
+                                 var lc = s.closure;\n\
+                                 {{ let r = er;\n{unpack_lc}\n }}\n\
+                                 lc.geometry_opacity = clamp(lc.geometry_opacity, 0., 1.);\n\
+                                 lc.transmission_weight = clamp(lc.transmission_weight, 0., 1.);\n\
+                                 if ((site.record_flags & REG_FLAG_VERTEX_COLOR) != 0u) {{ lc.base_color *= v.COLOR_0.rgb; }}\n\
+                                 if ((site.record_flags & REG_FLAG_GLTF_UNLIT) != 0u) {{ lc.emission_color = lc.base_color; lc.emission_luminance = 1.; }}\n\
+                                 emitted_sum += surface_emission(lc, layers<Unspecialized, false>(lc, s.view)) * elobes.x;\n\
+                             }}\n\
+                         }}\n\
+                         hit_transfer_store(1u, site.pos, float4(emitted_sum, 0.));\n\
+                         let em_flag = HIT_TRANSFER_HAS_EMISSION;\n"
+                )
+            } else {
+                "    var em_flag = 0u;\n\
+                     if ((site.record_flags & REG_FLAG_GLTF_UNLIT) == 0u) {\n\
+                         hit_transfer_store(1u, site.pos, float4(0.));\n\
+                         em_flag = HIT_TRANSFER_HAS_EMISSION;\n\
+                     }\n"
+                .to_owned()
+            };
+            format!(
+                "    float4 r[{k}];\n\
+                     [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{ r[ri] = float4(0.); }}\n\
+                     float4 lobes = float4(1., 1., -1., 1.);\n\
+                     vork_surface_{prog_tag}(a, site.input_base, site.lobe.index, site.lobe.u, r, lobes);\n\
+                     {canon}\n\
+                     uint mask = 0u;\n\
+                     [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{\n\
+                         if (any(asuint(r[ri]) != CAMERA_CLOSURE_DEFAULT_U4[ri])) {{\n\
+                             mask |= 1u << ri;\n\
+                             hit_transfer_store(HIT_TRANSFER_CLOSURE_BASE + ri, site.pos, r[ri]);\n\
+                         }}\n\
+                     }}\n\
+                     {emission_code}\
+                     let flags = (s.discarded ? HIT_TRANSFER_DISCARDED : 0u) | em_flag;\n\
+                     hit_transfer_store(0u, site.pos, asfloat(uint4(mask, flags, asuint(lobes.x), 0u)));\n"
+            )
+        } else {
+            format!(
+                "    float4 r[{k}];\n\
+                     [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{ r[ri] = float4(0.); }}\n\
+                     vork_surface_{prog_tag}(a, site.input_base, r);\n\
+                     {canon}\n\
+                     uint mask = 0u;\n\
+                     [ForceUnroll] for (uint ri = 0u; ri < {k}u; ri++) {{\n\
+                         if (any(asuint(r[ri]) != CAMERA_CLOSURE_DEFAULT_U4[ri])) {{\n\
+                             mask |= 1u << ri;\n\
+                             hit_transfer_store(HIT_TRANSFER_CLOSURE_BASE + ri, site.pos, r[ri]);\n\
+                         }}\n\
+                     }}\n\
+                     let flags = s.discarded ? HIT_TRANSFER_DISCARDED : 0u;\n\
+                     hit_transfer_store(0u, site.pos, asfloat(uint4(mask, flags, asuint(1.), 0u)));\n"
+            )
+        };
+        let code = format!(
+            "// Generated by programs.rs: standalone per-material secondary-hit evaluation unit.\n\
+             import vork_constants;\n\
+             import frame;\n\
+             import stream;\n\
+             import material;\n\
+             import closure;\n\
+             import surface;\n\
+             import hit_eval_wavefront;\n\
+             import hit_program_eval;\n\
+             {extra_imports}\
+             import program_{prog_tag};\n\
+             [shader(\"compute\")]\n\
+             [numthreads(64, 1, 1)]\n\
+             void hit_program_eval(uint3 gid : SV_DispatchThreadID) {{\n\
+                 PreparedHitEvalSite site;\n\
+                 if (!hit_eval_prepare(gid, site)) {{ return; }}\n\
+                 let v = site.v;\n\
+                 let s = site.s;\n\
+                 let k = site.k;\n\
+                 let true_normal = coordinates_true_normal(k, s.geometric) * select(s.front_facing, 1., -1.);\n\
+                 float4 a[{c}] = {{}};\n\
+             {pack}\
+             {eval_body}\
+             }}\n"
+        );
+        Ok(unit.finish(code))
+    }
+}
+
+struct PreparedEvalUnit<'a> {
+    program: &'a Program,
+    abi: Abi,
+    aov_count: usize,
+    c: usize,
+    k: usize,
+    prog_tag: &'a str,
+    pack: String,
+    canon: String,
+    modules: Vec<(String, String)>,
+    include: Vec<PathBuf>,
+    inputs: Vec<vork_slang::InputIdentity>,
+    identities: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+impl<'a> PreparedEvalUnit<'a> {
+    fn finish(self, code: String) -> Native {
+        let p = self.program;
+        Native {
+            requires_trace: p.capabilities.dependencies.trace,
+            aov_count: self.aov_count,
+            camera: Vec::new(),
+            receivers: None,
+            capabilities: CameraCapabilities {
+                coverage: p.capabilities.opacity,
+                lobes: p.capabilities.lobes,
+                lit: p.capabilities.lit,
+                lit_reflects: p.capabilities.lit_reflects,
+                lit_reads_direction: p.capabilities.lit_reads_direction,
+            },
+            modules: self.modules,
+            include: self.include,
+            inputs: self.inputs,
+            identities: self.identities,
+            code,
+            name: p.surface.clone(),
+        }
+    }
+}
+
+pub(crate) fn hit_transfer_planes() -> u32 {
+    (2 + abi().closure_vec4s()).max(4) as u32
+}
+
+/// Generated `PreparedHitPrograms : IProgram` for wavefront GI and reflections
+/// shade kernels, unpacking the sparse SoA closure from `hit_eval_transfer`.
+pub(crate) fn hit_prepared_programs_source(has_hair: bool, physical_hair: bool) -> String {
+    let unpack = abi().unpack_sparse_closure_slang(
+        "o.closure",
+        "v.object",
+        "mask",
+        |row| format!("hit_eval_transfer[(HIT_TRANSFER_CLOSURE_BASE + {}u) * plane_stride + hit_eval_sorted_pos]", row),
+    );
+    let hair_branch = if has_hair {
+        let scattering = if physical_hair { "h2.w != 0." } else { "false" };
+        format!(
+            "        if ((flags & HIT_TRANSFER_IS_HAIR) != 0u) {{\n\
+                         let h0 = hit_eval_transfer[1u * plane_stride + hit_eval_sorted_pos];\n\
+                         let h1 = hit_eval_transfer[2u * plane_stride + hit_eval_sorted_pos];\n\
+                         let h2 = hit_eval_transfer[3u * plane_stride + hit_eval_sorted_pos];\n\
+                         o.hair0 = h0; o.hair1 = h1; o.is_hair = {scattering}; o.strand = v.TANGENT.xyz;\n\
+                         o.closure.specular_weight = 0.; o.closure.coat_weight = 0.; o.closure.fuzz_weight = 0.;\n\
+                         o.closure.base_color = h2.xyz; o.closure.base_weight = select(o.is_hair, 0., 1.);\n\
+                         o.closure.base_metalness = 0.; o.closure.transmission_weight = 0.;\n\
+                         o.closure.geometry_opacity = clamp(asfloat(header.w), 0., 1.);\n\
+                         return o;\n\
+                     }}\n"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"
+struct PreparedHitPrograms : IProgram {{
+    static const bool surface = true;
+    static const bool coverage = false;
+    static bool mesh_request(uint program,uint instance,uint primitive,uint object,float3 location,float3 direction,float2 pixel,float3x3 inverse,bool emission,out float4 result) {{result=float4(0.);return false;}}
+    static const bool lobes = true;
+    static const bool lit = false;
+    static const bool lit_reflects = false;
+#ifdef VORK_LIT_DIRECTION
+    static const bool lit_reads_direction = false;
+#endif
+    static bool gradient_material(uint object) {{return (material_records[material_record(object)].tag.z & REG_FLAG_SURFACE_DIFFERENTIALS) != 0u;}}
+    static bool lit_material(Varying v) {{return false;}}
+    static Surface apply_lit(Varying v, Surface s, Coordinates k, SurfaceLighting lighting) {{return s;}}
+    static Surface apply(Varying v, Surface s, Coordinates k, Lobe lobe) {{
+        let record = material_records[material_record(v.object)];
+        if (record.tag.x == 0u) {{ return s; }}
+        let plane_stride = hit_eval_config.y;
+        let header = asuint(hit_eval_transfer[hit_eval_sorted_pos]);
+        let mask = header.x;
+        let flags = header.y;
+        var o = s;
+        o.discarded = o.discarded || ((flags & HIT_TRANSFER_DISCARDED) != 0u);
+        o.weight = asfloat(header.z);
+{hair_branch}        o.closure.geometry_opacity = 1.;
+{unpack}
+        o.closure.geometry_opacity = clamp(o.closure.geometry_opacity, 0., 1.);
+        o.closure.transmission_weight = clamp(o.closure.transmission_weight, 0., 1.);
+        return o;
+    }}
+}};
+"#
+    )
 }
 
 fn native_subset<'a>(
     abi: &Abi,
+    programs: impl Iterator<Item = &'a Program> + Clone,
+    physical_hair: bool,
+    retained: impl Fn(usize, &Program) -> bool,
+) -> Result<Native> {
+    native_subset_with_base(abi, None, programs, physical_hair, retained)
+}
+
+fn native_subset_with_base<'a>(
+    abi: &Abi,
+    base_modules: Option<&[(String, String)]>,
     programs: impl Iterator<Item = &'a Program> + Clone,
     physical_hair: bool,
     retained: impl Fn(usize, &Program) -> bool,
@@ -2075,7 +3174,10 @@ fn native_subset<'a>(
     let aov_count = abi.aov_count;
     let hair_k = vork_slang::HAIR_VEC4S;
     let requires_trace = programs.clone().any(|p| p.capabilities.dependencies.trace);
-    let mut modules = abi.native_modules();
+    let mut modules = match base_modules {
+        Some(base) => base.to_vec(),
+        None => abi.native_modules(),
+    };
     // Standalone displacement and medium coverage compiles share this exact
     // Surface layout too, including compiles outside SlangForward.
     let constants = crate::native::SOURCES.iter().find(|(name,_)| *name=="vork_constants").unwrap().1;
@@ -2296,8 +3398,13 @@ mod help_tests {
         let dir = tempfile::tempdir()?;
         let mut value = vork_std::sim::evaluate("smoke", &serde_json::json!({
             "scene": {"version": 2, "nodes": [{"type": "camera", "name": "camera"}]},
-            "options": {"name": "gas", "dt": "1/96", "source": {"rate": [4, 2880, 1]},
-                "domain": {"origin": [-0.5, -0.5, -0.5], "size": [1, 1, 1], "resolution": [8, 8, 8]}},
+            "options": {"name": "gas", "dt": 1.0 / 96.0,
+                "sources": [
+                    {"shape": "sphere", "center": [0, 0, 0], "radius": 0.2, "field": "density", "operation": "add", "value": 4},
+                    {"shape": "sphere", "center": [0, 0, 0], "radius": 0.2, "field": "temperature", "operation": "add", "value": 2880},
+                    {"shape": "sphere", "center": [0, 0, 0], "radius": 0.2, "field": "fuel", "operation": "add", "value": 1}
+                ],
+                "domain": {"center": [0, 0, 0], "size": [1, 1, 1], "voxel_size": 0.125}},
         }).to_string())?["scene"].clone();
         value["buffers"]["plain"] = serde_json::json!({"type": "f32", "dims": [8, 8, 8]});
         let scene: v2::Scene = vork_scene::v2::from_test_value(value)?;
@@ -2359,8 +3466,8 @@ mod help_tests {
         }).unwrap_err();
         let order: Vec<_> = warnings.snapshot().into_iter().map(|warning| warning.requested).collect();
         assert_eq!(order, [0, 1, 2].map(|index| serde_json::json!(index)));
-        assert_eq!(error.root_cause().to_string(), "first error");
-        assert!(error.to_string().starts_with("first error"), "{error:#}");
+        assert_eq!(vork_scene::v2::diagnostics::primary(&error).root_cause().to_string(), "first error");
+        assert_eq!(error.to_string(), "first error\nlater error");
     }
 
     #[test]
@@ -2528,6 +3635,12 @@ mod help_tests {
         assert!(stages.values().all(|stage|stage.surface && !stage.medium));
         let creations=crate::timing::creations(&r.device);
         assert_eq!(creations[before..].iter().filter(|c|c.kind=="Slang").count(),2);
+        // Repeating stage discovery against the warm cache performs no Slang work.
+        let before_warm = creations.len();
+        let warm_stages = mesh_stages(&r, &scene, Path::new("."))?;
+        assert_eq!(warm_stages, stages);
+        let warm_creations = crate::timing::creations(&r.device);
+        assert_eq!(warm_creations[before_warm..].iter().filter(|c| c.kind == "Slang").count(), 0);
         scene.nodes.clear();
         let first=install(&scene)?;
         assert_eq!(first.compiled.len(),2,"identical source and input layouts share a program");
@@ -3348,7 +4461,7 @@ mod bundled_origin_tests {
         // Probe the store exactly as `compile` reads it: same identity, same key.
         let compiler=Compiler::discover();
         let unit=MaterialProgram::resolve(&r.disk_cache,&compiler,&abi,&source,&origin)?;
-        let second:Program=cached(&r,unit.artifact_key(b"program-v15-shadow-depth")?,&compiler.with_identity(&unit.inputs),&abi,&source,&origin,
+        let second:Program=cached(&r,unit.artifact_key(b"program-v17-blend-emission")?,&compiler.with_identity(&unit.inputs),&abi,&source,&origin,
             |_|anyhow::bail!("bundled hair recompiled in another scene directory"))?;
         assert_eq!(first.slang,second.slang);
         assert_eq!(first.wgsl,second.wgsl);
@@ -3370,6 +4483,28 @@ mod bundled_origin_tests {
         let a=program_source(Path::new("/one"),"custom",&program)?;
         let b=program_source(Path::new("/two"),"custom",&program)?;
         assert_ne!(a.1.parent(),b.1.parent(),"authored relative imports retain their scene directory");
+        Ok(())
+    }
+
+    #[test]
+    fn stage_key_length_frames_tag_extra_source_and_origin() -> Result<()> {
+        let abi = abi();
+        let a = stage_key(b"ab", b"c", &abi, "src", Path::new("x.slang"))?;
+        let b = stage_key(b"a", b"bc", &abi, "src", Path::new("x.slang"))?;
+        assert_ne!(a, b);
+        let c = stage_key(b"tag", b"", &abi, "ab", Path::new("c"))?;
+        let d = stage_key(b"tag", b"", &abi, "a", Path::new("bc"))?;
+        assert_ne!(c, d);
+        let scene: v2::Scene = serde_json::from_value(serde_json::json!({
+            "version": 2,
+            "programs": { "custom": { "source": "struct Inputs {};" } },
+            "nodes": []
+        }))?;
+        let (bundled_src, bundled_origin, bundled) = resolve_program_source(&scene, Path::new("/tmp"), "std/camera", "camera")?;
+        assert!(bundled && !bundled_src.is_empty() && bundled_origin == PathBuf::from("std/camera.slang"));
+        let (custom_src, _, custom_bundled) = resolve_program_source(&scene, Path::new("/tmp"), "custom", "camera")?;
+        assert!(!custom_bundled && custom_src == "struct Inputs {};");
+        assert!(resolve_program_source(&scene, Path::new("/tmp"), "missing", "camera").is_err());
         Ok(())
     }
 
@@ -3397,6 +4532,83 @@ mod bundled_origin_tests {
         assert!(!programs.is_subsurface(&uncompiled));
         assert!(!programs.coverage_varies(&uncompiled));
         assert!(programs.pack(&uncompiled, &Default::default(), &scene, Path::new(".")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_map_joins_multiple_errors_without_duplicating_first() {
+        let err = parallel_map_with_limit(&[0u32, 1], 2, |&i| -> Result<()> {
+            if i == 0 {
+                Err(anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound)).context("alpha_program_err"))
+            } else {
+                Err(anyhow::anyhow!("beta_program_err"))
+            }
+        }).unwrap_err();
+        let text = format!("{err:#}");
+        assert_eq!(text.matches("alpha_program_err").count(), 1, "first error must not repeat: {text}");
+        assert_eq!(text.matches("beta_program_err").count(), 1, "second error must appear once: {text}");
+        assert_eq!(
+            vork_scene::v2::diagnostics::primary(&err).downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn program_blend_lobes_distinguishes_static_and_dynamic_blends() -> Result<()> {
+        let compiler = Compiler::discover();
+        let abi = abi();
+        let sources = [
+            "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { return unlit(float3(.5)); }",
+            "import vork; struct Inputs {}; Blend surface(ShadingContext ctx, Inputs i) { Closure c = unlit(float3(.125)); var s = add(c, c); s = add(s, s); return add(s, c); }",
+            "import vork; struct Inputs { int count = 5; }; Blend surface(ShadingContext ctx, Inputs i) { Closure c = unlit(float3(.125)); var s = blend(c); for (int k = 1; k < i.count; k++) s = add(s, c); return s; }",
+        ];
+        let compiled = sources
+            .iter()
+            .enumerate()
+            .map(|(idx, src)| Ok(std::sync::Arc::new(compiler.compile_surface(&abi, src, Path::new("blend-lobes.slang"), &format!("bl{idx}"))?)))
+            .collect::<Result<Vec<_>>>()?;
+        let programs = Programs { compiled, ..Default::default() };
+        assert_eq!(programs.program_blend_lobes(1), Some(1));
+        assert_eq!(programs.program_blend_lobes(2), Some(5));
+        assert_eq!(programs.program_blend_lobes(3), None);
+        Ok(())
+    }
+
+    #[test]
+    fn eval_unit_preparation_shares_scaffolding_between_camera_and_hit() -> Result<()> {
+        let compiler = Compiler::discover();
+        let origin = Path::new("eval_unit_test.slang");
+        let source = "import vork; struct Inputs {}; Closure surface(ShadingContext ctx, Inputs i) { Closure c = {}; c.base_color = float3(0.4, 0.5, 0.6); return c; }";
+        let mut prog = compiler.compile_surface(&abi(), source, origin, "evaltest")?;
+        prog.aov = Some("vork_aov_evaltest".into());
+        prog.include = vec![PathBuf::from("z_inc"), PathBuf::from("a_inc"), PathBuf::from("z_inc")];
+        let receipt = compiler.prepare_program(&abi(), source, origin)?.receipt();
+        let expected_identity = receipt.identity.clone();
+        prog.install_identity = Some(receipt);
+        let programs = Programs { compiled: vec![std::sync::Arc::new(prog)], ..Default::default() };
+
+        let cam = programs.camera_eval_unit(1, 3)?;
+        let hit = programs.hit_eval_unit(1)?;
+        assert_eq!(cam.aov_count, 3);
+        assert_eq!(hit.aov_count, 0);
+        assert_eq!(cam.include, vec![PathBuf::from("a_inc"), PathBuf::from("z_inc")]);
+        assert_eq!(hit.include, cam.include);
+        assert_eq!(cam.identities, hit.identities);
+        assert_eq!(cam.identities.get("program_evaltest"), Some(&expected_identity));
+        assert_eq!(cam.inputs.len(), 1);
+        assert_eq!(hit.inputs.len(), 1);
+        assert_eq!(cam.name, hit.name);
+        assert_eq!(cam.requires_trace, hit.requires_trace);
+        let cam_constants = cam.modules.iter().find(|(n, _)| n == "vork_constants").map(|(_, s)| s.as_str()).unwrap();
+        let hit_constants = hit.modules.iter().find(|(n, _)| n == "vork_constants").map(|(_, s)| s.as_str()).unwrap();
+        assert!(cam_constants.contains("#define VORK_AOV_COUNT 3"));
+        assert!(hit_constants.contains("#define VORK_AOV_COUNT 0"));
+        assert!(cam.modules.iter().any(|(n, _)| n == "program_evaltest"));
+        assert!(hit.modules.iter().any(|(n, _)| n == "program_evaltest"));
+        assert!(!cam.modules.iter().any(|(n, _)| n == "hair_lighting"));
+        assert!(!hit.modules.iter().any(|(n, _)| n == "hair_lighting"));
+        assert!(cam.code.contains("void camera_program_eval"));
+        assert!(hit.code.contains("void hit_program_eval"));
         Ok(())
     }
 }

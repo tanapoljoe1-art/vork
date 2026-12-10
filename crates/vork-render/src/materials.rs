@@ -320,6 +320,24 @@ impl FrameMaterials {
     }
 }
 impl MaterialTable {
+    pub(crate) fn set_program_bins(&mut self, queue: &wgpu::Queue, bins: &std::collections::HashMap<u32, u32>) {
+        if bins.is_empty() { return; }
+        let stride = std::mem::size_of::<MaterialRecord>();
+        let count = self.records.len() / stride;
+        let tag_offset = std::mem::offset_of!(MaterialRecord, tag);
+        for i in 0..count {
+            let base = i * stride + tag_offset;
+            let tag0 = u32::from_ne_bytes(self.records[base..base + 4].try_into().unwrap());
+            if let Some(&rep) = bins.get(&tag0) {
+                let bytes = rep.to_ne_bytes();
+                self.records[base + 4..base + 8].copy_from_slice(&bytes);
+                if let Some(shared) = &self.shared {
+                    queue.write_buffer(&shared.records, (base + 4) as u64, &bytes);
+                }
+            }
+        }
+    }
+
     pub(crate) fn words(&self, offset: usize, len: usize) -> Vec<u32> {
         self.records[offset * 4..(offset + len) * 4].chunks_exact(4)
             .map(|bytes| u32::from_ne_bytes(bytes.try_into().unwrap())).collect()
@@ -395,6 +413,16 @@ impl MaterialTable {
             "surface normal diagnostics exceed the device storage buffer limit");
         Ok(frame_materials(r, &self.layout, &self.records, &views, &self.samplers,self.boundary_spill,
             spill_reservation,staged,motion,sparse_bytes,authored_normal_bytes))
+    }
+    /// Largest sparse volume region the device storage binding can hold after
+    /// this table's fixed records and optional motion-blur endpoint descriptors.
+    pub(crate) fn sparse_room(&self, r: &Renderer, motion: Option<&crate::dense::Dense>) -> u64 {
+        let limits = r.device.limits();
+        let base = (self.records.len() as u64).saturating_add(motion.map_or(0, |dense| dense.endpoint_bytes));
+        let room = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size).saturating_sub(base);
+        #[cfg(test)]
+        let room = motion.and_then(|dense| dense.sparse_available).map_or(room, |available| room.min(available));
+        room & !3
     }
 }
 /// The dielectric interior arena behind the shader diagnostics, as
@@ -542,7 +570,7 @@ fn frame_materials(
 }
 // The install-time capability key is defined beside the Slang variant it selects.
 pub(crate) use crate::forward_variant::{
-    FeatureMask, FEATURE_ANISOTROPY, FEATURE_COAT_ANISOTROPY, FEATURE_FILM, FEATURE_SUBSURFACE, FEATURE_HAIR, FEATURE_SCATTERING, FEATURE_INSTALLED, FEATURE_WEIGHTED_IOR, FEATURE_GLTF_TINT, FEATURE_COAT, FEATURE_ELLIPSE, FEATURE_FINITE, FEATURE_FUZZ, FEATURE_RECTANGLE, FEATURE_LIGHT_TYPES,
+    FeatureMask, FEATURE_ANISOTROPY, FEATURE_COAT_ANISOTROPY, FEATURE_FILM, FEATURE_SUBSURFACE, FEATURE_HAIR, FEATURE_SCATTERING, FEATURE_INSTALLED, FEATURE_WEIGHTED_IOR, FEATURE_GLTF_TINT, FEATURE_COAT, FEATURE_ELLIPSE, FEATURE_FINITE, FEATURE_FUZZ, FEATURE_RECTANGLE,
     FEATURE_SHADOW_RAYS, FEATURE_TRANSMISSION, FEATURE_SOLID_TRANSMISSION, FEATURE_LIT, FEATURE_LOBES, FEATURE_MASK, FEATURE_PUNCTUAL, FEATURE_SPECIALIZED, FEATURE_TINT,
     SHADING_LAYERS, SHADING_METAL,
 };
@@ -611,6 +639,9 @@ pub(crate) struct Material {
     /// Source-domain emission may be nonzero in a sample: builtin emission or
     /// the shared surface closure evaluation.
     pub(crate) source_emission: bool,
+    /// Every possible emitted point has spatially constant emission and opacity
+    /// (matches `FLAG_CONSTANT_PROGRAM_EMISSION`).
+    pub(crate) constant_emission: bool,
     pub(crate) hair: bool,
     /// May select physical fibre scattering; diffuse-only Hair is excluded.
     pub(crate) physical_hair: bool,
@@ -631,10 +662,18 @@ pub(crate) struct Material {
     pub(crate) coated_glass_return: bool,
     /// May absorb over a straight occupied light connection.
     pub(crate) solid_absorption: bool,
+    /// May participate in the refractive photon caustic chain.
+    pub(crate) caustic_caster: bool,
+    /// May participate in the reflective photon caustic chain (polished metals/mirrors).
+    pub(crate) reflective_caster: bool,
+    /// May satisfy `photon_receiver(c)` to deposit and gather refractive photon caustics.
+    pub(crate) photon_receiver: bool,
     /// May produce a thin sheet, including program or animated closures.
     pub(crate) thin_transmission: bool,
     /// See `PendingMaterial::null_connection`.
     pub(crate) null_connection: bool,
+    /// Proven full-coverage opaque shadow blocker without vertex alpha.
+    pub(crate) opaque_blocker: bool,
     #[cfg(test)]
     pub(crate) shadow_coverage: bool,
     /// Cutout or blended surface coverage, independently of transparent shadows.
@@ -703,6 +742,8 @@ pub(crate) struct PendingMaterial {
     pub(crate) response_program: FeatureMask,
     pub(crate) zero_surface_metal: bool,
     pub(crate) zero_program_absorption_depth: bool,
+    pub(crate) zero_program_base_weight: bool,
+    pub(crate) program_blocks_straight_crossing: bool,
     // An animated material's name: its record must not merge with an identical static one.
     unique: Option<String>,
     // Reserves the transmission path: a nonzero weight or a track on it.
@@ -794,6 +835,8 @@ impl PendingMaterial {
             response_animated: 0,
             zero_surface_metal: false,
             zero_program_absorption_depth: false,
+            zero_program_base_weight: false,
+            program_blocks_straight_crossing: false,
             response_program: if id != 0 {FEATURE_ANISOTROPY|FEATURE_COAT_ANISOTROPY|FEATURE_FILM|FEATURE_COAT|FEATURE_FUZZ|FEATURE_TINT|FEATURE_WEIGHTED_IOR|FEATURE_SUBSURFACE|FEATURE_SCATTERING} else {0},
             unique: None,
             transmissive: false,
@@ -875,6 +918,7 @@ impl PendingMaterial {
         key.extend_from_slice(bytemuck::cast_slice(&self.taps));
         key.extend_from_slice(bytemuck::cast_slice(&self.uv_sources));
         key.push(u8::from(self.preserve_solid_backfaces));
+        key.push(u8::from(self.program_blocks_straight_crossing));
         key.push(self.closest_coverage() as u8);
         if let Some(name) = &self.unique {
             key.extend_from_slice(name.as_bytes());
@@ -884,6 +928,75 @@ impl PendingMaterial {
 
     /// Shared by pre-pipeline technique selection and the final scene plan.
     /// Programs, tracks and texture-driven wall type remain conservative.
+    /// Whether this built-in material has constant optical boundary parameters
+    /// (allowing `optical_boundary_hit` to skip texture sampling and `HitSurface`),
+    /// plus whether `matched_interior_surface` is statically known.
+    pub(crate) fn builtin_constant_boundary_flags(&self, flags: u32) -> u32 {
+        if self.record.tag[0] != 0
+            || self.unique.is_some()
+            || !self.transmissive
+            || crate::proofs::Group::Constant.disabled()
+        {
+            return 0;
+        }
+        if !self.record.constant_solid_wall()
+            || self.record.bound("transmission_weight")
+            || !(self.record.get("transmission_weight")[0] > 0.)
+            || self.record.bound("specular_ior")
+            || self.record.bound("specular_weight")
+            || self.record.bound("transmission_dispersion_scale")
+            || self.record.bound("transmission_dispersion_abbe_number")
+            || self.record.bound("transmission_color")
+            || self.record.bound("transmission_depth")
+        {
+            return 0;
+        }
+        let mut out = vork_slang::registry::FLAG_CONSTANT_BOUNDARY;
+        // Check matched_interior_surface(h) conditions:
+        // geometry_opacity==1 && transmission_weight==1 && base_metalness==0 &&
+        // coat_weight==0 && fuzz_weight==0 && thin_film_weight==0 &&
+        // surface_transmission_tint(c)==float3(1.).
+        let gltf_tint = flags & vork_slang::registry::FLAG_VERTEX_COLOR != 0;
+        let depth = self.record.get("transmission_depth")[0];
+        let trans_color = self.record.get("transmission_color");
+        let tint_unit = if gltf_tint {
+            None
+        } else if depth > 0. {
+            Some(true)
+        } else {
+            Some(trans_color.iter().all(|&c| c.max(0.0).sqrt() == 1.0))
+        };
+        let opacity_unit = if flags & constants::FLAG_VERTEX_ALPHA != 0
+            || self.record.bound("geometry_opacity")
+            || self.record.bound("alpha_cutoff")
+        {
+            None
+        } else {
+            let opacity = self.record.get("geometry_opacity")[0];
+            let cutoff = self.record.get("alpha_cutoff")[0];
+            Some(if cutoff < 0. { opacity == 1.0 } else { opacity >= cutoff })
+        };
+        let scalar_eq = |name: &str, target: f32| -> Option<bool> {
+            (!self.record.bound(name)).then(|| self.record.get(name)[0] == target)
+        };
+        let checks = [
+            Some(self.record.get("transmission_weight")[0] == 1.0),
+            scalar_eq("base_metalness", 0.0),
+            scalar_eq("coat_weight", 0.0),
+            scalar_eq("fuzz_weight", 0.0),
+            scalar_eq("thin_film_weight", 0.0),
+            opacity_unit,
+            tint_unit,
+        ];
+        if checks.iter().any(|&c| c == Some(false)) {
+            out |= vork_slang::registry::FLAG_BOUNDARY_MATCH_KNOWN;
+        } else if checks.iter().all(|&c| c == Some(true)) {
+            out |= vork_slang::registry::FLAG_BOUNDARY_MATCH_KNOWN
+                | vork_slang::registry::FLAG_BOUNDARY_MATCH_SURFACE;
+        }
+        out
+    }
+
     pub(crate) fn solid_transmission(&self) -> bool {
         self.wall_transmission(false)
     }
@@ -918,7 +1031,70 @@ impl PendingMaterial {
             || (self.record.get("transmission_depth")[0]>0. || self.record.bound("transmission_depth"))
                 && (self.record.get("transmission_color").iter().any(|&v|v<1.) || self.record.bound("transmission_color")))
     }
+    /// Whether this material can participate in the refractive photon caustic chain.
+    /// Excludes thin sheets, full metals, very rough frosted glass, and clear
+    /// index-matched null solids (which pass straight light without focusing).
+    pub(crate) fn caustic_caster(&self) -> bool {
+        if !self.solid_transmission() { return false; }
+        if self.record.tag[0] != 0 || self.unique.is_some() { return true; }
+        if !self.record.bound("base_metalness") && self.record.get("base_metalness")[0] >= 1. {
+            return false;
+        }
+        if !self.record.bound("specular_roughness")
+            && self.record.get("specular_roughness")[0] > 0.25
+        {
+            return false;
+        }
+        let fixed = |input, value| !self.record.bound(input) && self.record.get(input)[0] == value;
+        let index_matched = fixed("specular_ior", 1.)
+            || self.weighted_optical_ior() && fixed("specular_weight", 0.);
+        if index_matched && fixed("transmission_dispersion_scale", 0.) {
+            return false;
+        }
+        true
+    }
+    /// Whether this material can cast reflective photon caustics (pure polished
+    /// conductors/mirrors matching `photon_reflective_caster` in path_photons.slang,
+    /// disjoint from `photon_receiver`).
+    pub(crate) fn reflective_caster(&self) -> bool {
+        if self.hair || self.record.tag[0] != 0 || self.unique.is_some() {
+            return false;
+        }
+        if !self.record.bound("base_weight") && self.record.get("base_weight")[0] <= 0. {
+            return false;
+        }
+        if self.record.bound("base_metalness") || self.record.get("base_metalness")[0] < 1.0 {
+            return false;
+        }
+        if self.record.bound("fuzz_weight") || self.record.get("fuzz_weight")[0] > 0.0 {
+            return false;
+        }
+        if self.record.bound("specular_roughness") || self.record.get("specular_roughness")[0] > 0.15 {
+            return false;
+        }
+        true
+    }
+    /// Whether this material can satisfy `photon_receiver(c)` in the photon caustic pass.
+    /// Admits any non-hair surface that may produce a non-zero diffuse or fuzz lobe
+    /// (`(base_weight > 0 && base_metalness < 1 && transmission_weight < 1) || fuzz_weight > 0`),
+    /// while excluding pure glass, pure metals, and programs proven to produce neither.
+    pub(crate) fn photon_receiver(&self) -> bool {
+        if self.hair { return false; }
+        if self.record.tag[0] != 0 || self.unique.is_some() {
+            return !self.zero_program_base_weight || (self.response_program & FEATURE_FUZZ) != 0;
+        }
+        let fixed_le = |input, limit| !self.record.bound(input) && self.record.get(input)[0] <= limit;
+        let fixed_ge = |input, limit| !self.record.bound(input) && self.record.get(input)[0] >= limit;
+        let has_base_diffuse = !(fixed_le("base_weight", 0.)
+            || fixed_ge("base_metalness", 1.)
+            || fixed_ge("transmission_weight", 1.));
+        let has_fuzz = !fixed_le("fuzz_weight", 0.);
+        has_base_diffuse || has_fuzz
+    }
     fn wall_transmission(&self,thin: bool) -> bool {
+        if !thin && self.record.tag[2] & vork_slang::registry::FLAG_NO_SOLID_BOUNDARY != 0 {
+            return false;
+        }
         let input=param("geometry_thin_walled").0;
         self.transmissive && (self.record.tag[0]!=0 || self.unique.is_some()
             || (self.record.values[value_word(input)]!=0.)==thin
@@ -932,9 +1108,22 @@ impl PendingMaterial {
     /// weight, no dispersion and a constant index other than one always
     /// refracts, so it blocks. Programs, tracks and bound inputs stay possible.
     pub(crate) fn null_connection(&self) -> bool {
+        if self.program_blocks_straight_crossing { return false; }
         self.wall_transmission(true) || self.transmissive && (self.weighted_optical_ior()
             || self.record.bound("specular_ior") || self.record.get("specular_ior")[0]==1.
             || self.record.bound("transmission_dispersion_scale") || self.record.get("transmission_dispersion_scale")[0]>0.)
+    }
+    /// Whether this built-in material can evaluate as a rough thin-walled
+    /// transmitting sheet (`geometry_thin_walled`, `transmission_weight > 0`,
+    /// `specular_roughness > 0`, and `dielectric_ior != 1`).
+    pub(crate) fn rough_thin_transmission(&self) -> bool {
+        if self.record.tag[0] != 0 || !self.wall_transmission(true) { return false; }
+        if self.unique.is_some() { return true; }
+        let rough = self.record.bound("specular_roughness") || self.record.get("specular_roughness")[0] > 0.;
+        if !rough { return false; }
+        let ior_ne_one = self.record.bound("specular_ior") || self.record.get("specular_ior")[0] != 1.
+            || self.record.bound("transmission_dispersion_scale") || self.record.get("transmission_dispersion_scale")[0] > 0.;
+        ior_ne_one && (self.record.bound("base_metalness") || self.record.get("base_metalness")[0] < 1.)
     }
     pub(crate) fn emits(&self) -> bool {
         if self.record.tag[0]!=0 {self.source_emission} else {
@@ -1099,6 +1288,7 @@ impl PendingMaterial {
                     (((flags >> MATERIAL_ATTRIBUTE_SLOT_SHIFT) & MATERIAL_ATTRIBUTE_SLOT_MASK) + 1) as u8)
             }).max().unwrap_or(0),
             source_emission,
+            constant_emission: source_emission && self.constant_source_emission(),
             hair: self.hair,
             physical_hair: self.physical_hair,
             subsurface,
@@ -1124,9 +1314,15 @@ impl PendingMaterial {
             transmissive: self.transmissive,
             thin_transmission: self.wall_transmission(true),
             null_connection: self.null_connection(),
+            opaque_blocker: !crate::proofs::Group::Coverage.disabled()
+                && self.record.tag[2] & (vork_slang::registry::FLAG_OPAQUE_BLOCKER | FLAG_VERTEX_ALPHA)
+                    == vork_slang::registry::FLAG_OPAQUE_BLOCKER,
             solid_transmission,
             coated_glass_return,
             solid_absorption: self.solid_absorption(),
+            caustic_caster: self.caustic_caster(),
+            reflective_caster: self.reflective_caster(),
+            photon_receiver: self.photon_receiver(),
         }
     }
 }
@@ -1248,18 +1444,72 @@ const HIGH_PRECISION_MIP_FORMATS: [wgpu::TextureFormat; 5] = [
     wgpu::TextureFormat::Rgba16Unorm,
 ];
 
-fn supports_unorm_mips(r: &Renderer, format: wgpu::TextureFormat) -> bool {
-    use wgpu::{Features, TextureFormatFeatureFlags, TextureUsages};
-    if !r.device.features().contains(
-        Features::TEXTURE_FORMAT_16BIT_NORM | Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
-    ) {
-        return false;
+/// Resolved 16-bit unsigned-normalized mip-target support (`R16Unorm`,
+/// `Rg16Unorm`, `Rgba16Unorm`). Captured once at device open or from a target
+/// capability receipt so offline setup recipe replay matches live hardware.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Unorm16MipSupport(u8);
+
+impl Unorm16MipSupport {
+    const FORMATS: [wgpu::TextureFormat; 3] = [
+        wgpu::TextureFormat::R16Unorm,
+        wgpu::TextureFormat::Rg16Unorm,
+        wgpu::TextureFormat::Rgba16Unorm,
+    ];
+    const ALL_BITS: u8 = (1 << Self::FORMATS.len()) - 1;
+
+    fn bit(format: wgpu::TextureFormat) -> Option<u8> {
+        Self::FORMATS.iter().position(|&candidate| candidate == format).map(|index| 1 << index)
     }
-    let features = r.adapter.get_texture_format_features(format);
-    features.flags.contains(TextureFormatFeatureFlags::FILTERABLE)
-        && features.allowed_usages.contains(
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT,
+
+    pub(crate) fn device_supported(features: wgpu::Features) -> bool {
+        features.contains(
+            wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES,
         )
+    }
+
+    pub(crate) fn query(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+        Self::from_target(device.features(), |format| adapter.get_texture_format_features(format))
+    }
+
+    pub(crate) fn from_target(
+        features: wgpu::Features,
+        advertised: impl Fn(wgpu::TextureFormat) -> wgpu::TextureFormatFeatures,
+    ) -> Self {
+        use wgpu::{TextureFormatFeatureFlags, TextureUsages};
+        if !Self::device_supported(features) {
+            return Self(0);
+        }
+        let required_usages =
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
+        let mut mask = 0;
+        for (index, format) in Self::FORMATS.into_iter().enumerate() {
+            let info = advertised(format);
+            if info.flags.contains(TextureFormatFeatureFlags::FILTERABLE)
+                && info.allowed_usages.contains(required_usages)
+            {
+                mask |= 1 << index;
+            }
+        }
+        Self(mask)
+    }
+
+    pub(crate) fn from_bits(bits: u8) -> Result<Self> {
+        ensure!(bits & !Self::ALL_BITS == 0, "invalid 16-bit unorm mip capability mask: {bits:#x}");
+        Ok(Self(bits))
+    }
+
+    pub(crate) fn bits(self) -> u8 {
+        self.0
+    }
+
+    pub(crate) fn supports(self, format: wgpu::TextureFormat) -> bool {
+        Self::bit(format).is_some_and(|bit| self.0 & bit != 0)
+    }
+}
+
+fn supports_unorm_mips(r: &Renderer, format: wgpu::TextureFormat) -> bool {
+    r.unorm16_mips.supports(format)
 }
 
 fn high_precision_mip(r: &Renderer, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
@@ -1370,6 +1620,15 @@ enum TextureMipUpload {
     BaseOnly,
     MipChain,
     Integer16MipChain,
+}
+
+enum BlockProbe {
+    Pending,
+    Missed {
+        width: u32,
+        height: u32,
+        plan: Option<compressed_textures::Plan>,
+    },
 }
 
 impl<'a> TextureInstaller<'a> {
@@ -1497,6 +1756,29 @@ impl<'a> TextureInstaller<'a> {
         key.update(&serde_json::to_vec(&(srgb, color_space))?);
         key.update(path.extension().unwrap_or_default().as_encoded_bytes());
         let key = key.finalize();
+        // Authored images always preserve alpha. Their content key is complete
+        // before opening the lossless pixel cache, including on a retained edit.
+        if let Some(view) = self.resident_view(&(key, srgb, true)) {
+            self.cache_hits.set(self.cache_hits.get() + 1);
+            self.file_views.insert(memo, view.clone());
+            return Ok(view);
+        }
+        // A prepared block texture is identified by the encoded source, colour
+        // policy and extent. It already contains the converted texels and mips.
+        let mut probe = BlockProbe::Pending;
+        if !ies && let Ok(format) = image::ImageFormat::from_path(&path)
+            && let Ok((width, height, color)) = crate::texture_source::header(
+                format, &source, self.r.device.limits().max_texture_dimension_2d,
+            )
+            && matches!(color, image::ColorType::L8 | image::ColorType::La8 | image::ColorType::Rgb8 | image::ColorType::Rgba8)
+        {
+            let plan = compressed_textures::plan(self.r, key, srgb, true, width, height);
+            if let Some(plan) = &plan && let Some(view) = self.cached_block_view((key, srgb, true), plan) {
+                self.file_views.insert(memo, view.clone());
+                return Ok(view);
+            }
+            probe = BlockProbe::Missed { width, height, plan };
+        }
         let png16 = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
             && crate::texture_source::png16_header(&source);
         let cached_path = self.r.disk_cache.path("native-decoded-texture", if png16 { 6 } else { 5 }, key);
@@ -1524,7 +1806,7 @@ impl<'a> TextureInstaller<'a> {
             ensure!(!srgb, "IES images require linear color space");
             self.upload_ies(&data, key)
         } else {
-            self.upload(Some((&data, key)), srgb, true)
+            self.upload_with_probe(Some((&data, key)), srgb, true, probe)
         }
         .with_context(|| format!("upload image {}", path.display()))?;
         self.file_views.insert(memo, view.clone());
@@ -1677,12 +1959,28 @@ impl<'a> TextureInstaller<'a> {
         self.resident.borrow_mut().insert(*key, view.clone());
         Some(view)
     }
+    fn cached_block_view(&self, key: (blake3::Hash, bool, bool), plan: &compressed_textures::Plan) -> Option<wgpu::TextureView> {
+        let start = Instant::now();
+        let view = compressed_textures::load_cached(self.r, plan)?;
+        self.upload_ms.set(self.upload_ms.get() + start.elapsed().as_secs_f64() * 1000.);
+        self.resident.borrow_mut().insert(key, view.clone());
+        Some(view)
+    }
     /// glTF channels declare whether alpha is sampled; authored images retain it.
     pub(crate) fn upload(
         &self,
         image: Option<(&Image, blake3::Hash)>,
         srgb: bool,
         preserve_alpha: bool,
+    ) -> Result<wgpu::TextureView> {
+        self.upload_with_probe(image, srgb, preserve_alpha, BlockProbe::Pending)
+    }
+    fn upload_with_probe(
+        &self,
+        image: Option<(&Image, blake3::Hash)>,
+        srgb: bool,
+        preserve_alpha: bool,
+        probe: BlockProbe,
     ) -> Result<wgpu::TextureView> {
         use gltf::image::Format;
         let upload_start = Instant::now();
@@ -1720,18 +2018,20 @@ impl<'a> TextureInstaller<'a> {
             );
             return Ok(view);
         }
-        if let Some(im) = image {
-            if let Some(view) =
-                compressed_textures::load_or_encode(
-                    self.r, &self.preparation, key.0, srgb, preserve_alpha, im.width, im.height, None,
-                )?
-            {
-                self.upload_ms
-                    .set(self.upload_ms.get() + upload_start.elapsed().as_secs_f64() * 1000.);
-                self.resident.borrow_mut().insert(key, view.clone());
-                return Ok(view);
+        let plan = if let Some(im) = image {
+            match probe {
+                BlockProbe::Missed { width, height, plan } if (width, height) == (im.width, im.height) => plan,
+                _ => {
+                    let plan = compressed_textures::plan(self.r, key.0, srgb, preserve_alpha, im.width, im.height);
+                    if let Some(plan) = &plan && let Some(view) = self.cached_block_view(key, plan) {
+                        return Ok(view);
+                    }
+                    plan
+                }
             }
-        }
+        } else {
+            None
+        };
         let (w, h, mut pixels) = if let Some(im) = image {
             let im = im.data()?;
             let channels = match im.format {
@@ -1756,18 +2056,22 @@ impl<'a> TextureInstaller<'a> {
             (1, 1, vec![255; 4])
         };
 
-        if image.is_some() {
-            match compressed_textures::load_or_encode(
-                self.r, &self.preparation, key.0, srgb, preserve_alpha, w, h, Some(&mut pixels),
+        let plan = match (plan, image) {
+            (plan, Some(im)) if (w, h) == (im.width, im.height) => plan,
+            (_, Some(_)) => compressed_textures::plan(self.r, key.0, srgb, preserve_alpha, w, h),
+            _ => None,
+        };
+        if let Some(plan) = plan {
+            match compressed_textures::encode_and_store(
+                self.r, &self.preparation, plan, &mut pixels,
             ) {
-                Ok(Some(view)) => {
+                Ok(view) => {
                     self.upload_ms
                         .set(self.upload_ms.get() + upload_start.elapsed().as_secs_f64() * 1000.);
                     self.resident.borrow_mut().insert(key, view.clone());
                     return Ok(view);
                 }
                 Err(error) => { let _ = writeln!(std::io::stderr(), "texture compression unavailable: {error:#}"); },
-                _ => {}
             }
         }
         let format = if srgb {
@@ -2569,6 +2873,8 @@ pub(crate) fn install_gltf_surface(
         response_animated: 0,
         zero_surface_metal: false,
         zero_program_absorption_depth: false,
+        zero_program_base_weight: false,
+        program_blocks_straight_crossing: false,
         response_program: 0,
         unique: None,
         double_sided,
@@ -2931,12 +3237,12 @@ pub(crate) fn load_cached_selected(
     max_side: u32,
     files: Option<&crate::asset_revision::SourceFiles>,
     animation: bool,
-    soft_visuals: Option<&import::SoftVisuals>,
+    simulated_visuals: Option<&import::SimulatedVisuals>,
     select: impl FnOnce(&gltf::Document) -> Result<Option<std::collections::BTreeSet<usize>>>,
 ) -> Result<Imported> {
     decoders.finish()?;
     let inputs = files.cloned().unwrap_or_default();
-    let gltf::Gltf { document, blob } = import::open_with_soft_visuals(path, files, animation, soft_visuals)?;
+    let gltf::Gltf { document, blob } = import::open_with_simulated_visuals(path, files, animation, simulated_visuals)?;
     warn_gltf_extensions(&document, path);
     let base = path.parent().unwrap_or(Path::new("./"));
     let buffers = std::sync::Arc::new(import::buffers_in(&document, Some(base), blob, &inputs)?);
@@ -3673,6 +3979,7 @@ fn pack_openpbr_values(
         priority: 0,
         extinction_majorant: None,
         opacity: None,
+        lightgroup: None,
     };
     let material = match name {
         None => &default_material,
@@ -3863,17 +4170,17 @@ pub(crate) struct BindingEdit {
 }
 
 impl BindingSignature {
-    pub(crate) fn edit(&self, before: &vork_scene::v2::Material, next: &vork_scene::v2::Scene, name: &str, installed_words: impl FnOnce(usize) -> Vec<u32>) -> Result<Option<BindingEdit>> {
+    pub(crate) fn edit(&self, before: &vork_scene::v2::Material, next: &vork_scene::v2::Scene, settings: &vork_scene::Settings, name: &str, installed_words: impl FnOnce(usize) -> Vec<u32>) -> Result<Option<BindingEdit>> {
         match self {
             Self::OpenPbr(installed) => {
                 // A private binding was installed without a carrier. Activating one changes scene topology.
                 let after = &next.materials[name];
-                if next.render.settings.integrator.is_path() && crate::programs::openpbr_interior(after, None) {
+                if settings.integrator.is_path() && crate::programs::openpbr_interior(after, None) {
                     return Ok(None);
                 }
                 // Clay can keep the same GPU record when an authored glass
                 // binding changes. Reinstall to refresh its topology warning.
-                if next.render.settings.object_grey
+                if settings.object_grey
                     && authored_solid_transmission(before, false) != authored_solid_transmission(after, false)
                 {
                     return Ok(None);
@@ -3964,6 +4271,7 @@ pub(crate) fn openpbr_warnings(
     scene: &::vork_scene::v2::Scene,
     name: &str,
     animated: &std::collections::BTreeSet<String>,
+    is_path: bool,
 ) -> Vec<crate::warnings::RenderWarning> {
     // Approximation-only inputs never reach the GPU table or change its layout.
     // Conservatively warn for varying values; a zero attribute factor is neutral.
@@ -3979,7 +4287,7 @@ pub(crate) fn openpbr_warnings(
         _ => true,
     };
     let approximated: Vec<_> = ::vork_scene::v2::OPENPBR.iter().filter(|p| p.approximated)
-        .filter(|p| !scene.render.settings.integrator.is_path() || p.name == "base_diffuse_roughness")
+        .filter(|p| !is_path || p.name == "base_diffuse_roughness")
         .filter(|p| animated.contains(p.name)
             || material.and_then(|m| m.inputs.get(p.name)).is_some_and(nonzero))
         .map(|p| p.name).collect();
@@ -3989,7 +4297,7 @@ pub(crate) fn openpbr_warnings(
     vec![crate::warnings::RenderWarning {
         code: "openpbr_approximation",
         requested: serde_json::json!({"material":name,"inputs":approximated}),
-        dropped: if scene.render.settings.integrator.is_path() {
+        dropped: if is_path {
             format!("material {name}: base_diffuse_roughness uses Lambert diffuse")
         } else {
             format!("material {name}: OpenPBR approximation for {}; using Lambert diffuse and Beer-only transmission without interior scattering", approximated.join(", "))
@@ -4005,7 +4313,7 @@ pub(crate) fn openpbr_pending(
 ) -> PendingMaterial {
     if let Some(name) = name {
         crate::warnings::refreshable(crate::warnings::WarningSource::OpenPbr(name.to_owned()),
-            openpbr_warnings(scene, name, animated));
+            openpbr_warnings(scene, name, animated, scene.render.settings.integrator.is_path()));
     }
     openpbr_pending_unreported(scene, name, animated, values)
 }
@@ -4038,6 +4346,8 @@ fn openpbr_pending_unreported(
         shading: values.shading,
         zero_surface_metal: false,
         zero_program_absorption_depth: false,
+        zero_program_base_weight: false,
+        program_blocks_straight_crossing: false,
         response_program: 0,
         response_animated: if animated.contains("specular_roughness_anisotropy") {FEATURE_ANISOTROPY} else {0}
             | if animated.contains("coat_roughness_anisotropy") {FEATURE_COAT_ANISOTROPY} else {0}
@@ -4092,7 +4402,11 @@ pub(crate) fn input_slang() -> [(&'static str, String); 2] {
         index("geometry_coat_tangent"),word("geometry_coat_tangent"),
         OCCLUSION_INPUT
     );
-    for name in ["emission_color", "emission_luminance"] {
+    for name in [
+        "emission_color", "emission_luminance",
+        "specular_weight", "specular_ior", "transmission_color", "transmission_depth",
+        "transmission_dispersion_scale", "transmission_dispersion_abbe_number",
+    ] {
         writeln!(layout, "static const uint MATERIAL_{}_WORD={}u;", name.to_uppercase(), word(name)).unwrap();
     }
     let mut s = String::from(
@@ -4100,6 +4414,7 @@ pub(crate) fn input_slang() -> [(&'static str, String); 2] {
          import vork_constants;\nimport closure;\nimport vork_material_table;\nimport material_layout;\nimport variant;\n\
          Closure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3 tangent) {\n    var c=closure_defaults(normal,tangent);\n",
     );
+    let mut boundary = String::from("Closure material_boundary_inputs<V:IVariant>(uint r, MaterialUv m) {\n    Closure c={};\n");
     for (i, p) in OPENPBR.iter().enumerate().filter(|(_,p)| p.closure) {
         let w = value_word(i);
         let line = match p.kind {
@@ -4115,11 +4430,20 @@ pub(crate) fn input_slang() -> [(&'static str, String); 2] {
             _ => line,
         };
         writeln!(s, "    c.{}={line};", p.name).unwrap();
+        // Fields consumed by path_boundary and matched_interior. Coverage has
+        // its own table evaluator because it includes vertex alpha and cutoff.
+        if matches!(p.name, "base_color" | "base_metalness" | "specular_weight" | "specular_ior"
+            | "transmission_weight" | "transmission_color" | "transmission_depth"
+            | "coat_weight" | "fuzz_weight" | "thin_film_weight" | "geometry_thin_walled"
+            | "transmission_dispersion_scale" | "transmission_dispersion_abbe_number") {
+            writeln!(boundary, "    c.{}={line};", p.name).unwrap();
+        }
     }
     s.push_str("    return c;\n}\n");
+    boundary.push_str("    return c;\n}\n");
     let split=s.find("Closure material_closure").unwrap();
     let (imports,body)=s.split_at(split);
-    let mut camera=String::from("Closure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3 tangent) {\n    var c=closure_defaults(normal,tangent);\n");
+    let mut camera=String::from("#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)\n[noinline]\n#endif\nClosure material_closure<V:IVariant>(uint r, MaterialUv m, float3 normal, float3 tangent) {\n    var c=closure_defaults(normal,tangent);\n");
     for p in OPENPBR.iter().filter(|p| p.closure) {
         let w=word(p.name);
         let value=match p.kind {
@@ -4142,7 +4466,7 @@ pub(crate) fn input_slang() -> [(&'static str, String); 2] {
         writeln!(camera,"        case {i}u:c.{}*={multiplier};break;",p.name).unwrap();
     }
     camera.push_str("        }\n    }\n    return c;\n}\n");
-    let s=format!("{imports}#if defined(VORK_CAMERA_SPLIT) || defined(VORK_MEDIUM_CAMERA_COVERAGE)\n{camera}#else\n{body}#endif\n");
+    let s=format!("{imports}#if defined(VORK_CAMERA_SPLIT) || defined(VORK_QUEUED_PATH) || defined(VORK_SURFACE_SLANG_OUTLINE)\n{camera}#else\n{body}#endif\n{boundary}");
     [("material_layout", layout), ("openpbr_inputs", s)]
 }
 #[cfg(test)]
@@ -4346,8 +4670,9 @@ import path_boundary;
     let registers=crate::binding_abi::material_registers(1);
     let args:Vec<_>=["-target",target].into_iter().chain(flags.iter().copied()).chain(registers.iter().map(String::as_str)).collect();
     let code=vork_slang::Compiler::discover().compile_modules(&modules,"interior_test",&[("interior_test","compute")],&args)?;
-    let shader=if metal {crate::native::module(&r.device,"interior test",None,Some(&String::from_utf8(code)?),(32,1,1))}
-        else {crate::native::module(&r.device,"interior test",Some(&code),None,(32,1,1))};
+    let math_mode=wgpu::ShaderMathMode::from_safe(vork_slang::metal_source::requests_safe_math(&args));
+    let shader=if metal {crate::native::module(&r.device,"interior test",None,Some(&String::from_utf8(code)?),(32,1,1),math_mode)}
+        else {crate::native::module(&r.device,"interior test",Some(&code),None,(32,1,1),wgpu::ShaderMathMode::Fast)};
     let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:None,layout:Some(&layout),module:&shader,entry_point:Some("interior_test"),compilation_options:Default::default(),cache:None});
     let mut encoder=r.device.create_command_encoder(&Default::default());
     for _ in 0..3 {

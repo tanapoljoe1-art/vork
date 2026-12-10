@@ -1,19 +1,13 @@
-//! Paint stacks (E3.1, docs/roadmap/design-editor/data-model-audit.md §3):
-//! the typed `Paint` / `Fill` / `Stroke` a node's `fills` / `strokes` (and a
-//! rich-text node's `textFills`, a page's `fills`) hold, and the helpers the
-//! renderers read them through.
+//! Paint stacks: the typed `Paint` / `Fill` / `Stroke` a node's `fills` /
+//! `strokes` (and a rich-text node's `textFills`, a page's `fills`) hold, and
+//! the helpers the renderers read them through.
 //!
-//! The mirror of `packages/editor/src/core/scene/paint.ts` (the authority for
-//! the JSON shape). The paint's `type` is the only routing rule: what is
-//! stored is what draws, and a node without a paint draws nothing (there is no
-//! default fill or stroke colour). Layers run bottom to top. The engine draws
-//! every visible layer with its opacity and blend mode (E3.1 P6,
-//! `moda-engine/src/paint/layers.rs`), each as a clone of the node carrying
-//! that one layer, so the per-paint readers here ([`top_fill`] /
-//! [`top_stroke`]) see the layer they draw.
-//!
-//! `tests/flat_paint_keys.rs` fails when any file in the renderer crates names
-//! one of the flat keys this model replaced.
+//! The paint's `type` is the only routing rule: what is stored is what draws,
+//! and a node without a paint draws nothing (there is no default fill or stroke
+//! colour). Layers run bottom to top. The engine draws every visible layer with
+//! its opacity and blend mode (`moda-engine/src/paint/layers.rs`), each as a
+//! clone of the node carrying that one layer, so the per-paint readers here
+//! ([`top_fill`] / [`top_stroke`]) see the layer they draw.
 
 use serde::{Deserialize, Serialize};
 use crate::value::{json, Map, Value};
@@ -21,7 +15,7 @@ use crate::value::{json, Map, Value};
 use crate::types::{RawNode, RawPage};
 
 // ---------------------------------------------------------------------------
-// Types (serde shape = the TS JSON shape: camelCase keys, absent = omitted)
+// Types (JSON wire shape: camelCase keys, absent = omitted)
 // ---------------------------------------------------------------------------
 
 /// A point in the node's 0-100 relative bounds space.
@@ -112,8 +106,7 @@ pub enum GradientInterpolation {
     Oklch,
 }
 
-/// How a linear, radial, conic or diamond gradient renders its stops (Illustrator audit §11; the TS twin is
-/// `core/scene/gradientInterpolation.ts`).
+/// How a linear, radial, conic or diamond gradient renders its stops.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct GradientOptions {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "lenient_bool")]
@@ -198,15 +191,13 @@ pub struct FreeformGradientPoint {
 }
 
 /// Illustrator's Freeform gradient (fills only): colour points blended by
-/// inverse-distance weighting (`moda-engine` `paint/gradient.rs`, the TS
-/// twin `core/scene/freeformGradient.ts`).
+/// inverse-distance weighting (`moda-engine` `paint/gradient.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FreeformGradientPaint {
     pub points: Vec<FreeformGradientPoint>,
 }
 
-/// How many freeform points the renderer draws (`MAX_FREEFORM_POINTS` in
-/// paint.ts).
+/// Maximum number of freeform gradient points the renderer draws.
 pub const MAX_FREEFORM_POINTS: usize = 16;
 
 /// Mirroring of a Fill / Fit image (`ImagePlacement.flip`).
@@ -220,11 +211,11 @@ pub struct PaintFlip {
 }
 
 /// Where an image or video sits in the shape: Figma's image scale mode, a
-/// LIVE mode resolved against the shape's current box ([`ImagePlacement::resolve`],
-/// the TS twin `core/scene/imagePlacement.ts`). `fit`: `cover` (default) /
-/// `contain` re-fit on every size change; `fill` (CSS `object-fit: fill`)
-/// stretches the image on each axis onto the box; `crop` keeps `offset` / `scale`
-/// (px at the box size `box`) relative to the box; `tile` keeps its px.
+/// live mode resolved against the shape's current box ([`ImagePlacement::resolve`]).
+/// `fit`: `cover` (default) / `contain` re-fit on every size change; `fill`
+/// (CSS `object-fit: fill`) stretches the image on each axis onto the box; `crop`
+/// keeps `offset` / `scale` (px at the box size `box`) relative to the box;
+/// `tile` keeps its px.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ImagePlacement {
@@ -637,7 +628,7 @@ pub struct Fill {
     pub opacity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend_mode: Option<String>,
-    /// Prints over the inks under it in a CMYK export (`paint.ts` `PaintLayerBase.overprint`); nothing here draws it.
+    /// Prints over the inks under it in a CMYK export; nothing here draws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overprint: Option<bool>,
     pub paint: Paint,
@@ -659,7 +650,7 @@ pub struct Stroke {
     pub opacity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blend_mode: Option<String>,
-    /// Prints over the inks under it in a CMYK export (`paint.ts` `PaintLayerBase.overprint`); nothing here draws it.
+    /// Prints over the inks under it in a CMYK export; nothing here draws it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overprint: Option<bool>,
     pub paint: Paint,
@@ -957,7 +948,7 @@ pub fn page_fills(page: &RawPage) -> Vec<Fill> {
     parse_fills(page.0.get("fills"))
 }
 
-/// Whether a layer shows: switched on (`visible` absent or true) and not at opacity 0 (the TS `layerShows`).
+/// Whether a layer shows: switched on (`visible` absent or true) and not at opacity 0.
 pub fn shown(visible: Option<bool>, opacity: Option<f64>) -> bool {
     if opacity == Some(0.0) {
         return false;
@@ -994,43 +985,6 @@ pub fn top_stroke(node: &RawNode) -> Option<Stroke> {
 pub fn with_top_stroke<T>(node: &RawNode, f: impl FnOnce(Option<&Stroke>) -> T) -> T {
     let all = node_strokes_shared(node);
     f(all.iter().rev().find(|s| evaluates(&s.paint, s.visible, s.opacity)))
-}
-
-/// The top visible fill's PAINT object as stored (borrowed JSON; the same
-/// layer [`top_fill`] picks), for readers that return references into the
-/// node (the shader-effect predicates).
-pub fn top_fill_paint_json(node: &RawNode) -> Option<&Map> {
-    if !FILL_NODE_TYPES.contains(&node.node_type()) {
-        return None;
-    }
-    let Some(Value::Array(fills)) = node.json_field("fills") else {
-        return None;
-    };
-    fills
-        .iter()
-        .rev()
-        .filter(|f| Fill::deserialize(*f).is_ok())
-        .find(|f| {
-            f.get("visible").and_then(Value::as_bool) != Some(false)
-                && (f.get("opacity").and_then(Value::as_f64) != Some(0.0)
-                    || f["paint"]["type"].as_str() == Some("program"))
-        })
-        .and_then(|f| f.get("paint"))
-        .and_then(Value::as_object)
-}
-
-/// The top visible stroke of a node-shaped JSON object (a line spec, a
-/// transient's source map).
-pub fn top_stroke_of(map: &Map) -> Option<Stroke> {
-    parse_strokes(map.get("strokes"))
-        .into_iter()
-        .rev()
-        .find(|s| evaluates(&s.paint, s.visible, s.opacity))
-}
-
-/// The rich-text node's glyph override paint (the last `textFills` entry).
-pub fn top_text_fill(node: &RawNode) -> Option<Paint> {
-    node_text_fills(node).pop()
 }
 
 /// The page's top visible background layer.
@@ -1089,14 +1043,6 @@ pub fn representative_color(paint: &Paint) -> Option<&str> {
     }
 }
 
-/// Stops → the interleaved `[offset, color, …]` array a stop parser takes.
-pub fn stops_to_flat(stops: &[GradientStop]) -> Vec<Value> {
-    stops
-        .iter()
-        .flat_map(|s| [Value::from(s.offset), s.color.clone()])
-        .collect()
-}
-
 /// Every image or video source a fill stack paints: image `src`, video `src`
 /// and poster. The asset collectors walk these.
 pub fn paint_sources(fills: &[Fill]) -> Vec<&str> {
@@ -1142,32 +1088,15 @@ pub struct StrokeStyle {
 }
 
 impl StrokeStyle {
-    /// `width > 0`.
-    pub fn has_width(&self) -> bool {
-        self.width.unwrap_or(0.0) > 0.0
-    }
-
     /// Dashes aligned to corners and path ends ([`Stroke::dash_alignment`] `corners`).
     pub fn dash_aligned(&self) -> bool {
         self.dash_alignment.as_deref() == Some("corners")
-    }
-
-    /// The dash pattern as the JSON array the dash parsers take.
-    pub fn dash_value(&self) -> Option<Value> {
-        self.dash
-            .as_ref()
-            .map(|d| Value::Array(d.iter().map(|x| Value::from(*x)).collect()))
     }
 }
 
 /// The node's top stroke geometry (default without a stroke).
 pub fn node_stroke_style(node: &RawNode) -> StrokeStyle {
     with_top_stroke(node, |s| s.map(Stroke::style).unwrap_or_default())
-}
-
-/// The top stroke geometry of a node-shaped JSON object.
-pub fn stroke_style_of(map: &Map) -> StrokeStyle {
-    top_stroke_of(map).map(|s| s.style()).unwrap_or_default()
 }
 
 /// The top stroke geometry of anything node-shaped, through a field getter
@@ -1204,11 +1133,6 @@ pub fn set_strokes(node: &mut Map, strokes: Vec<Stroke>) {
     }
 }
 
-/// One solid fill.
-pub fn set_solid_fill(node: &mut Map, color: Value) {
-    set_fills(node, vec![Fill::solid("fill-0", color)]);
-}
-
 /// One fill with `paint`.
 pub fn set_fill_paint(node: &mut Map, paint: Paint) {
     set_fills(
@@ -1225,79 +1149,9 @@ pub fn set_fill_paint(node: &mut Map, paint: Paint) {
     );
 }
 
-/// One solid stroke of `width` with optional caps/joins.
-pub fn set_solid_stroke(
-    node: &mut Map,
-    color: Value,
-    width: f64,
-    cap: Option<&str>,
-    join: Option<&str>,
-) {
-    let mut s = Stroke::solid("stroke-0", color, width);
-    s.cap = cap.map(str::to_string);
-    s.join = join.map(str::to_string);
-    set_strokes(node, vec![s]);
-}
-
-/// A no-repeat image fill at `scale` over its `natural` size, at the origin
-/// (a generated graphic's cached asset).
-pub fn set_image_fill(
-    node: &mut Map,
-    src: &str,
-    scale: (f64, f64),
-    natural: (f64, f64),
-) {
-    set_fill_paint(
-        node,
-        Paint::Image(ImagePaint {
-            src: Some(src.to_string()),
-            sampler: None,
-            // Stretched over the node's box: a Crop relative to that box.
-            placement: ImagePlacement {
-                fit: Some("crop".into()),
-                offset: Some(PaintPoint { x: 0.0, y: 0.0 }),
-                scale: Some(PaintPoint {
-                    x: scale.0,
-                    y: scale.1,
-                }),
-                box_size: Some(PaintSize {
-                    width: natural.0 * scale.0,
-                    height: natural.1 * scale.1,
-                }),
-                natural_size: Some(PaintSize {
-                    width: natural.0,
-                    height: natural.1,
-                }),
-                ..Default::default()
-            },
-            adjust: None,
-        }),
-    );
-}
-
 /// Remove every stroke from a node-shaped JSON object.
 pub fn clear_strokes(node: &mut Map) {
     node.remove("strokes");
-}
-
-/// Whether a node-shaped JSON object strokes: a visible stroke with a positive
-/// width whose paint is not the transparent solid.
-pub fn map_strokes_visibly(map: &Map) -> bool {
-    top_stroke_of(map).is_some_and(|s| {
-        s.width > 0.0 && !matches!(&s.paint, Paint::Solid(p) if p.color == "transparent")
-    })
-}
-
-/// Multiply every stroke width of a node-shaped JSON object by `k`; a non-finite result becomes 0.
-pub fn scale_stroke_widths(map: &mut Map, k: f64) {
-    if let Some(Value::Array(strokes)) = map.get_mut("strokes") {
-        for s in strokes.iter_mut() {
-            if let Some(o) = s.as_object_mut() {
-                let w = o.get("width").and_then(Value::as_f64).unwrap_or(0.0) * k;
-                o.insert("width".into(), json!(if w.is_finite() { w } else { 0.0 }));
-            }
-        }
-    }
 }
 
 /// The paint fields of the transient rectangle a page background expands to:
@@ -1660,7 +1514,7 @@ mod tests {
         assert_eq!(container_body_gate(&n), (true, true));
         let bare = raw(json!({"id": "n", "type": "container"}));
         assert_eq!(container_body_gate(&bare), (false, false));
-        assert!(!node_stroke_style(&bare).has_width());
+        assert_eq!(node_stroke_style(&bare).width, None);
     }
 
     #[test]

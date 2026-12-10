@@ -1,86 +1,17 @@
 //! Area-weighted point sampling in the geometry's authored coordinates.
 use anyhow::{Context, Result, ensure};
 use glam::{DQuat, DVec3};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::Path;
+use vork_scene::libraries::geo::{
+    ScatterAlignment as Alignment, ScatterOptions as Options,
+    ScatterPrototypeInput as PrototypeInput, ScatterRotation as Rotation, ScatterScale as Scale,
+    ScatterYaw as Yaw,
+};
 use vork_scene::v2::{Buffer, BufferType, RowNumber};
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Options {
-    name: String,
-    geometry: String,
-    instance: PrototypeInput,
-    density: f64,
-    #[serde(default)]
-    distance_min: f64,
-    #[serde(default)]
-    seed: u64,
-    density_mask: Option<Value>,
-    rotation: Option<Rotation>,
-    scale: Option<Scale>,
-    scale_mask: Option<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PrototypeInput {
-    Single(String),
-    Weighted(Vec<WeightedPrototype>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WeightedPrototype {
-    instance: String,
-    #[serde(default = "one")]
-    weight: f64,
-}
-
-fn one() -> f64 {
-    1.
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-enum Alignment {
-    #[default]
-    Up,
-    Normal,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Yaw {
-    Range([f64; 2]),
-    Full(bool),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Rotation {
-    yaw: Option<Yaw>,
-    #[serde(default)]
-    align: Alignment,
-    #[serde(default = "y_up")]
-    up: DVec3,
-    #[serde(default)]
-    tilt: f64,
-}
-
-fn y_up() -> DVec3 {
-    DVec3::Y
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Scale {
-    Fixed(f64),
-    Range([f64; 2]),
-}
 
 enum Prototype<'a> {
     Mesh(&'a str),
@@ -223,21 +154,19 @@ impl Candidate {
     }
 }
 
-impl Rotation {
-    fn yaw_range(&self) -> Result<[f64; 2]> {
-        match self.yaw {
-            None => Ok([0., 0.]),
-            Some(Yaw::Full(true)) => Ok([0., std::f64::consts::TAU]),
-            Some(Yaw::Range(range)) if range[0] <= range[1] => Ok(range),
-            _ => anyhow::bail!("rotation.yaw must be true or an ordered range in radians"),
-        }
+fn yaw_range(rotation: &Rotation) -> Result<[f64; 2]> {
+    match rotation.yaw {
+        None => Ok([0., 0.]),
+        Some(Yaw::Full(true)) => Ok([0., std::f64::consts::TAU]),
+        Some(Yaw::Range(range)) if range[0] <= range[1] => Ok(range),
+        _ => anyhow::bail!("rotation.yaw must be true or an ordered range in radians"),
     }
+}
 
-    fn up(&self) -> Result<DVec3> {
-        self.up
-            .try_normalize()
-            .context("rotation.up must be a finite nonzero vector")
-    }
+fn rotation_up(rotation: &Rotation) -> Result<DVec3> {
+    DVec3::from_array(rotation.up)
+        .try_normalize()
+        .context("rotation.up must be a finite nonzero vector")
 }
 
 fn between(from: DVec3, to: DVec3) -> DQuat {
@@ -638,7 +567,7 @@ pub fn evaluate(scene: &Value, options: Value, base: &Path) -> Result<Fragment> 
     let rotation = o
         .rotation
         .as_ref()
-        .map(|r| Ok::<_, anyhow::Error>((r, r.up()?, r.yaw_range()?)))
+        .map(|r| Ok::<_, anyhow::Error>((r, rotation_up(r)?, yaw_range(r)?)))
         .transpose()?;
     if let Some((r, _, _)) = rotation {
         ensure!(r.tilt >= 0., "rotation.tilt must be nonnegative");
@@ -1522,4 +1451,83 @@ mod tests {
         let error = scatter(&options).unwrap_err().to_string();
         assert!(error.contains("cover 3 of 6 corners"), "{error}");
     }
+
+    #[test]
+    fn volume_points_are_repeatable_and_inside_closed_mesh() -> Result<()> {
+        let mesh = crate::modelling::wall_tests::shape("box", json!({"size":[0.6,0.28,0.24]}));
+        let first = super::volume_points(&mesh, 6, 7)?;
+        let second = super::volume_points(&mesh, 6, 7)?;
+        let other = super::volume_points(&mesh, 6, 8)?;
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+        assert_eq!(first.len(), 6);
+        for p in &first {
+            assert!(p.x.abs() < 0.3 && p.y.abs() < 0.14 && p.z.abs() < 0.12, "{p:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn volume_points_reject_zero_count_and_open_mesh() {
+        let closed = crate::modelling::wall_tests::shape("box", json!({"size":[1,1,1]}));
+        assert!(super::volume_points(&closed, 0, 0).is_err());
+        let mut open = closed;
+        open.faces.pop();
+        assert!(super::volume_points(&open, 2, 0).is_err());
+    }
+}
+
+/// Sample `count` points uniformly inside a closed triangle mesh with `seed`.
+pub fn volume_points(mesh: &crate::modelling::Mesh, count: usize, mut seed: u64) -> Result<Vec<DVec3>> {
+    const MAX_VOLUME_POINTS: usize = 1_000_000;
+    ensure!(count > 0, "volume scatter needs a positive count");
+    ensure!(
+        count <= MAX_VOLUME_POINTS,
+        "volume scatter exceeds the limit of {MAX_VOLUME_POINTS} points"
+    );
+    mesh.validate_in(&vork_limits::host::Budget::new(usize::MAX))?;
+    let mut lo = DVec3::splat(f64::INFINITY);
+    let mut hi = -lo;
+    for p in &mesh.positions {
+        let p = DVec3::from_array(p.map(f64::from));
+        lo = lo.min(p);
+        hi = hi.max(p);
+    }
+    ensure!(
+        lo.is_finite() && hi.is_finite() && (hi - lo).min_element() > 0.,
+        "volume scatter needs a closed mesh with positive extent"
+    );
+    // SplitMix64; use the high 53 bits for a uniform binary64 fraction.
+    let mut uniform = || {
+        seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let mut samples = Vec::with_capacity(count);
+    for _ in 0..count.saturating_mul(1024) {
+        let p = lo + (hi - lo) * DVec3::new(uniform(), uniform(), uniform());
+        let angle: f64 = mesh
+            .faces
+            .iter()
+            .map(|f| {
+                let [a, b, c] = f
+                    .map(|index| DVec3::from_array(mesh.positions[index as usize].map(f64::from)))
+                    .map(|q| q - p);
+                let denom = a.length() * b.length() * c.length()
+                    + a.dot(b) * c.length()
+                    + b.dot(c) * a.length()
+                    + c.dot(a) * b.length();
+                2. * a.dot(b.cross(c)).atan2(denom)
+            })
+            .sum();
+        if angle.abs() > std::f64::consts::TAU {
+            samples.push(p);
+            if samples.len() == count {
+                return Ok(samples);
+            }
+        }
+    }
+    anyhow::bail!("could not sample {count} interior points in this mesh's bounds")
 }

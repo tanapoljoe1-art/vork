@@ -1,25 +1,14 @@
-//! M2 — star / polygon inscribed paths + the perspective-pattern quad.
+//! Star / polygon inscribed paths, perspective-pattern quads, and distort warps.
 //!
-//! Faithful ports of:
-//! - `utils/starToPath.ts` (`starToPathPoints`) — vertices from
-//!   `utils/geometryHelpers.ts` `getStretchedStarVertices`
-//! - `utils/polygonToPath.ts` (`polygonToPathPoints`) —
-//!   `getStretchedPolygonVertices`
-//! - the converter call sites in
-//!   `renderers/webgpu/utils/shapeToPathNodeUtils.ts` (`convertStarToPathNode`
-//!   / `convertPolygonToPathNode` pass center (w/2, h/2), rotation 0)
-//! - `getPerspectivePatternMetadata` + `quadToLinePathPoints`
-//!   (shapeToPathNodeUtils.ts:218-261) with the validity predicates from
-//!   `core/scene/projectiveTransform.ts` (`isValidConvexQuad`,
-//!   `cornersToHomography`/`solveLinearSystem`).
-//! - the `distort` CPU warp (`warp_path_cmds`): flatten a converted
-//!   outline and project it through the node's local-px homography (from
-//!   `crate::paint::homography`). Additive next to the legacy corner-pin quad
-//!   above — the legacy path is untouched.
+//! - Star and polygon vertices are inscribed in `(w/2, h/2)` at rotation 0.
+//! - Perspective-pattern metadata builds a 4-point quad validated via
+//!   `crate::paint::homography` (`is_valid_convex_quad`, `corners_to_homography`).
+//! - The `distort` CPU warp (`warp_path_cmds`) flattens a converted outline and
+//!   projects it through the node's local-px homography.
 //!
-//! All math in f64. Corner rounding is the shared
-//! `moda_scene::path_geom::round_corners` rounder (the native half of
-//! `core/geometry/roundPathCorners.ts`), NOT a local KAPPA construction.
+//! All math runs in f64. Corner rounding delegates to the shared
+//! `moda_scene::path_geom::round_corners` rounder rather than a local KAPPA
+//! construction.
 
 use super::moda_engine_path_types::PathCmd;
 #[cfg(test)]
@@ -28,20 +17,9 @@ pub use moda_scene::shape_outline::{MAX_SHAPE_VERTICES, MIN_VISIBLE_CORNER_RADIU
 
 type P = [f64; 2];
 
-/// `roundClosedVertexRing` (`utils/path/closedShapePath.ts`): round every corner
-/// of a closed vertex ring through the shared rounder. Radii below
-/// `MIN_VISIBLE_CORNER_RADIUS` stay sharp.
-pub fn rounded_ring_path(vertices: &[P], corner_radius: f64) -> Vec<PathCmd> {
-    moda_scene::shape_outline::rounded_ring(
-        vertices,
-        corner_radius,
-    )
-}
-
-/// `convertStarToPathNode` geometry (`starToPathPoints` with x = w/2,
-/// y = h/2, rotation 0). `inner_radius_ratio` non-finite → 0.5 (the TS
-/// `Number.isFinite` guard); clamped [0,1]. `corner_radius` is the TS
-/// `star.cornerRadius || 0` value.
+/// Build path commands for a star inscribed in `(0..width, 0..height)` centered
+/// at `(w/2, h/2)` with rotation 0. Non-finite `inner_radius_ratio` defaults to
+/// `0.5` and is clamped to `[0, 1]`.
 pub fn star_to_path_cmds(
     width: f64,
     height: f64,
@@ -58,8 +36,8 @@ pub fn star_to_path_cmds(
     )
 }
 
-/// `convertPolygonToPathNode` geometry (`polygonToPathPoints` with center
-/// (w/2, h/2), rotation 0). Empty vertices (non-finite sides) → empty path.
+/// Build path commands for a regular polygon inscribed in `(0..width, 0..height)`
+/// centered at `(w/2, h/2)` with rotation 0. Non-finite `sides` yields an empty path.
 pub fn polygon_to_path_cmds(
     width: f64,
     height: f64,

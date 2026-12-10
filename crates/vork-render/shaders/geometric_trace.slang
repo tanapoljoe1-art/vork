@@ -1,11 +1,9 @@
 // Closest geometric boundary; no material or coverage callbacks.
 __exported import program_trace;
 import hit;
+import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
-#ifdef VORK_METAL_CURVES
-import curve_query;
-#endif
 #endif
 import point_sphere;
 import point_disc;
@@ -26,18 +24,24 @@ TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure sce
     let axis=(direction/scale)/magnitude;
     add_counter64(shader_errors,REG_TRACE_RAYS_WORD,1u);
     RayDesc ray;ray.Origin=origin;ray.Direction=axis;ray.TMin=minimum;ray.TMax=maximum;
-#ifdef VORK_METAL_CURVES
-    MetalCurveQuery query;
-#else
-    RayQuery<RAY_FLAG_NONE> query;
-#endif
+    SurfaceQuery query;
 #ifdef VORK_NATIVE_CURVES
-    uint accepted_span=0u;
-    float accepted_t=0.;
+    var curves=curve_crossing_state();
 #endif
-    query.TraceRayInline(scene,object==0xffffffffu ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_FORCE_NON_OPAQUE,mask&255u,ray);
+#ifdef VORK_COMPUTE_HIDDEN_COLLIDERS
+    let ray_flags=RAY_FLAG_FORCE_NON_OPAQUE;
+#else
+    let ray_flags=object==0xffffffffu ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_FORCE_NON_OPAQUE;
+#endif
+    query.TraceRayInline(scene,ray_flags,mask&255u,ray);
+    let candidates_allowed=ray_query_candidate_allowance();
+    var progress=ray_query_progress(candidates_allowed);
     for(uint candidates=0u;query.Proceed();candidates++) {
-        if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_GEOMETRIC_TRACE)) return h;
+        if(ray_query_exhausted(candidates,candidates_allowed,REG_LOOP_SITE_GEOMETRIC_TRACE,progress)) return h;
+        ray_query_observe(progress,candidates,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
+#ifdef VORK_COMPUTE_HIDDEN_COLLIDERS
+        if((objects[query.CandidateInstanceID()].metadata.y&255u)==0u && (mask&0x100u)==0u) continue;
+#endif
         if(object!=0xffffffffu && uint(objects[query.CandidateInstanceID()].opacity.y)!=object) continue;
         if(query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) {
             query.CommitNonOpaqueTriangleHit();
@@ -45,18 +49,7 @@ TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure sce
 #ifdef VORK_NATIVE_CURVES
             uint curve_record;
             if(curve_geometry_record<G>(g,query.CandidateInstanceIndex(),curve_record)) {
-#ifdef VORK_METAL_CURVES
-                query.commit_curve();
-#else
-                let limit=query.CommittedStatus()==COMMITTED_NOTHING ? maximum : query.CommittedRayT();
-                uint span;
-                let shape=nearest_curve_hit<G>(g,curve_record,query.CandidatePrimitiveIndex(),query.CandidateObjectRayOrigin(),
-                    query.CandidateObjectRayDirection(),minimum,limit,span);
-                if(shape.distance<limit) {
-                    query.CommitProceduralPrimitiveHit(shape.distance);
-                    accepted_span=span;accepted_t=shape.parameter;
-                }
-#endif
+                commit_nearest_curve(g,curve_record,query,ray,curves);
                 continue;
             }
 #endif
@@ -81,15 +74,10 @@ TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure sce
 #ifdef VORK_NATIVE_CURVES
     uint curve_record;
     if(query.CommittedStatus()==COMMITTED_PROCEDURAL_PRIMITIVE_HIT && curve_geometry_record<G>(g,h.instance_index,curve_record)) {
-        float2 uv;
-#ifdef VORK_METAL_CURVES
-        let t=query.parameter();
-#else
-        h.primitive_id=accepted_span;
-        let t=accepted_t;
-#endif
+        float2 uv,curve_bary;
+        committed_curve_hit(query,curves,h.primitive_id,curve_bary);
         let inverse=query.CommittedWorldToObject3x4();
-        let triangle=curve_surface_plane<G>(g,h.instance_index,h.object_id,h.primitive_id,t,mul(inverse,float4(h.position,1.)),axis,inverse,uv);
+        let triangle=curve_surface_plane<G>(g,h.instance_index,h.object_id,h.primitive_id,curve_bary.y,mul(inverse,float4(h.position,1.)),axis,inverse,uv);
         h.barycentrics=float3(1.-uv.x-uv.y,uv);
         h.geometric_normal=hit_face(triangle);
         let varying=hit_varying(triangle,h.barycentrics);
@@ -119,7 +107,7 @@ TraceHit geometric_trace<G:IHitGeometry>(G g,RaytracingAccelerationStructure sce
         h.barycentrics=float3(1.,0.,0.);
         primitive_offset=g.word(record+10u);
     } else {
-        let uv=query.CommittedTriangleBarycentrics();h.barycentrics=float3(1.-uv.x-uv.y,uv);
+        let uv=query.CommittedTriangleBarycentrics();h.barycentrics=finite_barycentrics(uv);
         let triangle=hit_triangle<G>(g,h.instance_index,h.primitive_id,h.object_id,query.CommittedWorldToObject3x4());
         h.geometric_normal=hit_face(triangle);
         let varying=hit_varying(triangle,h.barycentrics);

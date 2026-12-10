@@ -58,6 +58,8 @@ pub(crate) enum Pass {
     Compositor,
     Resolve,
     AovResolve,
+    CryptoAccumulate,
+    CryptoResolve,
     Readback,
 }
 impl Pass {
@@ -128,6 +130,9 @@ impl RunBits {
 /// resources span frames and are rewritten only when their inputs change.
 const RETAINED: &[&str] = &[
     "catcher radiance sums",
+    "light groups",
+    "cryptomatte sample",
+    "cryptomatte pool",
     "time step accumulation",
     "time step albedo",
     "time step normal",
@@ -310,10 +315,12 @@ fn declare(b: &mut Builder, plan: &crate::plan::ScenePlan) {
         .writes(&["refraction pyramid", "HDR resolved", "AOV resolved", "raster coverage", "reflection records", "reflection guides"]);
     b.pass(Path)
         .when(e.path)
-        .run(if e.implicit {Run::Always} else {Run::Color})
+        .run(Run::Always)
         .reads(&["ray structures", "mesh source areas", "render images", "path adaptive moments", "denoising guides"])
-        .writes(if e.implicit {&["HDR resolved", "path adaptive moments", "AOV resolved", "denoising guides", "catcher radiance sums", "packed PNG pixels", "resolved depth", "resolved normals", "resolved IDs"]} else {&["HDR resolved", "path adaptive moments", "AOV resolved", "denoising guides", "catcher radiance sums", "packed PNG pixels"]});
+        .writes(&["HDR resolved", "path adaptive moments", "AOV resolved", "denoising guides", "catcher radiance sums", "light groups", "cryptomatte sample", "packed PNG pixels", "resolved depth", "resolved normals", "resolved IDs", "resolved motion"]);
     b.pass(AovResolve).when(plan.aovs).run(Run::Color).reads(&["AOV resolved"]).writes(&["packed PNG pixels"]);
+    b.pass(CryptoAccumulate).when(plan.crypto).run(Run::Color).reads(&["cryptomatte sample"]).writes(&["cryptomatte pool"]);
+    b.pass(CryptoResolve).when(plan.crypto).run(Run::FinalColor).reads(&["cryptomatte pool"]).writes(&["packed PNG pixels"]);
     b.pass(Reflections)
         .when(e.reflections)
         .run(Run::Color)
@@ -383,7 +390,7 @@ fn declare(b: &mut Builder, plan: &crate::plan::ScenePlan) {
     b.pass(Compositor)
         .when(e.compositor)
         .run(Run::FinalColor)
-        .reads(&["linear sample accumulation", "resolved depth", "resolved IDs", "resolved normals", "resolved motion", "AOV resolved", "catcher radiance sums"])
+        .reads(&["linear sample accumulation", "resolved depth", "resolved IDs", "resolved normals", "resolved motion", "AOV resolved", "light groups", "catcher radiance sums"])
         .writes(&["compositor colour"]);
     b.pass(Resolve)
         .when(!e.fuse_controls())
@@ -487,7 +494,7 @@ impl Graph {
                 }
             }
         }
-        let view=outputs.is_none_or(|o|o.color || o.controls());
+        let view=outputs.is_none_or(|o|o.color || o.controls() || o.noisy_image);
         let sinks: &[_] = match (view,readback) {
             (true,true)=>&[VIEW_COLOUR,CPU_READBACK],
             (true,false)=>&[VIEW_COLOUR],
@@ -499,7 +506,7 @@ impl Graph {
                 match d.pass {
                     Pass::Compositor => {d.reads=outputs.resources();d.enabled &= outputs.color;},
                     Pass::PostSource => {
-                        d.enabled &= outputs.beauty || outputs.catcher;
+                        d.enabled &= outputs.beauty || outputs.catcher || outputs.noisy_image;
                         if !plan.effects.indirect && !plan.effects.reflections {
                             d.reads=vec!["HDR resolved","linear sample accumulation"];
                         }
@@ -511,21 +518,27 @@ impl Graph {
                     Pass::Controls => d.enabled &= plan.effects.standalone_controls(Some(outputs)),
                     Pass::Shade => d.enabled &= outputs.beauty || outputs.coverage || outputs.aovs || outputs.catcher,
                     Pass::Path => {
-                        d.enabled &= outputs.beauty || outputs.aovs || outputs.catcher || (plan.effects.implicit && outputs.controls());
-                        if !plan.effects.denoise {d.reads.retain(|name|*name!="denoising guides");}
+                        d.enabled &= outputs.beauty || outputs.aovs || outputs.catcher || outputs.light_groups || outputs.noisy_image || outputs.crypto || outputs.path_passes() || outputs.controls();
+                        if !plan.effects.denoise && !outputs.denoise_guides {d.reads.retain(|name|*name!="denoising guides");}
                     },
-                    Pass::Resolve if !outputs.color && !outputs.controls() => d.enabled=false,
+                    Pass::Resolve if !outputs.color && !outputs.controls() && !outputs.noisy_image => d.enabled=false,
                     Pass::Resolve if plan.effects.fuse_controls() && outputs.color => {
                         d.reads=vec!["HDR resolved","linear sample accumulation"];
                         if outputs.controls() {d.reads.extend(MSAA);}
                     },
                     Pass::Resolve if plan.effects.compositor || !outputs.color || (!plan.effects.indirect && !plan.effects.reflections) => {
                         d.reads=if outputs.color {if plan.effects.compositor {vec!["compositor colour"]} else {vec!["HDR resolved","linear sample accumulation"]}} else if plan.effects.fuse_controls() && outputs.controls() {MSAA.to_vec()} else {Vec::new()};
+                        if outputs.noisy_image {
+                            for name in ["HDR resolved", "linear sample accumulation"] {
+                                if !d.reads.contains(&name) { d.reads.push(name); }
+                            }
+                        }
                         for (needed,name) in [(outputs.controls(),"resolved depth"),(outputs.controls(),"resolved IDs"),(outputs.normals,"resolved normals"),(outputs.motion,"resolved motion")] {
                             if needed && !plan.effects.fuse_controls() {d.reads.push(name);}
                         }
                     },
                     Pass::AovResolve => d.enabled &= outputs.aov_output,
+                    Pass::CryptoAccumulate | Pass::CryptoResolve => d.enabled &= outputs.crypto,
                     _=>(),
                 }
             }
@@ -617,9 +630,9 @@ impl Graph {
     /// One view's step list: its recorded compute work and the raster and
     /// frame passes, in graph order. Compute passes the view recorded nothing
     /// for drop out. Image views run no frame passes.
-    pub(crate) fn record(&self, frame_passes: bool, recorder: Recorder) -> Result<Vec<Step>> {
+    pub(crate) fn record(&self, frame_passes: bool, mut recorder: Recorder) -> Result<Vec<Step>> {
         let mut recorded=HashMap::<Pass,Vec<Compute>>::new();
-        for (pass,node) in recorder.0 {recorded.entry(pass).or_default().push(node);}
+        for (pass,node) in recorder.steps {recorded.entry(pass).or_default().push(node);}
         let mut steps = Vec::new();
         for &Scheduled { pass, run } in &self.order {
             if !frame_passes && !pass.per_view() {
@@ -629,6 +642,9 @@ impl Graph {
             if nodes.is_empty() {
                 if !pass.is_compute() { steps.push(Step {pass,run,work:Work::Encode}); }
             } else {
+                if pass == Pass::Path && let Some(pilot) = recorder.path_pilot.take() {
+                    steps.push(Step { pass, run, work: Work::PathPilot(pilot) });
+                }
                 let spans:Vec<_>=nodes.iter().map(|node|node.span).collect();
                 let nested_path = pass == Pass::Path && spans.windows(2).any(|pair| pair[0] != pair[1]);
                 for (index,mut node) in nodes.into_iter().enumerate() {
@@ -647,85 +663,77 @@ impl Graph {
     }
 }
 
-/// Timing feedback for tile admission, collected between completed launches.
+/// Buffers cleared before a direct-accumulating path batch begins.
+pub(crate) struct DirectClear {
+    pub(crate) beauty: Option<(wgpu::Buffer, u64, u64)>,
+    pub(crate) guides: Option<wgpu::Buffer>,
+    pub(crate) aovs: Option<wgpu::Buffer>,
+}
+
+/// Shared readback buffer and view-level probe state for streaming path wavefronts.
 pub(crate) struct PathFeedback {
-    pub(crate) tiles: crate::passes::path::TileBudget,
+    pub(crate) probe: SharedPathProbe,
     pool_address: u64,
     sample_batch: usize,
-    bands: Vec<(wgpu::Buffer, u64)>,
-    /// Pending spans, then every interval pair a readback closes. Grows to
-    /// the most pairs one readback has needed.
+    direct_accumulate: bool,
+    direct_clear: Option<DirectClear>,
+    state_buffer: Option<wgpu::Buffer>,
     readback: std::sync::Mutex<wgpu::Buffer>,
-    resolve: Option<wgpu::Buffer>,
-    state: std::sync::Mutex<PathFeedbackState>,
 }
 
 #[derive(Default)]
-struct PathFeedbackState {
-    /// The next leaf no chosen launch has covered, and whether the current
-    /// chunk was passed over because another launch covers its leaves.
-    covered: u32,
-    skipping: bool,
-    drained: bool,
-    queue_probe: QueueProbe,
-    /// This frame has timed one whole image, so a block of contiguous leaves
-    /// may be sized from it.
-    image_timed: bool,
-    /// The worst cost per ray of a completed launch this frame, for primary
-    /// visibility and the bounces after it. Infinite
-    /// after an interval that could not be timed.
-    worst_ms: [f64; 2],
-    /// Interleaved leaves: the latest launch of the most rays, and the latest
-    /// launch of fewer rays than that.
-    largest: Option<TimedLaunch>,
-    smaller: Option<TimedLaunch>,
-    /// The bounces' estimate for the launch in flight, charged at round 1.
-    bounce_ms: f64,
-    /// The launch whose intervals are being summed, and its sums per ray so far.
-    launch: u32,
-    launch_ms: [f64; 2],
-    /// When the host last saw this frame's earlier GPU work finish: the
-    /// previous live-queue readback, or the frame's first launch. Work the
-    /// host waits on at a readback cannot have taken longer than the time
-    /// since.
-    since: Option<std::time::Instant>,
+struct SharedPathProbeState {
+    /// Learned iteration count for ping-pong photon light passes, used only to
+    /// choose the first synchronous drain check (never to bypass confirmation).
+    photon_predicted_iters: Option<usize>,
+    /// Learned iteration count for ping-pong catcher reference passes, used only
+    /// to choose the first synchronous drain check (never to bypass confirmation).
+    catcher_predicted_iters: Option<usize>,
+    /// Learned iteration count for streaming wavefront refill, keyed by
+    /// `(total_work, adaptive_stage)`.
+    stream_predicted_iters: Option<(u64, u32, usize)>,
+    /// Observed wall ms per streaming iteration for watchdog submission pacing.
+    stream_iter_ms: Option<f64>,
 }
 
-/// Learn a possible drain depth from a completed launch at an existing tile
-/// readback. A prediction saves work only after the current queue confirms it.
-struct QueueProbe {
-    round: usize,
-    expected_empty: bool,
-    observed_offset: Option<u64>,
-}
-
-impl Default for QueueProbe {
-    fn default() -> Self { Self { round: 2, expected_empty: false, observed_offset: None } }
-}
-
-impl QueueProbe {
-    fn should_confirm(&mut self, round: usize, offset: u64) -> bool {
-        if round != self.round { return false; }
-        if !self.expected_empty { self.observed_offset = Some(offset); }
-        self.expected_empty
+impl SharedPathProbeState {
+    fn observe_photon_drain(&mut self, drained_iters: usize) {
+        self.photon_predicted_iters = Some(
+            self.photon_predicted_iters.map_or(drained_iters, |prev| prev.max(drained_iters)),
+        );
     }
 
-    fn observe(&mut self, empty: bool) {
-        self.expected_empty = empty;
-        if !empty { self.round = self.round.saturating_mul(2); }
+    fn observe_catcher_drain(&mut self, drained_iters: usize) {
+        self.catcher_predicted_iters = Some(
+            self.catcher_predicted_iters.map_or(drained_iters, |prev| prev.max(drained_iters)),
+        );
     }
 }
 
-/// Test only: path blocks of more rays than `max_rays` are refused as if
-/// their estimate exceeded the budget. Every launch records its rays and the
-/// camera slots its round 0 published, read at its round-1 probe.
+/// View-level learned streaming wavefront iteration counts, shared across all
+/// frame slots and warm re-recordings of a view.
+#[derive(Clone, Default)]
+pub(crate) struct SharedPathProbe(std::sync::Arc<std::sync::Mutex<SharedPathProbeState>>);
+
+#[cfg(test)]
+impl SharedPathProbe {
+    pub(crate) fn stream_snapshot(&self) -> (Option<usize>, Option<(u64, u32, usize)>) {
+        let shared = self.0.lock().unwrap();
+        (shared.photon_predicted_iters, shared.stream_predicted_iters)
+    }
+}
+
+/// Test only: `max_rays` caps the streaming wavefront slot capacity. Every
+/// transport wave records its admitted slot count, published primary queue
+/// width, and whether refill or dense camera queue mode was active.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestPathLaunches {
     pub max_rays: u32,
     pub rays: Vec<u32>,
     pub published: Vec<u32>,
-    pub skipped_rounds: usize,
+    pub refilled: bool,
+    pub dense_camera: bool,
     pub film: Option<wgpu::Texture>,
     pub film_pixels: Vec<[[f32; 4]; 2]>,
 }
@@ -741,159 +749,51 @@ impl TestPathLaunches {
     }
 }
 
-#[cfg(test)]
-fn test_admits(r: &crate::Renderer, rays: u32) -> bool {
-    r.test_path_launches.as_ref().is_none_or(|test| rays <= test.lock().unwrap().max_rays)
-}
-#[cfg(not(test))]
-fn test_admits(_: &crate::Renderer, _: u32) -> bool { true }
-
-/// A launch timed this frame: its rays, and the milliseconds of primary
-/// visibility and of the bounces.
-#[derive(Clone, Copy, PartialEq, Debug)]
-struct TimedLaunch { launch: u32, rays: u32, ms: [f64; 2] }
-
-/// A secant may extrapolate past what the cost per ray of the largest timed
-/// launch allows, but never so far that the cost per ray, if it held after
-/// all, would put a part of the launch past this many budgets.
-const EXTRAPOLATION_LIMIT: f64 = 3.;
-
-impl PathFeedbackState {
-    fn complete_timed_tile(&mut self, costs: Vec<(u32, u32, f64)>, tiles: &crate::passes::path::TileBudget) {
-        self.add_costs(costs, tiles.interleaved);
-        if self.covered >= tiles.leaves { self.image_timed = true; }
+impl PathFeedback {
+    pub(crate) fn new(device: &wgpu::Device, state_buffer: Option<wgpu::Buffer>, pool_address: u64, sample_batch: usize, probe: SharedPathProbe) -> Self {
+        let readback = Self::timing_readback(device, if cfg!(test) { 64 } else { 16 });
+        Self { probe, pool_address, sample_batch, direct_accumulate: false, direct_clear: None, state_buffer, readback: std::sync::Mutex::new(readback) }
     }
 
-    /// Sum each launch's interval costs per ray. Its first interval is
-    /// primary visibility, the rest are its bounces, and its partial sums only
-    /// grow. Of equal interleaved launches the latest counts: the frame's
-    /// first one also pays one-time driver work (AMD's proprietary driver:
-    /// twice a later leaf), which would otherwise keep every later block from
-    /// fitting.
-    fn add_costs(&mut self, costs: Vec<(u32, u32, f64)>, interleaved: bool) {
-        for (launch, rays, ms) in costs {
-            let primary = launch != self.launch;
-            if primary { self.launch = launch; self.launch_ms = [0.; 2]; }
-            self.launch_ms[usize::from(!primary)] += ms;
-            let cost = self.launch_ms;
-            self.worst_ms = [self.worst_ms[0].max(cost[0]), self.worst_ms[1].max(cost[1])];
-            if !interleaved { continue; }
-            let timed = TimedLaunch { launch, rays, ms: cost.map(|ms| ms * f64::from(rays)) };
-            match self.largest {
-                Some(largest) if largest.launch == launch => self.largest = Some(timed),
-                _ if self.smaller.is_some_and(|smaller| smaller.launch == launch) => self.smaller = Some(timed),
-                Some(largest) if rays < largest.rays => self.smaller = Some(timed),
-                largest => {
-                    if largest.is_some_and(|largest| rays > largest.rays) { self.smaller = largest; }
-                    self.largest = Some(timed);
-                }
+    pub(crate) fn with_direct(mut self, direct_accumulate: bool, direct_clear: Option<DirectClear>) -> Self {
+        self.direct_accumulate = direct_accumulate;
+        self.direct_clear = direct_clear;
+        self
+    }
+
+    fn clear_direct_buffers(&self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState) {
+        let Some(clear) = &self.direct_clear else { return };
+        if f.nominal_sample { return; }
+        if let Some((buffer, offset, size)) = &clear.beauty {
+            encoder.clear_buffer(buffer, *offset, Some(*size));
+        }
+        if !f.nominal_sample && f.sample_index == 0 {
+            if let Some(guides) = &clear.guides {
+                encoder.clear_buffer(guides, 0, None);
+            }
+            if let Some(aovs) = &clear.aovs {
+                encoder.clear_buffer(aovs, 0, None);
             }
         }
     }
 
-    /// The milliseconds of primary visibility and of the bounces for a launch
-    /// of `rays`, and whether each part fits the budget. Interleaved launches
-    /// sample the same mix of pixels, and a launch also pays fixed per-round
-    /// costs, so its cost grows less than in proportion to its rays: a
-    /// launch larger than any timed follows the secant through the two latest
-    /// timed sizes, bounded by `EXTRAPOLATION_LIMIT`. Before any timing, or
-    /// for contiguous leaves, the worst cost per ray holds.
-    fn estimate(&self, tiles: &crate::passes::path::TileBudget, rays: u32) -> ([f64; 2], bool) {
-        let target = crate::raster_budget::TARGET_MS;
-        let n = f64::from(rays);
-        let (estimate, proportional) = match (self.largest, self.worst_ms[0].is_finite()) {
-            (Some(largest), true) if tiles.interleaved => {
-                let proportional = largest.ms.map(|ms| ms * n / f64::from(largest.rays));
-                let estimate = match self.smaller {
-                    Some(smaller) if rays > largest.rays => [0, 1].map(|part| {
-                        let slope = (largest.ms[part] - smaller.ms[part]).max(0.) / f64::from(largest.rays - smaller.rays);
-                        (largest.ms[part] + slope * (n - f64::from(largest.rays))).max(0.)
-                    }),
-                    _ => proportional,
-                };
-                (estimate, proportional)
-            }
-            _ => {
-                let estimate = [tiles.ray_ms(self.worst_ms[0]) * n, self.worst_ms[1] * n];
-                (estimate, estimate)
-            }
-        };
-        let fits = (0..2).all(|part| estimate[part] <= target && proportional[part] <= EXTRAPOLATION_LIMIT * target);
-        (estimate, fits)
-    }
-}
-
-/// A growing recording reads the timestamps of every interval it just closed
-/// before sizing the next tile, along with earlier steps that had no measured
-/// cost. Interval pairs resolve in batches through `RESOLVE_PAIRS` staging
-/// slots, since a resolve destination must be 256-byte aligned.
-const RESOLVE_PAIRS: u64 = 8;
-const LIVE_SPANS: u64 = 8;
-const SPANS_BYTES: u64 = LIVE_SPANS * 16;
-
-/// The milliseconds of each closed interval, given as (launch, rays, has a
-/// query pair), from the pairs resolved in order for the intervals that
-/// have one. An interval without a readable pair has none.
-fn read_intervals(intervals: impl IntoIterator<Item = (u32, u32, bool)>, ticks: &[u64], period: f32)
-    -> Vec<(u32, u32, Option<f64>)> {
-    let mut pairs = ticks.chunks_exact(2);
-    intervals.into_iter().map(|(launch, rays, queried)| {
-        let ms = queried.then(|| pairs.next()).flatten()
-            .and_then(|pair| crate::timing::elapsed_ms(pair[0], pair[1], period));
-        (launch, rays, ms)
-    }).collect()
-}
-
-/// The cost per ray of each path interval a readback closed. The host time
-/// since the previous readback (`host_ms`) bounds all of this readback's work.
-/// If the readable pairs exceed that bound in total, charge every interval
-/// the full bound because the breakdown is unknown. Otherwise, charge each
-/// readable pair its duration and each unreadable pair the remaining time.
-/// This lets launches grow even when the driver fails to report timestamps.
-fn charge_intervals(read: Vec<(u32, u32, Option<f64>)>, host_ms: f64) -> Vec<(u32, u32, f64)> {
-    let read: Vec<_> = read.into_iter()
-        .map(|(launch, rays, ms)| (launch, rays, ms.filter(|ms| ms.is_finite() && *ms >= 0.)))
-        .collect();
-    let readable_ms = read.iter().filter_map(|(_, _, ms)| *ms).sum::<f64>();
-    let inconsistent = readable_ms > host_ms;
-    let rest = (host_ms - readable_ms).max(0.);
-    read.into_iter().map(|(launch, rays, ms)| {
-        let ms = if inconsistent { host_ms } else { ms.unwrap_or(rest) };
-        (launch, rays, if rays > 0 { ms / f64::from(rays) } else { 0. })
-    }).collect()
-}
-
-impl PathFeedback {
-    pub(crate) fn new(device: &wgpu::Device, bands: Vec<(wgpu::Buffer, u64)>, pool_address:u64, sample_batch: usize, tiles: crate::passes::path::TileBudget) -> Self {
-        let readback = Self::timing_readback(device, if tiles.grows { SPANS_BYTES + RESOLVE_PAIRS * 16 } else if cfg!(test) { 48 } else { 8 });
-        let resolve = tiles.grows.then(|| device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("live path interval timestamps"),
-            size: RESOLVE_PAIRS * 256,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        }));
-        Self { tiles, pool_address, sample_batch, bands, readback: std::sync::Mutex::new(readback), resolve, state: Default::default() }
+    fn state(&self) -> &wgpu::Buffer {
+        self.state_buffer.as_ref().expect("path state buffer")
     }
 
     fn timing_readback(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
         device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("path tile timing readback"),
+            label: Some("path wavefront readback"),
             size,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         })
     }
 
-    /// The closest queue is the only input carried into a new transport round.
-    fn queue_offset(&self, first: &Dispatch) -> u64 {
-        let [lo, hi, _] = first.groups;
-        ((u64::from(hi) << 32) | u64::from(lo)) - self.pool_address
-    }
-
     fn queue_empty(&self, offset: u64, encoder: &mut wgpu::CommandEncoder,
                    r: &crate::Renderer, segments: &mut crate::command_finish::Segments) -> Result<bool> {
         let readback = self.readback.lock().unwrap();
-        encoder.copy_buffer_to_buffer(&self.bands[0].0, offset, &readback, 0, 4);
+        encoder.copy_buffer_to_buffer(self.state(), offset, &readback, 0, 4);
         let (submission, _) = segments.interop(r, encoder, "check next path queue");
         let (tx, rx) = std::sync::mpsc::channel();
         readback.map_async(wgpu::MapMode::Read, ..8, move |status| { let _ = tx.send(status); });
@@ -904,80 +804,90 @@ impl PathFeedback {
         Ok(empty)
     }
 
-    /// Collect the completed launch intervals before choosing a larger tile.
-    fn launch_costs(&self, encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
-                    segments: &mut crate::command_finish::Segments,
-                    state: &mut PathFeedbackState) -> Result<Vec<(u32, u32, f64)>> {
-        // A measured recording does not grow: its intervals are not read.
-        let mut intervals = segments.take_path_intervals();
-        if self.resolve.is_none() && !self.tiles.host_timed { intervals.clear(); }
-        // Host-timed recordings charge the host bound and read no pairs.
-        let queries: Vec<_> = if self.tiles.host_timed { Vec::new() }
-            else { intervals.iter().filter_map(|i| i.query.as_ref()).collect() };
-        let pairs_bytes = queries.len() as u64 * 16;
-
-        // A first image of contiguous leaves closes a primary and a bounce
-        // interval per leaf before its one readback.
+    fn stream_status(&self, stream: &StreamWavefront, parity: usize, total_work: u64,
+                     encoder: &mut wgpu::CommandEncoder, r: &crate::Renderer,
+                     segments: &mut crate::command_finish::Segments) -> Result<(u64, u32, u32)> {
         let mut readback = self.readback.lock().unwrap();
-        let probe_at = if self.resolve.is_some() { SPANS_BYTES + pairs_bytes } else { 0 };
-        let observation = state.queue_probe.observed_offset.take();
-        let required = probe_at + if observation.is_some() { 8 } else { 0 };
-        if readback.size() < required {
-            *readback = Self::timing_readback(&r.device, required.next_power_of_two());
+        let bytes = 16u64;
+        if readback.size() < bytes {
+            *readback = Self::timing_readback(&r.device, bytes.next_power_of_two());
         }
-        if let Some(offset) = observation {
-            encoder.copy_buffer_to_buffer(&self.bands[0].0, offset, &readback, probe_at, 4);
+        let state = self.state();
+        if stream.needs_refill {
+            encoder.copy_buffer_to_buffer(state, stream.cursor_offset, &readback, 0, 4);
         }
-        if let Some(resolve) = &self.resolve {
-            // Each staging slot is copied out before the next batch resolves
-            // into it; the recording orders the two.
-            for (index, (queries, begin)) in queries.iter().enumerate() {
-                let slot = index as u64 % RESOLVE_PAIRS * 256;
-                encoder.resolve_query_set(queries, *begin..*begin + 2, resolve, slot);
-                encoder.copy_buffer_to_buffer(resolve, slot, &readback, SPANS_BYTES + index as u64 * 16, 16);
-            }
+        encoder.copy_buffer_to_buffer(state, stream.header_offsets[parity], &readback, 4, 4);
+        if let Some(boundary) = stream.boundary_offsets {
+            encoder.copy_buffer_to_buffer(state, boundary[parity], &readback, 8, 4);
         }
-        let spans = self.resolve.as_ref().and_then(|_| segments.take_pending_spans(LIVE_SPANS as usize));
-        if let Some((source, slots)) = &spans {
-            for (slot, (offset, _)) in slots.iter().enumerate() {
-                encoder.copy_buffer_to_buffer(source, *offset, &readback, slot as u64 * 16, 16);
-            }
+        if let Some(catcher) = &stream.catcher {
+            encoder.copy_buffer_to_buffer(state, catcher.dispatch_offset, &readback, 12, 4);
         }
-        let (submission, _) = segments.interop(r, encoder, "after path tile timing");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = sender.send(status); });
+        let (submission, _) = segments.interop(r, encoder, "check stream wavefront");
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, ..bytes, move |status| { let _ = tx.send(status); });
         r.wait(submission)?;
-        receiver.recv()??;
-        let now = std::time::Instant::now();
-        let host_ms = state.since.replace(now).map_or(f64::INFINITY, |since| (now - since).as_secs_f64() * 1000.);
-        let mapped = readback.get_mapped_range(..);
-        if observation.is_some() {
-            state.queue_probe.observe(mapped[probe_at as usize..probe_at as usize + 4] == [0; 4]);
+        rx.recv()??;
+        let mapped = readback.get_mapped_range(..bytes);
+        let cursor = if stream.needs_refill {
+            u32::from_le_bytes(mapped[0..4].try_into().unwrap()) as u64
+        } else {
+            total_work
+        };
+        let closest = u32::from_le_bytes(mapped[4..8].try_into().unwrap());
+        let boundary = if stream.boundary_offsets.is_some() {
+            u32::from_le_bytes(mapped[8..12].try_into().unwrap())
+        } else { 0 };
+        let catcher_count = if stream.catcher.is_some() {
+            u32::from_le_bytes(mapped[12..16].try_into().unwrap())
+        } else { 0 };
+        drop(mapped);
+        readback.unmap();
+        Ok((cursor, closest.saturating_add(boundary), catcher_count))
+    }
+
+    #[cfg(test)]
+    fn observe_test_launch(
+        &self,
+        header_offset: u64,
+        boundary_offset: Option<u64>,
+        copy_film: bool,
+        encoder: &mut wgpu::CommandEncoder,
+        r: &crate::Renderer,
+        segments: &mut crate::command_finish::Segments,
+        test: &std::sync::Mutex<TestPathLaunches>,
+    ) -> Result<()> {
+        let mut readback = self.readback.lock().unwrap();
+        let bytes = 48u64;
+        if readback.size() < bytes {
+            *readback = Self::timing_readback(&r.device, bytes.next_power_of_two());
         }
-        let period = r.queue.get_timestamp_period();
-        if let Some((_, slots)) = &spans {
-            let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&mapped[..SPANS_BYTES as usize]);
-            for (pair, (_, span)) in ticks.chunks_exact(2).zip(slots) {
-                let cost = crate::timing::elapsed_ms(pair[0], pair[1], period)
-                    .unwrap_or(crate::raster_budget::TARGET_MS);
-                segments.record_live_span(*span, cost);
-            }
+        let state = self.state();
+        encoder.copy_buffer_to_buffer(state, header_offset, &readback, 0, 4);
+        if let Some(boundary) = boundary_offset {
+            encoder.copy_buffer_to_buffer(state, boundary, &readback, 4, 4);
         }
-        // A mapped range is only as aligned as its allocation; copy rather than cast.
-        let ticks: Vec<u64> = if queries.is_empty() { Vec::new() }
-            else { bytemuck::pod_collect_to_vec(&mapped[SPANS_BYTES as usize..(SPANS_BYTES + pairs_bytes) as usize]) };
-        let read = read_intervals(intervals.iter().map(|interval|
-            (interval.launch, interval.rays, interval.query.is_some())), &ticks, period);
-        let costs = charge_intervals(read, host_ms);
-        if self.tiles.host_timed && host_ms.is_finite() {
-            let recorded = segments.raster_feedback.get_or_insert_with(Default::default);
-            for &(_, _, rate) in &costs {
-                recorded.observe(&self.tiles.cost, rate);
-            }
+        let mut observation = test.lock().unwrap();
+        if copy_film {
+            observation.copy_film_pixel(encoder, &readback, 32);
+        }
+        let (submission, _) = segments.interop(r, encoder, "observe test stream launch");
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, ..bytes, move |status| { let _ = tx.send(status); });
+        r.wait(submission)?;
+        rx.recv()??;
+        let mapped = readback.get_mapped_range(..bytes);
+        let closest = u32::from_le_bytes(mapped[0..4].try_into().unwrap());
+        let boundary = if boundary_offset.is_some() {
+            u32::from_le_bytes(mapped[4..8].try_into().unwrap())
+        } else { 0 };
+        observation.published.push(closest.saturating_add(boundary));
+        if copy_film && observation.film.is_some() {
+            observation.film_pixels.push(bytemuck::pod_read_unaligned(&mapped[16..48]));
         }
         drop(mapped);
         readback.unmap();
-        Ok(costs)
+        Ok(())
     }
 }
 
@@ -987,16 +897,40 @@ impl PathFeedback {
 pub(crate) type TraceVariant = crate::pipelines::Drawn<wgpu::ComputePipeline>;
 #[cfg(not(target_os="macos"))]
 pub(crate) type TraceVariant = crate::pipelines::Drawn<std::sync::Arc<dyn wgpu::hal::PathTraceExecutable>>;
+/// Secondary-hit wavefront stages encoded around a GI or reflection trace dispatch.
+#[derive(Clone)]
+pub(crate) struct SecondaryWavefront {
+    pub(crate) reset: wgpu::ComputePipeline,
+    pub(crate) prefix: wgpu::ComputePipeline,
+    pub(crate) scatter: wgpu::ComputePipeline,
+    pub(crate) prepare_continue: Option<wgpu::ComputePipeline>,
+    pub(crate) eval_globals: wgpu::BindGroup,
+    pub(crate) eval_hits: wgpu::BindGroup,
+    pub(crate) eval_units: Vec<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
+    pub(crate) shade: crate::pipelines::Drawn<wgpu::ComputePipeline>,
+    pub(crate) continue_trace: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
+    pub(crate) resolve: wgpu::ComputePipeline,
+    pub(crate) prefix_bind: wgpu::BindGroup,
+    pub(crate) wf_bind: wgpu::BindGroup,
+    pub(crate) args: wgpu::Buffer,
+    pub(crate) config_stride: u32,
+    pub(crate) max_continue_rounds: u32,
+}
+
 #[derive(Clone)]
 pub(crate) struct Dispatch {
     #[cfg(not(target_os="macos"))]
     pub(crate) native_dispatch: Option<[u32; 3]>,
+    #[cfg(not(target_os="macos"))]
+    pub(crate) fallback_dispatch: Option<[u32; 3]>,
     #[cfg(target_os="macos")]
     pub(crate) metal_args: Option<(wgpu::ComputePipeline, wgpu::BindGroup, wgpu::Buffer)>,
     path_position: Option<(usize,u32,usize,bool)>,
     pipeline: Option<wgpu::ComputePipeline>,
     trace: Option<TraceVariant>,
     variant: Option<crate::pipelines::Drawn<wgpu::ComputePipeline>>,
+    wavefront: Option<std::sync::Arc<SecondaryWavefront>>,
+    resolve_bind: Option<(wgpu::BindGroup, u32)>,
     bind: wgpu::BindGroup,
     groups: [u32; 3],
     dynamic_offset: Option<u32>,
@@ -1007,16 +941,30 @@ pub(crate) struct Dispatch {
     hits: Option<wgpu::BindGroup>,
     /// Group 2 read tables: irradiance and shared ray-visibility tables.
     read_table: Option<wgpu::BindGroup>,
+    pub(crate) label: Option<String>,
 }
+fn path_stage_ready(mode: Option<u32>, specialized: bool, ready_mask: u64) -> bool {
+    if let Some(mode) = mode {
+        let program = crate::passes::path::stages::PathStage::of(mode % 64).program();
+        (ready_mask & (1u64 << (program % 64))) != 0
+    } else {
+        specialized
+    }
+}
+
 impl Dispatch {
     pub(crate) fn path_trace(executable: TraceVariant,
         bind: wgpu::BindGroup, material: wgpu::BindGroup, hits: wgpu::BindGroup, offset: u32, pixels: [u32; 3]) -> Self {
-        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, path_position:None, pipeline: None, variant: None, trace: Some(executable), bind, groups: pixels,
-            dynamic_offset: Some(offset), material: Some(material), hits: Some(hits), read_table: None, color_only: true }
+        Self { #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, #[cfg(not(target_os="macos"))] fallback_dispatch:None, path_position:None, pipeline: None, variant: None, wavefront: None, resolve_bind: None, trace: Some(executable), bind, groups: pixels,
+            dynamic_offset: Some(offset), material: Some(material), hits: Some(hits), read_table: None, color_only: true, label: None }
     }
 
-    fn encode_trace(&self, encoder: &mut wgpu::CommandEncoder, height: u32, specialized: bool) {
-        self.encode_trace_dims(encoder,[self.groups[0],height,self.groups[2]],specialized);
+    fn path_stage_specialized(&self, specialized: bool, ready_mask: u64) -> bool {
+        path_stage_ready(self.path_position.map(|(_, mode, _, _)| mode), specialized, ready_mask)
+    }
+
+    fn encode_trace(&self, encoder: &mut wgpu::CommandEncoder, height: u32, specialized: bool, ready_mask: u64) {
+        self.encode_trace_dims(encoder,[self.groups[0],height,self.groups[2]],specialized,ready_mask);
     }
     pub(crate) fn at_path_stage(mut self, round:usize, mode:u32, band:usize, starts_tile:bool) -> Self {
         self.path_position=Some((round,mode,band,starts_tile));
@@ -1046,26 +994,44 @@ impl Dispatch {
             pass.dispatch_workgroups_indirect(args,0);
         } else { pass.dispatch_workgroups(dims[0].div_ceil(crate::passes::path::GROUP_WIDTH),dims[1],dims[2]); }
     }
-    fn encode_trace_dims(&self, encoder:&mut wgpu::CommandEncoder, dims:[u32;3], specialized:bool) {
+    #[cfg(not(target_os="macos"))]
+    fn path_trace_launch(&self, dims: [u32; 3], specialized: bool) -> wgpu::hal::PathTraceLaunch {
+        let trace = self.trace.as_ref().unwrap();
+        let dimensions = if trace.uses_fallback(specialized) {
+            self.fallback_dispatch.or(self.native_dispatch)
+        } else {
+            self.native_dispatch
+        }.unwrap_or(dims);
+        wgpu::hal::PathTraceLaunch {
+            pipeline: trace.current(specialized).clone(),
+            offset: self.dynamic_offset.unwrap(),
+            dimensions,
+        }
+    }
+    fn encode_trace_dims(&self, encoder:&mut wgpu::CommandEncoder, dims:[u32;3], specialized:bool, ready_mask: u64) {
+        let stage_specialized = self.path_stage_specialized(specialized, ready_mask);
         #[cfg(target_os="macos")]
         {
-            let mut pass=encoder.begin_compute_pass(&Default::default());
-            self.encode_metal_stage(&mut pass,dims,specialized,&mut None);
+            let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: self.label.as_deref().or(Some("path trace")),
+                timestamp_writes: None,
+            });
+            self.encode_metal_stage(&mut pass,dims,stage_specialized,&mut None);
         }
         #[cfg(not(target_os="macos"))]
         unsafe {
-            encoder.trace_path(self.trace.as_ref().unwrap().current(specialized).clone(),
+            let launch = self.path_trace_launch(dims, stage_specialized);
+            encoder.trace_path(launch.pipeline,
                 [&self.bind, self.material.as_ref().unwrap(), self.hits.as_ref().unwrap()],
-                self.dynamic_offset.unwrap(), self.native_dispatch.unwrap_or(dims));
+                launch.offset, launch.dimensions);
         }
     }
 
     pub(crate) fn encode_packet(&self,encoder:&mut wgpu::CommandEncoder,specialized:bool) {
-        if self.trace.is_some() { self.encode_trace(encoder, self.groups[1], specialized); return; }
+        if self.trace.is_some() { self.encode_trace(encoder, self.groups[1], specialized, if specialized { !0u64 } else { 0 }); return; }
         let timestamps = moda_engine::gpu_profile::pass_timestamps();
         let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: moda_engine::gpu_profile::compute_writes(&timestamps) });
-        self.bind_compute(&mut pass, specialized);
-        let [x,y,z]=self.groups;pass.dispatch_workgroups(x,y,z);
+        self.encode_raster(&mut pass, specialized);
     }
 
     pub(crate) fn workgroups(&self) -> u32 {
@@ -1073,17 +1039,80 @@ impl Dispatch {
     }
 
     pub(crate) fn encode_raster(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool) {
-        self.bind_compute(pass, specialized);
         let [x, y, z] = self.groups;
+        let Some(wf) = &self.wavefront else {
+            self.bind_compute(pass, specialized);
+            pass.dispatch_workgroups(x, y, z);
+            return;
+        };
+        let run_eval_and_shade = |pass: &mut wgpu::ComputePass<'_>| {
+            pass.set_pipeline(&wf.prefix);
+            pass.set_bind_group(0, &wf.prefix_bind, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+
+            pass.set_pipeline(&wf.scatter);
+            pass.set_bind_group(0, &wf.wf_bind, &[0]);
+            pass.dispatch_workgroups_indirect(&wf.args, 0);
+
+            let material = self.material.as_ref().expect("wavefront material bind group");
+            for (b, unit) in wf.eval_units.iter().enumerate() {
+                pass.set_pipeline(unit.current(specialized));
+                pass.set_bind_group(0, &wf.eval_globals, &[]);
+                pass.set_bind_group(1, material, &[]);
+                pass.set_bind_group(3, &wf.eval_hits, &[]);
+                pass.set_bind_group(4, &wf.wf_bind, &[(b as u32 + 1) * wf.config_stride]);
+                pass.dispatch_workgroups_indirect(&wf.args, 32 + 16 * (b as u64 + 1));
+            }
+
+            pass.set_pipeline(wf.shade.current(specialized));
+            self.bind_groups(pass);
+            pass.set_bind_group(4, &wf.wf_bind, &[0]);
+            pass.dispatch_workgroups_indirect(&wf.args, 0);
+        };
+
+        pass.set_pipeline(&wf.reset);
+        pass.set_bind_group(0, &wf.prefix_bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+
+        self.bind_compute(pass, specialized);
+        pass.set_bind_group(4, &wf.wf_bind, &[0]);
+        pass.dispatch_workgroups(x, y, z);
+
+        run_eval_and_shade(pass);
+
+        if wf.max_continue_rounds > 0
+            && let (Some(prep), Some(cont)) = (&wf.prepare_continue, &wf.continue_trace)
+        {
+            for _ in 0..wf.max_continue_rounds {
+                pass.set_pipeline(prep);
+                pass.set_bind_group(0, &wf.prefix_bind, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+
+                pass.set_pipeline(cont.current(specialized));
+                self.bind_groups(pass);
+                pass.set_bind_group(4, &wf.wf_bind, &[0]);
+                pass.dispatch_workgroups_indirect(&wf.args, 16);
+
+                run_eval_and_shade(pass);
+            }
+        }
+
+        pass.set_pipeline(&wf.resolve);
+        let (res_bind, res_off) = self.resolve_bind.as_ref().expect("wavefront resolve bind group");
+        pass.set_bind_group(0, res_bind, &[*res_off]);
         pass.dispatch_workgroups(x, y, z);
     }
 
-    fn bind_compute(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool) {
-        pass.set_pipeline(self.variant.as_ref().map_or(self.pipeline.as_ref().unwrap(), |p| p.current(specialized)));
+    fn bind_groups(&self, pass: &mut wgpu::ComputePass<'_>) {
         pass.set_bind_group(0, &self.bind, self.dynamic_offset.as_slice());
         if let Some(bind) = &self.material { pass.set_bind_group(1, bind, &[]); }
         if let Some(bind) = &self.read_table { pass.set_bind_group(2, bind, &[]); }
         if let Some(bind) = &self.hits { pass.set_bind_group(3, bind, &[]); }
+    }
+
+    fn bind_compute(&self, pass: &mut wgpu::ComputePass<'_>, specialized: bool) {
+        pass.set_pipeline(self.variant.as_ref().map_or(self.pipeline.as_ref().unwrap(), |p| p.current(specialized)));
+        self.bind_groups(pass);
     }
 
     pub(crate) fn new(
@@ -1092,11 +1121,13 @@ impl Dispatch {
         groups: [u32; 3],
     ) -> Self {
         Self {
-            #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None,
+            #[cfg(target_os="macos")] metal_args:None, #[cfg(not(target_os="macos"))] native_dispatch:None, #[cfg(not(target_os="macos"))] fallback_dispatch:None,
             path_position: None,
             pipeline: Some(pipeline.clone()),
             trace: None,
             variant: None,
+            wavefront: None,
+            resolve_bind: None,
             bind,
             groups,
             dynamic_offset: None,
@@ -1104,7 +1135,20 @@ impl Dispatch {
             material: None,
             hits: None,
             read_table: None,
+            label: None,
         }
+    }
+    pub(crate) fn with_wavefront(mut self, wavefront: std::sync::Arc<SecondaryWavefront>) -> Self {
+        self.wavefront = Some(wavefront);
+        self
+    }
+    pub(crate) fn with_resolve_bind(mut self, bind: wgpu::BindGroup, offset: u32) -> Self {
+        self.resolve_bind = Some((bind, offset));
+        self
+    }
+    pub(crate) fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
     pub(crate) fn with_pipeline(mut self, pipeline: crate::pipelines::Drawn<wgpu::ComputePipeline>) -> Self {
         self.variant = Some(pipeline);
@@ -1138,6 +1182,330 @@ pub(crate) struct AdaptiveCheckpoints {
     pub(crate) reductions: Vec<Dispatch>,
 }
 
+/// Prebuilt ping-pong round templates for a photon light pass preceding a
+/// streaming eye wavefront.
+pub(crate) struct PhotonWavefront {
+    pub(crate) init: Vec<Dispatch>,
+    pub(crate) even: Vec<Dispatch>,
+    pub(crate) odd: Vec<Dispatch>,
+}
+
+/// Stage profiling selection observed directly on the streaming wavefront.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamStageProfile {
+    Queues,
+    Mode(u32),
+}
+
+impl StreamStageProfile {
+    fn matches(self, mode: u32) -> bool {
+        match self {
+            Self::Queues => crate::passes::path::stages::PathStage::of(mode % 64).queue_word().is_some(),
+            Self::Mode(selected) => mode == selected,
+        }
+    }
+}
+
+/// Prebuilt ping-pong templates for a shadow-catcher reference sub-pass paired
+/// with a streaming wavefront. Pinned catcher slots hold their Pass-0 state
+/// until this sub-pass commits them and releases the pool for the next wave.
+pub(crate) struct CatcherWavefront {
+    pub(crate) init: Vec<Dispatch>,
+    pub(crate) even: Vec<Dispatch>,
+    pub(crate) odd: Vec<Dispatch>,
+    pub(crate) resume: Vec<Dispatch>,
+    pub(crate) dispatch_offset: u64,
+}
+
+/// Prebuilt ping-pong round templates for a streaming wavefront (both refill
+/// mode when `total_work > capacity` and zero-refill fast mode with dense
+/// round-0 camera queue when `total_work <= capacity`).
+pub(crate) struct StreamWavefront {
+    pub(crate) photon: Option<PhotonWavefront>,
+    pub(crate) catcher: Option<CatcherWavefront>,
+    pub(crate) first_even: Option<Vec<Dispatch>>,
+    pub(crate) even: Vec<Dispatch>,
+    pub(crate) odd: Vec<Dispatch>,
+    pub(crate) needs_refill: bool,
+    pub(crate) capacity: u32,
+    pub(crate) pixel_count: u64,
+    pub(crate) scheduled_rounds: usize,
+    pub(crate) adaptive_pilot: Option<usize>,
+    pub(crate) cursor_offset: u64,
+    pub(crate) header_offsets: [u64; 2],
+    pub(crate) boundary_offsets: Option<[u64; 2]>,
+    pub(crate) profile: Option<StreamStageProfile>,
+}
+
+/// In zero-refill mode (`total_work <= capacity`), every path starts at round 0
+/// and is guaranteed to terminate within `scheduled_rounds` rounds. When
+/// `scheduled_rounds` is at most this bound, encoding all rounds in one
+/// submission avoids the mid-span CPU-GPU sync stall (`stream_status`), which
+/// costs more than empty indirect tail rounds on both Vulkan and Metal.
+const ZERO_REFILL_NO_POLL_ROUNDS: usize = 24;
+
+fn next_photon_check(iter: usize, predicted: Option<usize>, max_iters: usize) -> usize {
+    let target = if iter == 0 {
+        predicted.unwrap_or(1)
+    } else if iter < 6 {
+        iter + 1
+    } else if iter < 10 {
+        iter + 2
+    } else {
+        iter + 4
+    };
+    target.clamp(iter + 1, max_iters.max(1))
+}
+
+/// Drive a ping-pong photon light pass until the next closest-hit queue is
+/// synchronously confirmed empty or `max_iters` rounds have run. Keeping
+/// `predicted` decoupled from completion ensures eye shading never consumes
+/// an incomplete photon map when a later batch outlives earlier ones.
+fn drive_photon_wavefront(
+    max_iters: usize,
+    predicted: Option<usize>,
+    mut run_batch: impl FnMut(usize, usize) -> Result<bool>,
+) -> Result<usize> {
+    let max_iters = max_iters.max(1);
+    let mut iter = 0usize;
+    let mut next = next_photon_check(0, predicted, max_iters);
+    loop {
+        let target = next.clamp(iter + 1, max_iters);
+        let drained = run_batch(iter, target)?;
+        iter = target;
+        if iter >= max_iters || drained {
+            return Ok(iter);
+        }
+        next = next_photon_check(iter, predicted, max_iters);
+    }
+}
+
+/// Worst-case round count for a streaming wavefront to drain `total_work` items
+/// when each path survives at most `scheduled_rounds` rounds and `reset_all`
+/// triggers refills whenever `next_active <= capacity >> 2` (admitting at least
+/// `capacity - (capacity >> 2)` slots per refill, i.e. >= 3/4 of capacity).
+fn stream_wavefront_safety_bound(total_work: u64, capacity: u32, scheduled_rounds: usize) -> usize {
+    let capacity = u64::from(capacity.max(1));
+    let min_refill = (capacity - (capacity >> 2)).max(1);
+    let max_refills = total_work.saturating_sub(capacity).div_ceil(min_refill);
+    let rounds = scheduled_rounds.max(1) as u64;
+    usize::try_from(max_refills.saturating_add(1).saturating_mul(rounds)).unwrap_or(usize::MAX)
+}
+
+/// Poll interval in wavefront rounds while a background VM -> native swap is
+/// still compiling, sized from the measured per-round wall time so long VM
+/// frames adopt native within ~1 target budget without over-polling fast ones.
+fn vm_poll_rounds(round_ms: f64) -> usize {
+    ((crate::raster_budget::TARGET_MS / round_ms.max(1.0)).ceil() as usize).clamp(1, 16)
+}
+
+/// Drive streaming wavefront batches until the observed drain predicate
+/// (`active == 0 && cursor >= total_work`) holds, keeping the pacing predictor
+/// independent of the completion decision. Returns a device diagnostic if the
+/// queue stalls for `scheduled_rounds` rounds without advancing `cursor` (or
+/// draining once `cursor >= total_work`), or still has not drained at the
+/// worst-case safety bound for 3/4-capacity refills.
+fn drive_stream_wavefront_capped(
+    total_work: u64,
+    capacity: u32,
+    scheduled_rounds: usize,
+    initial_check: usize,
+    mut run_batch: impl FnMut(usize, usize) -> Result<(u64, u32, Option<usize>)>,
+) -> Result<usize> {
+    if total_work == 0 {
+        return Ok(0);
+    }
+    let stall_rounds = scheduled_rounds.max(1);
+    let safety_bound = stream_wavefront_safety_bound(total_work, capacity, stall_rounds);
+    let mut next_check = initial_check.max(1);
+    let mut iter = 0usize;
+    let mut last_cursor = total_work.min(u64::from(capacity));
+    let mut last_progress_iter = 0usize;
+    loop {
+        let target = next_check.min(safety_bound).max(iter.saturating_add(1)).min(safety_bound);
+        let (cursor, active, max_step) = run_batch(iter, target)?;
+        iter = target;
+        if active == 0 && cursor >= total_work {
+            return Ok(iter);
+        }
+        let observed_cursor = cursor.min(total_work);
+        if observed_cursor > last_cursor {
+            last_cursor = observed_cursor;
+            last_progress_iter = iter;
+        } else if iter.saturating_sub(last_progress_iter) >= stall_rounds {
+            return Err(crate::failure::device(anyhow::anyhow!(
+                "path streaming wavefront stalled after {iter} rounds without draining \
+                 (cursor {cursor}/{total_work}, active {active}, capacity {capacity}, \
+                 no progress for {} rounds, max path lifetime {stall_rounds} rounds)",
+                iter - last_progress_iter,
+            )));
+        }
+        if iter >= safety_bound {
+            return Err(crate::failure::device(anyhow::anyhow!(
+                "path streaming wavefront exceeded safety bound of {safety_bound} rounds without draining \
+                 (cursor {cursor}/{total_work}, active {active}, capacity {capacity}, \
+                 scheduled_rounds {stall_rounds})"
+            )));
+        }
+        let mut step = estimate_stream_step(iter, cursor, total_work, active, capacity).max(1);
+        if let Some(cap) = max_step {
+            step = step.min(cap.max(1));
+        }
+        next_check = iter.saturating_add(step);
+    }
+}
+
+#[cfg(test)]
+fn drive_stream_wavefront(
+    total_work: u64,
+    capacity: u32,
+    scheduled_rounds: usize,
+    initial_check: usize,
+    mut run_batch: impl FnMut(usize, usize) -> Result<(u64, u32)>,
+) -> Result<usize> {
+    drive_stream_wavefront_capped(total_work, capacity, scheduled_rounds, initial_check, |start, target| {
+        let (cursor, active) = run_batch(start, target)?;
+        Ok((cursor, active, None))
+    })
+}
+
+fn estimate_stream_step(iter: usize, cursor: u64, total_work: u64, active: u32, capacity: u32) -> usize {
+    if cursor < total_work {
+        if active == 0 {
+            return 1;
+        }
+        let remaining = total_work - cursor;
+        let refilled = cursor.saturating_sub(u64::from(capacity));
+        let rate = if iter > 0 && refilled > 0 {
+            refilled as f64 / iter as f64
+        } else {
+            (u64::from(capacity) / 4).max(1) as f64
+        };
+        let est = (remaining as f64 / rate).ceil() as usize;
+        if est > 32 { (est * 3 / 4).max(32) } else { est.max(2) }
+    } else if active >= 16_384 {
+        5
+    } else if active >= 2_048 {
+        4
+    } else if active >= 256 {
+        3
+    } else {
+        2
+    }
+}
+
+fn encode_path_band(
+    encoder: &mut wgpu::CommandEncoder,
+    dispatches: &[Dispatch],
+    color_enabled: bool,
+    specialized: bool,
+    path_ready_mask: u64,
+) {
+    let mut sequence = dispatches.iter().filter(|d| !d.color_only || color_enabled).peekable();
+    if let Some(&first) = sequence.peek() {
+        #[cfg(target_os = "macos")]
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            let mut prepared_queue = None;
+            for dispatch in sequence {
+                let stage_specialized = dispatch.path_stage_specialized(specialized, path_ready_mask);
+                dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, &mut prepared_queue);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let groups = [&first.bind, first.material.as_ref().unwrap(), first.hits.as_ref().unwrap()];
+            let launches = sequence
+                .inspect(|d| debug_assert!(d.bind == first.bind, "a native path sequence spans bind groups"))
+                .map(|d| d.path_trace_launch(d.groups, d.path_stage_specialized(specialized, path_ready_mask)))
+                .collect();
+            unsafe { encoder.trace_path_sequence(groups, launches); }
+        }
+    }
+}
+
+fn encode_stream_round(
+    encoder: &mut wgpu::CommandEncoder,
+    dispatches: &[Dispatch],
+    round: usize,
+    profile: Option<StreamStageProfile>,
+    marker: Option<&crate::timing::Marker>,
+    f: &crate::view::ViewState,
+    r: &crate::Renderer,
+    segments: &mut crate::command_finish::Segments,
+    feedback: &PathFeedback,
+    specialized: bool,
+    path_ready_mask: u64,
+) -> Result<()> {
+    let Some(profile) = profile else {
+        encode_path_band(encoder, dispatches, f.color_enabled, specialized, path_ready_mask);
+        return Ok(());
+    };
+    let at = timing::query("profile stage 0");
+    let mut start = 0usize;
+    for (index, dispatch) in dispatches.iter().enumerate() {
+        let (_, mode, tile, _) = dispatch.path_position.unwrap();
+        if !profile.matches(mode) || (dispatch.color_only && !f.color_enabled) {
+            continue;
+        }
+        if start < index {
+            encode_path_band(encoder, &dispatches[start..index], f.color_enabled, specialized, path_ready_mask);
+        }
+        let resolve = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stream path stage timestamps"), size: 256, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let readback = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stream path stage dimensions and timestamps"), size: 32, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        });
+        let [x, y, z] = dispatch.groups;
+        if z == 0 {
+            let address = u64::from(x) | (u64::from(y) << 32);
+            encoder.copy_buffer_to_buffer(feedback.state(), address - feedback.pool_address, &readback, 16, 12);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = marker;
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: None,
+                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                    query_set: &f.queries,
+                    beginning_of_pass_write_index: Some(at),
+                    end_of_pass_write_index: Some(at + 1),
+                }),
+            });
+            let stage_specialized = dispatch.path_stage_specialized(specialized, path_ready_mask);
+            dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, &mut None);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(m) = marker { m.encode(encoder, &f.queries, at); } else { encoder.write_timestamp(&f.queries, at); }
+            encode_path_band(encoder, std::slice::from_ref(dispatch), f.color_enabled, specialized, path_ready_mask);
+            if let Some(m) = marker { m.encode(encoder, &f.queries, at + 1); } else { encoder.write_timestamp(&f.queries, at + 1); }
+        }
+        encoder.resolve_query_set(&f.queries, at..at + 2, &resolve, 0);
+        encoder.copy_buffer_to_buffer(&resolve, 0, &readback, 0, 16);
+        let (submission, _) = segments.interop(r, encoder, "after stream path stage profile");
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
+        r.wait(submission)?;
+        rx.recv()??;
+        let bytes = readback.get_mapped_range(..);
+        let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes[..16]);
+        let read: Vec<u32> = if z == 0 { bytemuck::pod_collect_to_vec(&bytes[16..28]) } else { Vec::new() };
+        let dimensions: &[u32] = if z == 0 { &read } else { &dispatch.groups };
+        let items: u64 = dimensions.iter().map(|&n| u64::from(n)).product();
+        let ms = timing::elapsed_ms(ticks[0], ticks[1], r.queue.get_timestamp_period()).context("invalid path stage timestamps")?;
+        let _ = writeln!(std::io::stderr(), "path stage profile sample={} tile={tile} round={round} mode={mode} items={items} gpu_ms={ms:.6}", f.sample_index);
+        start = index + 1;
+    }
+    if start < dispatches.len() {
+        encode_path_band(encoder, &dispatches[start..], f.color_enabled, specialized, path_ready_mask);
+    }
+    Ok(())
+}
+
 /// The prebuilt compute work of one step. Clears and begin timing belong to the
 /// first encoded range; end timing belongs to the last.
 pub(crate) struct Compute {
@@ -1147,12 +1515,11 @@ pub(crate) struct Compute {
     /// Binds the view's colour output as group 1.
     output: bool,
     dispatches: Vec<Dispatch>,
-    path_pilot: Option<AdaptiveCheckpoints>,
+    stream: Option<StreamWavefront>,
     raster_work: Option<crate::raster_budget::Work>,
-    time_completed_tile: bool,
     /// Maximum dispatches per submission segment; zero keeps the step together.
     separate: usize,
-    /// Measured milliseconds per workgroup row for adaptive path bands.
+    /// Shared state buffer and probe handle for streaming path wavefronts.
     feedback: Option<std::sync::Arc<PathFeedback>>,
     clear: Vec<wgpu::Buffer>,
     marker: Option<crate::timing::Marker>,
@@ -1160,44 +1527,6 @@ pub(crate) struct Compute {
     end: bool,
 }
 impl Compute {
-    // Diagnostic single-dispatch spans can recur in each tile. Read the live
-    // indirect dimensions before dispatch and its timestamps before reuse.
-    fn profile_path_stage(&self, encoder: &mut wgpu::CommandEncoder, f: &crate::view::ViewState,
-        r: &crate::Renderer, segments: &mut crate::command_finish::Segments, feedback: &PathFeedback) -> Result<()> {
-        let dispatch = &self.dispatches[0];
-        let (round, mode, tile, _) = dispatch.path_position.unwrap();
-        let at = timing::query(self.span);
-        let resolve = r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("path stage timestamps"), size: 256, mapped_at_creation: false,
-            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
-        });
-        let readback = r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("path stage dimensions and timestamps"), size: 32, mapped_at_creation: false,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        });
-        let [x,y,z] = dispatch.groups;
-        if z == 0 {
-            let address = u64::from(x) | (u64::from(y) << 32);
-            encoder.copy_buffer_to_buffer(&feedback.bands[0].0, address - feedback.pool_address, &readback, 16, 12);
-        }
-        self.encode::<true>(encoder,&f.queries,&f.output_bind,f.color_enabled,!f.variants_pending(),0..1);
-        encoder.resolve_query_set(&f.queries,at..at+2,&resolve,0);
-        encoder.copy_buffer_to_buffer(&resolve,0,&readback,0,16);
-        let (submission,_) = segments.interop(r,encoder,"after path stage profile");
-        let (tx,rx) = std::sync::mpsc::channel();
-        readback.map_async(wgpu::MapMode::Read,..,move |result| { let _ = tx.send(result); });
-        r.wait(submission)?;
-        rx.recv()??;
-        let bytes = readback.get_mapped_range(..);
-        let ticks: Vec<u64> = bytemuck::pod_collect_to_vec(&bytes[..16]);
-        let read: Vec<u32> = if z == 0 { bytemuck::pod_collect_to_vec(&bytes[16..28]) } else { Vec::new() };
-        let dimensions: &[u32] = if z == 0 { &read } else { &dispatch.groups };
-        let items: u64 = dimensions.iter().map(|&n| u64::from(n)).product();
-        let ms = timing::elapsed_ms(ticks[0],ticks[1],r.queue.get_timestamp_period()).context("invalid path stage timestamps")?;
-        let _ = writeln!(std::io::stderr(), "path stage profile sample={} tile={tile} round={round} mode={mode} items={items} gpu_ms={ms:.6}", f.sample_index);
-        Ok(())
-    }
-
     fn encode<const SEGMENT:bool>(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1205,6 +1534,7 @@ impl Compute {
         output: &wgpu::BindGroup,
         color_enabled: bool,
         specialized: bool,
+        path_ready_mask: u64,
         range: std::ops::Range<usize>,
     ) {
         let first = range.start == 0;
@@ -1218,44 +1548,87 @@ impl Compute {
                 if let Some(marker)=&self.marker {marker.encode(encoder,queries,index);}
                 else {encoder.write_timestamp(queries,index);}
             };
-            if begin && !separate_begin {stamp(encoder,timing::query(self.span));}
+            if begin && !separate_begin {
+                #[cfg(not(target_os="macos"))]
+                stamp(encoder,timing::query(self.span));
+            }
             let dispatches=&self.dispatches[range];
-            if dispatches.iter().all(|d|d.path_position.is_some()) {
-                // Bands own disjoint pixels and path storage. Finish the sequence
-                // for one band while its descriptors remain in scope.
-                let bands=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2+1)).max().unwrap_or(0);
-                let first_band=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2)).min().unwrap_or(0);
-                for band in first_band..bands {
-                    let mut sequence=dispatches.iter().filter(|d|d.path_position.unwrap().2==band && (!d.color_only || color_enabled)).peekable();
-                    if let Some(&first)=sequence.peek() {
-                        #[cfg(target_os="macos")]
-                        {
-                            let mut pass=encoder.begin_compute_pass(&Default::default());
+            #[cfg(target_os="macos")]
+            {
+                if dispatches.iter().all(|d|d.path_position.is_some()) {
+                    let bands=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2+1)).max().unwrap_or(0);
+                    let first_band=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2)).min().unwrap_or(0);
+                    let active_bands: Vec<usize> = (first_band..bands)
+                        .filter(|&band| dispatches.iter().any(|d| d.path_position.unwrap().2 == band && (!d.color_only || color_enabled)))
+                        .collect();
+                    if active_bands.is_empty() {
+                        if let Some(marker) = &self.marker {
+                            if (begin && !separate_begin) || end {
+                                marker.encode_timestamps(encoder, wgpu::ComputePassTimestampWrites {
+                                    query_set: queries,
+                                    beginning_of_pass_write_index: (begin && !separate_begin).then_some(timing::query(self.span)),
+                                    end_of_pass_write_index: end.then_some(timing::query(self.span) + 1),
+                                });
+                            }
+                        } else {
+                            if begin && !separate_begin { stamp(encoder, timing::query(self.span)); }
+                            if end { stamp(encoder, timing::query(self.span) + 1); }
+                        }
+                    } else {
+                        let first_active = active_bands[0];
+                        let last_active = *active_bands.last().unwrap();
+                        for band in active_bands {
+                            let write_begin = begin && !separate_begin && band == first_active;
+                            let write_end = end && band == last_active;
+                            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some(self.label),
+                                timestamp_writes: (write_begin || write_end).then_some(wgpu::ComputePassTimestampWrites {
+                                    query_set: queries,
+                                    beginning_of_pass_write_index: write_begin.then_some(timing::query(self.span)),
+                                    end_of_pass_write_index: write_end.then_some(timing::query(self.span) + 1),
+                                }),
+                            });
                             let mut prepared_queue = None;
-                            for dispatch in sequence {
-                                dispatch.encode_metal_stage(&mut pass, dispatch.groups, specialized, &mut prepared_queue);
+                            for dispatch in dispatches.iter().filter(|d| d.path_position.unwrap().2 == band && (!d.color_only || color_enabled)) {
+                                let stage_specialized = dispatch.path_stage_specialized(specialized, path_ready_mask);
+                                dispatch.encode_metal_stage(&mut pass, dispatch.groups, stage_specialized, &mut prepared_queue);
                             }
                         }
-                        #[cfg(not(target_os="macos"))]
-                        {
-                        let groups=[&first.bind,first.material.as_ref().unwrap(),first.hits.as_ref().unwrap()];
-                        // One band's stages share one settings page (passes::path).
-                        let launches=sequence.inspect(|d|debug_assert!(d.bind==first.bind,"a native path sequence spans bind groups"))
-                            .map(|d|wgpu::hal::PathTraceLaunch {
-                            pipeline:d.trace.as_ref().unwrap().current(specialized).clone(),
-                            offset:d.dynamic_offset.unwrap(),dimensions:d.native_dispatch.unwrap_or(d.groups),
-                        }).collect();
-                        unsafe {encoder.trace_path_sequence(groups,launches);}
+                    }
+                } else {
+                    if begin && !separate_begin { stamp(encoder, timing::query(self.span)); }
+                    for dispatch in dispatches {
+                        if !dispatch.color_only || color_enabled { dispatch.encode_trace(encoder, dispatch.groups[1], specialized, path_ready_mask); }
+                    }
+                    if end { stamp(encoder, timing::query(self.span) + 1); }
+                }
+                return;
+            }
+            #[cfg(not(target_os="macos"))]
+            {
+                if dispatches.iter().all(|d|d.path_position.is_some()) {
+                    // Bands own disjoint pixels and path storage. Finish the sequence
+                    // for one band while its descriptors remain in scope.
+                    let bands=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2+1)).max().unwrap_or(0);
+                    let first_band=dispatches.iter().filter_map(|d|d.path_position.map(|p|p.2)).min().unwrap_or(0);
+                    for band in first_band..bands {
+                        let mut sequence=dispatches.iter().filter(|d|d.path_position.unwrap().2==band && (!d.color_only || color_enabled)).peekable();
+                        if let Some(&first)=sequence.peek() {
+                            let groups=[&first.bind,first.material.as_ref().unwrap(),first.hits.as_ref().unwrap()];
+                            // One band's stages share one settings page (passes::path).
+                            let launches=sequence.inspect(|d|debug_assert!(d.bind==first.bind,"a native path sequence spans bind groups"))
+                                .map(|d| d.path_trace_launch(d.groups, d.path_stage_specialized(specialized, path_ready_mask))).collect();
+                            unsafe {encoder.trace_path_sequence(groups,launches);}
                         }
                     }
+                } else {
+                    for dispatch in dispatches {
+                        if !dispatch.color_only || color_enabled {dispatch.encode_trace(encoder,dispatch.groups[1],specialized,path_ready_mask);}
+                    }
                 }
-            } else {
-                for dispatch in dispatches {
-                    if !dispatch.color_only || color_enabled {dispatch.encode_trace(encoder,dispatch.groups[1],specialized);}
-                }
+                if end {stamp(encoder,timing::query(self.span)+1);}
+                return;
             }
-            if end {stamp(encoder,timing::query(self.span)+1);}
-            return;
         }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(self.label),
@@ -1294,6 +1667,9 @@ pub(crate) enum Work {
     /// Encoded by its pass module over the view's or slot's prebuilt objects.
     Encode,
     Compute(Compute),
+    /// Adaptive path checkpoint reductions: run before any transport or
+    /// publication step of a sample, whether or not that sample starts a batch.
+    PathPilot(AdaptiveCheckpoints),
 }
 /// One recorded step of a view: built once when the view is created.
 pub(crate) struct Step {
@@ -1302,21 +1678,24 @@ pub(crate) struct Step {
     pub work: Work,
 }
 impl Step {
-    pub(crate) fn path_needs_resize(&self) -> bool {
-        let Work::Compute(work) = &self.work else { return false };
-        work.feedback.as_ref().is_some_and(|f| f.tiles.needs_resize())
-    }
     pub(crate) fn has_nested_path_spans(&self) -> bool {
         matches!(&self.work, Work::Compute(work) if work.nested_path)
     }
-    pub(crate) fn has_path_work(&self, sample: usize) -> bool {
+    #[cfg(test)]
+    pub(crate) fn path_stream_admission(&self) -> Option<(u32, bool)> {
+        let Work::Compute(work) = &self.work else { return None };
+        let stream = work.stream.as_ref()?;
+        Some((stream.capacity, stream.needs_refill))
+    }
+    pub(crate) fn direct_accumulate_batch(&self) -> Option<usize> {
+        let Work::Compute(work) = &self.work else { return None };
+        let feedback = work.feedback.as_ref()?;
+        (feedback.direct_accumulate && feedback.sample_batch > 1).then_some(feedback.sample_batch)
+    }
+    pub(crate) fn has_path_work(&self, sample: usize, nominal: bool) -> bool {
         let Work::Compute(work) = &self.work else { return true };
         let Some(feedback) = &work.feedback else { return true };
-        let (_, mode, _, _) = work.dispatches[0].path_position.unwrap();
-        // A shared timing interval needs both boundary writes for skipped tiles.
-        mode == 7 || (sample % feedback.sample_batch == 0
-            && (mode == 6 || work.begin != work.end || work.path_pilot.is_some()
-                || !feedback.state.lock().unwrap().skipping))
+        nominal || work.stream.is_none() || feedback.direct_accumulate || sample % feedback.sample_batch == 0
     }
     pub(crate) fn needs_interop(&self)->bool {
         matches!(&self.work,Work::Compute(work) if work.feedback.is_some())
@@ -1330,6 +1709,7 @@ impl Step {
         if self.pass==Pass::Reflections && view.decoupled.as_ref().is_some_and(|v|v.packets) {return 0;}
         let mask = |name| crate::timing::mask(name);
         match &self.work {
+            Work::PathPilot(_) => 0,
             Work::Compute(work) => mask(work.span),
             Work::Encode => match self.pass {
                 Pass::Deform => mask("deform"),
@@ -1358,7 +1738,10 @@ impl Step {
 }
 /// Collects the compute work pass modules build while a view is created.
 #[derive(Default)]
-pub(crate) struct Recorder(Vec<(Pass, Compute)>);
+pub(crate) struct Recorder {
+    steps: Vec<(Pass, Compute)>,
+    path_pilot: Option<AdaptiveCheckpoints>,
+}
 impl Recorder {
     pub(crate) fn compute(
         &mut self,
@@ -1368,19 +1751,18 @@ impl Recorder {
         output: bool,
         dispatches: Vec<Dispatch>,
     ) {
-        debug_assert!(pass.is_compute() && (matches!(pass, Pass::Compositor | Pass::Ao | Pass::Reflections | Pass::Path) || self.0.iter().all(|(p, _)| *p != pass)));
-        self.0.push((
+        debug_assert!(pass.is_compute() && (matches!(pass, Pass::Compositor | Pass::Ao | Pass::Reflections | Pass::Path) || self.steps.iter().all(|(p, _)| *p != pass)));
+        self.steps.push((
             pass,
             Compute {
                 label,
                 span,
                 output,
-                time_completed_tile: false,
                 separate: 0,
                 feedback:None,
-                path_pilot: None,
                 raster_work: None,
                 dispatches,
+                stream: None,
                 nested_path: false,
                 clear: Vec::new(),
                 marker: None,
@@ -1393,38 +1775,30 @@ impl Recorder {
         &mut self, pass: Pass, label: &'static str, span: &'static str, work: crate::raster_budget::Work,
     ) {
         self.compute(pass, label, span, false, Vec::new());
-        self.0.last_mut().unwrap().1.raster_work = Some(work);
+        self.steps.last_mut().unwrap().1.raster_work = Some(work);
     }
 
     pub(crate) fn feedback_last(&mut self, r:&crate::Renderer, feedback:Option<std::sync::Arc<PathFeedback>>) {
         if r.adapter_info.backend==wgpu::Backend::Metal {
-            self.0.last_mut().unwrap().1.marker=Some(r.timestamp_marker.get_or_init(||timing::Marker::new(r)).clone());
+            self.steps.last_mut().unwrap().1.marker=Some(r.timestamp_marker.get_or_init(||timing::Marker::new(r)).clone());
         }
-        self.0.last_mut().unwrap().1.feedback=feedback;
+        self.steps.last_mut().unwrap().1.feedback=feedback;
     }
-    pub(crate) fn time_completed_path_tile(&mut self) {
-        self.0.last_mut().unwrap().1.time_completed_tile = true;
-    }
-    pub(crate) fn staged_path_pilot(&mut self, dispatch: AdaptiveCheckpoints) {
-        // Reduce exactly the completed pilot exposure, before its next admission.
-        let (_, first) = self.0.iter_mut().rev().find(|(_, step)| {
-            matches!(step.dispatches.first().and_then(|d| d.path_position), Some((_, _, 0, true)))
-        }).expect("staged path reset");
-        first.path_pilot = Some(dispatch);
+    pub(crate) fn stream_last(&mut self, stream: StreamWavefront) {
+        self.steps.last_mut().unwrap().1.stream = Some(stream);
     }
     pub(crate) fn path_pilot(&mut self, dispatch: AdaptiveCheckpoints) {
-        let (pass, step) = self.0.last_mut().expect("recorded path step");
-        debug_assert_eq!(*pass, Pass::Path);
-        step.path_pilot = Some(dispatch);
+        debug_assert!(self.path_pilot.is_none(), "path pilot checkpoints already recorded");
+        self.path_pilot = Some(dispatch);
     }
     pub(crate) fn separate_last_every(&mut self,dispatches:usize) {
         assert!(dispatches>0);
-        self.0.last_mut().expect("recorded compute step").1.separate = dispatches;
+        self.steps.last_mut().expect("recorded compute step").1.separate = dispatches;
     }
     pub(crate) fn compositor(&mut self, stage: Pass, dispatches:Vec<Dispatch>, clear:Vec<wgpu::Buffer>, marker:Option<crate::timing::Marker>) {
         self.compute(stage,"compositor image pass","compositor",false,dispatches);
-        self.0.last_mut().unwrap().1.clear=clear;
-        self.0.last_mut().unwrap().1.marker=marker;
+        self.steps.last_mut().unwrap().1.clear=clear;
+        self.steps.last_mut().unwrap().1.marker=marker;
     }
 }
 
@@ -1766,26 +2140,31 @@ pub(crate) fn encode_view(
     step: &Step,
     r: &crate::Renderer,
     segments: &mut crate::command_finish::Segments,
+    path: Option<&crate::passes::path::Pipeline>,
 ) -> Result<()> {
     if step.pass==Pass::Reflections && f.decoupled.as_ref().is_some_and(|v|v.packets) {return Ok(());}
-    if let Work::Compute(work) = &step.work {
-        let budget = f.sample_budget();
-        if let Some(checkpoints) = &work.path_pilot
-            && let Some(minimum) = crate::passes::path::adaptive_pilot(budget)
-        {
-            if f.sample_index == minimum {
-                checkpoints.support.encode_packet(encoder, false);
-            }
-            if f.sample_index >= minimum && f.sample_index < budget
-                && f.sample_index % minimum == 0 && (f.sample_index / minimum).is_power_of_two() {
-                let round = (f.sample_index / minimum).ilog2() as usize;
-                checkpoints.reductions[round].encode_packet(encoder, false);
+    let split = step.separates();
+    if split { crate::command_finish::submission_boundary_labeled(r, encoder, segments, Some(&format!("before {:?}", step.pass))); }
+    match (&step.work, step.pass) {
+        (Work::PathPilot(checkpoints), Pass::Path) => {
+            let budget = f.sample_budget();
+            if !f.nominal_sample
+                && let Some(minimum) = crate::passes::path::adaptive_pilot(budget)
+            {
+                if f.sample_index == minimum {
+                    checkpoints.support.encode_packet(encoder, false);
+                }
+                if f.sample_index >= minimum
+                    && f.sample_index < budget
+                    && f.sample_index % minimum == 0
+                    && (f.sample_index / minimum).is_power_of_two()
+                {
+                    let round = (f.sample_index / minimum).ilog2() as usize;
+                    checkpoints.reductions[round].encode_packet(encoder, false);
+                }
             }
         }
-    }
-    let split = step.separates();
-    if split { crate::command_finish::submission_boundary(r, encoder, segments); }
-    match (&step.work, step.pass) {
+        (Work::PathPilot(_), pass) => unreachable!("{pass:?} is not a path pilot pass"),
         #[cfg(test)]
         (Work::Compute(work), Pass::Path) if r.test_gpu_segment_times.is_some() => {
             // The frame still resolves its ordinary span. Keep those endpoints
@@ -1797,7 +2176,7 @@ pub(crate) fn encode_view(
                 let queries=r.device.create_query_set(&wgpu::QuerySetDescriptor {label:Some("medium segment qualification"),ty:wgpu::QueryType::Timestamp,count:at+2});
                 let resolve=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("medium segment query resolve"),size:256,usage:wgpu::BufferUsages::QUERY_RESOLVE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
                 let readback=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("medium segment query readback"),size:16,usage:wgpu::BufferUsages::COPY_DST|wgpu::BufferUsages::MAP_READ,mapped_at_creation:false});
-                work.encode::<true>(encoder,&queries,&f.output_bind,f.color_enabled,!f.variants_pending(),index..index+1);
+                work.encode::<true>(encoder,&queries,&f.output_bind,f.color_enabled,!f.variants_pending(),f.path_ready_mask,index..index+1);
                 encoder.resolve_query_set(&queries,at..at+2,&resolve,0);
                 encoder.copy_buffer_to_buffer(&resolve,0,&readback,0,16);
                 let (submission,_)=segments.interop(r,encoder,"after medium segment qualification");
@@ -1815,145 +2194,273 @@ pub(crate) fn encode_view(
             }
             marker.encode(encoder,&f.queries,timing::query(work.span)+1);
         }
-        (Work::Compute(work), Pass::Path) if work.feedback.is_some() => {
+        (Work::Compute(work), Pass::Path) if work.feedback.is_some() && work.stream.is_some() => {
             let feedback = work.feedback.as_ref().unwrap();
+            let stream = work.stream.as_ref().unwrap();
             let first = &work.dispatches[0];
-            let (round, mode, index, starts_tile) = first.path_position.unwrap();
-            let mut state = feedback.state.lock().unwrap();
-            let transport = f.sample_index % feedback.sample_batch == 0;
-            let chunk = &feedback.tiles.chunks[index];
-            let tile_rays = || {
-                // The nominal control pass follows the beauty samples and traces
-                // one camera ray per pixel even after the beauty budget is spent.
-                let planes = if f.nominal_sample { 1 } else {
+            let transport = f.nominal_sample || feedback.direct_accumulate || f.sample_index % feedback.sample_batch == 0;
+            let stamp = |encoder: &mut wgpu::CommandEncoder, index| {
+                if let Some(marker) = &work.marker { marker.encode(encoder, &f.queries, index); }
+                else { encoder.write_timestamp(&f.queries, index); }
+            };
+            if work.begin { stamp(encoder, timing::query(work.span)); }
+            if transport && (!first.color_only || f.color_enabled) {
+                let planes = if f.nominal_sample { 1 } else if feedback.direct_accumulate {
+                    feedback.sample_batch.min(f.sample_count.saturating_sub(f.sample_index))
+                } else {
                     feedback.sample_batch.min(f.sample_budget().saturating_sub(f.sample_index))
                 };
-                chunk.rays(planes as u32)
-            };
-            if transport && starts_tile {
-                if index == 0 {
-                    state.covered = 0;
-                    if f.sample_index == 0 {
-                        state.worst_ms = [0.; 2]; state.largest = None; state.smaller = None;
-                        state.image_timed = false;
-                        state.since = Some(std::time::Instant::now());
+                let total_work = stream.pixel_count * planes as u64;
+                if total_work > 0 {
+                    let specialized = !f.variants_pending();
+                    let vm_mask = path.map_or(0, crate::passes::path::Pipeline::vm_stage_mask);
+                    let allow_vm_swap = !f.nominal_sample && f.sample_count > 1 && vm_mask != 0;
+                    let mut ready_mask = f.path_ready_mask;
+                    let vm_pending = |mask: u64| allow_vm_swap && (mask & vm_mask) != vm_mask;
+                    if !f.nominal_sample && let Some(photon) = &stream.photon {
+                        #[cfg(test)]
+                        if let Some(test) = &r.test_path_launches {
+                            let mut readback = feedback.readback.lock().unwrap();
+                            if readback.size() < 48 {
+                                *readback = PathFeedback::timing_readback(&r.device, 64);
+                            }
+                            test.lock().unwrap().copy_film_pixel(encoder, &readback, 16);
+                        }
+                        encode_path_band(encoder, &photon.init, f.color_enabled, specialized, ready_mask);
+                        #[cfg(test)]
+                        if let Some(test) = &r.test_path_launches {
+                            feedback.observe_test_launch(
+                                stream.header_offsets[0], None, true, encoder, r, segments, test,
+                            )?;
+                        }
+                        let max_photon_iters = stream.scheduled_rounds.max(1);
+                        let predicted = feedback.probe.0.lock().unwrap().photon_predicted_iters;
+                        let drained_iter = drive_photon_wavefront(max_photon_iters, predicted, |p_batch_start, target| {
+                            for p_iter in p_batch_start..target {
+                                if p_iter > p_batch_start {
+                                    segments.admit(r, encoder, 1.0);
+                                }
+                                let round_dispatches = if p_iter % 2 == 0 { &photon.even } else { &photon.odd };
+                                encode_path_band(encoder, round_dispatches, f.color_enabled, specialized, ready_mask);
+                            }
+                            if target >= max_photon_iters {
+                                return Ok(true);
+                            }
+                            feedback.queue_empty(stream.header_offsets[target % 2], encoder, r, segments)
+                        })?;
+                        feedback.probe.0.lock().unwrap().observe_photon_drain(drained_iter);
+                        if vm_pending(ready_mask) && let Some(path) = path {
+                            let next = path.ready_stage_mask();
+                            if (next & vm_mask) == vm_mask {
+                                ready_mask = next;
+                            }
+                        }
                     }
-                }
-                // Interleaved leaves sample the whole image, so any timed launch
-                // may size a block; contiguous leaves wait for one whole image.
-                let runs = chunk.starts_at(state.covered) && (chunk.is_leaf()
-                    || ((feedback.tiles.interleaved || state.image_timed) && {
-                    // Time the previous launch's last rounds before sizing a block
-                    // from its measured cost.
-                    segments.end_path_tile(r, encoder);
-                    if segments.has_path_intervals() {
-                        let costs = feedback.launch_costs(encoder, r, segments, &mut state)?;
-                        state.add_costs(costs, feedback.tiles.interleaved);
-                    }
-                    state.estimate(&feedback.tiles, tile_rays()).1 && test_admits(r, tile_rays())
-                }));
-                if runs { state.covered = chunk.end(); }
-                // An interleaved leaf past the last row covers no pixels.
-                state.skipping = !runs || tile_rays() == 0;
-                if !state.skipping {
-                    let rays = tile_rays();
-                    let ([primary, bounces], _) = state.estimate(&feedback.tiles, rays);
-                    state.bounce_ms = bounces;
-                    segments.begin_path_tile(r, encoder, &feedback.tiles.cost, primary / f64::from(rays), rays);
+                    feedback.clear_direct_buffers(encoder, f);
+                    encode_path_band(encoder, &work.dispatches, f.color_enabled, specialized, ready_mask);
                     #[cfg(test)]
-                    if let Some(test) = &r.test_path_launches {
-                        let mut observation = test.lock().unwrap();
-                        observation.rays.push(rays);
-                        observation.copy_film_pixel(encoder, &feedback.readback.lock().unwrap(), 16);
+                    if !f.nominal_sample && let Some(test) = &r.test_path_launches {
+                        {
+                            let mut observation = test.lock().unwrap();
+                            observation.rays.push(total_work.min(u64::from(stream.capacity)) as u32);
+                            observation.refilled |= stream.needs_refill;
+                            observation.dense_camera |= stream.first_even.is_some();
+                        }
+                        feedback.observe_test_launch(
+                            stream.header_offsets[0],
+                            stream.boundary_offsets.map(|b| b[0]),
+                            false,
+                            encoder, r, segments, test,
+                        )?;
+                    }
+                    if !stream.needs_refill && stream.scheduled_rounds <= ZERO_REFILL_NO_POLL_ROUNDS && !vm_pending(ready_mask) {
+                        let rounds = stream.scheduled_rounds.max(1);
+                        let iter_est_ms = (f64::from(stream.capacity) * 0.000005)
+                            .max(0.5)
+                            .min(crate::raster_budget::TARGET_MS * 0.5);
+                        for iter in 0..rounds {
+                            if iter > 0 {
+                                segments.admit(r, encoder, iter_est_ms);
+                            }
+                            let round_dispatches = if iter == 0 {
+                                stream.first_even.as_deref().unwrap_or(&stream.even)
+                            } else if iter % 2 == 0 {
+                                &stream.even
+                            } else {
+                                &stream.odd
+                            };
+                            let slice = if stream.profile.is_none() && iter + 1 == rounds && round_dispatches.len() > 1 {
+                                &round_dispatches[..round_dispatches.len() - 1]
+                            } else {
+                                round_dispatches
+                            };
+                            encode_stream_round(
+                                encoder, slice, iter, stream.profile, work.marker.as_ref(),
+                                f, r, segments, feedback, specialized, ready_mask,
+                            )?;
+                        }
+                        if !f.nominal_sample && let Some(catcher) = &stream.catcher {
+                            encode_path_band(encoder, &catcher.init, f.color_enabled, specialized, ready_mask);
+                            for c_iter in 0..rounds {
+                                if c_iter > 0 {
+                                    segments.admit(r, encoder, iter_est_ms);
+                                }
+                                let round_dispatches = if c_iter % 2 == 0 { &catcher.even } else { &catcher.odd };
+                                let slice = if stream.profile.is_none() && c_iter + 1 == rounds && round_dispatches.len() > 1 {
+                                    &round_dispatches[..round_dispatches.len() - 1]
+                                } else {
+                                    round_dispatches
+                                };
+                                encode_stream_round(
+                                    encoder, slice, c_iter, stream.profile, work.marker.as_ref(),
+                                    f, r, segments, feedback, specialized, ready_mask,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let adaptive_stage = stream.adaptive_pilot
+                            .map_or(0u32, |pilot| ((f.sample_index / pilot) as u32).min(2));
+                        let min_iters = total_work.div_ceil(u64::from(stream.capacity.max(1))).max(1) as usize;
+                        let (initial_check, mut iter_est_ms) = {
+                            let shared = feedback.probe.0.lock().unwrap();
+                            let predicted = if f.nominal_sample {
+                                // Nominal primary-hit controls terminate on bounce 0.
+                                min_iters.saturating_add(2)
+                            } else {
+                                shared.stream_predicted_iters
+                                    .filter(|&(w, stage, _)| w == total_work && stage == adaptive_stage)
+                                    .map(|(_, _, iters)| iters)
+                                    .unwrap_or_else(|| min_iters.saturating_add(min_iters / 2).saturating_add(10))
+                            };
+                            let est = shared.stream_iter_ms
+                                .unwrap_or_else(|| (f64::from(stream.capacity) * 0.00002).max(1.0))
+                                .min(crate::raster_budget::TARGET_MS * 0.5);
+                            (predicted, est)
+                        };
+                        let initial_check = if vm_pending(ready_mask) {
+                            initial_check.min(2)
+                        } else {
+                            initial_check
+                        };
+                        let mut wave_iter = 0usize;
+                        let drained_iter = drive_stream_wavefront_capped(
+                            total_work,
+                            stream.capacity,
+                            stream.scheduled_rounds,
+                            initial_check,
+                            |batch_start, target| {
+                                let wall_start = std::time::Instant::now();
+                                for iter in batch_start..target {
+                                    if iter > batch_start {
+                                        segments.admit(r, encoder, iter_est_ms);
+                                    }
+                                    let round_dispatches = if iter == 0 {
+                                        stream.first_even.as_deref().unwrap_or(&stream.even)
+                                    } else if wave_iter % 2 == 0 {
+                                        &stream.even
+                                    } else {
+                                        &stream.odd
+                                    };
+                                    encode_stream_round(
+                                        encoder, round_dispatches, iter, stream.profile, work.marker.as_ref(),
+                                        f, r, segments, feedback, specialized, ready_mask,
+                                    )?;
+                                    wave_iter += 1;
+                                }
+                                if !stream.needs_refill && stream.catcher.is_none() && target >= stream.scheduled_rounds {
+                                    return Ok((total_work, 0, None));
+                                }
+                                let (cursor, active, catcher_count) = feedback.stream_status(
+                                    stream, wave_iter % 2, total_work, encoder, r, segments,
+                                )?;
+                                let elapsed = wall_start.elapsed().as_secs_f64() * 1000.0;
+                                let round_ms = if target > batch_start {
+                                    elapsed / (target - batch_start) as f64
+                                } else {
+                                    iter_est_ms
+                                };
+                                let was_vm_pending = vm_pending(ready_mask);
+                                if was_vm_pending && let Some(path) = path {
+                                    let next = path.ready_stage_mask();
+                                    if (next & vm_mask) == vm_mask {
+                                        ready_mask = next;
+                                        iter_est_ms = (f64::from(stream.capacity) * 0.00002)
+                                            .max(1.0)
+                                            .min(crate::raster_budget::TARGET_MS * 0.5);
+                                    }
+                                }
+                                if !was_vm_pending && target > batch_start {
+                                    iter_est_ms = round_ms.clamp(0.1, crate::raster_budget::TARGET_MS * 0.5);
+                                    feedback.probe.0.lock().unwrap().stream_iter_ms = Some(iter_est_ms);
+                                }
+                                let max_step = vm_pending(ready_mask).then(|| vm_poll_rounds(round_ms));
+                                if !f.nominal_sample
+                                    && active == 0
+                                    && let Some(catcher) = &stream.catcher
+                                {
+                                    if catcher_count > 0 {
+                                        encode_path_band(encoder, &catcher.init, f.color_enabled, specialized, ready_mask);
+                                        let max_catcher_iters = stream.scheduled_rounds.max(1);
+                                        let c_pred = feedback.probe.0.lock().unwrap().catcher_predicted_iters;
+                                        let c_drained = drive_photon_wavefront(max_catcher_iters, c_pred, |c_batch_start, c_target| {
+                                            for c_iter in c_batch_start..c_target {
+                                                if c_iter > c_batch_start {
+                                                    segments.admit(r, encoder, iter_est_ms);
+                                                }
+                                                let round_dispatches = if c_iter % 2 == 0 { &catcher.even } else { &catcher.odd };
+                                                encode_stream_round(
+                                                    encoder, round_dispatches, c_iter, stream.profile, work.marker.as_ref(),
+                                                    f, r, segments, feedback, specialized, ready_mask,
+                                                )?;
+                                            }
+                                            if c_target >= max_catcher_iters {
+                                                return Ok(true);
+                                            }
+                                            feedback.queue_empty(stream.header_offsets[c_target % 2], encoder, r, segments)
+                                        })?;
+                                        feedback.probe.0.lock().unwrap().observe_catcher_drain(c_drained);
+                                    }
+                                    if stream.needs_refill && cursor < total_work && catcher_count > 0 {
+                                        encoder.clear_buffer(feedback.state(), catcher.dispatch_offset, Some(4));
+                                        encode_path_band(encoder, &catcher.resume, f.color_enabled, specialized, ready_mask);
+                                        wave_iter = 0;
+                                        let admitted = u64::from(catcher_count).min(total_work - cursor);
+                                        return Ok((cursor + admitted, admitted as u32, max_step));
+                                    }
+                                }
+                                Ok((cursor, active, max_step))
+                            },
+                        )?;
+                        if !f.nominal_sample {
+                            feedback.probe.0.lock().unwrap().stream_predicted_iters =
+                                Some((total_work, adaptive_stage, drained_iter));
+                        }
                     }
                 }
             }
-            if round == 0 && mode == 6 {
-                state.drained = false;
-                // A previous launch can predict where to look. Only this
-                // launch's own published width can authorize skipping work.
-                if starts_tile && index == 0 && f.sample_index == 0 {
-                    state.queue_probe = QueueProbe::default();
-                }
-                if transport && !state.skipping {
-                    state.queue_probe.observed_offset = None;
-                }
-            }
-            let closest = transport && !state.skipping && crate::passes::path::starts_closest_queue(mode)
-                && (!first.color_only || f.color_enabled);
-            // Time primary visibility apart from the bounces, and charge the
-            // bounces now: admission may give them their own submission, so a
-            // launch needs only each part, not their sum, to fit the budget.
-            if closest && round == 1 {
-                segments.end_path_tile(r, encoder);
-                segments.admit(r, encoder, state.bounce_ms);
-                segments.time_path_interval(r, encoder, &feedback.tiles.cost, tile_rays());
-            }
-            #[cfg(test)]
-            if closest && round == 1 && let Some(test) = &r.test_path_launches {
-                // Observe the camera producer for the admission test only.
-                let (buffer, header) = &feedback.bands[0];
-                let readback = feedback.readback.lock().unwrap();
-                encoder.copy_buffer_to_buffer(buffer, *header, &readback, 0, 4);
-                let mut observation = test.lock().unwrap();
-                observation.copy_film_pixel(encoder, &readback, 32);
-                let (submission, _) = segments.interop(r, encoder, "observe test camera width");
-                let (tx, rx) = std::sync::mpsc::channel();
-                readback.map_async(wgpu::MapMode::Read, .., move |status| { let _ = tx.send(status); });
-                r.wait(submission)?;
-                rx.recv()??;
-                let bytes = readback.get_mapped_range(..);
-                observation.published.push(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
-                if observation.film.is_some() {
-                    observation.film_pixels.push(bytemuck::pod_read_unaligned(&bytes[16..48]));
-                }
-                drop(bytes);
-                readback.unmap();
-            }
-            if closest && !state.drained {
-                let offset = feedback.queue_offset(first);
-                if state.queue_probe.should_confirm(round, offset) {
-                    state.drained = feedback.queue_empty(offset, encoder, r, segments)?;
-                    if !state.drained { state.queue_probe.observe(false); }
-                }
-            }
-            #[cfg(test)]
-            if closest && state.drained && let Some(test) = &r.test_path_launches {
-                test.lock().unwrap().skipped_rounds += 1;
-            }
-            if mode != 7 && (!transport || state.skipping || state.drained) {
-                if work.begin { timing::boundary(r, encoder, &f.queries, timing::query(work.span)); }
-                if work.end { timing::boundary(r, encoder, &f.queries, timing::query(work.span) + 1); }
-            } else if work.span.starts_with("profile stage ") {
-                work.profile_path_stage(encoder,f,r,segments,feedback)?;
-            } else {
-                work.encode::<false>(encoder, &f.queries, &f.output_bind, f.color_enabled,
-                                     !f.variants_pending(), 0..work.dispatches.len());
-            }
-            if work.time_completed_tile && transport && !state.skipping && (feedback.tiles.host_timed || !state.image_timed) {
-                // Collect the first contiguous image before sample completion clears
-                // its intervals. Older Metal curve traversal also times each tile.
-                segments.end_path_tile(r, encoder);
-                let costs = feedback.launch_costs(encoder, r, segments, &mut state)?;
-                state.complete_timed_tile(costs, &feedback.tiles);
-            }
+            if work.end { stamp(encoder, timing::query(work.span) + 1); }
+        }
+        (Work::Compute(work), Pass::Path) if work.feedback.is_some() => {
+            // Multi-sample batch publication (`publish_sample`, mode 7): runs on every sample.
+            work.encode::<false>(encoder, &f.queries, &f.output_bind, f.color_enabled,
+                                 !f.variants_pending(), f.path_ready_mask, 0..work.dispatches.len());
         }
         (Work::Compute(work), _) if work.raster_work.is_some() => {
             let at = timing::query(work.span);
             if work.begin { timing::boundary(r, encoder, &f.queries, at); }
             if f.color_enabled {
-                work.raster_work.as_ref().unwrap().encode(r, encoder, segments, work.label, !f.variants_pending());
+                work.raster_work.as_ref().unwrap().encode(r, encoder, segments, work.label, !f.variants_pending())?;
             }
             if work.end { timing::boundary(r, encoder, &f.queries, at + 1); }
         }
         (Work::Compute(work), _) if split && !work.dispatches.is_empty() => {
             for begin in (0..work.dispatches.len()).step_by(work.separate) {
                 if begin>0 {crate::command_finish::submission_boundary(r,encoder,segments);}
-                work.encode::<false>(encoder,&f.queries,&f.output_bind,f.color_enabled,!f.variants_pending(),begin..(begin+work.separate).min(work.dispatches.len()));
+                work.encode::<false>(encoder,&f.queries,&f.output_bind,f.color_enabled,!f.variants_pending(),f.path_ready_mask,begin..(begin+work.separate).min(work.dispatches.len()));
             }
         }
         (Work::Compute(work), _) => work.encode::<false>(encoder, &f.queries, &f.output_bind,
-            f.color_enabled, !f.variants_pending(), 0..work.dispatches.len()),
+            f.color_enabled, !f.variants_pending(), f.path_ready_mask, 0..work.dispatches.len()),
         (Work::Encode, Pass::Depth) => passes::depth::encode(encoder, f, r),
         (Work::Encode, Pass::Clusters) => passes::clusters::encode(encoder, f),
         (Work::Encode, Pass::Forward) => passes::forward::encode(encoder, f, r),
@@ -1961,6 +2468,8 @@ pub(crate) fn encode_view(
         (Work::Encode, Pass::Shade) => passes::decoupled::shade(encoder, f, r, segments)?,
         (Work::Encode, Pass::Refraction) => passes::decoupled::refraction(encoder, f, r, segments)?,
         (Work::Encode, Pass::AovResolve) => {if let Some(resolve)=&f.aov_resolve {resolve.encode(encoder);}},
+        (Work::Encode, Pass::CryptoAccumulate) => {if let Some(crypto)=&f.crypto {crypto.encode_accumulate(encoder, f.sample_index == 0);}},
+        (Work::Encode, Pass::CryptoResolve) => {if let Some(crypto)=&f.crypto {crypto.encode_resolve(encoder);}},
 
         (Work::Encode, Pass::SubsurfaceCompose) => passes::subsurface::compose(encoder, f),
         (Work::Encode, Pass::TransparentControls) => {
@@ -1968,216 +2477,49 @@ pub(crate) fn encode_view(
         }
         (Work::Encode, pass) => unreachable!("{pass:?} is not a view raster pass"),
     }
-    if split { crate::command_finish::submission_boundary(r, encoder, segments); }
+    if split { crate::command_finish::submission_boundary_labeled(r, encoder, segments, Some(&format!("after {:?}", step.pass))); }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn queue_drain_confirmation_needs_a_completed_empty_observation() {
-        let mut probe = super::QueueProbe::default();
-        assert!(!probe.should_confirm(2, 64));
-        assert_eq!(probe.observed_offset.take(), Some(64));
-        probe.observe(false);
-        assert!(!probe.should_confirm(2, 128));
-        assert!(!probe.should_confirm(4, 192));
-        assert_eq!(probe.observed_offset.take(), Some(192));
-        probe.observe(true);
-        assert!(probe.should_confirm(4, 256));
-        // A larger launch can continue past the depth that drained a leaf.
-        probe.observe(false);
-        assert!(!probe.should_confirm(8, 320));
-        assert_eq!(probe.observed_offset, Some(320));
+    fn photon_wavefront_check_schedule_drains_synchronously() {
+        // Cold pass starts at round 1 so single-bounce scenes drain immediately,
+        // stepping +1 through shallow bounces and widening for deeper tails.
+        assert_eq!(super::next_photon_check(0, None, 22), 1);
+        assert_eq!(super::next_photon_check(1, None, 22), 2);
+        assert_eq!(super::next_photon_check(4, None, 22), 5);
+        assert_eq!(super::next_photon_check(6, None, 22), 8);
+        assert_eq!(super::next_photon_check(10, None, 22), 14);
+        assert_eq!(super::next_photon_check(20, None, 22), 22);
+        // Warm pass jumps directly to the learned round.
+        assert_eq!(super::next_photon_check(0, Some(4), 22), 4);
+        assert_eq!(super::next_photon_check(4, Some(4), 22), 5);
+        // Synchronous photon drain: even after repeated short batches, a longer
+        // third batch must finish all remaining photon rounds before returning.
+        let mut state = super::SharedPathProbeState::default();
+        for &(actual_drain, expected_checks) in &[(1usize, 1usize), (1, 1), (6, 6), (6, 1), (22, 5), (22, 0)] {
+            let mut executed = 0usize;
+            let mut sync_checks = 0usize;
+            let drained = super::drive_photon_wavefront(22, state.photon_predicted_iters, |start, target| {
+                assert_eq!(start, executed, "photon rounds must advance contiguously");
+                executed = target;
+                if target >= 22 {
+                    return Ok(true);
+                }
+                sync_checks += 1;
+                Ok(executed >= actual_drain)
+            }).unwrap();
+            assert_eq!(executed, drained);
+            assert!(drained >= actual_drain, "current photon batch stopped at {drained} < {actual_drain}");
+            assert_eq!(sync_checks, expected_checks, "actual_drain={actual_drain}");
+            state.observe_photon_drain(drained);
+        }
+        assert_eq!(state.photon_predicted_iters, Some(22));
     }
 
     use super::*;
-    #[test]
-    #[ignore = "requires a GPU and pinned Slang"]
-    fn refused_bounce_query_charges_the_launch() -> Result<()> {
-        use crate::raster_budget::{Budget, QUERY_PAIRS, REFUSE_NEXT_QUERY_PAGE, TARGET_MS};
-        let r = crate::test_renderer()?;
-        let tiles = crate::passes::path::TileBudget::cold_interleaved_for_tests();
-        let feedback = PathFeedback::new(&r.device, vec![], 0, 1, tiles);
-        let mut segments = crate::command_finish::Segments::default();
-        let mut encoder = segments.encoder(&r, None);
-        let budget = Budget::default();
-        // Leave the last pair on the page for primary visibility.
-        for _ in 1..QUERY_PAIRS {
-            segments.time_path_interval(&r, &mut encoder, &budget, 8);
-            segments.end_path_tile(&r, &mut encoder);
-        }
-        segments.take_path_intervals();
-        segments.begin_path_tile(&r, &mut encoder, &budget, 0., 8);
-        segments.end_path_tile(&r, &mut encoder);
-        REFUSE_NEXT_QUERY_PAGE.set(true);
-        segments.time_path_interval(&r, &mut encoder, &budget, 8);
-        assert!(!REFUSE_NEXT_QUERY_PAGE.get());
-        let mut observed = PathFeedbackState { since: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)), ..Default::default() };
-        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut observed)?;
-        assert_eq!(costs.len(), 2);
-        let mut state = PathFeedbackState::default();
-        state.add_costs(costs, true);
-        let (estimate, fits) = state.estimate(&feedback.tiles, 16);
-        assert!(estimate[1] > TARGET_MS && !fits, "estimate {estimate:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn live_path_cost_sums_launches_and_follows_the_latest_sizes() {
-        let timed = |launch, rays, ms| Some(TimedLaunch { launch, rays, ms });
-        // Launch 1 (8 rays) arrives in two readbacks: its first interval is
-        // primary visibility, the rest its bounces.
-        let mut state = PathFeedbackState::default();
-        state.add_costs(vec![(1, 8, 0.25), (1, 8, 0.25)], true);
-        state.add_costs(vec![(1, 8, 0.5)], true);
-        assert_eq!((state.largest, state.smaller), (timed(1, 8, [2., 6.]), None));
-        // An equal launch replaces it, cheaper or not; a larger one keeps it as the smaller size.
-        state.add_costs(vec![(2, 8, 0.125), (2, 8, 0.125)], true);
-        assert_eq!((state.largest, state.smaller), (timed(2, 8, [1., 1.]), None));
-        state.add_costs(vec![(3, 16, 0.125), (3, 16, 0.0625)], true);
-        assert_eq!((state.largest, state.smaller), (timed(3, 16, [2., 1.]), timed(2, 8, [1., 1.])));
-        // A smaller launch replaces the smaller size only.
-        state.add_costs(vec![(4, 4, 0.25)], true);
-        assert_eq!((state.largest, state.smaller), (timed(3, 16, [2., 1.]), timed(4, 4, [1., 0.])));
-        assert_eq!(state.worst_ms, [0.25, 0.75]);
-    }
-
-    #[test]
-    fn live_path_intervals_charge_the_full_bound_for_inconsistent_timestamps() {
-        assert_eq!(charge_intervals(vec![(1, 4, Some(30.)), (1, 8, None)], 20.), vec![(1, 4, 5.), (1, 8, 2.5)]);
-        assert_eq!(charge_intervals(vec![(1, 4, Some(12.)), (1, 8, Some(10.)), (1, 4, None)], 20.),
-            vec![(1, 4, 5.), (1, 8, 2.5), (1, 4, 5.)]);
-    }
-
-    #[test]
-    fn live_path_intervals_charge_the_remainder_for_unreadable_timestamps() {
-        // An unreadable pair (zero, reversed or unresolved) costs the bound
-        // less the pairs that read, not an infinite cost that stops growth.
-        assert_eq!(charge_intervals(vec![(1, 4, None), (1, 4, Some(2.))], 10.), vec![(1, 4, 2.), (1, 4, 0.5)]);
-        assert_eq!(charge_intervals(vec![(2, 8, Some(f64::NAN)), (2, 0, None)], 4.), vec![(2, 8, 0.5), (2, 0, 0.)]);
-        assert_eq!(charge_intervals(vec![(3, 2, None)], 1.)[0].2, 0.5);
-    }
-
-    #[test]
-    fn cold_contiguous_image_charges_bounces_before_next_sample() {
-        let tiles = crate::passes::path::TileBudget::cold_narrow_for_tests(2);
-        let mut state = PathFeedbackState::default();
-        let whole = tiles.chunks[0].rays(1);
-        assert_eq!(whole, 128);
-        let mut pending = Vec::new();
-        for (index, chunk) in tiles.chunks.iter().enumerate() {
-            if !chunk.is_leaf() { continue; }
-            let rays = chunk.rays(1);
-            state.covered = chunk.end();
-            pending.extend([(state.covered, rays, 0.01), (state.covered, rays, 4.)]);
-            if tiles.closes_contiguous_image(index) {
-                state.complete_timed_tile(std::mem::take(&mut pending), &tiles);
-            }
-        }
-        // Sample completion discards unresolved pairs. Sample two starts
-        // with the same whole-image candidate, now subject to measured cost.
-        pending.clear();
-        state.covered = 0;
-        assert!(tiles.chunks[0].starts_at(state.covered) && state.image_timed);
-        let ([primary, bounce], fits) = state.estimate(&tiles, whole);
-        assert!(primary < crate::raster_budget::TARGET_MS);
-        assert_eq!(bounce, 512.);
-        assert!(!fits);
-    }
-
-    #[test]
-    fn first_contiguous_image_reads_every_interval_before_admitting_the_whole_image() {
-        use crate::raster_budget::TARGET_MS;
-        // Ten leaves: twenty readable intervals in the first image's readback.
-        let tiles = crate::passes::path::TileBudget::cold_narrow_for_tests(5);
-        let whole = tiles.chunks[0].rays(1);
-        assert_eq!((tiles.leaves, whole), (10, 320));
-        // Timestamps tick in nanoseconds; the host waited a second for the image.
-        let first_image = |bounce_ns: &dyn Fn(u32) -> u64| {
-            let mut state = PathFeedbackState::default();
-            let (mut intervals, mut ticks, mut now) = (Vec::new(), Vec::new(), 1);
-            for (index, chunk) in tiles.chunks.iter().enumerate() {
-                if !chunk.is_leaf() || chunk.end() > tiles.leaves { continue; }
-                state.covered = chunk.end();
-                for ns in [10_000, bounce_ns(chunk.end())] {
-                    intervals.push((chunk.end(), chunk.rays(1), true));
-                    ticks.extend([now, now + ns]);
-                    now += ns;
-                }
-                if tiles.closes_contiguous_image(index) {
-                    let read = read_intervals(std::mem::take(&mut intervals), &std::mem::take(&mut ticks), 1.);
-                    assert_eq!(read.len(), 20);
-                    assert!(read.iter().all(|(_, _, ms)| ms.is_some()), "{read:?}");
-                    state.complete_timed_tile(charge_intervals(read, 1000.), &tiles);
-                }
-            }
-            assert!(state.image_timed);
-            state.estimate(&tiles, whole)
-        };
-        // Ten microseconds per interval: the whole image is affordable.
-        let ([primary, bounce], fits) = first_image(&|_| 10_000);
-        assert!(fits && primary < 1. && bounce < 1., "{primary} {bounce}");
-        // One measured bounce of 100 ms for 32 rays still vetoes it.
-        let ([_, bounce], fits) = first_image(&|leaf| if leaf == 7 { 100_000_000 } else { 10_000 });
-        assert!(!fits && bounce > TARGET_MS, "{bounce}");
-    }
-
-    #[test]
-    #[ignore = "requires a GPU and pinned Slang"]
-    fn first_contiguous_image_resolves_more_than_eight_pairs() -> Result<()> {
-        use crate::raster_budget::Budget;
-        let r = crate::test_renderer()?;
-        let tiles = crate::passes::path::TileBudget::cold_narrow_for_tests(5);
-        let whole = tiles.chunks[0].rays(1);
-        let feedback = PathFeedback::new(&r.device, vec![], 0, 1, tiles);
-        let mut segments = crate::command_finish::Segments::default();
-        let mut encoder = segments.encoder(&r, None);
-        let budget = Budget::default();
-        // Each leaf times primary visibility, then its bounces, as a launch does.
-        for _ in 0..feedback.tiles.leaves {
-            segments.begin_path_tile(&r, &mut encoder, &budget, 0., 32);
-            segments.end_path_tile(&r, &mut encoder);
-            segments.time_path_interval(&r, &mut encoder, &budget, 32);
-        }
-        segments.end_path_tile(&r, &mut encoder);
-        // A host bound of a second: an unread pair would be charged nearly all of it.
-        let mut observed = PathFeedbackState { since: Some(std::time::Instant::now() - std::time::Duration::from_secs(1)), ..Default::default() };
-        let costs = feedback.launch_costs(&mut encoder, &r, &mut segments, &mut observed)?;
-        assert_eq!(costs.len(), 20);
-        assert!(costs.iter().all(|&(_, rays, ms)| rays == 32 && ms * 32. < 100.), "{costs:?}");
-        let mut state = PathFeedbackState { covered: feedback.tiles.leaves, ..Default::default() };
-        state.complete_timed_tile(costs, &feedback.tiles);
-        let (estimate, fits) = state.estimate(&feedback.tiles, whole);
-        assert!(state.image_timed && fits, "{estimate:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn live_path_estimate_follows_the_secant_within_a_bounded_extrapolation() {
-        use crate::passes::path::COLD_RAY_MS;
-        let target = crate::raster_budget::TARGET_MS;
-        let tiles = crate::passes::path::TileBudget::cold_interleaved_for_tests();
-        let mut state = PathFeedbackState::default();
-        // Cold: the cold cost per ray, no bounce charge.
-        assert_eq!(state.estimate(&tiles, 1000), ([1000. * COLD_RAY_MS, 0.], true));
-        // One size timed: proportional to rays.
-        state.largest = Some(TimedLaunch { launch: 1, rays: 10_000, ms: [3., 1.] });
-        assert_eq!(state.estimate(&tiles, 20_000), ([6., 2.], true));
-        assert!(!state.estimate(&tiles, 2_000_000).1);
-        // Two sizes: a fixed per-launch cost no longer scales, so the rest of
-        // a 1080p image fits after two small launches.
-        state.smaller = Some(TimedLaunch { launch: 0, rays: 5_000, ms: [2.5, 0.75] });
-        let (estimate, fits) = state.estimate(&tiles, 2_000_000);
-        assert!(fits && (estimate[0] - (3. + 1e-4 * 1_990_000.)).abs() < 1e-9);
-        // A flat secant never goes past the bounded proportional cost.
-        state.smaller = Some(TimedLaunch { launch: 0, rays: 5_000, ms: [3., 1.] });
-        assert!(state.estimate(&tiles, 3_990_000).1);
-        assert!(!state.estimate(&tiles, (EXTRAPOLATION_LIMIT * target / 3. * 10_000.) as u32 + 10_000).1);
-        // A shrinking secant never charges less than nothing.
-        state.smaller = Some(TimedLaunch { launch: 0, rays: 5_000, ms: [4., 2.] });
-        assert_eq!(state.estimate(&tiles, 20_000).0, [3., 1.]);
-    }
 
     #[test]
     fn recording_failure_survives_transient_eviction() -> Result<()> {
@@ -2285,7 +2627,7 @@ mod tests {
                     decoupled: !effects.path, exposure_samples: 1, visibility_samples: 1,
                     screen_refraction: false, draws: Vec::new(), casters: Default::default(),
                     transparent: false, deform: false, rays: effects.path, cluster: false,
-                    samples: 1, aovs: outputs.aovs,
+                    samples: 1, aovs: outputs.aovs, crypto: outputs.crypto,
                 };
                 let graph = Graph::new(&plan, true)
                     .unwrap_or_else(|error| panic!("effects={flags}, outputs={bits}: {error}"));
@@ -2306,7 +2648,7 @@ mod tests {
             effects: Default::default(),
             draws: Vec::new(), casters: Default::default(), transparent: false,
             deform: false, rays: false, cluster: false,
-            samples: 1, aovs: false,
+            samples: 1, aovs: false, crypto: false,
         };
         let graph = Graph::new(&plan, true).unwrap();
         let index = |graph: &Graph, pass| graph.order.iter().position(|p| p.pass == pass).unwrap();
@@ -2352,7 +2694,7 @@ mod tests {
             effects: crate::plan::EffectPlan { studio_contact: true, ..Default::default() },
             decoupled: true, exposure_samples: 1, visibility_samples: 1, screen_refraction: false,
             draws: Vec::new(), casters: Default::default(), transparent: false,
-            deform: false, rays: false, cluster: false, samples: 1, aovs: false,
+            deform: false, rays: false, cluster: false, samples: 1, aovs: false, crypto: false,
         };
         for compositor in [false, true] {
             plan.effects.compositor = compositor;
@@ -2372,7 +2714,7 @@ mod tests {
             effects:crate::plan::EffectPlan {compositor:true,outputs:Some(crate::compositor::Dependencies {color:true,..Default::default()}),..Default::default()},
             decoupled:true,exposure_samples:1,visibility_samples:1,screen_refraction:false,
             draws:Vec::new(),casters:Default::default(),transparent:false,
-            deform:false,rays:false,cluster:false,samples:1,aovs:false,
+            deform:false,rays:false,cluster:false,samples:1,aovs:false,crypto:false,
         };
         let graph=Graph::new(&plan,true).unwrap();
         assert_eq!(graph.passes(),vec![Pass::Compositor,Pass::Resolve,Pass::Readback]);
@@ -2398,8 +2740,14 @@ mod tests {
         plan.effects.denoise=false;
         plan.effects.outputs=Some(crate::compositor::Dependencies {depth:true,..Default::default()});
         let graph=Graph::new(&plan,true).unwrap();
-        assert!(graph.runs(Pass::Depth) && graph.runs(Pass::Resolve));
-        assert!(!graph.runs(Pass::Path));
+        assert!(graph.runs(Pass::Path) && graph.runs(Pass::Resolve));
+        assert!(!graph.runs(Pass::Depth) && !graph.runs(Pass::Forward) && !graph.runs(Pass::Controls));
+        plan.effects.denoise=true;
+        plan.effects.outputs=Some(crate::compositor::Dependencies {color:true,beauty:true,depth:true,ids:true,motion:true,..Default::default()});
+        let graph=Graph::new(&plan,true).unwrap();
+        assert!(graph.runs(Pass::Path) && graph.runs(Pass::Denoise) && graph.runs(Pass::Resolve));
+        assert!(!graph.runs(Pass::Depth) && !graph.runs(Pass::Forward) && !graph.runs(Pass::TransparentControls) && !graph.runs(Pass::Controls));
+        plan.effects.denoise=false;
         plan.effects.outputs=Some(crate::compositor::Dependencies {aovs:true,aov_output:true,..Default::default()});
         plan.aovs=true;
         let graph=Graph::new(&plan,true).unwrap();
@@ -2422,7 +2770,7 @@ mod tests {
                     },
                     decoupled:!path, exposure_samples:1, visibility_samples:1, screen_refraction:false,
                     draws:Vec::new(), casters:Default::default(), transparent:false,
-                    deform:true, rays:true, cluster:false, samples:1, aovs:false,
+                    deform:true, rays:true, cluster:false, samples:1, aovs:false, crypto:false,
                 };
                 let graph=Graph::new(&plan,true).unwrap();
                 let passes=graph.passes();
@@ -2462,7 +2810,7 @@ mod tests {
             effects: crate::plan::EffectPlan { fibre: true, ..Default::default() },
             draws: Vec::new(), casters: Default::default(), transparent: true,
             deform: false, rays: false, cluster: false,
-            samples: 1, aovs: false,
+            samples: 1, aovs: false, crypto: false,
         };
         let graph = Graph::new(&plan, true).unwrap();
         let fibre = graph.order.iter().position(|p| p.pass == Pass::Fibre)
@@ -2480,7 +2828,7 @@ mod tests {
                 effects: crate::plan::EffectPlan { probes, image_feedback: image_feedback && probes, ..Default::default() },
                 draws: Vec::new(), casters: Default::default(),
                 transparent: false, deform: false,
-                rays: probes, cluster: true, samples: 2, aovs: false,
+                rays: probes, cluster: true, samples: 2, aovs: false, crypto: false,
             };
             let graph = Graph::new(&plan, true).unwrap();
             let index = |p| graph.order.iter().position(|s| s.pass == p);
@@ -2510,7 +2858,7 @@ mod tests {
                         effects: crate::plan::EffectPlan { path, ..Default::default() },
                         draws: Vec::new(), casters: Default::default(),
                         transparent: screen_refraction, deform: false,
-                        rays: path, cluster, samples: 2, aovs: false,
+                        rays: path, cluster, samples: 2, aovs: false, crypto: false,
                     };
                     let graph = Graph::new(&plan, true).unwrap();
                     let index = |p| graph.order.iter().position(|s| s.pass == p);
@@ -2556,6 +2904,7 @@ mod tests {
             cluster: false,
             samples: 4,
             aovs: false,
+            crypto: false,
         };
         let graph = Graph::new(&plan, true).unwrap();
         let index = |p| graph.order.iter().position(|s| s.pass == p).unwrap();
@@ -2567,14 +2916,14 @@ mod tests {
     fn query_controls_retain_acceleration_without_beauty() {
         for trace in [false,true] {
             let plan=crate::plan::ScenePlan {
-                decoupled:false,exposure_samples:1,visibility_samples:1,screen_refraction:false,
-                effects:crate::plan::EffectPlan {path:true,trace,..Default::default()},
+                decoupled:true,exposure_samples:1,visibility_samples:1,screen_refraction:false,
+                effects:crate::plan::EffectPlan {path:false,trace,..Default::default()},
                 draws:Vec::new(),casters:Default::default(),transparent:false,
-                deform:false,rays:true,cluster:false,samples:1,aovs:false,
+                deform:false,rays:true,cluster:false,samples:1,aovs:false,crypto:false,
             };
             let outputs=crate::compositor::Dependencies {normals:true,..Default::default()};
             let graph=Graph::for_outputs(&plan,true,Some(outputs)).unwrap();
-            assert!(!graph.runs(Pass::Path));
+            assert!(!graph.runs(Pass::Path) && !graph.runs(Pass::Shade));
             let mut declared=Builder::default();declare(&mut declared,&plan);
             for pass in [Pass::Depth,Pass::Forward,Pass::TransparentControls] {
                 let node=declared.0.iter().find(|node|node.pass==pass).unwrap();
@@ -2614,5 +2963,509 @@ mod tests {
         let colour = Graph::compile(build(), &[VIEW_COLOUR]).unwrap();
         assert_eq!(passes(&colour), [Rays, Forward, Resolve]);
         assert!(!colour.reads("packed PNG pixels"));
+    }
+
+    #[test]
+    fn path_pilot_precedes_transport_and_runs_on_every_sample() -> Result<()> {
+        let r = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        let layout = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pilot test"),
+            entries: &[],
+        });
+        let pipeline_layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pilot test"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let module = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pilot test"),
+            source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+        });
+        let pipeline = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pilot test"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pilot test"),
+            layout: &layout,
+            entries: &[],
+        });
+        let dummy = || Dispatch::new(&pipeline, bind.clone(), [1, 1, 1]);
+        let plan = crate::plan::ScenePlan {
+            decoupled: false,
+            exposure_samples: 32,
+            visibility_samples: 1,
+            screen_refraction: false,
+            effects: crate::plan::EffectPlan { path: true, ..Default::default() },
+            draws: Vec::new(),
+            casters: Default::default(),
+            transparent: false,
+            deform: false,
+            rays: true,
+            cluster: false,
+            samples: 32,
+            aovs: false,
+            crypto: false,
+        };
+        let graph = Graph::new(&plan, true)?;
+        let feedback = std::sync::Arc::new(PathFeedback::new(&r.device, None, 0, 16, Default::default()));
+        let mut recorder = Recorder::default();
+        recorder.compute(
+            Pass::Path,
+            "queue round 0",
+            "queue round 0",
+            false,
+            vec![
+                dummy().at_path_stage(0, 6, 0, true),
+                dummy().at_path_stage(0, 1, 0, true),
+            ],
+        );
+        recorder.feedback_last(&r, Some(feedback.clone()));
+        recorder.stream_last(StreamWavefront {
+            photon: None,
+            catcher: None,
+            first_even: None,
+            even: vec![],
+            odd: vec![],
+            needs_refill: false,
+            capacity: 1,
+            pixel_count: 1,
+            scheduled_rounds: 1,
+            adaptive_pilot: None,
+            cursor_offset: 0,
+            header_offsets: [0, 0],
+            boundary_offsets: None,
+            profile: None,
+        });
+        recorder.compute(
+            Pass::Path,
+            "check terminations",
+            "check terminations",
+            false,
+            vec![dummy().at_path_stage(0, 7, 0, false)],
+        );
+        recorder.feedback_last(&r, Some(feedback));
+        recorder.path_pilot(AdaptiveCheckpoints {
+            support: dummy(),
+            reductions: vec![dummy()],
+        });
+
+        let steps = graph.record(true, recorder)?;
+        let path_steps: Vec<&Step> = steps.iter().filter(|s| s.pass == Pass::Path).collect();
+        assert_eq!(path_steps.len(), 3, "pilot + transport + publish");
+        assert!(matches!(path_steps[0].work, Work::PathPilot(_)));
+        assert!(matches!(path_steps[1].work, Work::Compute(_)));
+        assert!(matches!(path_steps[2].work, Work::Compute(_)));
+
+        // Transport sample (checkpoint on batch boundary, e.g. sample 16 with batch 16):
+        // PathPilot must precede start_camera (mode 1) and run on the sample.
+        assert!(path_steps[0].has_path_work(16, false));
+        assert!(path_steps[1].has_path_work(16, false));
+        assert!(path_steps[2].has_path_work(16, false));
+        // Non-transport sample (checkpoint inside a batch, e.g. sample 17 or sample 16 with batch 32):
+        // transport is skipped, while PathPilot still runs before publish_sample (mode 7).
+        assert!(path_steps[0].has_path_work(17, false));
+        assert!(!path_steps[1].has_path_work(17, false));
+        assert!(path_steps[1].has_path_work(17, true));
+        assert!(path_steps[2].has_path_work(17, false));
+        assert!(!path_steps[0].has_nested_path_spans());
+        assert!(!path_steps[0].needs_interop());
+        Ok(())
+    }
+
+    /// Exact scheduling model of `path_stages.slang` streaming wavefront refill:
+    /// `reset_all` refills whenever `cursor < total_work && next_active <= capacity >> 2`,
+    /// filling every inactive slot sequentially from `cursor`.
+    struct MockStreamGpu {
+        slots: Vec<usize>,
+        total_work: u64,
+        cursor: u64,
+        completed: u64,
+        refills: usize,
+        round: usize,
+        lifetime_for: Box<dyn FnMut(usize, usize, usize) -> usize>,
+    }
+
+    impl MockStreamGpu {
+        fn new(
+            total_work: u64,
+            capacity: u32,
+            mut lifetime_for: impl FnMut(usize, usize, usize) -> usize + 'static,
+        ) -> Self {
+            let cap = capacity as usize;
+            let initial = total_work.min(u64::from(capacity)) as usize;
+            let mut slots = vec![0usize; cap];
+            for (rank, slot) in slots.iter_mut().take(initial).enumerate() {
+                *slot = lifetime_for(0, rank, initial);
+            }
+            Self {
+                slots,
+                total_work,
+                cursor: initial as u64,
+                completed: 0,
+                refills: 0,
+                round: 0,
+                lifetime_for: Box::new(lifetime_for),
+            }
+        }
+
+        fn active(&self) -> u32 {
+            self.slots.iter().filter(|&&rem| rem > 0).count() as u32
+        }
+
+        fn step_to(&mut self, target: usize) -> (u64, u32) {
+            assert!(target > self.round, "batches must advance at least one round");
+            let cap = self.slots.len();
+            let threshold = cap >> 2;
+            while self.round < target {
+                for rem in &mut self.slots {
+                    if *rem > 0 {
+                        *rem -= 1;
+                        if *rem == 0 {
+                            self.completed += 1;
+                        }
+                    }
+                }
+                let next_active = self.slots.iter().filter(|&&rem| rem > 0).count();
+                if self.cursor < self.total_work && next_active <= threshold {
+                    self.refills += 1;
+                    let dead = cap - next_active;
+                    let admit = ((self.total_work - self.cursor) as usize).min(dead);
+                    let mut rank = 0usize;
+                    for rem in &mut self.slots {
+                        if *rem == 0 && self.cursor < self.total_work {
+                            *rem = (self.lifetime_for)(self.refills, rank, admit);
+                            self.cursor += 1;
+                            rank += 1;
+                        }
+                    }
+                }
+                self.round += 1;
+            }
+            (self.cursor, self.active())
+        }
+    }
+
+    #[test]
+    fn stream_wavefront_staggered_lifetimes_drains_past_full_pool_cap() -> Result<()> {
+        // Counterexample from #6136: R=10, total_work=16*capacity. In every cohort,
+        // capacity/4 paths survive 10 rounds and the rest survive 9 rounds, so each
+        // refill admits only 3/4 of capacity every 9 rounds. At the old cap of
+        // (16 + 1) * 10 = 170 rounds, only 18 refills (14.5 pools) have been admitted.
+        for capacity in [64u32, 100u32] {
+            let r = 10usize;
+            let total_work = 16 * u64::from(capacity);
+            let old_cap = (total_work.div_ceil(u64::from(capacity)) as usize + 1) * r;
+            let long_survivors = (capacity >> 2) as usize;
+            let mut probe_gpu = MockStreamGpu::new(total_work, capacity, move |_cohort, rank, _admit| {
+                if rank < long_survivors { r } else { r - 1 }
+            });
+            let (cursor_at_old_cap, active_at_old_cap) = probe_gpu.step_to(old_cap);
+            assert!(
+                cursor_at_old_cap < total_work && active_at_old_cap > 0,
+                "counterexample must still have unprocessed work at old cap {old_cap}: \
+                 cursor={cursor_at_old_cap}/{total_work}, active={active_at_old_cap}"
+            );
+
+            let mut gpu = MockStreamGpu::new(total_work, capacity, move |_cohort, rank, _admit| {
+                if rank < long_survivors { r } else { r - 1 }
+            });
+            let min_iters = total_work.div_ceil(u64::from(capacity)).max(1) as usize;
+            let drained_iter = drive_stream_wavefront(
+                total_work,
+                capacity,
+                r,
+                min_iters * 3 + 10,
+                |_start, target| Ok(gpu.step_to(target)),
+            )?;
+            assert!(drained_iter > old_cap, "must run past old cap {old_cap}, got {drained_iter}");
+            assert_eq!(gpu.cursor, total_work);
+            assert_eq!(gpu.completed, total_work);
+            assert_eq!(gpu.active(), 0);
+            assert_eq!(gpu.refills, 20);
+        }
+
+        // Non-multiples of 4, tiny capacities, single-pool batches, and 40-pool runs.
+        for &(capacity, total_work, r) in &[
+            (1u32, 12u64, 5usize),
+            (2, 15, 6),
+            (3, 25, 7),
+            (4, 100, 10),
+            (5, 130, 8),
+            (7, 200, 9),
+            (16, 16, 10),
+            (16, 9, 10),
+            (32, 32 * 40, 10),
+        ] {
+            let long_survivors = (capacity >> 2) as usize;
+            let mut gpu = MockStreamGpu::new(total_work, capacity, move |_cohort, rank, _admit| {
+                if rank < long_survivors { r } else { (r - 1).max(1) }
+            });
+            let min_iters = total_work.div_ceil(u64::from(capacity)).max(1) as usize;
+            let drained_iter = drive_stream_wavefront(
+                total_work,
+                capacity,
+                r,
+                min_iters * 3 + 10,
+                |_start, target| Ok(gpu.step_to(target)),
+            )?;
+            assert!(drained_iter <= stream_wavefront_safety_bound(total_work, capacity, r));
+            assert_eq!(gpu.cursor, total_work, "cap={capacity}, work={total_work}, r={r}");
+            assert_eq!(gpu.completed, total_work, "cap={capacity}, work={total_work}, r={r}");
+            assert_eq!(gpu.active(), 0, "cap={capacity}, work={total_work}, r={r}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_wavefront_pacing_predictor_is_independent_of_completion() -> Result<()> {
+        let capacity = 64u32;
+        let total_work = 16 * u64::from(capacity);
+        let r = 10usize;
+        let long_survivors = (capacity >> 2) as usize;
+        let safety_bound = stream_wavefront_safety_bound(total_work, capacity, r);
+        for initial_check in [0usize, 1, 5, 58, 170, 189, 190, 191, 500, usize::MAX] {
+            let mut gpu = MockStreamGpu::new(total_work, capacity, move |_cohort, rank, _admit| {
+                if rank < long_survivors { r } else { r - 1 }
+            });
+            let drained_iter = drive_stream_wavefront(
+                total_work,
+                capacity,
+                r,
+                initial_check,
+                |_start, target| Ok(gpu.step_to(target)),
+            )?;
+            assert!(
+                (190..=safety_bound).contains(&drained_iter),
+                "initial_check={initial_check} drained at unexpected iter {drained_iter}"
+            );
+            assert_eq!(gpu.cursor, total_work);
+            assert_eq!(gpu.completed, total_work);
+            assert_eq!(gpu.active(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stream_wavefront_high_bounce_and_adaptive_skip_never_false_fail() -> Result<()> {
+        // High-bounce scenes where every path survives all R rounds across multiple
+        // intermediate checks with zero cursor progress between checks.
+        for r in [66usize, 130usize] {
+            let capacity = 64u32;
+            let total_work = 6 * u64::from(capacity);
+            let mut gpu = MockStreamGpu::new(total_work, capacity, move |_, _, _| r);
+            let drained_iter = drive_stream_wavefront(
+                total_work,
+                capacity,
+                r,
+                58,
+                |_start, target| Ok(gpu.step_to(target)),
+            )?;
+            assert!(drained_iter >= 6 * r);
+            assert_eq!(gpu.completed, total_work);
+            assert_eq!(gpu.active(), 0);
+        }
+
+        // Adaptive skipping can advance cursor beyond capacity while leaving active==0
+        // and cursor < total_work, and wave InterlockedAdd can overshoot cursor > total_work.
+        let capacity = 32u32;
+        let total_work = 1000u64;
+        let r = 10usize;
+        let mut cursor = 256u64; // init skipped 8x capacity and produced 0 active paths
+        let mut active = 0u32;
+        let mut round = 0usize;
+        let drained = drive_stream_wavefront(total_work, capacity, r, 1, |_start, target| {
+            while round < target {
+                round += 1;
+                if cursor < total_work {
+                    cursor = (cursor + 256).min(total_work + 31);
+                    active = if cursor >= total_work { 16 } else { 0 };
+                } else if active > 0 {
+                    active = active.saturating_sub(4);
+                }
+            }
+            Ok((cursor, active))
+        })?;
+        assert!(cursor >= total_work);
+        assert_eq!(active, 0);
+        assert!(drained <= stream_wavefront_safety_bound(total_work, capacity, r));
+        Ok(())
+    }
+
+    #[test]
+    fn stream_wavefront_stalled_queue_returns_device_diagnostic() {
+        let capacity = 64u32;
+        let total_work = 1024u64;
+        let r = 10usize;
+
+        // 1. Active paths stuck forever before cursor reaches total_work.
+        let err = drive_stream_wavefront(total_work, capacity, r, 4, |_s, _t| {
+            Ok((u64::from(capacity), capacity))
+        })
+        .unwrap_err();
+        assert_eq!(crate::failure::kind(&err), Some(crate::failure::FailureKind::Device));
+        assert!(format!("{err:#}").contains("stalled"), "{err:#}");
+
+        // 2. Refill broken: active==0 while cursor < total_work.
+        let err = drive_stream_wavefront(total_work, capacity, r, 4, |_s, _t| {
+            Ok((u64::from(capacity), 0))
+        })
+        .unwrap_err();
+        assert_eq!(crate::failure::kind(&err), Some(crate::failure::FailureKind::Device));
+        assert!(format!("{err:#}").contains("stalled"), "{err:#}");
+
+        // 3. Tail drain stuck: cursor reached total_work, but 1 path never terminates.
+        let err = drive_stream_wavefront(total_work, capacity, r, 4, |_s, _t| {
+            Ok((total_work, 1))
+        })
+        .unwrap_err();
+        assert_eq!(crate::failure::kind(&err), Some(crate::failure::FailureKind::Device));
+        assert!(format!("{err:#}").contains("stalled"), "{err:#}");
+
+        // 4. Init broken: cursor stays at 0.
+        let err = drive_stream_wavefront(total_work, capacity, r, 4, |_s, _t| Ok((0, 0)))
+            .unwrap_err();
+        assert_eq!(crate::failure::kind(&err), Some(crate::failure::FailureKind::Device));
+        assert!(format!("{err:#}").contains("stalled"), "{err:#}");
+    }
+
+    #[test]
+    fn stream_wavefront_leaking_refill_hits_safety_bound_diagnostic() {
+        // Broken shader leaks film_slot_live so only 1 slot refills every R-1 rounds:
+        // cursor keeps creeping up (avoiding per-window stall), yet cannot drain within
+        // the 3/4-refill safety bound and must fail instead of publishing partial work.
+        let capacity = 64u32;
+        let total_work = 16 * u64::from(capacity);
+        let r = 10usize;
+        let safety_bound = stream_wavefront_safety_bound(total_work, capacity, r);
+        let err = drive_stream_wavefront(total_work, capacity, r, 5, |_s, target| {
+            let cursor = (u64::from(capacity) + (target / (r - 1)) as u64).min(total_work - 1);
+            Ok((cursor, capacity - 1))
+        })
+        .unwrap_err();
+        assert_eq!(crate::failure::kind(&err), Some(crate::failure::FailureKind::Device));
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("safety bound") && message.contains(&safety_bound.to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn path_stage_ready_selects_per_stage_specialization_independently() {
+        let surface = crate::slang_forward::AUTHORED_SURFACE_STAGE;
+        let shadow = crate::slang_forward::SHADOW_STAGE;
+        let surface_bit = 1u64 << (crate::passes::path::stages::PathStage::of(surface).program() % 64);
+        let shadow_bit = 1u64 << (crate::passes::path::stages::PathStage::of(shadow).program() % 64);
+
+        let pending = !0u64 & !surface_bit & !shadow_bit;
+        assert!(!path_stage_ready(Some(surface), false, pending));
+        assert!(!path_stage_ready(Some(shadow), false, pending));
+
+        let partial = pending | shadow_bit;
+        assert!(!path_stage_ready(Some(surface), false, partial));
+        assert!(path_stage_ready(Some(shadow), false, partial));
+
+        let ready = !0u64;
+        assert!(path_stage_ready(Some(surface), false, ready));
+        assert!(path_stage_ready(Some(shadow), false, ready));
+
+        assert!(!path_stage_ready(None, false, ready));
+        assert!(path_stage_ready(None, true, pending));
+    }
+
+    #[test]
+    fn stream_wavefront_64spp_hd_converges_in_few_syncs() -> Result<()> {
+        // 1080p @ 64 spp with direct accumulation (total_work = 132.7M, capacity = 350K)
+        // must converge geometrically rather than crawling in 32-round sync steps.
+        let capacity = 350_000u32;
+        let total_work = 1920u64 * 1080 * 64;
+        let r = 8usize;
+        let min_iters = total_work.div_ceil(u64::from(capacity)) as usize;
+        let initial_check = min_iters + min_iters / 2 + 10;
+        let mut syncs = 0usize;
+        let mut cursor = u64::from(capacity);
+        let rate_per_round = u64::from(capacity) / 4; // steady-state ~4 bounces/path
+        let drained = drive_stream_wavefront(total_work, capacity, r, initial_check, |start, target| {
+            syncs += 1;
+            let rounds = (target - start) as u64;
+            cursor = cursor.saturating_add(rounds.saturating_mul(rate_per_round));
+            let active = if cursor >= total_work + rate_per_round * 2 { 0 } else { capacity / 2 };
+            Ok((cursor.min(total_work), active))
+        })?;
+        assert!(drained > min_iters * 3, "expected ~4x min_iters drain, got {drained}");
+        assert!(syncs <= 8, "geometric step should converge in <= 8 syncs, took {syncs}");
+        Ok(())
+    }
+
+    #[test]
+    fn stream_wavefront_zero_refill_drains_early_and_caps_at_scheduled_rounds() -> Result<()> {
+        let capacity = 256u32;
+        let total_work = 128u64;
+        let r = 66usize;
+        // Paths terminate after 10 rounds; zero-refill mode drains at the first
+        // check once active hits 0 without exceeding scheduled_rounds.
+        let mut checks = 0usize;
+        let drained = drive_stream_wavefront(total_work, capacity, r, 12, |_start, target| {
+            checks += 1;
+            let active = if target < 10 { 128 } else { 0 };
+            Ok((total_work, active))
+        })?;
+        assert_eq!(drained, 12);
+        assert_eq!(checks, 1);
+
+        // Paths surviving all scheduled_rounds terminate once target reaches r.
+        let mut checks = 0usize;
+        let drained = drive_stream_wavefront(total_work, capacity, r, 12, |_start, target| {
+            checks += 1;
+            let active = if target < r { 64 } else { 0 };
+            Ok((total_work, active))
+        })?;
+        assert_eq!(drained, r);
+        assert!(checks >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn stream_wavefront_vm_pacing_caps_batches_until_native_swap_then_unthrottles() -> Result<()> {
+        assert_eq!(vm_poll_rounds(1200.0), 1);
+        assert_eq!(vm_poll_rounds(50.0), 8);
+        assert_eq!(vm_poll_rounds(5.0), 16);
+
+        let capacity = 350_000u32;
+        let total_work = 1920u64 * 1080 * 64;
+        let r = 8usize;
+        let rate_per_round = u64::from(capacity) / 4;
+        let mut cursor = u64::from(capacity);
+        let mut vm_pending = true;
+        let mut batches = Vec::new();
+        let drained = drive_stream_wavefront_capped(total_work, capacity, r, 2, |start, target| {
+            batches.push((start, target, vm_pending));
+            let rounds = (target - start) as u64;
+            cursor = cursor.saturating_add(rounds.saturating_mul(rate_per_round));
+            let active = if cursor >= total_work + rate_per_round * 2 { 0 } else { capacity / 2 };
+            // Simulate background native compilation finishing after the second VM poll.
+            if batches.len() == 2 {
+                vm_pending = false;
+            }
+            let max_step = vm_pending.then(|| vm_poll_rounds(1000.0));
+            Ok((cursor.min(total_work), active, max_step))
+        })?;
+        // First two batches ran capped while VM was pending (2 rounds, then 1 round);
+        // once native became ready, the next batch jumped to the full unpaced step.
+        assert_eq!(batches[0], (0, 2, true));
+        assert_eq!(batches[1], (2, 3, true));
+        assert!(!batches[2].2, "third batch must observe native swap");
+        assert!(batches[2].1 - batches[2].0 > 32, "post-swap batch must resume full geometric step, got {:?}", batches[2]);
+        assert!(drained > 300);
+        assert!(batches.len() <= 10, "post-swap convergence should stay fast, took {} batches", batches.len());
+        Ok(())
     }
 }

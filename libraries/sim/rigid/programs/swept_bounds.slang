@@ -1,6 +1,6 @@
 // Shape bounds are relative to the centre of mass. Rotation is a unit xyzw
 // quaternion. Supply velocities after external acceleration for this interval.
-struct Inputs { float interval; float contact_distance; };
+struct Inputs { float interval; float contact_distance; uint track_growth = 0; };
 
 float3 rotateVector(float4 q, float3 v) {
     float3 t = 2.0 * cross(q.xyz, v);
@@ -12,6 +12,27 @@ void compute(ComputeContext ctx, Inputs inputs) {
     uint body = ctx.id.x;
     float3 localMin = local_min_load(body);
     float3 localMax = local_max_load(body);
+    uint2 span=motion_range_load(body);
+    if (span.y!=0) {
+        // Rotation stays inside the body's circumsphere. Each continuous
+        // segment bounds the centre by its own endpoints, including both
+        // occupied poses at a jump.
+        float radius=length(max(abs(localMin),abs(localMax)))+inputs.contact_distance;
+        float3 lo=float3(3.4028234e38),hi=-lo;
+        for (uint i=span.x;i<span.x+span.y;++i) {
+            float3 a=motion_keys_load(4*i).xyz,b=motion_keys_load(4*i+1).xyz;
+            lo=min(lo,min(a,b)); hi=max(hi,max(a,b));
+        }
+        float3 pad=radius+16.*1.1920929e-7*(max(abs(lo),abs(hi))+radius);
+        float3 newMin = lo - pad, newMax = hi + pad;
+        if (inputs.track_growth != 0) {
+            float3 oldMin = swept_min_load(body), oldMax = swept_max_load(body);
+            if (any(newMin < oldMin) || any(newMax > oldMax)) bounds_grew_atomic_max(0, 1u);
+        }
+        tube_lower_store(body,newMin); tube_upper_store(body,newMax);
+        swept_min_store(body,newMin); swept_max_store(body,newMax);
+        return;
+    }
     float3 halfSize = 0.5 * (localMax - localMin);
     float4 q = rotation_load(body);
     float3 centre = position_load(body) + rotateVector(q, 0.5 * (localMin + localMax));
@@ -35,8 +56,14 @@ void compute(ComputeContext ctx, Inputs inputs) {
     extent += roundoff;
     float3 lo = min(tube_lower_load(body), offset + min(travel, 0.) - extent);
     float3 hi = max(tube_upper_load(body), offset + max(travel, 0.) + extent);
+    float3 newMin = lo + min(reference * inputs.interval, 0.);
+    float3 newMax = hi + max(reference * inputs.interval, 0.);
+    if (inputs.track_growth != 0) {
+        float3 oldMin = swept_min_load(body), oldMax = swept_max_load(body);
+        if (any(newMin < oldMin) || any(newMax > oldMax)) bounds_grew_atomic_max(0, 1u);
+    }
     tube_lower_store(body, lo);
     tube_upper_store(body, hi);
-    swept_min_store(body, lo + min(reference * inputs.interval, 0.));
-    swept_max_store(body, hi + max(reference * inputs.interval, 0.));
+    swept_min_store(body, newMin);
+    swept_max_store(body, newMax);
 }

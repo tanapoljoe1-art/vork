@@ -4,7 +4,7 @@ vork render SCENE --out PATH [--at SECONDS | [--frame-start N] [--frame-end N]] 
 <!-- generated-call-keys:start -->
 --set KEY=VALUE accepts resolution, fps, seed, samples, denoise, camera.
 <!-- generated-call-keys:end -->
-Use WxH for resolution, a name for camera, and JSON for other values. --set applies to every
+Use WxH for resolution, a name for camera, sequence for cross-frame denoise, and JSON for other values. --set applies to every
 destination. A camera override also takes precedence over animated render.camera cuts
 for that render. --at takes seconds (number or rational string); --frame-start and
 --frame-end take inclusive absolute frame indices. See vork help outputs.

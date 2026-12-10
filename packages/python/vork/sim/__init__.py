@@ -2,8 +2,12 @@
 from typing import Unpack
 from .._assembly import BuildResult
 from ..types import Scene
-from .contract import Domain, GRID_NAMES, RigidBox, RigidSphere, RigidConvexHull, RigidTriangleMesh, RigidShape, RigidBody, RigidCollider, RigidForce, RigidOptions, PieceGroup, RigidResources, RigidResult, SoftOptions, SmokeOptions, SmokeProgram, SmokeSource
+from .contract import GRID_NAMES, ScalarVolumeField, VolumeSourceRegion, ImmediateVolumeOp, FaceCondition, SmokeBoundary, SmokeThresholdField, Turbulence, ScalarVolumeSource, ScalarBlendVolumeSource, VelocityVolumeSource, VelocityBlendVolumeSource, SmokeProgram, SmokeBoundaryInput, SmokeDomain, SmokeLook, SmokeShaping, VolumeSource, RigidSpringAxis, Rotation, RigidBox, RigidSphere, RigidCylinder, RigidCapsule, RigidConvexHull, RigidChildShape, RigidCompoundChild, RigidCompound, RigidConvexDecomposition, RigidShape, RigidPrimitiveCollider, RigidTriangleMesh, RigidMeshCollider, RigidAxisLimits, RigidAxisSprings, ColliderNode, RigidJointEndpoint, RigidFrame, RigidJointKind, RigidBody, RigidCollider, RigidForce, RigidJoint, ParticleColliderResponse, ParticlePoint, ParticleMeshKind, ParticleMesh, ParticleCollider, ParticleEmitter, PieceGroup, RigidResources, SmokeOptions, RigidOptions, ParticleOptions, SoftOptions, RigidResult
 from ._builder import build
+
+
+def particles(scene: Scene, **options: Unpack[ParticleOptions]) -> BuildResult:
+    return build('particles', scene, options)
 
 
 def smoke(scene: Scene, **options: Unpack[SmokeOptions]) -> BuildResult:

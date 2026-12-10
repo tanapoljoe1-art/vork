@@ -36,7 +36,7 @@ pub(crate) fn upload(
     let vertices=if raster {u32::try_from(geometry.segments.len())?.checked_mul(432).context("curve raster vertex count overflow")?} else {0};
     import.draws.push(install::Draw {
         vertices:shape.controls.clone(), curves:Some(Arc::new(shape)), curve_attribute_stride:stride,
-        procedural_points: None, pulled_points: false, point_placement: None, implicit:None, sort_order:0, attributes:attrs,
+        procedural_points: None, pulled_points: false, adaptive_point_lod: false, point_placement: None, implicit:None, sort_order:0, attributes:attrs,
         layout:geometry::VertexLayout {points:raster,deform:false,tangent:true,uv:[0,1],color:true,custom,stored_custom:custom},
         uv_sets:3,exit_geometry:None,exit_bvh:None,indices:import.placeholder.clone(),refit_indices:None,geometry_page:None,triangle_source:None,
         vertex_offset:0,index_offset:0,count:vertices,vertex_count:u32::try_from(count)?,ray_nonopaque:false,ray_corners:None,
@@ -235,6 +235,12 @@ pub(crate) struct ProjectionGeometry {
     positions: Vec<[f32;3]>,
     width: f32,
     instances: Vec<Mat4>,
+}
+
+impl ProjectionGeometry {
+    pub(crate) fn point_counts(&self) -> (u64, u64) {
+        (self.positions.len() as u64, self.instances.len().max(1) as u64)
+    }
 }
 
 pub(crate) fn projection_geometry(scene: &Scene, nodes: &[crate::install::EvalNode], buffers: &crate::buffers::SceneBuffers) -> Result<std::collections::HashMap<usize,ProjectionGeometry>> {

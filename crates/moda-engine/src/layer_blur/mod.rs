@@ -1,15 +1,10 @@
-//! layer_blur/ — the layer filters: layer blur (uniform or progressive),
-//! noise and texture, which all post-process a node's OWN rendered output.
-//!
-//! Native-only (no TS-renderer counterpart — the WebGPU fallback renders the
-//! node un-blurred), so unlike backdrop/ nothing here is byte-pinned to a
-//! production TS source. Spec: `docs/roadmap/canvas/layer-blur-spec.md`.
+//! layer_blur/ — layer filters: layer blur (uniform or progressive), noise and
+//! texture, which post-process a node's own rendered output.
 //!
 //! Split mirrors backdrop/:
 //! - **plan** (`plan.rs`): eligibility (an active layer filter, no ancestor
-//!   mask, normal blend — mirrored by the TS export gate
-//!   `utils/export/layerBlurEligibility.ts`; a group or a frame with children
-//!   captures its whole subtree, `frame.rs` `finish_subtree_capture`), padded-region math in
+//!   mask, normal blend; a group or a frame with children captures its whole
+//!   subtree in `frame.rs` `finish_subtree_capture`), padded-region math in
 //!   canvas units, and alignment for area-preserving reduction after rasterization.
 //! - **exec** (`exec.rs`): per-group isolation capture via a recursive mini
 //!   `CoveragePlan` render (transparent clear, sample_count 1), the filter

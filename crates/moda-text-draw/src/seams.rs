@@ -19,11 +19,7 @@ pub struct TextQuadBatch {
     pub ops: Vec<TextOp>,
     pub emoji_engine: Option<std::sync::Arc<moda_text::degraded::DegradedEngine>>,
     /// Raster quad for fallback text. When set, `ops` is empty and the
-    /// executor draws ONE textured quad via the extracted `text-emoji`
-    /// image module (the production Canvas2D display pipeline,
-    /// `richtext/shaders/richtext.wgsl.ts`, is not part of the extracted
-    /// export surface — its edge-alpha-gamma compensation is a recorded
-    /// Degraded-tier divergence inside the 0.90–0.97 band).
+    /// executor draws one textured quad via the `text-emoji` image module.
     pub degraded: Option<DegradedQuad>,
     /// The vector text engine ops. When set, the executor draws the ordered
     /// `VectorNodeOps` stream through the extracted vector pipelines
@@ -81,11 +77,10 @@ impl std::fmt::Debug for TextQuadBatch {
     }
 }
 
-/// Placement + raster for one Degraded-tier text quad (M4d). Mirrors the
-/// Canvas2D display-quad math (`richtext/transforms.ts:77-117`): quad size
-/// is the texture's logical size; `offset` is the alignment offset
-/// ((node − texture) × {0,½,1} per detected horizontal align /
-/// `verticalAlign`), node-local; `opacity` = node opacity.
+/// Placement + raster for one Degraded-tier text quad: quad size is the
+/// texture's logical size; `offset` is the node-local alignment offset
+/// ((node − texture) × {0,½,1} per horizontal / vertical alignment); `opacity`
+/// is the node opacity.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DegradedQuad {
     pub raster: std::sync::Arc<moda_text::degraded::DegradedRaster>,

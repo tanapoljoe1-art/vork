@@ -3,6 +3,7 @@ Combine two or more closed solids in their listed order. Union combines their vo
 An input names a geometry or a static imported node such as car/Wheel or car/#3. Imported selectors follow asset node overrides (see vork help nodes). The object form puts the name in geometry and applies optional translation, rotation and scale after the asset placement and imported transforms.
 Operands that only touch have an empty intersection, and a union joined only along an edge or at a point is refused because its boundary would pinch; overlap them or move them apart. Where faces coincide, the earlier operand's face is kept.
 Use closed, outward-oriented meshes. Cutter walls use the cutter's face material. Bind result materials in operand order. Within an imported operand, bind used source materials in source-index order, then the unassigned slot if present.
+Emits geometry under <name>_mesh (no mesh node is added).
 
 <!-- help-example builder -->
 <!-- geo-example -->

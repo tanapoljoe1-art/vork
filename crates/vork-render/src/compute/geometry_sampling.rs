@@ -1,6 +1,7 @@
 //! Canonical, read-only geometry inputs. The compute cursor chooses every time;
 //! this owner only samples a pose and records GPU work into that cursor's encoder.
 use crate::buffers::ProgramBuffers;
+use crate::geometry_reference::ColliderFrame;
 use crate::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -15,10 +16,234 @@ struct Job {
     source: Option<crate::geometry_stage_source::Source>,
     count: u32,
     palette_word: Option<u32>,
+    reference_slot: Option<usize>,
     reference_copy: Option<(wgpu::Buffer, u64, u64)>,
     scatter: wgpu::ComputePipeline,
     scatter_bind: wgpu::BindGroup,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AreaParams {
+    slot: u32,
+    faces: u32,
+    blocks: u32,
+    supers: u32,
+    face_word: u32,
+    block_word: u32,
+    super_word: u32,
+    vertex_stride: u32,
+    header_words: u32,
+    _pad: [u32; 3],
+}
+const _: () = assert!(size_of::<AreaParams>() == 48);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AreaPose {
+    linear_bits: [[u32; 3]; 3],
+    deform: Option<blake3::Hash>,
+}
+
+struct AreaPipelines {
+    faces: wgpu::ComputePipeline,
+    blocks: wgpu::ComputePipeline,
+    supers: wgpu::ComputePipeline,
+}
+
+struct AreaJob {
+    slot: usize,
+    area: crate::geometry_reference::AreaTable,
+    bind: wgpu::BindGroup,
+    max_groups: u32,
+    last_pose: std::sync::Mutex<Option<AreaPose>>,
+    #[cfg(test)]
+    rebuilds: std::sync::atomic::AtomicUsize,
+}
+
+const AREA_CDF_WGSL: &str = r#"
+struct AreaParams {
+    slot: u32,
+    faces: u32,
+    blocks: u32,
+    supers: u32,
+    face_word: u32,
+    block_word: u32,
+    super_word: u32,
+    vertex_stride: u32,
+    header_words: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> words: array<u32>;
+@group(0) @binding(1) var<uniform> params: AreaParams;
+
+var<workgroup> partial: array<f32, 64>;
+var<workgroup> group_total: f32;
+
+fn load_pos(vbase: u32, vcount: u32, index: u32) -> vec3<f32> {
+    if (index >= vcount) {
+        return vec3<f32>(0.0);
+    }
+    let at = vbase + index * params.vertex_stride;
+    return vec3<f32>(
+        bitcast<f32>(words[at]),
+        bitcast<f32>(words[at + 1u]),
+        bitcast<f32>(words[at + 2u]),
+    );
+}
+
+fn scan_64(lane: u32, v: f32, init: f32) -> f32 {
+    partial[lane] = v;
+    workgroupBarrier();
+    if (lane == 0u) {
+        var acc = init;
+        for (var i = 0u; i < 64u; i = i + 1u) {
+            let x = partial[i];
+            partial[i] = acc;
+            acc = acc + x;
+        }
+        group_total = acc;
+    }
+    workgroupBarrier();
+    return partial[lane];
+}
+
+@compute @workgroup_size(64)
+fn area_faces(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let lane = lid.x;
+    let row = params.slot * params.header_words;
+    let vcount = words[row];
+    let vbase = words[row + 2u];
+    let tbase = words[row + 3u];
+    let c0 = vec3<f32>(
+        bitcast<f32>(words[row + 4u]),
+        bitcast<f32>(words[row + 5u]),
+        bitcast<f32>(words[row + 6u]),
+    );
+    let c1 = vec3<f32>(
+        bitcast<f32>(words[row + 7u]),
+        bitcast<f32>(words[row + 8u]),
+        bitcast<f32>(words[row + 9u]),
+    );
+    let c2 = vec3<f32>(
+        bitcast<f32>(words[row + 10u]),
+        bitcast<f32>(words[row + 11u]),
+        bitcast<f32>(words[row + 12u]),
+    );
+    var b = wg.x;
+    while (b < params.blocks) {
+        let first = b * 256u + lane * 4u;
+        var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let f = first + j;
+            if (f < params.faces) {
+                let ta = tbase + f * 3u;
+                let p0 = load_pos(vbase, vcount, words[ta]);
+                let p1 = load_pos(vbase, vcount, words[ta + 1u]);
+                let p2 = load_pos(vbase, vcount, words[ta + 2u]);
+                let d1 = p1 - p0;
+                let d2 = p2 - p0;
+                let e1 = d1.x * c0 + d1.y * c1 + d1.z * c2;
+                let e2 = d2.x * c0 + d2.y * c1 + d2.z * c2;
+                let area = length(cross(e1, e2));
+                w[j] = select(0.0, area, area > 0.0 && area <= 3.4028234663852886e38);
+            }
+        }
+        let s0 = w[0];
+        let s1 = s0 + w[1];
+        let s2 = s1 + w[2];
+        let s3 = s2 + w[3];
+        let prefix = scan_64(lane, s3, 0.0);
+        let c = array<f32, 4>(prefix + s0, prefix + s1, prefix + s2, prefix + s3);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let f = first + j;
+            if (f < params.faces) {
+                words[params.face_word + f] = bitcast<u32>(c[j]);
+            }
+        }
+        if (lane == 0u) {
+            words[params.block_word + b] = bitcast<u32>(group_total);
+        }
+        workgroupBarrier();
+        b = b + num_wg.x;
+    }
+}
+
+@compute @workgroup_size(64)
+fn area_blocks(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) num_wg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let lane = lid.x;
+    var s = wg.x;
+    while (s < params.supers) {
+        let first = s * 256u + lane * 4u;
+        var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let b = first + j;
+            if (b < params.blocks) {
+                w[j] = bitcast<f32>(words[params.block_word + b]);
+            }
+        }
+        let s0 = w[0];
+        let s1 = s0 + w[1];
+        let s2 = s1 + w[2];
+        let s3 = s2 + w[3];
+        let prefix = scan_64(lane, s3, 0.0);
+        let c = array<f32, 4>(prefix + s0, prefix + s1, prefix + s2, prefix + s3);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let b = first + j;
+            if (b < params.blocks) {
+                words[params.block_word + b] = bitcast<u32>(c[j]);
+            }
+        }
+        if (lane == 0u) {
+            words[params.super_word + s] = bitcast<u32>(group_total);
+        }
+        workgroupBarrier();
+        s = s + num_wg.x;
+    }
+}
+
+@compute @workgroup_size(64)
+fn area_supers(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let lane = lid.x;
+    var carry = 0.0;
+    var chunk = 0u;
+    while (chunk < params.supers) {
+        let first = chunk + lane * 4u;
+        var w = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let s = first + j;
+            if (s < params.supers) {
+                w[j] = bitcast<f32>(words[params.super_word + s]);
+            }
+        }
+        let s0 = w[0];
+        let s1 = s0 + w[1];
+        let s2 = s1 + w[2];
+        let s3 = s2 + w[3];
+        let prefix = scan_64(lane, s3, carry);
+        let c = array<f32, 4>(prefix + s0, prefix + s1, prefix + s2, prefix + s3);
+        for (var j = 0u; j < 4u; j = j + 1u) {
+            let s = first + j;
+            if (s < params.supers) {
+                words[params.super_word + s] = bitcast<u32>(c[j]);
+            }
+        }
+        carry = group_total;
+        workgroupBarrier();
+        chunk = chunk + 256u;
+    }
+}
+"#;
 
 struct Native {
     deform: Deform,
@@ -28,6 +253,7 @@ struct Native {
 
 pub(crate) struct Inputs {
     pub reference: Option<crate::geometry_reference::Table>,
+    pub(crate) collider_motion: Vec<compute::collider_motion::Plan>,
     materials: Option<materials::FrameMaterials>,
     publish: Option<wgpu::ComputePipeline>,
     device: wgpu::Device,
@@ -39,6 +265,8 @@ pub(crate) struct Inputs {
     pages: BTreeMap<(u32, u32), wgpu::Buffer>,
     jobs: Vec<Job>,
     displacement_tracks: BTreeMap<String, BTreeSet<String>>,
+    area_pipelines: Option<AreaPipelines>,
+    area_jobs: Vec<AreaJob>,
 }
 
 #[derive(Default)]
@@ -55,6 +283,28 @@ pub(crate) struct ColliderNodes {
     mesh: usize,
     pose_roots: Vec<usize>,
     materials: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn sampled_translation(root: &install::MeshRoot, nodes: &values::SampledNodes<'_>, worlds: &[Mat4]) -> glam::DVec3 {
+    let mut i = root.frame();
+    let mut offset = worlds[i].as_dmat4().transform_vector3(
+        root.local.w_axis.truncate().as_dvec3(),
+    );
+    loop {
+        let node = &nodes[i];
+        if node.embedded.is_some() {
+            offset += worlds[i].w_axis.truncate().as_dvec3();
+            break;
+        }
+        let local = Vec3::from_array(node.node.transform.translation).as_dvec3();
+        let Some(parent) = node.parent else {
+            offset += local;
+            break;
+        };
+        offset += worlds[parent].as_dmat4().transform_vector3(local);
+        i = parent;
+    }
+    offset
 }
 
 impl Inputs {
@@ -136,7 +386,7 @@ impl Inputs {
             let before_nodes = values::SampledNodes::new(&self.nodes, &before);
             let after_nodes = values::SampledNodes::new(&self.nodes, &after);
             for reference in &table.references {
-                if reference.frame(&before_nodes, &left) != reference.frame(&after_nodes, &right) {
+                if ColliderFrame::sample(&reference.root, &before_nodes, &left) != ColliderFrame::sample(&reference.root, &after_nodes, &right) {
                     changes.transforms.insert(reference.root.node);
                 }
             }
@@ -153,6 +403,26 @@ impl Inputs {
         Ok(changes)
     }
 
+    pub(crate) fn animated_collider(&self, nodes:&ColliderNodes)->bool {
+        nodes.dependencies.iter().any(|&i| self.nodes[i].dynamic)
+    }
+    pub(crate) fn reference_name(&self, root:&install::MeshRoot)->&str { &self.nodes[root.node].node.name }
+    /// Evaluate the scene once at the requested clock and sample every collider
+    /// frame from that pose. Geometry references and trajectory keys use the
+    /// same local-to-world composition, including the translation residual.
+    pub(crate) fn collider_frames<T>(
+        &self, at: &vork_time::Request,
+        consume: impl FnOnce(&dyn Fn(&install::MeshRoot) -> ColliderFrame) -> T,
+    ) -> Result<T> {
+        let mut samples = self.animation.samples();
+        let mut values = values::sample_storage(&self.nodes);
+        let mut worlds: Vec<_> = self.nodes.iter().map(|n| n.world).collect();
+        values::sample_pose_inputs(&self.nodes, &self.assets, &self.animation, &self.targets,
+            at, &mut samples, &mut values, &mut worlds)?;
+        let nodes = values::SampledNodes::new(&self.nodes, &values);
+        Ok(consume(&|root| ColliderFrame::sample(root, &nodes, &worlds)))
+    }
+
     pub(crate) fn page(&self, object: u32, page: u32) -> Option<&wgpu::Buffer> {
         self.pages.get(&(object, page))
     }
@@ -165,6 +435,7 @@ impl Inputs {
         required: &BTreeSet<String>,
         references: &BTreeSet<String>,
         rest_positions: &BTreeSet<String>,
+        area_targets: &BTreeSet<String>,
         nodes: &[EvalNode],
         assets: &[Asset],
         animation: &std::sync::Arc<animation::Plan>,
@@ -182,7 +453,7 @@ impl Inputs {
         let deform_before_compute = Kind::before(order, Kind::Deform, Kind::Compute);
         let displace_before_compute = Kind::before(order, Kind::Displace, Kind::Compute);
         let reference =
-            crate::geometry_reference::Table::new(r, scene, decoded, nodes, roots, draws, references, rest_positions)?;
+            crate::geometry_reference::Table::new(r, scene, decoded, nodes, roots, draws, references, rest_positions, area_targets)?;
         let referenced: BTreeSet<_> = reference
             .iter()
             .flat_map(|table| table.references.iter().map(|reference| reference.object))
@@ -199,9 +470,106 @@ impl Inputs {
         if selected.is_empty() && reference.is_none() {
             return Ok(None);
         }
+        let (area_pipelines, area_jobs) = if let Some(table) = &reference
+            && table.references.iter().any(|reference| reference.area.is_some())
+        {
+            let group = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("geometry surface area CDF"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: false },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+            let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("geometry surface area CDF"),
+                bind_group_layouts: &[Some(&group)],
+                immediate_size: 0,
+            });
+            let module = crate::timing::shader_module(&r.device, wgpu::ShaderModuleDescriptor {
+                label: Some("geometry surface area CDF"),
+                source: wgpu::ShaderSource::Wgsl(AREA_CDF_WGSL.into()),
+            });
+            let make_pipeline = |entry_point: &str| {
+                r.compiler.compute(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry_point),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    cache: r.compiler.cache(),
+                })
+            };
+            let pipelines = AreaPipelines {
+                faces: make_pipeline("area_faces"),
+                blocks: make_pipeline("area_blocks"),
+                supers: make_pipeline("area_supers"),
+            };
+            let max_groups = r.device.limits().max_compute_workgroups_per_dimension.max(1);
+            let mut jobs = Vec::new();
+            for reference in &table.references {
+                let Some(area) = reference.area else { continue };
+                let params = AreaParams {
+                    slot: u32::try_from(reference.slot)?,
+                    faces: area.faces,
+                    blocks: area.blocks,
+                    supers: area.supers,
+                    face_word: area.face_word,
+                    block_word: area.block_word,
+                    super_word: area.super_word,
+                    vertex_stride: DeformedVertex::WORDS as u32,
+                    header_words: crate::geometry_reference::HEADER_WORDS as u32,
+                    _pad: [0; 3],
+                };
+                let params_buffer = init(
+                    &r.device,
+                    "geometry surface area params",
+                    bytemuck::bytes_of(&params),
+                    wgpu::BufferUsages::UNIFORM,
+                );
+                let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("geometry surface area CDF"),
+                    layout: &group,
+                    entries: &[
+                        entry(0, table.buffer.as_entire_binding()),
+                        entry(1, params_buffer.as_entire_binding()),
+                    ],
+                });
+                jobs.push(AreaJob {
+                    slot: reference.slot,
+                    area,
+                    bind,
+                    max_groups,
+                    last_pose: std::sync::Mutex::new(None),
+                    #[cfg(test)]
+                    rebuilds: std::sync::atomic::AtomicUsize::new(0),
+                });
+            }
+            (Some(pipelines), jobs)
+        } else {
+            (None, Vec::new())
+        };
         let pipeline = passes::deform::pipeline(r, &std::sync::OnceLock::new());
         let mut result = Self {
             reference,
+            collider_motion: Vec::new(),
             materials: if selected.iter().any(|draw| {
                 draw.displacement.is_some()
                     && (displace_before_compute || referenced.contains(&draw.object))
@@ -220,7 +588,10 @@ impl Inputs {
             pages: BTreeMap::new(),
             jobs: Vec::new(),
             displacement_tracks,
+            area_pipelines,
+            area_jobs,
         };
+        result.collider_motion=compute::collider_motion::Plan::install(&result,scene,decoded,named)?;
         if result.materials.is_some() {
             result.publish = Some(compute::pipeline_layout(
                 r,
@@ -556,20 +927,22 @@ impl Inputs {
                 layout: &scatter.get_bind_group_layout(0),
                 entries: &entries,
             });
+            let reference_entry = result
+                .reference
+                .as_ref()
+                .and_then(|table| {
+                    table
+                        .references
+                        .iter()
+                        .find(|reference| reference.object == draw.object)
+                });
             result.jobs.push(Job {
                 root: root.clone(),
-                palette_word: result.reference.as_ref().and_then(|table|
-                    table.references.iter().find(|reference| reference.object == draw.object)
-                        .filter(|_| skin.is_some()).map(|reference| reference.palette_word)),
-                reference_copy: result
-                    .reference
-                    .as_ref()
-                    .and_then(|table| {
-                        table
-                            .references
-                            .iter()
-                            .find(|reference| reference.object == draw.object)
-                    })
+                palette_word: reference_entry
+                    .filter(|_| skin.is_some())
+                    .map(|reference| reference.palette_word),
+                reference_slot: reference_entry.map(|reference| reference.slot),
+                reference_copy: reference_entry
                     .map(|reference| {
                         (
                             final_output.clone(),
@@ -615,12 +988,25 @@ impl Inputs {
         pass.dispatch_workgroups(1, 1, 1);
     }
 
+    #[cfg(test)]
+    pub(crate) fn area_rebuilds(&self) -> usize {
+        self.area_jobs
+            .iter()
+            .map(|job| job.rebuilds.load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    }
+
     pub(crate) fn sample(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         request: &vork_time::Request,
     ) -> Result<()> {
+        let mut deform_hashes: BTreeMap<usize, blake3::Hash> = BTreeMap::new();
         for job in &self.jobs {
+            let mut deform_hash = job
+                .reference_slot
+                .filter(|slot| self.area_jobs.iter().any(|area| area.slot == *slot))
+                .map(|_| blake3::Hasher::new());
             let mut samples = self.animation.samples();
             let mut values = values::sample_storage(&self.nodes);
             let mut worlds: Vec<_> = self.nodes.iter().map(|node| node.world).collect();
@@ -663,6 +1049,10 @@ impl Inputs {
                         None
                     };
                     if let Some((at, bytes)) = upload {
+                        if let Some(hash) = &mut deform_hash {
+                            hash.update(&at.to_le_bytes());
+                            hash.update(&bytes);
+                        }
                         let source = init(
                             &self.device,
                             "canonical material input",
@@ -678,6 +1068,11 @@ impl Inputs {
                         );
                     }
                 }
+            }
+            if job.displacement.is_some() && job.timed_displacement
+                && let Some(hash) = &mut deform_hash
+            {
+                hash.update(&shifted.numeric()?.to_bits().to_le_bytes());
             }
             let displace = |encoder: &mut wgpu::CommandEncoder| -> Result<()> {
                 if let Some(displaced) = &job.displacement {
@@ -719,6 +1114,9 @@ impl Inputs {
                     (0..data.deform.targets).map(|index| weights.get(index).copied().unwrap_or(0.)),
                 );
                 words.resize(data.params.size() as usize / 4, 0.);
+                if let Some(hash) = &mut deform_hash {
+                    hash.update(bytemuck::cast_slice(&words));
+                }
                 let upload = init(
                     &self.device,
                     "canonical predecessor palette upload",
@@ -757,36 +1155,38 @@ impl Inputs {
             {
                 encoder.copy_buffer_to_buffer(source, 0, &table.buffer, *offset, *bytes);
             }
+            if let (Some(slot), Some(hash)) = (job.reference_slot, deform_hash) {
+                deform_hashes.insert(slot, hash.finalize());
+            }
         }
         if let Some(table) = &self.reference {
-            // The 24-word reference headers precede all variable geometry and
-            // skin data. Refresh their matrices with one ordered buffer copy.
+            // The reference headers precede all variable geometry, area CDF
+            // and skin data. Refresh their matrices with one ordered buffer copy.
             let mut headers = table.headers.clone();
+            let mut linear_frames: BTreeMap<usize, [[u32; 3]; 3]> = BTreeMap::new();
             for group in table.references.chunk_by(|a, b| a.root.time_offset == b.root.time_offset) {
                 let request = vork_time::Request::Exact(
                     request
                         .exact()?
                         .add(&vork_time::Request::Numeric(group[0].root.time_offset).exact()?),
                 );
-                let mut samples = self.animation.samples();
-                let mut values = values::sample_storage(&self.nodes);
-                let mut worlds: Vec<_> = self.nodes.iter().map(|node| node.world).collect();
-                values::sample_pose_inputs(
-                    &self.nodes,
-                    &self.assets,
-                    &self.animation,
-                    &self.targets,
-                    &request,
-                    &mut samples,
-                    &mut values,
-                    &mut worlds,
-                )?;
-                let nodes = values::SampledNodes::new(&self.nodes, &values);
-                for reference in group {
-                    let frame = reference.frame(&nodes, &worlds);
-                    let first = reference.slot * 24 + 4;
-                    headers[first..first + 16].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&frame)));
-                }
+                self.collider_frames(&request, |sample| {
+                    for reference in group {
+                        let frame = sample(&reference.root);
+                        if !self.area_jobs.is_empty() && reference.area.is_some() {
+                            linear_frames.insert(
+                                reference.slot,
+                                [
+                                    frame.columns[0].map(f32::to_bits),
+                                    frame.columns[1].map(f32::to_bits),
+                                    frame.columns[2].map(f32::to_bits),
+                                ],
+                            );
+                        }
+                        let first = reference.slot * crate::geometry_reference::HEADER_WORDS + 4;
+                        headers[first..first + 16].copy_from_slice(bytemuck::cast_slice(std::slice::from_ref(&frame)));
+                    }
+                })?;
             }
             if !headers.is_empty() {
                 let upload = init(
@@ -797,34 +1197,51 @@ impl Inputs {
                 );
                 encoder.copy_buffer_to_buffer(&upload, 0, &table.buffer, 0, upload.size());
             }
+            if let Some(pipelines) = &self.area_pipelines {
+                for area_job in &self.area_jobs {
+                    let Some(&linear_bits) = linear_frames.get(&area_job.slot) else { continue };
+                    let pose = AreaPose {
+                        linear_bits,
+                        deform: deform_hashes.get(&area_job.slot).copied(),
+                    };
+                    let mut last_pose = area_job.last_pose.lock().expect("area pose lock poisoned");
+                    if last_pose.as_ref() == Some(&pose) {
+                        continue;
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&pipelines.faces);
+                        pass.set_bind_group(0, &area_job.bind, &[]);
+                        pass.dispatch_workgroups(area_job.area.blocks.min(area_job.max_groups), 1, 1);
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&pipelines.blocks);
+                        pass.set_bind_group(0, &area_job.bind, &[]);
+                        pass.dispatch_workgroups(area_job.area.supers.min(area_job.max_groups), 1, 1);
+                    }
+                    if area_job.area.supers > 1 {
+                        let mut pass = encoder.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&pipelines.supers);
+                        pass.set_bind_group(0, &area_job.bind, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
+                    *last_pose = Some(pose);
+                    #[cfg(test)]
+                    area_job.rebuilds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
         }
         Ok(())
     }
 }
 
-impl crate::geometry_reference::Reference {
-    fn frame(&self, nodes: &values::SampledNodes<'_>, worlds: &[Mat4]) -> crate::geometry_reference::ColliderFrame {
+impl ColliderFrame {
+    fn sample(root: &install::MeshRoot, nodes: &values::SampledNodes<'_>, worlds: &[Mat4]) -> crate::geometry_reference::ColliderFrame {
         // Compose sampled local offsets before rounding the translation. The
         // linear part comes from the evaluated pose (including aim and rig).
-        let mut i = self.root.frame();
-        let mut offset = worlds[i].as_dmat4().transform_vector3(
-            self.root.local.w_axis.truncate().as_dvec3(),
-        );
-        loop {
-            let node = &nodes[i];
-            if node.embedded.is_some() {
-                offset += worlds[i].w_axis.truncate().as_dvec3();
-                break;
-            }
-            let local = Vec3::from_array(node.node.transform.translation).as_dvec3();
-            let Some(parent) = node.parent else {
-                offset += local;
-                break;
-            };
-            offset += worlds[parent].as_dmat4().transform_vector3(local);
-            i = parent;
-        }
-        let world = self.root.world(worlds);
+        let offset = sampled_translation(root, nodes, worlds);
+        let world = root.world(worlds);
         let high = offset.as_vec3();
         crate::geometry_reference::ColliderFrame {
             columns: [

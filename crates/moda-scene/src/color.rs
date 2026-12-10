@@ -1,19 +1,14 @@
-//! color.rs — port of the renderer's color parsing
-//! (`renderers/webgpu/utils/WebGPUColorCache.parseColor` →
-//! `utils/colorHelpers.ts colorToNormalizedRgba` = hexToRgba → parseRgbaColor).
+//! Color string parsing for fills, strokes, gradient stops, and page quads.
 //!
-//! COPY THE BUGS:
-//! - Named CSS colors (other than 'transparent') are NOT supported on this
-//!   path: `colorToNormalizedRgba("red")` → hex parse of "red" fails → rgba
-//!   regex fails → null → the renderer falls back to DEFAULT_FILL_COLOR grey
-//!   {0.5, 0.5, 0.5, 1} (`WebGPUConstants.ts:145`,
-//!   `WebGPUPathRenderer.ts:1267`). The named-color table in colorHelpers is
-//!   used by OTHER code paths, not by the path renderer.
-//! - Non-string fills (objects, numbers, null) parse to None → grey.
-//! - rgb()/rgba() accepts INTEGER rgb components only (regex `\d+`), alpha
-//!   `[\d.]+`; out-of-range values reject the whole string → grey.
-//! - hex strips a single leading '#' (JS `String.replace` replaces the first
-//!   occurrence only) and accepts 3/4/6/8 digit forms.
+//! Parsing rules:
+//! - Named CSS colors (other than `"transparent"`) are not supported here and
+//!   return `None`; callers typically fall back to [`DEFAULT_FILL_COLOR`] grey
+//!   `{0.5, 0.5, 0.5, 1.0}`.
+//! - Non-string fills (objects, numbers, null) parse to `None`.
+//! - `rgb()`/`rgba()` accept integer RGB components (`\d+`, 0-255) and decimal
+//!   alpha (`[\d.]+`, 0-1); out-of-range values reject the whole string.
+//! - Hex parsing strips a single leading `#` and accepts 3/4/6/8-digit forms
+//!   (or 3/6-digit only in [`color_to_normalized_rgb`]).
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
@@ -23,7 +18,7 @@ pub struct Rgba {
     pub a: f64,
 }
 
-/// `PATH_RENDERER_DEFAULTS.DEFAULT_FILL_COLOR` (`WebGPUConstants.ts:145`).
+/// Default fallback fill color (50% grey) when color parsing fails.
 pub const DEFAULT_FILL_COLOR: Rgba = Rgba {
     r: 0.5,
     g: 0.5,
@@ -31,8 +26,8 @@ pub const DEFAULT_FILL_COLOR: Rgba = Rgba {
     a: 1.0,
 };
 
-/// `WebGPUColorCache.parseColor` (cache-free port). Returns None exactly when
-/// the production parser returns null.
+/// Parse a color string (`"transparent"`, hex, or `rgb()`/`rgba()`) into normalized `[0, 1]` RGBA.
+/// Retries with a trimmed, lowercased copy if the raw input fails.
 pub fn parse_color(color: Option<&str>) -> Option<Rgba> {
     let color = color?;
     let normalized = color.trim().to_lowercase();
@@ -48,9 +43,9 @@ pub fn parse_color(color: Option<&str>) -> Option<Rgba> {
     color_to_normalized_rgba(color).or_else(|| color_to_normalized_rgba(&normalized))
 }
 
-/// `colorToNormalizedRgba` (`utils/colorHelpers.ts:377-401`) — pub(crate) for
-/// M3b's gradient-stop parsing, which uses THIS function directly (no
-/// 'transparent' keyword, no lowercase retry — unlike `parse_color`).
+/// Parse 3/4/6/8-digit hex or integer `rgb()`/`rgba()` into normalized `[0, 1]` RGBA.
+/// Unlike [`parse_color`], does not accept `"transparent"` and performs no lowercase retry
+/// (used directly for gradient stops).
 pub fn color_to_normalized_rgba(color: &str) -> Option<Rgba> {
     if let Some((r, g, b, a)) = hex_to_rgba(color) {
         return Some(Rgba {
@@ -71,13 +66,11 @@ pub fn color_to_normalized_rgba(color: &str) -> Option<Rgba> {
     None
 }
 
-/// `colorToNormalizedRgb` (`utils/colorHelpers.ts:256-279`) — the PAGE-QUAD
-/// parser (`WebGPUPageSystem.ts:427`): `hexToRgb` (3/6-digit hex ONLY — 4/8
-/// digit forms are REJECTED, unlike `colorToNormalizedRgba`'s `hexToRgba`)
-/// then `parseRgbColor` (integer rgb()/rgba(); the alpha term only has to be
-/// `[\d.]+`-shaped and is otherwise IGNORED — `rgba(0,0,0,9.5)` parses here
-/// while `parseRgbaColor` rejects it). No 'transparent' keyword, no lowercase
-/// retry. Callers fall back to WHITE on None (`|| { r: 1, g: 1, b: 1 }`).
+/// Parse a page-quad color into normalized `[0, 1]` RGB: accepts 3/6-digit hex
+/// only (4/8-digit hex is rejected) or integer `rgb()`/`rgba()` (an optional
+/// alpha matching `[\d.]+` is accepted and ignored, so e.g. `rgba(0,0,0,9.5)`
+/// parses here while [`parse_rgba_color`] rejects it). No `"transparent"` keyword
+/// and no lowercase retry; callers fall back to white `(1, 1, 1)` on `None`.
 pub fn color_to_normalized_rgb(color: &str) -> Option<(f64, f64, f64)> {
     if let Some((r, g, b)) = hex_to_rgb(color) {
         return Some((r / 255.0, g / 255.0, b / 255.0));
@@ -88,8 +81,7 @@ pub fn color_to_normalized_rgb(color: &str) -> Option<(f64, f64, f64)> {
     None
 }
 
-/// `hexToRgb` (`utils/colorHelpers.ts:218-246`): strip the FIRST '#', expand
-/// 3-digit, validate `^[0-9a-fA-F]{6}$`. Returns (r,g,b 0-255).
+/// Strip the first `#`, expand 3-digit hex, validate `^[0-9a-fA-F]{6}$`, and return `(r, g, b)` in 0-255.
 fn hex_to_rgb(hex: &str) -> Option<(f64, f64, f64)> {
     if hex.is_empty() {
         return None;
@@ -107,9 +99,8 @@ fn hex_to_rgb(hex: &str) -> Option<(f64, f64, f64)> {
     Some((d(&full[0..2])?, d(&full[2..4])?, d(&full[4..6])?))
 }
 
-/// `parseRgbColor` (`utils/colorHelpers.ts:285-312`): regex
-/// `^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*[\d.]+)?\s*\)$` — the
-/// optional alpha is non-capturing and its VALUE is never validated.
+/// Parse `^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*[\d.]+)?\s*\)$` into `(r, g, b)` in 0-255;
+/// the optional alpha is non-capturing and its value is not validated.
 fn parse_rgb_color(s: &str) -> Option<(f64, f64, f64)> {
     let t = s.trim();
     let rest = t.strip_prefix("rgba").or_else(|| t.strip_prefix("rgb"))?;
@@ -139,12 +130,12 @@ fn parse_rgb_color(s: &str) -> Option<(f64, f64, f64)> {
     Some((r, g, b))
 }
 
-/// `hexToRgba` (`utils/colorHelpers.ts:324-369`). Returns (r,g,b 0-255, a 0-1).
+/// Parse 3-, 4-, 6-, or 8-digit hex into `(r, g, b, a)` (`r,g,b` in 0-255, `a` in 0-1).
 fn hex_to_rgba(hex: &str) -> Option<(f64, f64, f64, f64)> {
     if hex.is_empty() {
         return None;
     }
-    // JS `hex.replace('#', '')` — first occurrence only.
+    // Strip the first '#' occurrence only.
     let clean = hex.replacen('#', "", 1);
     let chars: Vec<char> = clean.chars().collect();
     let byte = |hi: char, lo: char| -> Option<f64> {
@@ -183,8 +174,8 @@ fn hex_to_rgba(hex: &str) -> Option<(f64, f64, f64, f64)> {
     Some((r, g, b, a))
 }
 
-/// `parseRgbaColor` (`utils/colorHelpers.ts:285-317`): strict regex
-/// `^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$`.
+/// Parse `^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$` into
+/// `(r, g, b, a)` with integer RGB (0-255) and decimal alpha (0-1).
 fn parse_rgba_color(s: &str) -> Option<(f64, f64, f64, f64)> {
     let t = s.trim();
     let rest = t.strip_prefix("rgba").or_else(|| t.strip_prefix("rgb"))?;
@@ -204,8 +195,7 @@ fn parse_rgba_color(s: &str) -> Option<(f64, f64, f64, f64)> {
     let b = int_part(parts[2])?;
     let a = if parts.len() == 4 {
         let p = parts[3];
-        // [\d.]+ — digits and dots only; JS parseFloat of e.g. "1.2.3" → 1.2,
-        // but the regex itself permits it; mirror parseFloat's prefix parse.
+        // [\d.]+ — digits and dots only; prefix-parse accepts e.g. "1.2.3" -> 1.2.
         if p.is_empty() || !p.chars().all(|c| c.is_ascii_digit() || c == '.') {
             return None;
         }
@@ -222,7 +212,7 @@ fn parse_rgba_color(s: &str) -> Option<(f64, f64, f64, f64)> {
     Some((r, g, b, a))
 }
 
-/// JS parseFloat: longest valid numeric prefix.
+/// Parse the longest valid unsigned decimal prefix.
 fn js_parse_float(s: &str) -> Option<f64> {
     let mut end = 0;
     let mut seen_dot = false;
@@ -277,12 +267,9 @@ mod tests {
 
     #[test]
     fn multibyte_hex_does_not_panic() {
-        // Regression for WEB-NEXTJS-1YH: a color-shaped value that is exactly
-        // 6 or 8 Unicode scalars but contains multi-byte UTF-8 used to make the
-        // 6/8-digit arms byte-slice mid-character and panic
-        // ("end byte index 4 is not a char boundary; it is inside 'ф'"). These
-        // must now return None (→ DEFAULT_FILL_COLOR grey) without panicking,
-        // matching the JS parser's null path.
+        // A color-shaped value that is 6 or 8 Unicode scalars with multi-byte
+        // UTF-8 must not byte-slice mid-character and panic; it must return
+        // None (-> DEFAULT_FILL_COLOR grey).
         assert!(parse_color(Some("абвгде")).is_none()); // 6 chars, all 2-byte
         assert!(parse_color(Some("ф23456")).is_none()); // 6 chars, leading 2-byte
         assert!(parse_color(Some("abcфde")).is_none()); // the reported shape

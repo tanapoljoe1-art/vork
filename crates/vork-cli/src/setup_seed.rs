@@ -1,7 +1,7 @@
 use std::io::Write as _;
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
+use vork_render::sha256::Sha256;
 use std::{
     collections::BTreeSet,
     fs,
@@ -10,9 +10,14 @@ use std::{
     time::Duration,
 };
 use vork_render::disk_cache::{
-    SeedAsset, configured_budget, disk_cache_enabled, downloaded_seed_files, has_complete_seed_pair, pipeline_seed_asset,
+    configured_budget, disk_cache_enabled, downloaded_seed_files, has_complete_seed_pair,
     publish_downloaded_seed_pair,
 };
+
+pub struct SeedAsset {
+    pub name: String,
+    pub sha256: String,
+}
 
 #[cfg(target_os = "linux")]
 use std::{os::unix::fs::MetadataExt, path::PathBuf};
@@ -62,6 +67,7 @@ impl ProbeMemo {
                 hash.update(b"\0");
             }
         }
+        hash.update([u8::from(vork_render::disk_cache::explicit_cloud_seed_url())]);
         self.stamp_files(&mut hash)?;
         Some(hash.finalize().into())
     }
@@ -87,7 +93,7 @@ impl ProbeMemo {
             }
             Some(())
         };
-        for path in [&self.binary, &shaders.join("pipeline-seed-index.json"), &shaders.join("pipeline-seeds"),
+        for path in [&self.binary, &shaders.join("pipeline-seeds"),
             &self.root.join("pipeline-seeds"), Path::new("/proc/driver/nvidia/gpus"),
             Path::new("/dev/nvidiactl"), Path::new("/dev/dri"), Path::new("/etc/vulkan/icd.d"),
             Path::new("/usr/share/vulkan/icd.d"),
@@ -166,14 +172,11 @@ impl ProbeMemo {
         if let Some(admitted) = stamp.and_then(read) { return Some(admitted); }
         let admitted = run()?;
         if let Some(stamp) = stamp && self.stamp() == Some(stamp) {
-            let _ = (|| -> io::Result<()> {
-                use std::io::Write;
-                let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+            let _ = super::setup_component::write_file_atomically(&self.path, |file| {
                 file.write_all(&stamp)?;
                 file.write_all(&[u8::from(admitted)])?;
-                file.persist(&self.path)?;
                 Ok(())
-            })();
+            });
         }
         drop(lock);
         Some(admitted)
@@ -215,67 +218,76 @@ const OVER_BUDGET: &str = "seed pair exceeds the available disk cache budget";
 
 /// One advisory record per destination. A replacement manifest must supply
 /// the same digest before its previously verified expanded size can be used.
-fn record_size(dir: &Path, digest: &str, expanded: u64) -> io::Result<()> {
+fn record_size(dir: &Path, digest: &str, expanded: u64) -> Result<()> {
     let path = dir.with_extension("size");
-    let parent = path.parent().ok_or_else(|| io::Error::other("missing seed directory"))?;
+    let parent = path.parent().context("missing seed directory")?;
     fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    write!(file, "{digest} {expanded}")?;
-    file.persist(path)?;
-    Ok(())
+    super::setup_component::write_file_atomically(&path, |file| {
+        write!(file, "{digest} {expanded}")?;
+        Ok(())
+    })
 }
 
-fn install(bytes: &[u8], digest: &str, key: &str, dir: &Path) -> Result<bool> {
+fn install(bytes: &[u8], digest: &str, key: &str, dir: &Path, expanded: Option<u64>) -> Result<bool> {
     ensure!(
         format!("{:x}", Sha256::digest(bytes)) == digest,
         "cache SHA-256 mismatch"
     );
-    let mut expanded = 0u64;
-    visit_archive(bytes, key, |_, _, size| {
-        expanded = expanded
-            .checked_add(size)
-            .ok_or_else(|| io::Error::other("cache archive size overflow"))?;
-        Ok(())
-    })?;
+    let measured_locally = expanded.is_none();
+    let expanded = match expanded {
+        Some(size) => size,
+        None => {
+            let mut total = 0u64;
+            visit_archive(bytes, key, |_, _, size| {
+                total = total.checked_add(size).ok_or_else(|| io::Error::other("cache archive size overflow"))?;
+                Ok(())
+            })?;
+            total
+        }
+    };
     let mut installed = false;
     let published = publish_downloaded_seed_pair(dir, key, expanded, |stage| {
+        let mut remaining = expanded;
         visit_archive(bytes, key, |path, entry, size| {
+            remaining = remaining.checked_sub(size).ok_or_else(|| io::Error::other("native cache expanded size mismatch"))?;
             let mut file = fs::File::create_new(stage.join(path))?;
             if io::copy(entry, &mut file)? != size {
                 return Err(io::Error::other("truncated cache archive member"));
             }
             Ok(())
         })?;
+        if remaining != 0 { return Err(io::Error::other("native cache expanded size mismatch")); }
         if cfg!(target_os = "macos") && !downloaded_seed_files(stage, key)[1].is_file() {
             fs::File::create_new(stage.join("general-only"))?;
         }
         installed = true;
         Ok(())
     })?;
-    if !published && expanded > configured_budget() {
+    if !published && measured_locally && expanded > configured_budget() {
         let _ = record_size(dir, digest, expanded);
     }
     ensure!(published, "{OVER_BUDGET}");
     Ok(installed)
 }
 
+#[derive(serde::Deserialize)]
+struct ArchiveSize {
+    size: u64,
+    expanded_size: Option<u64>,
+}
+
 fn fetch(key: &str, dir: &Path) -> Result<Option<SeedAsset>> {
-    if std::env::var_os("VORK_NATIVE_CACHE_URL").is_some_and(|value| value.is_empty()) {
+    let Some(root) = vork_render::disk_cache::cloud_seed_base() else {
         return Ok(None);
-    }
-    if let Some(root) = vork_render::disk_cache::cloud_seed_base() {
-        let build = vork_render::disk_cache::cloud_seed_build().context("identify installed binary")?;
-        return fetch_cloud(&root, build, key, dir);
-    }
-    let binary = std::env::current_exe()?.canonicalize()?;
-    let index = binary
-        .parent()
-        .context("missing runtime")?
-        .join("shaders/pipeline-seed-index.json");
-    fetch_from(key, dir, &index, &super::setup_component::release_base())
+    };
+    let build = vork_render::disk_cache::cloud_seed_build().context("identify installed binary")?;
+    fetch_cloud(&root, build, key, dir)
 }
 
 fn fetch_cloud(root: &str, build: &str, key: &str, dir: &Path) -> Result<Option<SeedAsset>> {
+    if !disk_cache_enabled() || has_complete_seed_pair(dir, key) {
+        return Ok(None);
+    }
     // This manifest authenticates native driver input. Only a local staging
     // server may use plaintext, and it cannot redirect the manifest request.
     let origin = url::Url::parse(root).context("invalid native cache URL")?;
@@ -322,7 +334,8 @@ fn fetch_cloud(root: &str, build: &str, key: &str, dir: &Path) -> Result<Option<
     struct ReleaseAsset {
         name: String,
         sha256: String,
-        size: u64,
+        #[serde(flatten)]
+        archive: ArchiveSize,
     }
     let mut manifest: Manifest = serde_json::from_slice(&bytes)?;
     ensure!(manifest.version == 1, "unsupported native cache manifest");
@@ -330,28 +343,20 @@ fn fetch_cloud(root: &str, build: &str, key: &str, dir: &Path) -> Result<Option<
     ensure!(row.sha256.len() == 64 && row.sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid native cache digest");
     ensure!(row.name == format!("vork-native-{}.tar.gz", row.sha256), "invalid native asset name");
-    ensure!(row.size > 0 && row.size <= SEED_DOWNLOAD_LIMIT, "invalid native cache size");
+    ensure!(row.archive.size > 0 && row.archive.size <= SEED_DOWNLOAD_LIMIT, "invalid native cache size");
     let asset = SeedAsset { name: row.name, sha256: row.sha256 };
-    Ok(fetch_asset(&asset, key, dir, root, Some(row.size))?.then_some(asset))
+    Ok(fetch_asset(&asset, key, dir, root, row.archive)?.then_some(asset))
 }
 
-fn fetch_from(key: &str, dir: &Path, index: &Path, base: &str) -> Result<Option<SeedAsset>> {
-    if !disk_cache_enabled()
-        || !index.is_file()
-        || has_complete_seed_pair(dir, key)
-    {
-        return Ok(None);
-    }
-    let asset = pipeline_seed_asset(&fs::read(index)?, key)?;
-    Ok(fetch_asset(&asset, key, dir, base, None)?.then_some(asset))
-}
-
-fn fetch_asset(asset: &SeedAsset, key: &str, dir: &Path, base: &str, size: Option<u64>) -> Result<bool> {
+fn fetch_asset(asset: &SeedAsset, key: &str, dir: &Path, base: &str, archive: ArchiveSize) -> Result<bool> {
     // Queue only callers sharing this destination. Publication can replace the
     // entire seed directory, so keep the transfer lock beside it.
     let _lock = super::setup_component::lock_install(dir)?;
     if has_complete_seed_pair(dir, key) {
         return Ok(false);
+    }
+    if archive.expanded_size.is_some_and(|size| size > configured_budget()) {
+        anyhow::bail!("{OVER_BUDGET}");
     }
     if let Ok(record) = fs::read_to_string(dir.with_extension("size"))
         && let Some((digest, expanded)) = record.split_once(' ')
@@ -365,12 +370,12 @@ fn fetch_asset(asset: &SeedAsset, key: &str, dir: &Path, base: &str, size: Optio
         .timeout_global(Some(Duration::from_secs(12)))
         .build()
         .into();
-    let bytes = super::setup_component::download(&agent, base, &asset.name, size.unwrap_or(SEED_DOWNLOAD_LIMIT))
+    let bytes = super::setup_component::download(&agent, base, &asset.name, archive.size)
         .map_err(|error| anyhow::anyhow!("release download failed: {error:#}"))?;
-    ensure!(size.is_none_or(|size| bytes.len() as u64 == size), "native cache size mismatch");
+    ensure!(bytes.len() as u64 == archive.size, "native cache size mismatch");
     // A concurrent setup can publish its own pair while this download is
     // running. Its donor cannot establish provenance for these archive bytes.
-    let installed = install(&bytes, &asset.sha256, key, dir)?;
+    let installed = install(&bytes, &asset.sha256, key, dir, archive.expanded_size)?;
     if installed {
         let _ = writeln!(std::io::stderr(), "Verified {} pipeline cache {}", CACHE_KIND, asset.name);
     }
@@ -440,7 +445,7 @@ mod tests {
     }
 
     fn snapshot() -> Vec<u8> {
-        let header = br#"{"version":3,"entries":[["ledger",2],["blob",2]]}"#;
+        let header = br#"{"version":3,"portable_catalogue":null,"entries":[["ledger",2],["blob",2]]}"#;
         let mut bytes = vec![0; 32];
         bytes.extend((header.len() as u32).to_le_bytes());
         bytes.extend(header);
@@ -448,13 +453,11 @@ mod tests {
         bytes
     }
 
-    fn release(root: &Path) -> (PathBuf, String, [String; 2], PathBuf) {
+    const BUILD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn release(root: &Path, build: &str) -> (SeedAsset, ArchiveSize, String, [String; 2], PathBuf) {
         use flate2::{Compression, write::GzEncoder};
 
-        let name = format!(
-            "vork-seed-{}-{}-{KEY}.tar.gz",
-            env!("CARGO_PKG_VERSION"), vork_render::disk_cache::SEED_PLATFORM
-        );
         let files = [
             format!("{KEY}.pipeline-v3.vorkseed"),
             format!("{KEY}.queued-path.pipeline-v3.vorkseed"),
@@ -468,41 +471,122 @@ mod tests {
             tar.append_data(&mut header, file, snapshot().as_slice()).unwrap();
         }
         let bytes = tar.into_inner().unwrap().finish().unwrap();
-        fs::write(root.join(&name), &bytes).unwrap();
         let sha256 = format!("{:x}", Sha256::digest(&bytes));
-        let index = root.join("pipeline-seed-index.json");
-        fs::write(&index, serde_json::to_vec(&serde_json::json!({
-            "version": 1, "seeds": {KEY: {"name": name, "sha256": sha256}}
+        let name = format!("vork-native-{sha256}.tar.gz");
+        fs::write(root.join(&name), &bytes).unwrap();
+        let size = bytes.len() as u64;
+        let identity = format!("{}/{}/{}/{build}/{KEY}", env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS, std::env::consts::ARCH);
+        fs::write(root.join("native-cache-manifest.json"), serde_json::to_vec(&serde_json::json!({
+            "version": 1, "seeds": {identity: {"name": name, "sha256": sha256, "size": size}}
         })).unwrap()).unwrap();
         let base = url::Url::from_directory_path(root).unwrap().to_string();
-        let dir = root.join("cache/pipeline-seeds").join(format!("{KEY}-{sha256}"));
-        (index, base, files, dir)
+        let dir = root.join("cache/pipeline-seeds").join(format!("{KEY}-{build}"));
+        let asset = SeedAsset { name, sha256 };
+        let archive = ArchiveSize { size, expanded_size: None };
+        (asset, archive, base, files, dir)
+    }
+
+    #[test]
+    fn extraction_must_match_the_manifest_disk_reservation() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (asset, _, _, files, dir) = release(tmp.path(), BUILD);
+        let bytes = fs::read(tmp.path().join(asset.name))?;
+        let size = (files.len() * snapshot().len()) as u64;
+        for wrong in [size - 1, size + 1] {
+            assert!(install(&bytes, &asset.sha256, KEY, &dir, Some(wrong)).is_err());
+            assert!(!dir.exists());
+        }
+        assert!(install(&bytes, &asset.sha256, KEY, &dir, Some(size))?);
+        for file in files { assert_eq!(fs::read(dir.join(file))?, snapshot()); }
+        Ok(())
     }
 
     #[test]
     fn cloud_manifest_is_build_and_device_specific_and_binds_archive() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let (index, base, files, dir) = release(tmp.path());
-        let build = "a".repeat(64);
-        assert!(fetch_cloud("http://example.invalid", &build, KEY, &dir)
+        let (asset, archive, base, files, dir) = release(tmp.path(), BUILD);
+        let archive_path = tmp.path().join(&asset.name);
+        let valid_bytes = fs::read(&archive_path)?;
+        assert!(fetch_cloud("http://example.invalid", BUILD, KEY, &dir)
             .is_err_and(|error| error.to_string().contains("require HTTPS")));
-        let asset = pipeline_seed_asset(&fs::read(&index)?, KEY)?;
-        let archive = tmp.path().join(&asset.name);
-        let name = format!("vork-native-{}.tar.gz", asset.sha256);
-        let identity = format!("{}/{}/{}/{build}/{KEY}", env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS, std::env::consts::ARCH);
-        fs::write(tmp.path().join("native-cache-manifest.json"), serde_json::to_vec(&serde_json::json!({
-            "version": 1, "seeds": {identity: {"name": name, "sha256": asset.sha256, "size": archive.metadata()?.len()}}
-        }))?)?;
-        fs::write(tmp.path().join(&name), vec![0; archive.metadata()?.len() as usize])?;
-        assert!(fetch_cloud(&base, &build, KEY, &dir).is_err());
-        fs::copy(archive, tmp.path().join(name))?;
-        assert!(fetch_cloud(&base, &"b".repeat(64), KEY, &dir).is_err());
-        assert!(fetch_cloud(&base, &build, &"c".repeat(64), &dir).is_err());
+        // Reject corrupted archive payload against manifest digest.
+        fs::write(&archive_path, vec![0; archive.size as usize])?;
+        assert!(fetch_cloud(&base, BUILD, KEY, &dir).is_err());
+        fs::write(&archive_path, &valid_bytes)?;
+        // Reject mismatched build or device key.
+        assert!(fetch_cloud(&base, &"a".repeat(64), KEY, &dir).is_err());
+        assert!(fetch_cloud(&base, BUILD, &"c".repeat(64), &dir).is_err());
         assert!(!dir.exists());
-        fs::rename(tmp.path().join("native-cache-manifest.json"), tmp.path().join("native-cache-updating.json"))?;
-        assert!(fetch_cloud(&base, &build, KEY, &dir)?.is_some());
+        // Reject invalid manifest version or schema.
+        let manifest_path = tmp.path().join("native-cache-manifest.json");
+        let valid_manifest = fs::read(&manifest_path)?;
+        fs::write(&manifest_path, b"{}")?;
+        assert!(fetch_cloud(&base, BUILD, KEY, &dir).is_err());
+        fs::write(&manifest_path, serde_json::to_vec(&serde_json::json!({"version": 2, "seeds": {}}))?)?;
+        assert!(fetch_cloud(&base, BUILD, KEY, &dir).is_err());
+        fs::write(&manifest_path, &valid_manifest)?;
+        // Accept atomic staging name during manifest replacement.
+        fs::rename(&manifest_path, tmp.path().join("native-cache-updating.json"))?;
+        assert!(fetch_cloud(&base, BUILD, KEY, &dir)?.is_some());
         for file in files { assert_eq!(fs::read(dir.join(file))?, snapshot()); }
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_routes_only_through_native_cache_url_and_stays_offline_when_empty() -> Result<()> {
+        const WORKER: &str = "VORK_TEST_FETCH_ROUTING";
+        const NAME: &str = "setup_seed::tests::fetch_routes_only_through_native_cache_url_and_stays_offline_when_empty";
+        if std::env::var_os(WORKER).is_none() {
+            let tmp = tempfile::tempdir()?;
+            let build = vork_render::disk_cache::cloud_seed_build().unwrap();
+            let mirror_dir = tmp.path().join("mirror");
+            fs::create_dir_all(&mirror_dir)?;
+            let (_, _, base, _, _) = release(&mirror_dir, build);
+            // Listener for VORK_DOWNLOAD_BASE / blocked mirror: must never receive a connection.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            listener.set_nonblocking(true)?;
+            let dead_url = format!("http://{}", listener.local_addr()?);
+            let cache = tmp.path().join("cache");
+            let dir = cache.join("pipeline-seeds").join(format!("{KEY}-{build}"));
+            let run = |step: &str, native_url: &str| -> Result<()> {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["--exact", NAME])
+                    .env(WORKER, step)
+                    .env("VORK_TEST_SEED_DIR", &dir)
+                    .env("VORK_CACHE_DIR", &cache)
+                    .env("VORK_NATIVE_CACHE_URL", native_url)
+                    .env("VORK_DOWNLOAD_BASE", &dead_url)
+                    .env("NO_PROXY", "127.0.0.1")
+                    .status()?;
+                ensure!(status.success(), "step {step} failed");
+                Ok(())
+            };
+            // 1. Offline before any download: returns None, creates nothing, ignores VORK_DOWNLOAD_BASE.
+            run("offline_empty", "")?;
+            assert!(!dir.exists());
+            // 2. Online exact-build fetch via VORK_NATIVE_CACHE_URL succeeds.
+            run("online_fetch", &base)?;
+            assert!(has_complete_seed_pair(&dir, KEY));
+            // 3. Offline after fetch: returns None without touching network, downloaded pair remains complete.
+            run("offline_after_fetch", "")?;
+            assert!(has_complete_seed_pair(&dir, KEY));
+            // 4. Online when already complete: returns None without contacting the mirror.
+            run("online_already_complete", &dead_url)?;
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "offline or already-complete fetch contacted a mirror");
+            return Ok(());
+        }
+        let dir = PathBuf::from(std::env::var_os("VORK_TEST_SEED_DIR").unwrap());
+        match std::env::var(WORKER)?.as_str() {
+            "offline_empty" | "offline_after_fetch" | "online_already_complete" => {
+                assert!(fetch(KEY, &dir)?.is_none());
+            }
+            "online_fetch" => {
+                assert!(fetch(KEY, &dir)?.is_some());
+            }
+            other => panic!("unexpected step {other}"),
+        }
         Ok(())
     }
 
@@ -523,15 +607,17 @@ mod tests {
         const ROOT: &str = "VORK_TEST_OVERSIZED_SEED_ROOT";
         if let Some(root) = std::env::var_os(ROOT) {
             let root = PathBuf::from(root);
-            let index = root.join("pipeline-seed-index.json");
+            let name = std::env::var("VORK_TEST_SEED_NAME")?;
+            let sha256 = std::env::var("VORK_TEST_SEED_SHA")?;
+            let size = std::env::var("VORK_TEST_SEED_SIZE")?.parse::<u64>()?;
             let base = url::Url::from_directory_path(&root).unwrap().to_string();
             let dir = root.join("cache/pipeline-seeds").join(KEY);
-            let mut asset = pipeline_seed_asset(&fs::read(index)?, KEY)?;
+            let mut asset = SeedAsset { name, sha256 };
             let step = std::env::var("VORK_TEST_SEED_STEP")?;
             if step == "changed" {
                 asset.sha256 = "b".repeat(64);
             }
-            let result = fetch_asset(&asset, KEY, &dir, &base, None);
+            let result = fetch_asset(&asset, KEY, &dir, &base, ArchiveSize { size, expanded_size: None });
             match step.as_str() {
                 "learn" | "repeat" => assert_eq!(result.unwrap_err().to_string(), OVER_BUDGET),
                 "changed" => assert!(result.unwrap_err().to_string().contains("download failed")),
@@ -541,19 +627,22 @@ mod tests {
             return Ok(());
         }
         let tmp = tempfile::tempdir()?;
-        let (index, _, _, _) = release(tmp.path());
-        let archive = tmp.path().join(pipeline_seed_asset(&fs::read(index)?, KEY)?.name);
-        let hidden = archive.with_extension("hidden");
+        let (asset, archive, _, _, _) = release(tmp.path(), BUILD);
+        let archive_path = tmp.path().join(&asset.name);
+        let hidden = archive_path.with_extension("hidden");
         let pair = 2 * snapshot().len();
         for (step, budget) in [("learn", pair - 1), ("repeat", pair - 1), ("changed", pair - 1), ("raised", pair)] {
             if step == "repeat" {
-                fs::rename(&archive, &hidden)?;
+                fs::rename(&archive_path, &hidden)?;
             } else if step == "raised" {
-                fs::rename(&hidden, &archive)?;
+                fs::rename(&hidden, &archive_path)?;
             }
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args(["--exact", "setup_seed::tests::oversized_seed_is_skipped_until_the_digest_or_budget_changes"])
                 .env(ROOT, tmp.path())
+                .env("VORK_TEST_SEED_NAME", &asset.name)
+                .env("VORK_TEST_SEED_SHA", &asset.sha256)
+                .env("VORK_TEST_SEED_SIZE", archive.size.to_string())
                 .env("VORK_TEST_SEED_STEP", step)
                 .env("VORK_CACHE_BYTES", budget.to_string())
                 .status()?;
@@ -590,14 +679,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("cache");
         let old = root.join("pipeline-seeds").join(KEY);
-        let (index, base, files, dir) = release(tmp.path());
+        let (_, _, base, files, dir) = release(tmp.path(), BUILD);
         if std::env::var(WORKER).unwrap() != "0" {
             fs::create_dir_all(&old).unwrap();
             for file in &files {
                 fs::write(old.join(file), snapshot()).unwrap();
             }
         }
-        fetch_from(KEY, &dir, &index, &base).unwrap();
+        fetch_cloud(&base, BUILD, KEY, &dir).unwrap();
         if std::env::var(WORKER).unwrap() == "0" {
             assert!(!root.exists());
         } else {
@@ -634,13 +723,13 @@ mod tests {
     #[test]
     fn setup_repairs_incomplete_seed_pairs() {
         let tmp = tempfile::tempdir().unwrap();
-        let (index, base, files, dir) = release(tmp.path());
+        let (_, _, base, files, dir) = release(tmp.path(), BUILD);
         fs::create_dir_all(&dir).unwrap();
         for missing in [None, Some(&files[0]), Some(&files[1])] {
             if let Some(file) = missing {
                 fs::remove_file(dir.join(file)).unwrap();
             }
-            fetch_from(KEY, &dir, &index, &base).unwrap();
+            fetch_cloud(&base, BUILD, KEY, &dir).unwrap();
             for file in &files {
                 assert_eq!(fs::read(dir.join(file)).unwrap(), snapshot());
             }
@@ -650,32 +739,18 @@ mod tests {
     #[test]
     fn setup_restores_truncated_downloads() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let (index, base, files, dir) = release(tmp.path());
-        fetch_from(KEY, &dir, &index, &base)?;
+        let (_, _, base, files, dir) = release(tmp.path(), BUILD);
+        fetch_cloud(&base, BUILD, KEY, &dir)?;
         for damaged in [&files[..], &files[..1], &files[1..]] {
             for len in [0, snapshot().len() - 1] {
                 for file in damaged {
                     fs::OpenOptions::new().write(true).open(dir.join(file))?.set_len(len as u64)?;
                 }
-                assert!(fetch_from(KEY, &dir, &index, &base)?.is_some());
+                assert!(fetch_cloud(&base, BUILD, KEY, &dir)?.is_some());
                 for file in &files { assert_eq!(fs::read(dir.join(file))?, snapshot()); }
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn matches_exact_key_and_rejects_invalid_index() {
-        let key = "a".repeat(64);
-        let name = format!(
-            "vork-seed-{}-{}-{key}.tar.gz",
-            env!("CARGO_PKG_VERSION"), vork_render::disk_cache::SEED_PLATFORM
-        );
-        let index = serde_json::json!({"version": 1, "seeds": {key.clone(): {"name": name, "sha256": "0".repeat(64)}}});
-        let bytes = serde_json::to_vec(&index).unwrap();
-        assert_eq!(pipeline_seed_asset(&bytes, &key).unwrap().name, name);
-        assert!(pipeline_seed_asset(&bytes, &"b".repeat(64)).is_err());
-        assert!(pipeline_seed_asset(b"{}", &key).is_err());
     }
 
     #[test]
@@ -687,7 +762,7 @@ mod tests {
             name: "missing.tar.gz".into(),
             sha256: "0".repeat(64),
         };
-        let error = fetch_asset(&asset, "key", &dir, base.as_str(), None).unwrap_err();
+        let error = fetch_asset(&asset, "key", &dir, base.as_str(), ArchiveSize { size: 1024, expanded_size: None }).unwrap_err();
         let diagnostic = error.to_string();
         assert!(diagnostic.contains(&asset.name), "{diagnostic}");
         let cause = fs::File::open(tmp.path().join(&asset.name)).unwrap_err();
@@ -700,8 +775,7 @@ mod tests {
         use std::{io::BufRead, net::TcpListener, sync::Barrier, thread};
 
         let tmp = tempfile::tempdir()?;
-        let (index, _, _, dir) = release(tmp.path());
-        let asset = pipeline_seed_asset(&fs::read(index)?, KEY)?;
+        let (asset, archive_size, _, _, dir) = release(tmp.path(), BUILD);
         let archive = fs::read(tmp.path().join(&asset.name))?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -718,7 +792,7 @@ mod tests {
             });
             let fetch = || {
                 start.wait();
-                fetch_asset(&asset, KEY, &dir, &base, None)
+                fetch_asset(&asset, KEY, &dir, &base, ArchiveSize { size: archive_size.size, expanded_size: None })
             };
             let first = scope.spawn(fetch);
             let second = fetch();
@@ -731,8 +805,7 @@ mod tests {
     #[test]
     fn an_existing_pair_skips_transfer_and_does_not_claim_provenance() {
         let tmp = tempfile::tempdir().unwrap();
-        let (index, base, files, dir) = release(tmp.path());
-        let asset = pipeline_seed_asset(&fs::read(index).unwrap(), KEY).unwrap();
+        let (asset, archive_size, base, files, dir) = release(tmp.path(), BUILD);
         fs::remove_file(tmp.path().join(&asset.name)).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let mut existing = snapshot();
@@ -740,7 +813,7 @@ mod tests {
         for file in &files {
             fs::write(dir.join(file), &existing).unwrap();
         }
-        assert!(!fetch_asset(&asset, KEY, &dir, &base, None).unwrap());
+        assert!(!fetch_asset(&asset, KEY, &dir, &base, archive_size).unwrap());
         for file in files {
             assert_eq!(fs::read(dir.join(file)).unwrap(), existing);
         }
@@ -750,7 +823,7 @@ mod tests {
     fn refuses_digest_before_installation() {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("seed");
-        let err = install(b"broken", &"0".repeat(64), "key", &dest).unwrap_err();
+        let err = install(b"broken", &"0".repeat(64), "key", &dest, None).unwrap_err();
         assert!(err.to_string().contains("SHA-256"));
         assert!(!dest.exists());
     }

@@ -26,8 +26,9 @@
         let registers=crate::binding_abi::material_registers(1);
         let args:Vec<_>=["-target",target].into_iter().chain(flags.iter().copied()).chain(registers.iter().map(String::as_str)).collect();
         let code=vork_slang::Compiler::discover().compile_modules(&modules,"descriptor_capacity",&[("capacity_main","compute")],&args)?;
-        let shader=if metal {crate::native::module(&r.device,"descriptor capacity",None,Some(&String::from_utf8(code)?),(1,1,1))}
-            else {crate::native::module(&r.device,"descriptor capacity",Some(&code),None,(1,1,1))};
+        let math_mode=wgpu::ShaderMathMode::from_safe(vork_slang::metal_source::requests_safe_math(&args));
+        let shader=if metal {crate::native::module(&r.device,"descriptor capacity",None,Some(&String::from_utf8(code)?),(1,1,1),math_mode)}
+            else {crate::native::module(&r.device,"descriptor capacity",Some(&code),None,(1,1,1),wgpu::ShaderMathMode::Fast)};
         let pipeline=r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:None,layout:Some(&layout),module:&shader,entry_point:Some("capacity_main"),compilation_options:Default::default(),cache:None});
         let mut encoder=r.device.create_command_encoder(&Default::default());
         {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.set_bind_group(1,table.bind(),&[]);pass.dispatch_workgroups(1,1,1);}

@@ -276,7 +276,7 @@ impl Environment {
         if let Some(buffer)=evaluation.as_ref().and_then(|e|e.distribution.clone()) {let _=distribution.set(buffer);}
         // Filtering and transport share a proposal. Constant worlds and
         // filter-only cache hits have no source distribution to retain.
-        let proposal=||distribution.get_or_init(||init(d,"uniform environment proposal",bytemuck::cast_slice(&[[1f32,1./(4.*std::f32::consts::PI)]]),wgpu::BufferUsages::STORAGE));
+        let proposal=||distribution.get_or_init(||init(d,"uniform environment proposal",bytemuck::cast_slice(&[1f32.to_bits()]),wgpu::BufferUsages::STORAGE));
         let baked_source=source;
         let source=baked_source.create_view(&Default::default());
         let texture = |label, width, height, mips, format, usage| {
@@ -520,7 +520,7 @@ pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
             wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(8),
+                min_binding_size: wgpu::BufferSize::new(4),
             },
         ),
     ]
@@ -607,10 +607,76 @@ fn analyze(image: &image::Rgb32FImage) -> [glam::DVec3;4] {
     sh
 }
 
+/// Total `u32` words in the packed GPU environment proposal buffer:
+/// `[0..W*H)` CDF, `[W*H..+H)` marginal row CDF, `[..+256)` marginal quantile bounds,
+/// `[..+H*32)` per-row conditional quantile bounds (64 u16s per row).
+pub(super) fn distribution_words(dw: u32, dh: u32) -> u64 {
+    dw as u64 * dh as u64 + dh as u64 * 33 + 256
+}
+
 #[cfg(test)]
-fn distribution(dw: u32, dh: u32, proposal: &[f32]) -> Vec<[f32; 2]> {
+pub(crate) fn pack_distribution(dw: u32, dh: u32, cdf: &[f32]) -> Vec<u32> {
+    assert_eq!(cdf.len(), (dw * dh) as usize);
+    let cells = (dw * dh) as usize;
+    let mut out = vec![0u32; distribution_words(dw, dh) as usize];
+    for (i, &v) in cdf.iter().enumerate() {
+        out[i] = v.to_bits();
+    }
+    let marginal_offset = cells;
+    for y in 0..dh as usize {
+        out[marginal_offset + y] = cdf[(y + 1) * dw as usize - 1].to_bits();
+    }
+    let marginal_q_offset = marginal_offset + dh as usize;
+    let mut lo = 0u32;
+    let mut hi = 0u32;
+    for b in 0..256u32 {
+        let edge_lo = b as f32 * (1.0 / 256.0);
+        let edge_hi = (b + 1) as f32 * (1.0 / 256.0);
+        while lo + 1 < dh && f32::from_bits(out[marginal_offset + lo as usize]) <= edge_lo {
+            lo += 1;
+        }
+        if b == 255 {
+            hi = dh - 1;
+        } else {
+            while hi + 1 < dh && f32::from_bits(out[marginal_offset + hi as usize]) <= edge_hi {
+                hi += 1;
+            }
+        }
+        out[marginal_q_offset + b as usize] = (lo & 0xffff) | (hi << 16);
+    }
+    let row_q_offset = marginal_q_offset + 256;
+    for y in 0..dh as usize {
+        let row_start = if y > 0 { f32::from_bits(out[marginal_offset + y - 1]) } else { 0.0 };
+        let row_end = f32::from_bits(out[marginal_offset + y]);
+        let row_mass = (row_end - row_start).max(0.0);
+        let next_below = if row_mass > 0.0 { f32::from_bits(row_mass.to_bits() - 1) } else { 0.0 };
+        let mut q = [0u32; 64];
+        let mut k = 0usize;
+        let mut edge_k = 0.0f32;
+        for x in 0..dw as usize {
+            let c = cdf[y * dw as usize + x] - row_start;
+            while k < 64 && c > edge_k {
+                q[k] = x as u32;
+                k += 1;
+                edge_k = ((k as f32 * (1.0 / 64.0)) * row_mass).min(next_below);
+            }
+        }
+        while k < 64 {
+            q[k] = dw - 1;
+            k += 1;
+        }
+        let base = row_q_offset + y * 32;
+        for j in 0..32 {
+            out[base + j] = (q[j * 2] & 0xffff) | (q[j * 2 + 1] << 16);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn distribution(dw: u32, dh: u32, proposal: &[f32]) -> Vec<f32> {
     // Radiance-weighted solid-angle distribution, built at install time.
-    let mut distribution = Vec::<[f64; 2]>::with_capacity((dw * dh) as usize);
+    let mut distribution = Vec::<f64>::with_capacity((dw * dh) as usize);
     let mut total = 0f64;
     let columns: Vec<_> = (0..dw).map(|x| [-1i32,0,1].map(|dx|
         (x as i32+dx).rem_euclid(dw as i32) as usize)).collect();
@@ -638,24 +704,25 @@ fn distribution(dw: u32, dh: u32, proposal: &[f32]) -> Vec<[f32; 2]> {
                 + crate::constants::LUMINANCE_REC709[1] as f64 * rgb[1]
                 + crate::constants::LUMINANCE_REC709[2] as f64 * rgb[2];
             total += luminance * solid_angle;
-            distribution.push([total, luminance]);
+            distribution.push(total);
         }
     }
     if total > 0. {
-        let mut result:Vec<[f32;2]>=distribution.into_iter().map(|v|[(v[0]/total) as f32,(v[1]/total) as f32]).collect();
-        result.last_mut().unwrap()[0] = 1.;
-        return result;
+        let mut result:Vec<f32>=distribution.into_iter().map(|v|(v/total) as f32).collect();
+        *result.last_mut().unwrap() = 1.;
+        result
     } else {
         // Black environments use a uniform sphere proposal.
-        let mut result=vec![[0f32;2];distribution.len()];
+        let mut result=vec![0f32;distribution.len()];
         for (i, value) in result.iter_mut().enumerate() {
             let y = i as u32 / dw;
             let row = (1. - (std::f32::consts::PI * y as f32 / dh as f32).cos()) / 2.;
             let next = (1. - (std::f32::consts::PI * (y + 1) as f32 / dh as f32).cos()) / 2.;
-            *value = [
-                row + (next - row) * ((i as u32 % dw + 1) as f32 / dw as f32),
-                1. / (4. * std::f32::consts::PI),
-            ];
+            *value = if i as u32 % dw == dw - 1 {
+                if y == dh - 1 { 1. } else { next }
+            } else {
+                row + (next - row) * ((i as u32 % dw + 1) as f32 / dw as f32)
+            };
         }
         result
     }

@@ -47,9 +47,9 @@ Raster profiles draw lit curves and warn about the approximation. Inputs below.
 color reads linear RGB. Bind a point attribute with {"attribute":"COLOR_0"}.
 Repeat a strand's color at each of its points for a uniform strand.
 std/environment_image: Image image; optional Image lighting_weight; lat-long +Y up, longitude atan2(z,x)/2pi+0.5; lighting_weight.r weights lighting only (unbound = 1).
-std/sky: Nishita scattering atmosphere.
+std/sky: Nishita scattering atmosphere only (no direct sun light; use `vork std sky` to emit both atmosphere and matching sun).
 <!-- help-reference -->
-vork std sky: atmosphere plus declared solar light; sun_size is full angle, sun_intensity scales solar emission.
+vork std sky: {name?,sun_elevation?,sun_rotation?,altitude?,air_density?,aerosol_density?,ozone_density?,sun_size?,sun_intensity?}; atmosphere plus declared solar light (angles in radians, altitude in m; sun_size is full angle, sun_intensity scales solar emission).
 vork std environment: {file,output,name?,threshold?,color_space?,fps?,scene_dir?}; weight EXR plus environment program and declared sun; threshold defaults to 10.
 <!-- /help-reference -->
 Image references are relative to the working directory by default. Pass an existing scene_dir for a scene saved elsewhere.

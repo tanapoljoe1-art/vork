@@ -19,7 +19,7 @@ if [ "${1:-}" = --npm-engine ]; then
 fi
 repo=${VORK_REPO:-voyager-so/vork}
 # Default version is generated from Cargo.toml by scripts/sync-version.
-version=${VERSION:-0.9.1}
+version=${VERSION:-0.9.2}
 default_prefix=$HOME/.local
 prefix=${PREFIX:-"$default_prefix"}
 # POSIX shell literals for copy/paste, including embedded quotes and $/backticks.
@@ -135,19 +135,459 @@ check_writable_directory() (
         exit 1
     fi
 )
+sha256_files() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$@"
+    else shasum -a 256 "$@"; fi
+}
+sha256_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum | awk '{print $1}'
+    else shasum -a 256 | awk '{print $1}'; fi
+}
+validate_manifest() {
+    LC_ALL=C awk '
+        NR == 1 { if ($0 != "vork") exit 1; next }
+        NR == 2 { if ($0 != "vork-manifest 1") exit 1; next }
+        {
+            if ($0 ~ /[\001-\037\177]/) exit 1
+            if (substr($0, 1, 2) == "D ") {
+                if (substr($0, 3, 2) != "- ") exit 1
+                rel = substr($0, 5)
+            } else if (substr($0, 1, 2) == "F " || substr($0, 1, 2) == "L ") {
+                h = substr($0, 3, 64)
+                if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || substr($0, 67, 1) != " ") exit 1
+                rel = substr($0, 68)
+            } else {
+                exit 1
+            }
+            if (rel == "" || rel == ".vork-installed" || rel ~ /^\// || rel ~ /\/$/ || rel ~ /\/\//) exit 1
+            if (rel == "." || rel == ".." || rel ~ /(^|\/)\.\.?(\/|$)/) exit 1
+        }
+        END { if (NR < 2) exit 1 }
+    ' "$1"
+}
+manifest_tree() {
+    [ -d "$1" ] && [ ! -L "$1" ] &&
+        [ -f "$1/.vork-installed" ] && [ ! -L "$1/.vork-installed" ] && [ -r "$1/.vork-installed" ] &&
+        validate_manifest "$1/.vork-installed"
+}
+safe_ancestors() {
+    base=$1
+    rel=$2
+    case "$rel" in
+        */*)
+            parent=${rel%/*}
+            cur=$base
+            while :; do
+                case "$parent" in
+                    */*) seg=${parent%%/*}; parent=${parent#*/} ;;
+                    *) seg=$parent; parent='' ;;
+                esac
+                cur="$cur/$seg"
+                [ -d "$cur" ] && [ ! -L "$cur" ] || return 1
+                [ -n "$parent" ] || break
+            done ;;
+    esac
+    return 0
+}
+write_manifest() (
+    tree=$1
+    out=$2
+    raw=$3
+    CDPATH= cd -P -- "$tree" || exit 1
+    nl='
+'
+    cr=$(printf '\r')
+    if [ -n "$(find . ! -name . \( -name "*${nl}*" -o -name "*${cr}*" \) | awk 'NR == 1 { print "1"; exit }')" ]; then
+        echo 'Unsafe archive path' >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        find . ! -name . ! -path ./.vork-installed ! -path '*\\*' -type f -exec sha256sum {} + > "$raw"
+    else
+        find . ! -name . ! -path ./.vork-installed ! -path '*\\*' -type f -exec shasum -a 256 {} + > "$raw"
+    fi
+    {
+        printf 'vork\nvork-manifest 1\n'
+        LC_ALL=C awk '
+            {
+                h = tolower(substr($0, 1, 64))
+                sep = substr($0, 65, 4)
+                rel = substr($0, 69)
+                if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || sep !~ /^ [ *]\.\// || rel == "") exit 1
+                printf "F %s %s\n", h, rel
+            }
+        ' "$raw"
+        find . ! -name . ! -path ./.vork-installed -path '*\\*' -type f | while IFS= read -r path; do
+            rel=${path#./}
+            digest=$(sha256_stdin < "$path") || exit 1
+            digest=$(printf '%s' "$digest" | tr 'A-F' 'a-f')
+            printf 'F %s %s\n' "$digest" "$rel"
+        done
+        find . ! -name . -type l | while IFS= read -r path; do
+            rel=${path#./}
+            target=$(readlink "$path" && printf .) || exit 1
+            target=${target%"$pwd_end"}
+            digest=$(printf '%s' "$target" | sha256_stdin) || exit 1
+            digest=$(printf '%s' "$digest" | tr 'A-F' 'a-f')
+            printf 'L %s %s\n' "$digest" "$rel"
+        done
+        find . ! -name . -type d | LC_ALL=C awk '
+            {
+                rel = substr($0, 3)
+                if (rel == "") exit 1
+                printf "D - %s\n", rel
+            }
+        '
+    } > "$out"
+    validate_manifest "$out"
+)
+reclaim_manifest() {
+    tree=$1
+    manifest=$tree/.vork-installed
+    manifest_tree "$tree" || return 1
+    reclaim_tmp=$(mktemp -d) || return 1
+    (
+        expected_normal=$reclaim_tmp/expected
+        actual_normal=$reclaim_tmp/actual
+        : > "$expected_normal"
+        : > "$actual_normal"
+        flush_hash_batch() {
+            [ "$#" -gt 0 ] || return 0
+            (CDPATH= cd -P -- "$tree" && sha256_files "$@") >> "$actual_normal"
+        }
+        set --
+        while IFS= read -r line; do
+            case "$line" in
+                'F '*)
+                    rest=${line#F }
+                    expected_hash=${rest%% *}
+                    rel=${rest#* }
+                    if safe_ancestors "$tree" "$rel" && [ -f "$tree/$rel" ] && [ ! -L "$tree/$rel" ]; then
+                        case "$rel" in
+                            *\\*)
+                                actual_hash=$(sha256_stdin < "$tree/$rel" | tr 'A-F' 'a-f') || continue
+                                if [ "$actual_hash" = "$expected_hash" ]; then
+                                    rm -f "$tree/$rel" 2>/dev/null || true
+                                fi ;;
+                            *)
+                                printf '%s  ./%s\n' "$expected_hash" "$rel" >> "$expected_normal"
+                                set -- "$@" "./$rel"
+                                if [ "$#" -ge 200 ]; then
+                                    flush_hash_batch "$@" || true
+                                    set --
+                                fi ;;
+                        esac
+                    fi ;;
+            esac
+        done < "$manifest"
+        if [ "$#" -gt 0 ]; then
+            flush_hash_batch "$@" || true
+        fi
+        LC_ALL=C awk '
+            FNR == NR {
+                h = substr($0, 1, 64)
+                rel = substr($0, 69)
+                exp_hash[rel] = h
+                next
+            }
+            {
+                h = tolower(substr($0, 1, 64))
+                sep = substr($0, 65, 4)
+                rel = substr($0, 69)
+                if (length(h) == 64 && sep ~ /^ [ *]\.\// && (rel in exp_hash) && exp_hash[rel] == h) {
+                    if (rel == "vork") has_vork = 1
+                    else print rel
+                }
+            }
+            END { if (has_vork) print "vork" }
+        ' "$expected_normal" "$actual_normal" > "$reclaim_tmp/remove_files"
+        set --
+        defer_vork=false
+        while IFS= read -r rel; do
+            if safe_ancestors "$tree" "$rel" && [ -f "$tree/$rel" ] && [ ! -L "$tree/$rel" ]; then
+                if [ "$rel" = vork ]; then
+                    defer_vork=true
+                else
+                    set -- "$@" "$tree/$rel"
+                    if [ "$#" -ge 200 ]; then
+                        rm -f "$@" 2>/dev/null || true
+                        set --
+                    fi
+                fi
+            fi
+        done < "$reclaim_tmp/remove_files"
+        if [ "$#" -gt 0 ]; then
+            rm -f "$@" 2>/dev/null || true
+        fi
+        if "$defer_vork" && [ -f "$tree/vork" ] && [ ! -L "$tree/vork" ]; then
+            rm -f "$tree/vork" 2>/dev/null || true
+        fi
+        while IFS= read -r line; do
+            case "$line" in
+                'L '*)
+                    rest=${line#L }
+                    expected_hash=${rest%% *}
+                    rel=${rest#* }
+                    if safe_ancestors "$tree" "$rel" && [ -L "$tree/$rel" ]; then
+                        target=$(readlink "$tree/$rel" && printf .) || continue
+                        target=${target%"$pwd_end"}
+                        actual_hash=$(printf '%s' "$target" | sha256_stdin | tr 'A-F' 'a-f') || continue
+                        if [ "$actual_hash" = "$expected_hash" ]; then
+                            rm -f "$tree/$rel" 2>/dev/null || true
+                        fi
+                    fi ;;
+            esac
+        done < "$manifest"
+        LC_ALL=C awk 'substr($0, 1, 4) == "D - " { print substr($0, 5) }' "$manifest" | LC_ALL=C sort -r > "$reclaim_tmp/dirs"
+        while IFS= read -r rel; do
+            if safe_ancestors "$tree" "$rel" && [ -d "$tree/$rel" ] && [ ! -L "$tree/$rel" ]; then
+                rmdir "$tree/$rel" 2>/dev/null || true
+            fi
+        done < "$reclaim_tmp/dirs"
+    )
+    status=$?
+    rm -rf "$reclaim_tmp" || true
+    [ "$status" = 0 ] || return 1
+    extra=$(CDPATH= cd -P -- "$tree" && find . ! -name . ! -path ./.vork-installed | awk 'NR == 1 { print "1"; exit }')
+    if [ -z "$extra" ]; then
+        rm -f "$manifest" && rmdir "$tree"
+        return $?
+    fi
+    return 0
+}
+vork_marker() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] &&
+        { validate_manifest "$1" ||
+          LC_ALL=C awk '
+              NR == 1 && $0 == "vork" { ok = 1; next }
+              { ok = 0; exit 1 }
+              END { exit !ok }
+          ' < "$1"; }
+}
+legacy_sdk_manifest() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] &&
+        LC_ALL=C awk '
+            BEGIN {
+                for (i = 0; i < 10; i++) { digit[i ""] = 1; hex[i ""] = i }
+                hex["a"] = 10; hex["b"] = 11; hex["c"] = 12; hex["d"] = 13; hex["e"] = 14; hex["f"] = 15
+                hex["A"] = 10; hex["B"] = 11; hex["C"] = 12; hex["D"] = 13; hex["E"] = 14; hex["F"] = 15
+                for (i = 1; i < 32; i++) ctrl[sprintf("%c", i)] = 1
+                ctrl[sprintf("%c", 0)] = 1
+            }
+            {
+                if (length(s) + length($0) + 1 > 1048576) { too_big = 1; exit 1 }
+                s = (NR == 1 ? $0 : s "\n" $0)
+            }
+            function skip_ws(   c) {
+                while (p <= n) {
+                    c = substr(s, p, 1)
+                    if (c == " " || c == "\t" || c == "\n" || c == "\r") p++
+                    else break
+                }
+            }
+            function parse_string(   out, too_long, c, ch, h1, h2, h3, h4, code) {
+                if (substr(s, p, 1) != "\"") { err = 1; return 0 }
+                p++
+                out = ""
+                too_long = 0
+                while (p <= n) {
+                    c = substr(s, p, 1)
+                    p++
+                    if (c == "\"") {
+                        str_val = too_long ? "\377" : out
+                        return 1
+                    }
+                    if (c == "\\") {
+                        if (p > n) { err = 1; return 0 }
+                        c = substr(s, p, 1)
+                        p++
+                        if (c == "\"" || c == "\\" || c == "/") ch = c
+                        else if (c == "b" || c == "f" || c == "n" || c == "r" || c == "t") ch = "\377"
+                        else if (c == "u") {
+                            if (p + 3 > n) { err = 1; return 0 }
+                            h1 = substr(s, p, 1); h2 = substr(s, p + 1, 1)
+                            h3 = substr(s, p + 2, 1); h4 = substr(s, p + 3, 1)
+                            if (!(h1 in hex) || !(h2 in hex) || !(h3 in hex) || !(h4 in hex)) { err = 1; return 0 }
+                            p += 4
+                            code = ((hex[h1] * 16 + hex[h2]) * 16 + hex[h3]) * 16 + hex[h4]
+                            ch = (code >= 32 && code <= 126) ? sprintf("%c", code) : "\377"
+                        } else {
+                            err = 1; return 0
+                        }
+                    } else if (c in ctrl) {
+                        err = 1; return 0
+                    } else {
+                        ch = c
+                    }
+                    if (!too_long) {
+                        if (length(out) >= 32) too_long = 1
+                        else out = out ch
+                    }
+                }
+                err = 1
+                return 0
+            }
+            function parse_number(   c) {
+                if (substr(s, p, 1) == "-") p++
+                if (p > n) { err = 1; return 0 }
+                c = substr(s, p, 1)
+                if (c == "0") {
+                    p++
+                } else if (c in digit) {
+                    p++
+                    while (p <= n && (substr(s, p, 1) in digit)) p++
+                } else {
+                    err = 1; return 0
+                }
+                if (p <= n && substr(s, p, 1) == ".") {
+                    p++
+                    if (p > n || !(substr(s, p, 1) in digit)) { err = 1; return 0 }
+                    while (p <= n && (substr(s, p, 1) in digit)) p++
+                }
+                if (p <= n && (substr(s, p, 1) == "e" || substr(s, p, 1) == "E")) {
+                    p++
+                    if (p <= n && (substr(s, p, 1) == "+" || substr(s, p, 1) == "-")) p++
+                    if (p > n || !(substr(s, p, 1) in digit)) { err = 1; return 0 }
+                    while (p <= n && (substr(s, p, 1) in digit)) p++
+                }
+                return 1
+            }
+            function parse_array(depth,   c) {
+                if (depth > 64) { err = 1; return 0 }
+                p++
+                skip_ws()
+                if (p <= n && substr(s, p, 1) == "]") { p++; return 1 }
+                while (1) {
+                    if (!parse_value(depth + 1)) return 0
+                    skip_ws()
+                    if (p > n) { err = 1; return 0 }
+                    c = substr(s, p, 1)
+                    if (c == "]") { p++; return 1 }
+                    if (c != ",") { err = 1; return 0 }
+                    p++
+                    skip_ws()
+                }
+            }
+            function parse_object(depth, is_root,   c, k) {
+                if (depth > 64) { err = 1; return 0 }
+                p++
+                skip_ws()
+                if (p <= n && substr(s, p, 1) == "}") { p++; return 1 }
+                while (1) {
+                    if (p > n || substr(s, p, 1) != "\"") { err = 1; return 0 }
+                    if (!parse_string()) return 0
+                    k = str_val
+                    skip_ws()
+                    if (p > n || substr(s, p, 1) != ":") { err = 1; return 0 }
+                    p++
+                    skip_ws()
+                    if (is_root && k == "name") {
+                        if (p <= n && substr(s, p, 1) == "\"") {
+                            if (!parse_string()) return 0
+                            top_name = str_val
+                            top_name_str = 1
+                        } else {
+                            if (!parse_value(depth + 1)) return 0
+                            top_name = ""
+                            top_name_str = 0
+                        }
+                    } else {
+                        if (!parse_value(depth + 1)) return 0
+                    }
+                    skip_ws()
+                    if (p > n) { err = 1; return 0 }
+                    c = substr(s, p, 1)
+                    if (c == "}") { p++; return 1 }
+                    if (c != ",") { err = 1; return 0 }
+                    p++
+                    skip_ws()
+                }
+            }
+            function parse_value(depth,   c) {
+                if (p > n) { err = 1; return 0 }
+                c = substr(s, p, 1)
+                if (c == "\"") return parse_string()
+                if (c == "{") return parse_object(depth, 0)
+                if (c == "[") return parse_array(depth)
+                if (c == "-" || (c in digit)) return parse_number()
+                if (substr(s, p, 4) == "true") { p += 4; return 1 }
+                if (substr(s, p, 5) == "false") { p += 5; return 1 }
+                if (substr(s, p, 4) == "null") { p += 4; return 1 }
+                err = 1
+                return 0
+            }
+            END {
+                if (too_big) exit 1
+                n = length(s)
+                p = 1
+                skip_ws()
+                if (p > n || substr(s, p, 1) != "{") exit 1
+                if (!parse_object(0, 1) || err) exit 1
+                skip_ws()
+                if (p <= n) exit 1
+                exit !(top_name_str && top_name == "@voyager-so/vork")
+            }
+        ' < "$1"
+}
 vork_tree() {
     [ -d "$1" ] && [ ! -L "$1" ] &&
         [ -f "$1/vork" ] && [ ! -L "$1/vork" ] &&
-        { { [ -f "$1/.vork-installed" ] && [ ! -L "$1/.vork-installed" ] &&
-            grep -Fqx vork "$1/.vork-installed"; } ||
-          { [ -f "$1/sdk/package.json" ] && [ ! -L "$1/sdk" ] && [ ! -L "$1/sdk/package.json" ] &&
-            grep -Eq '^[[:space:]]*"name"[[:space:]]*:[[:space:]]*"@voyager-so/vork"[[:space:]]*,?[[:space:]]*$' "$1/sdk/package.json"; }; }
+        { vork_marker "$1/.vork-installed" ||
+          { [ -d "$1/sdk" ] && [ ! -L "$1/sdk" ] && legacy_sdk_manifest "$1/sdk/package.json"; }; }
 }
-launcher_matches() {
-    [ -L "$launcher" ] || return 1
-    target=$(readlink "$launcher" && printf .) || return 1
-    [ "$target" = "$installed/vork$pwd_end" ] || [ "$target" = "$prefix/lib/vork/vork$pwd_end" ]
-}
+launcher_matches() (
+    [ -L "$launcher" ] || exit 1
+    raw=$(readlink "$launcher" && printf .) || exit 1
+    raw=${raw%"$pwd_end"}
+    case "$raw" in
+        ''|*/) exit 1 ;;
+    esac
+    base=${raw##*/}
+    case "$base" in
+        ''|.|..) exit 1 ;;
+    esac
+    case "$raw" in
+        /*)
+            cur=/
+            case "${raw#/}" in
+                */*) rest=${raw#/}; rest=${rest%/*} ;;
+                *) rest='' ;;
+            esac ;;
+        */*)
+            cur=$bin
+            rest=${raw%/*} ;;
+        *)
+            cur=$bin
+            rest='' ;;
+    esac
+    missing=false
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            */*) seg=${rest%%/*}; rest=${rest#*/} ;;
+            *) seg=$rest; rest='' ;;
+        esac
+        case "$seg" in
+            ''|.) continue ;;
+            ..)
+                if "$missing"; then exit 1; fi
+                cur=$(physical_dir "${cur%/}/.." 2>/dev/null) || exit 1
+                cur=${cur%"$pwd_end"} ;;
+            *)
+                if "$missing"; then
+                    cur="${cur%/}/$seg"
+                elif [ -d "${cur%/}/$seg" ]; then
+                    cur=$(physical_dir "${cur%/}/$seg" 2>/dev/null) || exit 1
+                    cur=${cur%"$pwd_end"}
+                elif path_exists "${cur%/}/$seg"; then
+                    exit 1
+                else
+                    missing=true
+                    cur="${cur%/}/$seg"
+                fi ;;
+        esac
+    done
+    [ "${cur%/}/$base" = "$installed/vork" ]
+)
 owns_retirement() {
     [ -d "$pending" ] && [ ! -L "$pending" ] &&
         [ -f "$pending/owner" ] && [ ! -L "$pending/owner" ] &&
@@ -163,16 +603,49 @@ save_retirement_slot() {
     mv "$pending" "$scratch/" || return 1
     echo "Files from the installer backup directory are kept at $scratch/.vork-previous." >&2
 }
+clear_retirement_slot() {
+    path_exists "$pending" || return 0
+    owns_retirement || return 1
+    extra=$(CDPATH= cd -P -- "$pending" && find . ! -name . ! -path ./owner | awk 'NR == 1 { print "1"; exit }')
+    if [ -z "$extra" ] && [ -f "$pending/owner" ] && [ ! -L "$pending/owner" ] &&
+        [ "$(wc -c < "$pending/owner" | tr -d ' ')" = 5 ] &&
+        [ "$(cat "$pending/owner"; printf .)" = "vork$pwd_end" ]; then
+        rm -f "$pending/owner" && rmdir "$pending"
+        return $?
+    fi
+    save_retirement_slot
+}
 save_retirement() {
     path_exists "$pending" || return 0
     owns_retirement || refuse_retirement
     if ! path_exists "$pending/vork"; then
-        save_retirement_slot
+        clear_retirement_slot
         return
     fi
-    vork_tree "$pending/vork" || refuse_retirement
+    if ! vork_tree "$pending/vork" && ! manifest_tree "$pending/vork"; then
+        refuse_retirement
+    fi
+    if manifest_tree "$pending/vork"; then
+        for component in vdb usd; do
+            if manifest_tree "$pending/vork/$component"; then
+                reclaim_manifest "$pending/vork/$component" || true
+            fi
+        done
+        reclaim_manifest "$pending/vork" || true
+        if ! path_exists "$pending/vork"; then
+            clear_retirement_slot
+            return
+        fi
+    fi
     saved=$(mktemp -d "$lib/.vork-saved.XXXXXX") || return 1
     mv "$pending" "$saved/" || return 1
+    for marker in "$saved/.vork-previous/vork/.vork-installed" \
+        "$saved/.vork-previous/vork/vdb/.vork-installed" \
+        "$saved/.vork-previous/vork/usd/.vork-installed"; do
+        if [ -f "$marker" ] && [ ! -L "$marker" ] && validate_manifest "$marker"; then
+            rm -f "$marker" 2>/dev/null || true
+        fi
+    done
     echo "Previous vork installation kept at $saved/.vork-previous/vork."
 }
 # Move a tree named vork to its live path without replacing a collision.
@@ -188,7 +661,12 @@ check_destinations() {
     fi
     if path_exists "$pending"; then
         owns_retirement || refuse_retirement
-        if path_exists "$pending/vork"; then vork_tree "$pending/vork" || refuse_retirement
+        if path_exists "$pending/vork"; then
+            if path_exists "$installed"; then
+                vork_tree "$pending/vork" || manifest_tree "$pending/vork" || refuse_retirement
+            else
+                vork_tree "$pending/vork" || refuse_retirement
+            fi
         elif ! path_exists "$installed"; then refuse_retirement; fi
         return
     fi
@@ -209,7 +687,7 @@ recover_install() {
     if path_exists "$pending"; then
         owns_retirement && vork_tree "$pending/vork" || refuse_retirement
         publish_runtime "$pending/vork" || refuse_path "$installed"
-        save_retirement_slot
+        clear_retirement_slot
         return
     fi
     if [ -n "$previous" ]; then
@@ -306,12 +784,12 @@ cleanup() {
             fi
         elif owns_retirement && vork_tree "$retired/vork"; then
             if publish_runtime "$retired/vork"; then
-                save_retirement_slot || true
+                clear_retirement_slot || true
             else
                 echo "Could not restore the previous install; it is preserved at $retired/vork" >&2
             fi
         elif owns_retirement && ! path_exists "$retired/vork"; then
-            save_retirement_slot || true
+            clear_retirement_slot || true
         fi
     fi
     if [ -n "$stage" ] && ! rmdir "$stage" 2>/dev/null; then
@@ -414,8 +892,11 @@ else
     cat "$work/version.log" >&2
     exit 1
 fi
-if path_exists "$staged/.vork-installed"; then echo 'Unsafe archive path' >&2; exit 1; fi
-printf 'vork\n' > "$staged/.vork-installed"
+for reserved_manifest in .vork-installed vdb/.vork-installed usd/.vork-installed; do
+    if path_exists "$staged/$reserved_manifest"; then echo 'Unsafe archive path' >&2; exit 1; fi
+done
+write_manifest "$staged" "$work/manifest" "$work/manifest-hashes" || exit 1
+mv "$work/manifest" "$staged/.vork-installed"
 # Publish the launcher first. Its target becomes live when the runtime rename
 # succeeds. Cleanup removes a newly published link if that rename fails.
 if path_exists "$launcher"; then
@@ -437,6 +918,14 @@ if path_exists "$installed"; then
 fi
 publishing_runtime=true
 publish_runtime "$staged" || refuse_path "$installed"
+if [ -n "$retired" ]; then
+    if save_retirement; then
+        retired=''
+    else
+        echo "The previous installation is preserved at $retired/vork." >&2
+        retired=''
+    fi
+fi
 "$launcher" --version
 
 # Let new shells find vork. Custom prefixes require explicit opt-in.

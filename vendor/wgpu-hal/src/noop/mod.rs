@@ -14,15 +14,17 @@ mod buffer;
 pub use buffer::Buffer;
 const BLAS_BYTES: u64 = 256;
 
-#[cfg(feature = "macci-capture")]
+#[cfg(any(metal, feature = "macci-capture"))]
 mod metal_capture;
-#[cfg(feature = "macci-capture")]
+#[cfg(any(metal, feature = "macci-capture"))]
+pub use metal_capture::PREPARE_METAL_SOURCE;
+#[cfg(any(metal, feature = "macci-capture"))]
 use metal_capture::{BindGroupLayout, PipelineLayout, ShaderModule};
-#[cfg(not(feature = "macci-capture"))]
+#[cfg(not(any(metal, feature = "macci-capture")))]
 use self::Resource as BindGroupLayout;
-#[cfg(not(feature = "macci-capture"))]
+#[cfg(not(any(metal, feature = "macci-capture")))]
 use self::Resource as PipelineLayout;
-#[cfg(not(feature = "macci-capture"))]
+#[cfg(not(any(metal, feature = "macci-capture")))]
 use self::Resource as ShaderModule;
 
 mod command;
@@ -89,19 +91,19 @@ crate::impl_dyn_resource!(Buffer, CommandBuffer, Context, Fence, Queue, Resource
 
 impl crate::DynAccelerationStructure for Resource {}
 impl crate::DynBindGroup for Resource {}
-#[cfg(not(feature = "macci-capture"))]
+#[cfg(not(any(metal, feature = "macci-capture")))]
 impl crate::DynBindGroupLayout for Resource {}
 impl crate::DynBuffer for Buffer {}
 impl crate::DynCommandBuffer for CommandBuffer {}
 impl crate::DynComputePipeline for Resource {}
 impl crate::DynFence for Fence {}
 impl crate::DynPipelineCache for Resource {}
-#[cfg(not(feature = "macci-capture"))]
+#[cfg(not(any(metal, feature = "macci-capture")))]
 impl crate::DynPipelineLayout for Resource {}
 impl crate::DynQuerySet for Resource {}
 impl crate::DynRenderPipeline for Resource {}
 impl crate::DynSampler for Resource {}
-#[cfg(not(feature = "macci-capture"))]
+#[cfg(not(any(metal, feature = "macci-capture")))]
 impl crate::DynShaderModule for Resource {}
 impl crate::DynSurfaceTexture for Resource {}
 impl crate::DynTexture for Resource {}
@@ -424,9 +426,9 @@ impl crate::Device for Context {
         &self,
         desc: &crate::BindGroupLayoutDescriptor,
     ) -> DeviceResult<BindGroupLayout> {
-        #[cfg(feature = "macci-capture")]
+        #[cfg(any(metal, feature = "macci-capture"))]
         return Ok(BindGroupLayout::new(desc));
-        #[cfg(not(feature = "macci-capture"))]
+        #[cfg(not(any(metal, feature = "macci-capture")))]
         Ok(Resource)
     }
     unsafe fn destroy_bind_group_layout(&self, bg_layout: BindGroupLayout) {}
@@ -434,9 +436,9 @@ impl crate::Device for Context {
         &self,
         desc: &crate::PipelineLayoutDescriptor<BindGroupLayout>,
     ) -> DeviceResult<PipelineLayout> {
-        #[cfg(feature = "macci-capture")]
+        #[cfg(any(metal, feature = "macci-capture"))]
         return Ok(PipelineLayout::new(desc));
-        #[cfg(not(feature = "macci-capture"))]
+        #[cfg(not(any(metal, feature = "macci-capture")))]
         Ok(Resource)
     }
     unsafe fn destroy_pipeline_layout(&self, pipeline_layout: PipelineLayout) {}
@@ -453,9 +455,9 @@ impl crate::Device for Context {
         desc: &crate::ShaderModuleDescriptor,
         shader: crate::ShaderInput,
     ) -> Result<ShaderModule, crate::ShaderError> {
-        #[cfg(feature = "macci-capture")]
+        #[cfg(any(metal, feature = "macci-capture"))]
         return ShaderModule::new(desc, shader);
-        #[cfg(not(feature = "macci-capture"))]
+        #[cfg(not(any(metal, feature = "macci-capture")))]
         Ok(Resource)
     }
     unsafe fn destroy_shader_module(&self, module: ShaderModule) {}
@@ -463,22 +465,53 @@ impl crate::Device for Context {
         &self,
         desc: &crate::RenderPipelineDescriptor<PipelineLayout, ShaderModule, Resource>,
     ) -> Result<Resource, crate::PipelineError> {
-        #[cfg(feature = "macci-capture")]
+        #[cfg(any(metal, feature = "macci-capture"))]
         {
             use wgt::ShaderStages;
+            let allow_point_size = desc.primitive.topology == wgt::PrimitiveTopology::PointList;
             match &desc.vertex_processor {
-                crate::VertexProcessor::Standard { vertex_stage, .. } => {
-                    desc.layout.capture(vertex_stage, ShaderStages::VERTEX, desc.label)?;
+                crate::VertexProcessor::Standard {
+                    vertex_stage,
+                    vertex_buffers,
+                } => {
+                    desc.layout.capture(
+                        vertex_stage,
+                        ShaderStages::VERTEX,
+                        desc.label,
+                        vertex_buffers,
+                        allow_point_size,
+                    )?;
                 }
-                crate::VertexProcessor::Mesh { task_stage, mesh_stage } => {
+                crate::VertexProcessor::Mesh {
+                    task_stage,
+                    mesh_stage,
+                } => {
                     if let Some(stage) = task_stage {
-                        desc.layout.capture(stage, ShaderStages::TASK, desc.label)?;
+                        desc.layout.capture(
+                            stage,
+                            ShaderStages::TASK,
+                            desc.label,
+                            &[],
+                            allow_point_size,
+                        )?;
                     }
-                    desc.layout.capture(mesh_stage, ShaderStages::MESH, desc.label)?;
+                    desc.layout.capture(
+                        mesh_stage,
+                        ShaderStages::MESH,
+                        desc.label,
+                        &[],
+                        allow_point_size,
+                    )?;
                 }
             }
             if let Some(stage) = &desc.fragment_stage {
-                desc.layout.capture(stage, ShaderStages::FRAGMENT, desc.label)?;
+                desc.layout.capture(
+                    stage,
+                    ShaderStages::FRAGMENT,
+                    desc.label,
+                    &[],
+                    allow_point_size,
+                )?;
             }
         }
         Ok(Resource)
@@ -488,8 +521,9 @@ impl crate::Device for Context {
         &self,
         desc: &crate::ComputePipelineDescriptor<PipelineLayout, ShaderModule, Resource>,
     ) -> Result<Resource, crate::PipelineError> {
-        #[cfg(feature = "macci-capture")]
-        desc.layout.capture(&desc.stage, wgt::ShaderStages::COMPUTE, desc.label)?;
+        #[cfg(any(metal, feature = "macci-capture"))]
+        desc.layout
+            .capture(&desc.stage, wgt::ShaderStages::COMPUTE, desc.label, &[], false)?;
         Ok(Resource)
     }
     unsafe fn destroy_compute_pipeline(&self, pipeline: Resource) {}
@@ -564,18 +598,26 @@ impl crate::Device for Context {
     unsafe fn destroy_acceleration_structure(&self, _acceleration_structure: Resource) {}
 
     fn tlas_instance_layout(&self) -> Option<crate::TlasInstanceLayout> {
+        #[cfg(metal)]
+        return Some(crate::metal::tlas_instance_layout());
         // A finite mock descriptor for CPU-only resource construction. Nothing
         // on this backend executes or dereferences the native reference.
+        #[cfg(not(metal))]
         Some(crate::TlasInstanceLayout { stride: 64, transform: [0,1,2,3,4,5,6,7,8,9,10,11], custom_index: 12, mask: 12, mask_shift: 24, triangle_flags: 13, disable_triangle_culling: 1 << 24, force_non_opaque: 8 << 24 })
     }
 
     fn tlas_instance_to_bytes(&self, instance: TlasInstance) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(64);
-        for value in instance.transform { bytes.extend_from_slice(&value.to_ne_bytes()); }
-        bytes.extend_from_slice(&(instance.custom_data | (u32::from(instance.mask) << 24)).to_ne_bytes());
-        bytes.extend_from_slice(&0u32.to_ne_bytes());
-        bytes.extend_from_slice(&instance.blas_address.to_ne_bytes());
-        bytes
+        #[cfg(metal)]
+        return crate::metal::tlas_instance_to_bytes(instance);
+        #[cfg(not(metal))]
+        {
+            let mut bytes = Vec::with_capacity(64);
+            for value in instance.transform { bytes.extend_from_slice(&value.to_ne_bytes()); }
+            bytes.extend_from_slice(&(instance.custom_data | (u32::from(instance.mask) << 24)).to_ne_bytes());
+            bytes.extend_from_slice(&0u32.to_ne_bytes());
+            bytes.extend_from_slice(&instance.blas_address.to_ne_bytes());
+            bytes
+        }
     }
 
     fn get_internal_counters(&self) -> wgt::HalCounters {

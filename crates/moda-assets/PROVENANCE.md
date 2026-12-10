@@ -22,4 +22,10 @@ Changes:
   `ResolvedAsset::straight`; `PreparedImage::from_straight` for a host's own frames). `prepare_raster` and the
   plain key are unchanged.
 
-- `src/report.rs`: removed the unused runtime event summary and emoji-miss classification hook.
+- `src/report.rs` and `engine_seam::replace_video_frames` / `resolve_streaming_binding` removed (dead unarmed
+  Moda event collector and `"video:"` streaming seam; vork emits canvas warnings through `vork-render/src/warnings.rs`
+  and publishes canvas movie frames through `AssetStore` under `vork:canvas-media/`). `engine_seam::resolve_loaded`
+  replaces `resolve_streaming` for store-backed mask image checks.
+- `src/lib.rs`, `src/engine_seam.rs`, `src/engine_seam/reads.rs`: removed the unused browser-`ImageBitmap`
+  `AssetEntry::LoadedExternal`, `AssetStore::insert_external`, and `AssetStore::clear_external` path;
+  `ResolvedPixels` now splits explicitly into `Heap`, `DeviceFrame`, and `Capture`.

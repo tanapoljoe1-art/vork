@@ -81,7 +81,7 @@ void areas(uint3 group:SV_GroupID,uint lane:SV_GroupIndex) {
         if(record.tag.x==0u || (record.tag.z&REG_FLAG_CONSTANT_PROGRAM_EMISSION)!=0u) {
             let c=area_step.emission.x;let l=area_step.emission.y;
             let color=float3(record.values[c/4u][c%4u],record.values[(c+1u)/4u][(c+1u)%4u],record.values[(c+2u)/4u][(c+2u)%4u]);
-            flux=area*dot(max(color,float3(0.)),float3(.2126,.7152,.0722))*max(record.values[l/4u][l%4u],0.);
+            flux=area*dot(max(color,float3(0.)),REG_LUMINANCE)*max(record.values[l/4u][l%4u],0.);
         } else {
             let guide=area_step.emission.z;
             let scale=record.values[guide/4u][guide%4u];

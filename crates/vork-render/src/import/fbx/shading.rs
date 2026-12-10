@@ -28,8 +28,7 @@ fn legacy_coverage(mat: &ufbx::Material, file: &Path, path: &str) -> f64 {
                 "Reducing RGB transparency to luminance. Bake scalar coverage or override the material.",
             );
         }
-        return 1.
-            - scalar(&f.transparency_factor, 1.) * (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
+        return 1. - scalar(&f.transparency_factor, 1.) * vork_scene::v2::luminance_rec709_f64(c);
     }
     if let Some(opacity) = ufbx::find_prop(&mat.element.props, "Opacity") {
         return opacity.value_vec4.x;
@@ -547,12 +546,9 @@ pub(super) fn shading(
     if p.opacity.has_value && p.opacity.value_components >= 3 {
         let c = color(&p.opacity, [1.; 3]);
         if c[0] != c[1] || c[1] != c[2] {
-            m["pbrMetallicRoughness"]["baseColorFactor"][3] =
-                json!(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]);
-            values.insert(
-                "geometry_opacity".into(),
-                json!([0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]]),
-            );
+            let luma = vork_scene::v2::luminance_rec709_f64(c);
+            m["pbrMetallicRoughness"]["baseColorFactor"][3] = json!(luma);
+            values.insert("geometry_opacity".into(), json!([luma]));
             m["alphaMode"] = json!("BLEND");
             loss(
                 file,
@@ -698,7 +694,7 @@ pub(crate) fn bind_surface(
                     let location = || format!("read FBX texture {} ({name}) from {}", texture.index(), file.display());
                     let (encoded, _) =
                         crate::materials::encoded_image(&texture.source(), buffers, file.parent()).with_context(location)?;
-                    let format = image::guess_format(&encoded).with_context(location)?;
+                    let format = vork_std::hdr::guess_format(&encoded).with_context(location)?;
                     let pixels = crate::texture_source::decode_color_format(
                         format,
                         &encoded,

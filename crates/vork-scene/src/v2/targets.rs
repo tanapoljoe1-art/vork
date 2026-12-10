@@ -1167,7 +1167,9 @@ impl Scene {
         let (node,index) = track_owner(owner,path)?;
         let hops = index / 2;
         ensure!(path.first().map(String::as_str) != Some("nodes"), "track {}: a node's paths start at the node: [\"translation\"] or [\"children\", name, ...]", display_path(path));
-        ensure!(path.get(index).map(String::as_str) != Some("materials"), "track {}: materials are keyed from the scene's animation: [\"materials\", name, \"inputs\", input]; name the material", display_path(path));
+        if is_node_material_path(path, index) {
+            return Err(material_track_error(path));
+        }
         ensure!(!node.name.is_empty(), "track {}: name the node it keys", display_path(path));
         let mut absolute = vec!["nodes".to_string(), node.name.clone()];
         absolute.extend(path[index..].iter().cloned());
@@ -1192,10 +1194,28 @@ fn transform_property(name: &str) -> Option<NodeProperty> {
     }
 }
 
+fn is_node_material_path(path: &[String], index: usize) -> bool {
+    match path.get(index).map(String::as_str) {
+        Some("material" | "materials" | "medium") => true,
+        Some("fill" | "stroke") => path.get(index + 1).map(String::as_str) == Some("material"),
+        _ => false,
+    }
+}
+
+fn material_track_error(path: &[String]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "track {}: materials are keyed from the scene's animation: [\"materials\", name, \"inputs\", input]; name the material",
+        display_path(path)
+    )
+}
+
 /// The node property starting at segment `index`, with per-segment errors.
 fn node_property(path: &[String], index: usize) -> Result<NodeProperty> {
     use NodeProperty as P;
     let name = segment(path, index, "a node property")?;
+    if is_node_material_path(path, index) {
+        return Err(material_track_error(path));
+    }
     if let Some(property) = transform_property(name) {
         end(path,index+1)?;
         return Ok(property);
@@ -1453,6 +1473,82 @@ mod tests {
                 s.resolve_target(&path(p), &s.nodes_by_name()).unwrap().to_string(),
                 display_path(&path(p))
             );
+        }
+    }
+    #[test]
+    fn node_material_tracks_point_to_named_materials() {
+        let s: Scene = crate::v2::from_test_value(serde_json::json!({
+            "version": 2,
+            "buffers": {"p": {"type": "vec3", "data": [[0, 0, 0]]}},
+            "geometry": {"g": {"attributes": {"POSITION": "p"}}},
+            "materials": {"cam_lens": {"program": "std/camera", "inputs": {"focus_distance": 2.0}}},
+            "nodes": [
+                {"type": "camera", "name": "cam_setup", "material": {"program": "std/camera", "inputs": {"focus_distance": 2.0}}},
+                {"type": "camera", "name": "cam_named", "material": "cam_lens"},
+                {"type": "mesh", "name": "box", "geometry": "g", "materials": [{"inputs": {"base_color": [1, 1, 1]}}]},
+                {"type": "light", "name": "sky", "shape": "environment"},
+                {"type": "asset", "name": "actor", "file": "a.glb"}
+            ]
+        }))
+        .unwrap();
+        let nodes = s.nodes_by_name();
+        assert_eq!(
+            s.resolve_target(&path(&["materials", "cam_lens", "inputs", "focus_distance"]), &nodes).unwrap(),
+            TrackTarget::Material { material: "cam_lens".into(), input: "focus_distance".into() }
+        );
+        for bad in [
+            &["nodes", "cam_setup", "material", "inputs", "focus_distance"][..],
+            &["nodes", "cam_named", "material", "inputs", "focus_distance"],
+            &["nodes", "box", "materials", "0", "inputs", "base_color"],
+            &["nodes", "sky", "material", "inputs", "exposure"],
+            &["nodes", "sky", "medium", "inputs", "density"],
+            &["nodes", "actor", "materials", "mat", "inputs", "base_color"],
+            &["nodes", "actor", "nodes", "Body", "materials", "0", "inputs", "base_color"],
+        ] {
+            let error = format!("{:#}", s.resolve_target(&path(bad), &nodes).unwrap_err());
+            assert!(error.contains("materials are keyed from the scene's animation"), "{bad:?}: {error}");
+            assert!(error.contains(r#"["materials", name, "inputs", input]"#), "{bad:?}: {error}");
+            assert!(error.contains("name the material"), "{bad:?}: {error}");
+        }
+        // An imported node literally named "material" still keys its own transform.
+        assert_eq!(
+            s.resolve_target(&path(&["nodes", "actor", "nodes", "material", "rotation"]), &nodes).unwrap(),
+            TrackTarget::Imported { asset: "actor".into(), node: "material".into(), property: NodeProperty::Rotation }
+        );
+        // 2D paint material paths redirect too, while keying fill/stroke directly still works.
+        let canvas: Scene = crate::v2::from_test_value(serde_json::json!({
+            "version": 2,
+            "composition": {"space": "2d"},
+            "nodes": [{"type": "path", "name": "shape", "d": "M0 0H10V10Z"}]
+        }))
+        .unwrap();
+        let canvas_nodes = canvas.nodes_by_name();
+        assert_eq!(
+            canvas.resolve_target(&path(&["nodes", "shape", "fill"]), &canvas_nodes).unwrap(),
+            TrackTarget::Node { node: "shape".into(), property: NodeProperty::Fill }
+        );
+        for bad in [
+            &["nodes", "shape", "fill", "material", "inputs", "gain"][..],
+            &["nodes", "shape", "stroke", "material", "inputs", "gain"],
+        ] {
+            let error = format!("{:#}", canvas.resolve_target(&path(bad), &canvas_nodes).unwrap_err());
+            assert!(error.contains("materials are keyed from the scene's animation"), "{bad:?}: {error}");
+            assert!(error.contains(r#"["materials", name, "inputs", input]"#), "{bad:?}: {error}");
+        }
+        // Node-owned animation tracks (even on unnamed nodes) use the same named-material diagnostic.
+        for track_path in [
+            serde_json::json!(["material", "inputs", "focus_distance"]),
+            serde_json::json!(["materials", "0", "inputs", "base_color"]),
+            serde_json::json!(["medium", "inputs", "density"]),
+            serde_json::json!(["fill", "material", "inputs", "gain"]),
+        ] {
+            let doc = serde_json::json!({
+                "version": 2,
+                "nodes": [{"type": "camera", "animation": [{"tracks": [{"path": track_path, "keys": [[0, 1], [1, 2]]}]}]}]
+            });
+            let error = format!("{:#}", crate::v2::from_test_value::<Scene>(doc).unwrap().validate().unwrap_err());
+            assert!(error.contains("materials are keyed from the scene's animation"), "{track_path}: {error}");
+            assert!(error.contains(r#"["materials", name, "inputs", input]"#), "{track_path}: {error}");
         }
     }
     #[test]

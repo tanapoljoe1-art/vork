@@ -107,8 +107,7 @@ fn encoded(r: &Renderer, view: serde_json::Value, programs: serde_json::Value, c
     let pixel = frame.collect(r)?.rgba16[0];
     Ok([0, 1, 2].map(|c| f32::from(pixel[c]) / 65535.))
 }
-fn srgb_encode(v: f32) -> f32 { if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1. / 2.4) - 0.055 } }
-fn srgb_decode(v: f32) -> f32 { if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } }
+use vork_scene::v2::{linear_to_srgb as srgb_encode, srgb_to_linear as srgb_decode};
 /// Linear Rec.709 as Display P3 code values, the reference for what the stage must produce.
 fn display_p3(c: [f32; 3]) -> [f32; 3] {
     [[0.82246197, 0.17753803, 0.], [0.03319420, 0.96680580, 0.], [0.01708263, 0.07239744, 0.91051993]]
@@ -315,6 +314,12 @@ const CLOTH_REST_FILTERS: &str = r#"
     uint incidents_load(uint i) { return 0; }
     float3 self_lo_load(uint i) { return 0; }
     float3 self_hi_load(uint i) { return 0; }
+    float4 self_bounds_load(uint i) { return 0; }
+    float3 self_rest_lo_load(uint i) { return 0; }
+    float3 self_rest_hi_load(uint i) { return 0; }
+    float self_rest_detour_load(uint i) { return 0; }
+    uint self_feature_mask_load(uint i) { return 0; }
+    uint self_vertex_lca_load(uint i) { return 0; }
     uint self_order_load(uint i) { return 0; }
     uint triangles_load(uint i) { return 0; }
     #include "sim/soft/closest.slang"

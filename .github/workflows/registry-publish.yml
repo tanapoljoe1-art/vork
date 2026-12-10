@@ -17,8 +17,8 @@ on:
       registry:
         description: Registry to publish (select one to finish after a partial failure)
         type: choice
-        options: [both, npm, pypi]
-        default: both
+        options: [npm, pypi]
+        default: npm
 permissions:
   contents: read
 env:
@@ -62,10 +62,10 @@ jobs:
         with:
           node-version: '24'
       - name: Require an npm with trusted publishing
-        if: inputs.registry != 'pypi'
+        if: inputs.registry == 'npm'
         run: npm install --global npm@11.5.1
       - name: Publish the tested files, dependencies first
-        if: inputs.registry != 'pypi'
+        if: inputs.registry == 'npm'
         working-directory: registry-dist
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -73,8 +73,22 @@ jobs:
           set -euo pipefail
           python3 ../scripts/registry_plan.py --dist . --manifest tested-manifest.json --version "$VERSION" --publish-npm --manifest-sha256 "$MANIFEST_SHA256"
 
+      - name: Require the verified production default before PyPI publication
+        if: inputs.registry == 'pypi'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          manifest=registry-dist/tested-manifest.json
+          echo "$MANIFEST_SHA256  $manifest" | sha256sum --check --status
+          curl -fsS -H 'Cache-Control: no-cache' "https://voyager.so/cloud/vork/default.json?check=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" |
+            jq -e --slurpfile m "$manifest" --arg v "$VERSION" '
+              .environment == "production" and .is_default == true and .verified == true and
+              .version == $v and .source_commit == $m[0].source_commit and
+              (.linux_archive_sha256 | type) == "string" and
+              .linux_archive_sha256 == $m[0].files["vork-"+$v+"-linux-x64.tar.gz"]'
       - name: Stage the Python launcher wheel
-        if: inputs.registry != 'npm'
+        if: inputs.registry == 'pypi'
         id: wheel
         env:
           VERSION: ${{ steps.release.outputs.version }}

@@ -88,7 +88,15 @@ pub(super) fn binary(op:naga::BinaryOperator,a:Value,b:Value) -> Value {
                         _ => sum,
                     }
                 }
-                B::Subtract=>enclosure(a-d,b-c),
+                B::Subtract => {
+                    let diff = enclosure(a - d, b - c);
+                    // IEEE subtraction cannot cross zero when the operands are ordered.
+                    match diff {
+                        Value::NumberRange(lo, hi) if a >= d => Value::NumberRange(lo.max(0.), hi),
+                        Value::NumberRange(lo, hi) if b <= c => Value::NumberRange(lo, hi.min(0.)),
+                        _ => diff,
+                    }
+                }
                 B::Multiply | B::Divide=> {
                     if op==B::Divide && (c<=0. && d>=0. || c.abs().min(d.abs())<f64::from(f32::MIN_POSITIVE) || c.abs().max(d.abs())>2f64.powi(126)) {return Value::Unknown;}
                     let evaluate = |x: f64, y: f64| {
@@ -177,7 +185,7 @@ fn clamp(value:Value,lo:Value,hi:Value)->Value {
             let v=match value {
                 Value::Parts(v) if v.len()==a.len()=>v,
                 Value::Parts(_)=>return Value::Unknown,
-                v=>vec![v;a.len()],
+                v=>Parts::new(vec![v;a.len()]),
             };
             Value::Parts(v.into_iter().zip(a.iter().zip(b)).map(|(v,(a,b))|clamp(v,a.clone(),b.clone())).collect())
         },
@@ -295,9 +303,26 @@ fn smooth_step(low: Value, high: Value, input: Value) -> Value {
     }
     let t = clamp(binary(B::Divide, binary(B::Subtract, input, low.clone()),
         binary(B::Subtract, high, low)), Value::Number(0.), Value::Number(1.));
-    // Evaluate the defining polynomial with outward rounding at each step.
-    binary(B::Multiply, square(t.clone()), binary(B::Subtract, Value::Number(3.),
-        binary(B::Multiply, Value::Number(2.), t)))
+    let nan = may_be_nan(&t);
+    let Some((t_lo, t_hi)) = bounds(&t) else { return Value::Unknown; };
+    // s(t) = t^2 * (3 - 2*t) is monotone increasing on [0, 1].
+    // Under round-to-nearest-even and round-toward-zero (with or without FMA),
+    // f32 evaluation stays within [-3, +2] ULP of exact s(t) and within [0, 1];
+    // t^2 < MIN_POSITIVE can flush to zero before multiplying by (3 - 2*t).
+    let value = if t_hi <= 0. {
+        Value::Number(0.)
+    } else if t_lo >= 1. {
+        Value::Number(1.)
+    } else {
+        let eval = |x: f64| x * x * (3. - 2. * x);
+        let s_lo = if t_lo * t_lo < f64::from(f32::MIN_POSITIVE) { 0. } else { eval(t_lo) };
+        let s_hi = eval(t_hi);
+        match enclosure_ulps(s_lo, s_hi, 4) {
+            Value::NumberRange(lo, hi) => Value::NumberRange(lo.max(0.), hi.min(1.)),
+            other => other,
+        }
+    };
+    if nan { possibly_nan(value) } else { value }
 }
 
 fn trigonometric(v: Value, cosine: bool) -> Value {
@@ -320,6 +345,107 @@ fn trigonometric(v: Value, cosine: bool) -> Value {
             enclosure(min - ERROR, max + ERROR)
         }
     }
+}
+
+fn fract(v:Value)->Value {
+    match v {
+        Value::PossiblyNaN(v) => possibly_nan(fract(*v)),
+        Value::Parts(v)=>Value::Parts(v.into_iter().map(fract).collect()),
+        v=> {
+            let Some((lo,hi))=bounds(&v) else {return Value::Unknown;};
+            if !lo.is_finite() || !hi.is_finite() {return Value::Unknown;}
+            let (klo,khi)=(lo.floor(),hi.floor());
+            if klo==khi {
+                let diff=clamp(binary(naga::BinaryOperator::Subtract,v,Value::Number(klo)),Value::Number(0.),Value::Number(1.));
+                // Metal fract clamps x - floor(x) to next_down(1.0) when negative tiny x rounds to 1.0.
+                return match diff {
+                    Value::Number(n) if n==1. => Value::NumberRange(f64::from(1.0_f32.next_down()),1.),
+                    Value::NumberRange(a,b) if b==1. => Value::NumberRange(a.min(f64::from(1.0_f32.next_down())),1.),
+                    other => other,
+                };
+            }
+            Value::NumberRange(0.,1.)
+        }
+    }
+}
+fn mix(x:Value,y:Value,a:Value)->Value {
+    use naga::BinaryOperator as B;
+    match (x,y,a) {
+        (Value::Parts(x),Value::Parts(y),Value::Parts(a)) if x.len()==y.len() && x.len()==a.len() =>
+            Value::Parts(x.into_iter().zip(y).zip(a).map(|((x,y),a)|mix(x,y,a)).collect()),
+        (Value::Parts(x),Value::Parts(y),a) if x.len()==y.len() =>
+            Value::Parts(x.into_iter().zip(y).map(|(x,y)|mix(x,y,a.clone())).collect()),
+        (x,y,a) => {
+            // Backends may compute mix(x, y, a) as x + a*(y - x) or x*(1 - a) + y*a,
+            // with or without FMA contraction; enclosing both covers every implementation.
+            let linear=binary(B::Add,x.clone(),binary(B::Multiply,binary(B::Subtract,y.clone(),x.clone()),a.clone()));
+            let weighted=binary(B::Add,
+                binary(B::Multiply,x.clone(),binary(B::Subtract,Value::Number(1.),a.clone())),
+                binary(B::Multiply,y.clone(),a.clone()));
+            let ordinary=linear.merge(&weighted);
+            // Tighten only when both backend forms are proved finite (no intermediate overflow).
+            let (Some((x_lo,x_hi)),Some((y_lo,y_hi)),Some((a_lo,a_hi)),Some(_)) =
+                (bounds(&x),bounds(&y),bounds(&a),bounds(&ordinary)) else { return ordinary; };
+            // Exact (1 - a)*x + a*y is multilinear, so its extrema lie at the eight corners.
+            let (mut lo,mut hi) = (f64::INFINITY,f64::NEG_INFINITY);
+            for xv in [x_lo,x_hi] {
+                for yv in [y_lo,y_hi] {
+                    for av in [a_lo,a_hi] {
+                        let v = (1. - av) * xv + av * yv;
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                    }
+                }
+            }
+            let mag = x_lo.abs().max(x_hi.abs()).max(y_lo.abs()).max(y_hi.abs());
+            let weight = a_lo.abs().max(a_hi.abs()).max((1. - a_lo).abs()).max((1. - a_hi).abs());
+            let scale = mag * (1. + 2. * weight);
+            let ceiling = (scale as f32).next_up();
+            if !ceiling.next_up().is_finite() { return ordinary; }
+            let ulp = f64::from(ceiling.next_up()) - f64::from(ceiling);
+            let error = 6. * ulp + (3. + weight + mag) * f64::from(f32::MIN_POSITIVE);
+            let tightened = match enclosure(lo - error, hi + error) {
+                Value::NumberRange(l, h) if x_lo >= 0. && y_lo >= 0. && a_lo >= 0. && a_hi <= 1. =>
+                    Value::NumberRange(l.max(0.), h),
+                other => other,
+            };
+            let tightened = if may_be_nan(&x) || may_be_nan(&y) || may_be_nan(&a) {
+                possibly_nan(tightened)
+            } else {
+                tightened
+            };
+            quotient::intersect(tightened, ordinary)
+        }
+    }
+}
+/// Match the two evaluation-order-preserving products of a weighted blend.
+fn weighted_blend(
+    function: &naga::Function, emit: &std::ops::Range<u32>,
+    left: naga::Handle<E>, right: naga::Handle<E>, get: &impl Fn(naga::Handle<E>) -> Value,
+) -> Option<Value> {
+    use naga::BinaryOperator as B;
+    let expr = &function.expressions;
+    let unsplat = |h| match expr[h] { E::Splat {value, ..} => value, _ => h };
+    let factors = |h| match expr[h] {
+        E::Binary {op: B::Multiply, left, right} => Some([(left, right), (right, left)]),
+        _ => None,
+    };
+    let left = factors(left)?;
+    let right = factors(right)?;
+    for (first, second) in [(left, right), (right, left)] {
+        for (x, complement) in first {
+            let E::Binary {op: B::Subtract, left: one, right: t} = expr[unsplat(complement)] else { continue };
+            let one = get(one);
+            let is_one = |v: &Value| matches!(v, Value::Number(n) if *n == 1.);
+            if !(is_one(&one) || matches!(one, Value::Parts(ref v) if v.iter().all(is_one))) { continue; }
+            for (y, weight) in second {
+                if same_operand(expr, emit, unsplat(t), unsplat(weight), &mut hops(64)) {
+                    return Some(mix(get(x), get(y), get(weight)));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn floor(v:Value)->Value {
@@ -419,6 +545,192 @@ fn absolute(v:Value)->Value {
         v=>bounds(&v).map_or(Value::Unknown,|(a,b)|Value::NumberRange(if a<=0. && b>=0. {0.}else{a.abs().min(b.abs())},a.abs().max(b.abs()))),
     }
 }
+// Vulkan GLSL.std.450 Pow(x, y) is defined for x > 0, or x == 0 with y > 0,
+// with accuracy inherited from exp2(y * log2(x)) (log2: 2^-21 in [0.5, 2],
+// 3 ULP elsewhere; exp2: (3 + 2*|z|) ULP). Metal safe pow permits 16 ULP.
+fn power(base: Value, exponent: Value) -> Value {
+    match (base, exponent) {
+        (Value::Parts(a), Value::Parts(b)) if a.len() == b.len() =>
+            Value::Parts(a.into_iter().zip(b).map(|(a, b)| power(a, b)).collect()),
+        (Value::Parts(a), b) =>
+            Value::Parts(a.into_iter().map(|a| power(a, b.clone())).collect()),
+        (a, Value::Parts(b)) =>
+            Value::Parts(b.into_iter().map(|b| power(a.clone(), b)).collect()),
+        (Value::PossiblyNaN(a), b) => possibly_nan(power(*a, b)),
+        (a, Value::PossiblyNaN(b)) => possibly_nan(power(a, *b)),
+        (base, exponent) => {
+            let (Some((a, b)), Some((c, d))) = (bounds(&base), bounds(&exponent)) else {
+                return Value::Unknown;
+            };
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() || !d.is_finite() {
+                return Value::Unknown;
+            }
+            if a < 0. || (a == 0. && c <= 0.) {
+                return Value::Unknown;
+            }
+            if b == 0. {
+                return Value::Number(0.);
+            }
+            let pow_positive = |lo: f64, hi: f64, y_lo: f64, y_hi: f64| -> Value {
+                let (l0, l1) = (lo.log2(), hi.log2());
+                let mag = l0.abs().max(l1.abs());
+                let rounded = (mag as f32).next_up();
+                if !rounded.next_up().is_finite() { return Value::Unknown; }
+                let ulp = f64::from(rounded.next_up()) - f64::from(rounded);
+                let log_err = (1f64 / 2_097_152.).max(3. * ulp) + ulp;
+                let log_x = enclosure(l0 - log_err, l1 + log_err);
+                let prod = binary(naga::BinaryOperator::Multiply, Value::NumberRange(y_lo, y_hi), log_x);
+                let vulkan = exponential_base(prod, true);
+                let corners = [lo.powf(y_lo), lo.powf(y_hi), hi.powf(y_lo), hi.powf(y_hi)];
+                if corners.iter().any(|v| !v.is_finite()) { return Value::Unknown; }
+                let exact_lo = corners.into_iter().fold(f64::INFINITY, f64::min);
+                let exact_hi = corners.into_iter().fold(f64::NEG_INFINITY, f64::max);
+                let metal = enclosure_ulps(exact_lo, exact_hi, 17);
+                if bounds(&vulkan).is_none() || bounds(&metal).is_none() { return Value::Unknown; }
+                match vulkan.merge(&metal) {
+                    Value::NumberRange(p, q) => Value::NumberRange(p.max(0.), q),
+                    other => other,
+                }
+            };
+            let min_pos = f64::from(f32::MIN_POSITIVE);
+            if a >= min_pos {
+                pow_positive(a, b, c, d)
+            } else {
+                // a == 0 and c > 0: x^y is increasing in x on [0, b], zero at x = 0.
+                let top = b.max(min_pos);
+                let Some((_, hi)) = bounds(&pow_positive(top, top, c, d)) else { return Value::Unknown; };
+                Value::NumberRange(0., hi)
+            }
+        }
+    }
+}
+fn int_bounds(v: &Value) -> Option<(i64, i64)> {
+    match *v {
+        Value::Integer(n) => Some((n, n)),
+        Value::IntegerRange(a, b) if a <= b => Some((a, b)),
+        _ => None,
+    }
+}
+fn bit_and(a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (Value::Parts(a), Value::Parts(b)) if a.len() == b.len() => {
+            let parts: Vec<_> = a.into_iter().zip(b).map(|(a, b)| bit_and(a, b).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (Value::Parts(a), b) => {
+            let parts: Vec<_> = a.into_iter().map(|a| bit_and(a, b.clone()).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (a, Value::Parts(b)) => {
+            let parts: Vec<_> = b.into_iter().map(|b| bit_and(a.clone(), b).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (Value::Integer(a), Value::Integer(b)) =>
+            Some(if a >= 0 && b >= 0 { Value::Integer(a & b) } else { integer_result(Some(a & b)) }),
+        (a, b) => {
+            let a_hi = int_bounds(&a).filter(|(lo, _)| *lo >= 0).map(|(_, hi)| hi);
+            let b_hi = int_bounds(&b).filter(|(lo, _)| *lo >= 0).map(|(_, hi)| hi);
+            let hi = match (a_hi, b_hi) {
+                (Some(x), Some(y)) => x.min(y),
+                (Some(x), None) | (None, Some(x)) => x,
+                (None, None) => return None,
+            };
+            Some(if hi == 0 { Value::Integer(0) } else { Value::IntegerRange(0, hi) })
+        }
+    }
+}
+fn shift_right(a: Value, b: Value, signed: bool) -> Option<Value> {
+    match (a, b) {
+        (Value::Parts(a), Value::Parts(b)) if a.len() == b.len() => {
+            let parts: Vec<_> = a.into_iter().zip(b).map(|(a, b)| shift_right(a, b, signed).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (a, b) => {
+            let (k_lo, k_hi) = int_bounds(&b)?;
+            if k_lo < 0 || k_hi >= 32 { return None; }
+            let (k_lo, k_hi) = (k_lo as u32, k_hi as u32);
+            if signed {
+                let (lo, hi) = int_bounds(&a).unwrap_or((i64::from(i32::MIN), i64::from(i32::MAX)));
+                let (lo, hi) = (i32::try_from(lo).ok()?, i32::try_from(hi).ok()?);
+                let out_lo = i64::from((lo >> k_lo).min(lo >> k_hi));
+                let out_hi = i64::from((hi >> k_lo).max(hi >> k_hi));
+                Some(if out_lo == out_hi { Value::Integer(out_lo) } else { Value::IntegerRange(out_lo, out_hi) })
+            } else {
+                let (lo, hi) = int_bounds(&a).unwrap_or((0, i64::from(u32::MAX)));
+                let (lo, hi) = (u32::try_from(lo).ok()?, u32::try_from(hi).ok()?);
+                let out_lo = i64::from(lo >> k_hi);
+                let out_hi = i64::from(hi >> k_lo);
+                Some(if out_lo == out_hi { Value::Integer(out_lo) } else { Value::IntegerRange(out_lo, out_hi) })
+            }
+        }
+    }
+}
+fn uint_modulo(a: Value, b: Value) -> Option<Value> {
+    match (a, b) {
+        (Value::Parts(a), Value::Parts(b)) if a.len() == b.len() => {
+            let parts: Vec<_> = a.into_iter().zip(b).map(|(a, b)| uint_modulo(a, b).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (Value::Parts(a), b) => {
+            let parts: Vec<_> = a.into_iter().map(|a| uint_modulo(a, b.clone()).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (a, Value::Parts(b)) => {
+            let parts: Vec<_> = b.into_iter().map(|b| uint_modulo(a.clone(), b).unwrap_or(Value::Unknown)).collect();
+            parts.iter().any(|p| !matches!(p, Value::Unknown)).then_some(Value::parts(parts))
+        }
+        (Value::Integer(a), Value::Integer(b)) if a >= 0 && b > 0 => Some(Value::Integer(a % b)),
+        (_, b) => {
+            let (m_lo, m_hi) = int_bounds(&b)?;
+            if m_lo <= 0 || m_hi > i64::from(u32::MAX) { return None; }
+            Some(if m_hi == 1 { Value::Integer(0) } else { Value::IntegerRange(0, m_hi - 1) })
+        }
+    }
+}
+fn scalar_type(module: &naga::Module, function: &naga::Function, expr: naga::Handle<E>) -> Option<(naga::Scalar, Option<usize>)> {
+    let ctx = naga::proc::ResolveContext::with_locals(module, &function.local_variables, &function.arguments);
+    let mut types = naga::front::Typifier::new();
+    types.grow(expr, &function.expressions, &ctx).ok()?;
+    match *types[expr].inner_with(&module.types) {
+        naga::TypeInner::Scalar(scalar) => Some((scalar, None)),
+        naga::TypeInner::Vector { size, scalar } => Some((scalar, Some(size as usize))),
+        _ => None,
+    }
+}
+fn int_to_float(value: Value, default: Option<(i64, i64)>, lanes: Option<usize>) -> Option<Value> {
+    match value {
+        Value::Integer(n) => Some(integer_float(n, n)),
+        Value::IntegerRange(a, b) => Some(integer_float(a, b)),
+        Value::Parts(parts) => parts.into_iter().map(|p| int_to_float(p, default, None)).collect::<Option<Vec<_>>>().map(Value::parts),
+        _ => {
+            let (lo, hi) = default?;
+            let lane = integer_float(lo, hi);
+            Some(match lanes {
+                Some(n) => Value::parts(vec![lane; n]),
+                None => lane,
+            })
+        }
+    }
+}
+fn canonical_operand(
+    function: &naga::Function, places: &dyn Fn() -> std::rc::Rc<Places>, mut handle: naga::Handle<E>,
+) -> naga::Handle<E> {
+    let mut cached = None;
+    for _ in 0..16 {
+        let next = match function.expressions[handle] {
+            E::Load { pointer } => {
+                let p = cached.get_or_insert_with(places);
+                match p.single_store(function, handle, pointer) {
+                    Some(value) => value,
+                    None => return handle,
+                }
+            }
+            _ => return handle,
+        };
+        handle = next;
+    }
+    handle
+}
 // Integer-to-float conversions have implementation-defined rounding unless a
 // rounding execution mode is declared. Exact conversions stay exact; otherwise
 // enclose both adjacent f32 values rather than selecting the host's rounding.
@@ -462,22 +774,47 @@ pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga
     use naga::MathFunction as M;
     let expressions = &function.expressions;
     Some(match expressions[handle] {
-        E::As {expr,kind:naga::ScalarKind::Float,convert:Some(4)}=>match get(expr) {
-            Value::Integer(n)=>integer_float(n,n),
-            Value::IntegerRange(a,b)=>integer_float(a,b),
-            _ => {
+        E::As {expr,kind:naga::ScalarKind::Float,convert:Some(4)}=>{
+            let value = get(expr);
+            if let Some(converted) = int_to_float(value.clone(), None, None) {
+                converted
+            } else {
                 // Even an opaque hash is a word of its resolved integer type.
-                let ctx = naga::proc::ResolveContext::with_locals(module, &function.local_variables, &function.arguments);
-                let mut types = naga::front::Typifier::new();
-                types.grow(expr, expressions, &ctx).ok()?;
-                match types[expr].inner_with(&module.types) {
-                    naga::TypeInner::Scalar(naga::Scalar { kind: naga::ScalarKind::Uint, width: 4 }) => integer_float(0, u32::MAX.into()),
-                    naga::TypeInner::Scalar(naga::Scalar { kind: naga::ScalarKind::Sint, width: 4 }) => integer_float(i32::MIN.into(), i32::MAX.into()),
+                let (scalar, lanes) = scalar_type(module, function, expr)?;
+                let default = match scalar {
+                    naga::Scalar { kind: naga::ScalarKind::Uint, width: 4 } => (0, u32::MAX.into()),
+                    naga::Scalar { kind: naga::ScalarKind::Sint, width: 4 } => (i32::MIN.into(), i32::MAX.into()),
                     _ => return None,
-                }
+                };
+                int_to_float(value, Some(default), lanes)?
             }
         },
+        E::Binary {op:naga::BinaryOperator::And,left,right} => bit_and(get(left), get(right))?,
+        E::Binary {op:naga::BinaryOperator::ShiftRight,left,right} => {
+            let (scalar, _) = scalar_type(module, function, left)?;
+            if scalar.width != 4 || !matches!(scalar.kind, naga::ScalarKind::Uint | naga::ScalarKind::Sint) {
+                return None;
+            }
+            shift_right(get(left), get(right), scalar.kind == naga::ScalarKind::Sint)?
+        }
+        E::Binary {op:naga::BinaryOperator::Modulo,left,right} if !floating(get(left)) && !floating(get(right)) => {
+            let (scalar, _) = scalar_type(module, function, left)?;
+            if scalar != (naga::Scalar { kind: naga::ScalarKind::Uint, width: 4 }) { return None; }
+            uint_modulo(get(left), get(right))?
+        }
         E::Binary {op:naga::BinaryOperator::Multiply,left,right} if same_operand(expressions,emit,left,right,&mut hops(64)) && floating(get(left)) => square(get(left)),
+        E::Binary {op:naga::BinaryOperator::Subtract,left,right} if floating(get(left)) || floating(get(right)) => {
+            let fallback = binary(naga::BinaryOperator::Subtract, get(left), get(right));
+            let right_def = canonical_operand(function, places, right);
+            if let E::Math { fun: M::Floor, arg, .. } = expressions[right_def] {
+                let left_def = canonical_operand(function, places, left);
+                let arg_def = canonical_operand(function, places, arg);
+                if same_operand(expressions, emit, left_def, arg_def, &mut hops(64)) {
+                    return Some(quotient::intersect(fract(get(left)), fallback));
+                }
+            }
+            fallback
+        }
         // The denominator's lower bound is the fallback; a provable term
         // relation between numerator and denominator gives the tighter bound.
         E::Binary {op:naga::BinaryOperator::Divide,left,right} if floating(get(left)) || floating(get(right)) => {
@@ -485,6 +822,13 @@ pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga
             match quotient::enclose(function,emit,places,left,right,get) {
                 Some(related) => quotient::intersect(related,fallback),
                 None => fallback,
+            }
+        }
+        E::Binary {op:naga::BinaryOperator::Add,left,right} if floating(get(left)) || floating(get(right)) => {
+            let ordinary = binary(naga::BinaryOperator::Add, get(left), get(right));
+            match weighted_blend(function, emit, left, right, get) {
+                Some(blend) => quotient::intersect(blend, ordinary),
+                None => ordinary,
             }
         }
         E::Binary {op,left,right} if floating(get(left)) || floating(get(right))=>binary(op,get(left),get(right)),
@@ -496,22 +840,14 @@ pub(super) fn operator(module:&naga::Module,function:&naga::Function,handle:naga
         E::Math {fun:M::Sin,arg,..}=>trigonometric(get(arg),false),
         E::Math {fun:M::Cos,arg,..}=>trigonometric(get(arg),true),
         E::Math {fun:M::Saturate,arg,..}=>clamp(get(arg),Value::Number(0.),Value::Number(1.)),
-        E::Math {fun:M::Fract,arg,..} => {
-            fn fract(v: Value) -> Value {
-                match v {
-                    Value::Parts(v) => Value::Parts(v.into_iter().map(fract).collect()),
-                    Value::Number(n) if n.is_finite() => Value::NumberRange(0., 1.),
-                    Value::NumberRange(lo, hi) if lo.is_finite() && hi.is_finite() => Value::NumberRange(0., 1.),
-                    _ => Value::Unknown,
-                }
-            }
-            fract(get(arg))
-        }
+        E::Math {fun:M::Fract,arg,..}=>fract(get(arg)),
+        E::Math {fun:M::Mix,arg,arg1:Some(b),arg2:Some(t),..}=>mix(get(arg),get(b),get(t)),
         E::Math {fun:M::Floor,arg,..}=>floor(get(arg)),
         E::Math {fun:M::Abs,arg,..}=>absolute(get(arg)),
         E::Math {fun:M::Sqrt,arg,..}=>square_root(get(arg)),
         E::Math {fun:M::Exp,arg,..}=>exponential(get(arg)),
         E::Math {fun:M::Exp2,arg,..}=>exponential_base(get(arg),true),
+        E::Math {fun:M::Pow,arg,arg1:Some(y),..}=>power(get(arg),get(y)),
         E::Math {fun:M::Min,arg,arg1:Some(b),..}=>extrema(get(arg),get(b),false),
         E::Math {fun:M::Max,arg,arg1:Some(b),..}=>extrema(get(arg),get(b),true),
         E::Math {fun:M::Clamp,arg,arg1:Some(lo),arg2:Some(hi),..}=>clamp(get(arg),get(lo),get(hi)),
@@ -544,9 +880,61 @@ pub(super) enum MediumBound {
 }
 
 pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2],coefficient:MediumBound)->Result<f32> {
+    Ok(coefficient_range(module,entry,words,ranges,position,world,times,coefficient)?.0)
+}
+
+// A carrier-wide certificate can lose the dependence between absorption and
+// scattering even when each coefficient has a tight interval. Search for a
+// domain axis whose two half-boxes actually reduce that sum, then refine the
+// worst remaining slab. Every accepted bound covers the complete carrier.
+pub(crate) fn carrier_majorant(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2])->Result<f32> {
+    let (whole, varying_pair) = coefficient_range(module,entry,words,ranges,position,world,times,MediumBound::Extinction)?;
+    if !varying_pair { return Ok(whole); }
+    let mut axes = [[0.; 2]; 7];
+    axes[..3].copy_from_slice(&position);
+    if let Some(world) = world { axes[3..6].copy_from_slice(&world); }
+    axes[6] = times;
+
+    let split = |axis: usize, [lo, hi]: [f32; 2], parent: f32| {
+        let mid = lo.midpoint(hi);
+        if mid <= lo || mid >= hi { return None; }
+        let halves = [[lo, mid], [mid, hi]].map(|interval| {
+            let mut domain = axes;
+            domain[axis] = interval;
+            let local = [domain[0], domain[1], domain[2]];
+            let world = world.map(|_| [domain[3], domain[4], domain[5]]);
+            // The parent proof remains valid even if a child loses precision.
+            let upper = coefficient_bound(module,entry,words,ranges,local,world,domain[6],MediumBound::Extinction)
+                .unwrap_or(parent).min(parent);
+            (interval, upper)
+        });
+        Some(halves)
+    };
+    let best = axes.iter().enumerate().filter_map(|(axis, &domain)| {
+        let halves = split(axis, domain, whole)?;
+        let upper = halves[0].1.max(halves[1].1);
+        (upper < whole).then_some((axis, halves, upper))
+    }).min_by(|a, b| a.2.total_cmp(&b.2));
+    let Some((axis, halves, _)) = best else { return Ok(whole); };
+    let mut slabs = halves.to_vec();
+    // Limit proof work at scene preparation independently of shader behavior.
+    while slabs.len() < vork_limits::shader_proof::MAX_CARRIER_SLABS {
+        let (index, _) = slabs.iter().enumerate()
+            .max_by(|(_, (_, a)), (_, (_, b))| a.total_cmp(b))
+            .expect("a split creates two slabs");
+        let (domain, parent) = slabs[index];
+        let Some(children) = split(axis, domain, parent) else { break; };
+        if children.iter().all(|c| c.1 == parent) { break; }
+        slabs[index] = children[0];
+        slabs.push(children[1]);
+    }
+    Ok(slabs.iter().map(|s| s.1).fold(0., f32::max))
+}
+
+fn coefficient_range(module:&naga::Module,entry:&str,words:&[Option<u32>],ranges:&BTreeMap<usize, MediumInputRange>,position:[[f32;2];3],world:Option<[[f32;2];3]>,times:[f32;2],coefficient:MediumBound)->Result<(f32, bool)> {
     let (_,function)=module.functions.iter().find(|(_,f)|f.name.as_deref()==Some(entry)).context("medium coefficient bridge missing")?;
     ensure!(position.iter().chain(world.iter().flatten()).chain(std::iter::once(&times)).all(|[a,b]|a.is_finite() && b.is_finite() && a<=b),"invalid certification domain");
-    let coordinates=|position:[[f32;2];3]| Value::Parts(position.map(|[a,b]|Value::NumberRange(f64::from(a),f64::from(b))).to_vec());
+    let coordinates=|position:[[f32;2];3]| Value::parts(position.map(|[a,b]|Value::NumberRange(f64::from(a),f64::from(b))).to_vec());
     let time=Value::NumberRange(f64::from(times[0]),f64::from(times[1]));
     let words=words.iter().copied().collect();
     let ranges = (!ranges.is_empty()).then(|| std::sync::Arc::new(ranges.clone()));
@@ -562,6 +950,7 @@ pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u
     });
     let (value,state)=evaluate_mode(module,function,&[local,time,Value::Integer(0),world.map_or(Value::Position,coordinates)],0,false,Some(words),guide,true,false,None,None,None,false,ranges);
     let mut maximum=0f32;
+    let mut varying_pair=false;
     for channel in 0..3 {
         let (sigma,name)=match coefficient {
             MediumBound::Extinction | MediumBound::ShellExtinction(_) => (binary(naga::BinaryOperator::Add,value.part(0).part(channel),value.part(1).part(channel)), "extinction"),
@@ -572,10 +961,14 @@ pub(super) fn coefficient_bound(module:&naga::Module,entry:&str,words:&[Option<u
             let reason=if failures.is_empty() {"unbounded dependency, resource read or unsupported shader expression".to_owned()}else{failures.join("; ")};
             format!("cannot prove finite {name} in channel {channel}: {reason}")
         })?;
-        maximum=maximum.max(upper as f32);
+        if upper as f32 > maximum {
+            maximum = upper as f32;
+            varying_pair = matches!(coefficient, MediumBound::Extinction) && [0,1].into_iter().all(|part|
+                bounds(&value.part(part).part(channel)).is_some_and(|(lo,hi)| lo < hi && hi > 0.));
+        }
     }
     ensure!(maximum.is_finite(),"medium coefficient enclosure overflows f32");
-    Ok(if maximum>0. {maximum.max(f32::MIN_POSITIVE)}else{maximum})
+    Ok((if maximum>0. {maximum.max(f32::MIN_POSITIVE)}else{maximum}, varying_pair))
 }
 
 #[cfg(test)]
@@ -609,6 +1002,12 @@ mod tests {
         assert_eq!(absolute(Value::Integer(i32::MIN as i64)),Value::Unknown);
         assert_eq!(floor(Value::Number(2.75)),Value::Number(2.));
         assert_eq!(floor(Value::NumberRange(-0.5,2.75)),Value::NumberRange(-1.,2.));
+        assert_eq!(fract(Value::Number(2.75)),Value::Number(0.75));
+        let (flo,fhi)=bounds(&fract(Value::NumberRange(0.25,0.75))).unwrap();
+        assert!(flo<=0.25 && fhi>=0.75 && fhi-flo<0.51);
+        assert_eq!(fract(Value::NumberRange(0.75,1.25)),Value::NumberRange(0.,1.));
+        let (mlo,mhi)=bounds(&mix(Value::Number(1.),Value::Number(3.),Value::Number(0.25))).unwrap();
+        assert!((mlo-1.5).abs()<1e-6 && (mhi-1.5).abs()<1e-6);
         for (op,a,b,expected) in [
             (B::Equal,Value::Number(0.),Value::Number(0.),Value::Bool(true)),
             (B::NotEqual,Value::Number(0.),Value::Number(0.),Value::Bool(false)),
@@ -639,6 +1038,16 @@ mod tests {
     }
     const DIRECTION: &str = "vec3(-0.877,-0.408,-0.252)";
     #[test]
+    fn weighted_blend_recognizes_only_a_shared_weight() -> Result<()> {
+        let bound = |weight: &str| prove(&format!("let t=saturate(p.x); let u=saturate(p.y);
+            m.absorption=vec3(2.)*vec3(1.-t)+vec3({weight})*vec3(3.);"));
+        let shared = bound("t")?;
+        assert!((3.0..3.001).contains(&shared), "{shared}");
+        assert!(bound("u")? >= 5.);
+        Ok(())
+    }
+
+    #[test]
     fn dot_of_distinct_vectors_encloses_every_lane_product() -> Result<()> {
         // |dot(p, d)| over the unit cube peaks at the sum of |d| lanes.
         let reach = 0.877f32 + 0.408 + 0.252;
@@ -648,15 +1057,15 @@ mod tests {
         assert!(bound >= 2. + reach && bound < 2. + reach + 1e-5, "{bound}");
         // The enclosure holds f32 results in every lane order, fused or not.
         let Value::NumberRange(lo, hi) = dot(
-            Value::Parts(vec![Value::Number(1e8), Value::Number(1.), Value::Number(-1e8)]),
-            Value::Parts(vec![Value::Number(1.), Value::NumberRange(0.5, 3.), Value::Number(1.)]),
+            Value::parts(vec![Value::Number(1e8), Value::Number(1.), Value::Number(-1e8)]),
+            Value::parts(vec![Value::Number(1.), Value::NumberRange(0.5, 3.), Value::Number(1.)]),
         ) else { panic!("missing enclosure"); };
         for (a, b, c) in [(1e8f32, 3f32, -1e8f32), (1e8, -1e8, 3.), (3., 1e8, -1e8), (1e8, 0.5, -1e8)] {
             let sequential = f64::from((a + b) + c);
             let fused = f64::from(a.mul_add(1., b) + c);
             assert!(lo <= sequential.min(fused) && sequential.max(fused) <= hi, "[{lo}, {hi}] misses {sequential} {fused}");
         }
-        assert_eq!(dot(Value::Parts(vec![Value::Unknown, Value::Number(0.)]), Value::Parts(vec![Value::Number(1.); 2])), Value::Unknown);
+        assert_eq!(dot(Value::parts(vec![Value::Unknown, Value::Number(0.)]), Value::parts(vec![Value::Number(1.); 2])), Value::Unknown);
         Ok(())
     }
     #[test]
@@ -959,7 +1368,97 @@ mod tests {
     #[test]
     fn bounded_factors_compose_with_gaussian() -> Result<()> {
         let bound = prove("m.absorption=vec3(exp(-dot(p,p))*smoothstep(-1.,1.,p.x));")?;
-        assert!(bound >= 1. && bound < 3.01, "{bound}");
+        assert!(bound >= 1. && bound < 1.001, "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn smoothstep_is_monotone_and_bounded_on_unit_interval() -> Result<()> {
+        // Forge pattern: d * smoothstep(0.010, 0.12, d) must not inflate by 3x.
+        let bound = prove("let d=max(p.x,0.); m.absorption=vec3(16.4*d*smoothstep(0.010,0.12,d));").context("forge")?;
+        assert!(bound >= 16.4 && bound < 16.401, "{bound}");
+        // Narrow subinterval stays near [s(0.25), s(0.5)] = [0.15625, 0.5].
+        let bound = prove("let x=0.375+0.125*p.x; m.absorption=vec3(smoothstep(0.,1.,x));").context("narrow")?;
+        assert!(bound >= 0.5 && bound < 0.5001, "{bound}");
+        // Vacuum at zero and complement under sqrt remain sound and tight.
+        assert_eq!(prove("let z=max(p.x-2.,0.); m.absorption=vec3(smoothstep(0.010,0.12,z));").context("vacuum")?, 0.);
+        let bound = prove("let d=max(p.x,0.); m.absorption=vec3(sqrt(1.-smoothstep(0.010,0.12,d)));").context("complement")?;
+        assert!(bound >= 1. && bound < 1.001, "{bound}");
+        // Unknown input stays bounded in [0, 1] while keeping NaN uncertainty for branches.
+        let bound = prove("m.absorption=vec3(smoothstep(0.,1.,world.x));").context("unknown")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        let bound = prove("m.absorption=vec3(select(10., 1., smoothstep(0.,1.,world.x) >= 0.));").context("select")?;
+        assert!((10. .. 10.0001).contains(&bound), "{bound}");
+        // Unordered edges still refuse.
+        assert!(prove("m.absorption=vec3(smoothstep(1.,0.,p.x));").is_err());
+        Ok(())
+    }
+    #[test]
+    fn mix_encloses_multilinear_corners_without_trilinear_blowup() -> Result<()> {
+        let (lo, hi) = bounds(&mix(
+            Value::NumberRange(-1., 1.),
+            Value::NumberRange(-1., 1.),
+            Value::NumberRange(0., 1.),
+        )).unwrap();
+        assert!(lo <= -1. && lo > -1.0001 && hi >= 1. && hi < 1.0001, "[{lo}, {hi}]");
+        // Three nested lerps stay near 1 instead of blowing up to 27.
+        let bound = prove("let u=saturate(p);
+            let a=p.x; let b=p.y; let c=p.z; let d=-p.x;
+            let x0=mix(a,b,u.x); let x1=mix(c,d,u.x);
+            let x2=mix(b,c,u.x); let x3=mix(d,a,u.x);
+            let y0=mix(x0,x1,u.y); let y1=mix(x2,x3,u.y);
+            m.absorption=vec3(abs(mix(y0,y1,u.z)));")?;
+        assert!(bound >= 1. && bound < 1.001, "{bound}");
+        // Nonnegative endpoints blended with t in [0, 1] stay nonnegative under sqrt.
+        let bound = prove("let t=saturate(p.x); m.absorption=vec3(sqrt(mix(max(p.y,0.),max(p.z,0.),t)));")?;
+        assert!(bound >= 1. && bound < 1.001, "{bound}");
+        // Overflowing mix intermediates still refuse.
+        assert!(prove("m.absorption=vec3(mix(3e38*p.x,-3e38*p.y,0.5));").is_err());
+        Ok(())
+    }
+    #[test]
+    fn integer_bitmasks_shifts_and_floor_diff_stay_tight() -> Result<()> {
+        // Masked and shifted opaque hashes do not inflate to full u32::MAX (256x).
+        let bound = prove("let n=bitcast<u32>(p.x)*2246822519u;
+            m.absorption=vec3(f32(n & 0x00ffffffu) / 16777215.);")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        let bound = prove("let n=bitcast<u32>(p.x)*2246822519u;
+            m.absorption=vec3(f32(n >> 8u) / 16777215.);")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        let bound = prove("let n=bitcast<u32>(p.x)*2246822519u;
+            m.absorption=vec3(f32(n % 256u) / 255.);")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        // Signed mask with sign bit clear is nonnegative; negative mask stays signed.
+        let bound = prove("let n=bitcast<i32>(p.x);
+            m.absorption=vec3(f32(n & 0x00ffffff) / 16777215.);")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        assert!(prove("let n=bitcast<i32>(p.x); m.absorption=vec3(sqrt(f32(n & -1)));").is_err());
+        // Vector int-to-float conversion propagates per-lane masks.
+        let bound = prove("let q=bitcast<vec3<u32>>(p)*vec3(1597334677u);
+            m.absorption=vec3<f32>(q & vec3(0x00ffffffu)) / 16777215.;")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        // Single-store floor subtraction x - floor(x) encloses [0, 1] rather than [-2X, 2X].
+        let bound = prove("let x=p.x*10.; let fl=floor(x); m.absorption=vec3(x-fl);")?;
+        assert!(bound >= 1. && bound < 1.0001, "{bound}");
+        // Reassigned local is not misidentified as floor(x).
+        let bound = prove("var fl=floor(p.x*10.); fl=p.y*10.; m.absorption=vec3(abs(p.x*10.-fl));")?;
+        assert!(bound >= 20., "{bound}");
+        Ok(())
+    }
+    #[test]
+    fn power_encloses_nonnegative_bases_and_refuses_undefined_domains() -> Result<()> {
+        // Forge density shaping: pow(max(d - 0.012, 0.0), 1.12).
+        let bound = prove("let d=max(p.x-0.012,0.); m.absorption=vec3(16.4*pow(d,1.12));")?;
+        let expected = 16.4f32 * (1.0f32 - 0.012).powf(1.12);
+        assert!(bound >= expected && bound < expected * 1.001, "{bound} vs {expected}");
+        // Vacuum at zero base with positive exponent.
+        assert_eq!(prove("m.absorption=vec3(pow(0.,1.12));")?, 0.);
+        // Strictly positive base with negative exponent.
+        let bound = prove("let x=0.25+0.75*saturate(p.x); m.absorption=vec3(pow(x,-0.5));")?;
+        assert!(bound >= 2. && bound < 2.001, "{bound}");
+        // Undefined or overflowing domains still refuse.
+        for expr in ["pow(p.x,1.12)", "pow(max(p.x,0.),0.)", "pow(max(p.x,0.),-1.)", "pow(2.,200.)"] {
+            assert!(prove(&format!("m.absorption=vec3({expr});")).is_err(), "{expr} should refuse");
+        }
         Ok(())
     }
     #[test]

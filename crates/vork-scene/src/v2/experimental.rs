@@ -19,7 +19,7 @@ pub const DENSE_SMOKE_COLLIDERS: &str = "sim/smoke.dense_colliders";
 const HELD_BACK: &[Feature] = &[
     Feature {
         name: "stock fire with an open floor boundary",
-        guidance: " For the closed-boundary fire recipe, set boundary to \"closed\" and expansion to 0.",
+        guidance: " Leave boundary at its default (closed floor) or close y_min, or add a floor collider.",
         members: &[OPEN_FLOOR_STOCK_FIRE],
         // The smoke builder checks the decoded option combination, including defaults.
         uses: |_, _| {},
@@ -51,7 +51,47 @@ const FIXTURE: Feature = Feature {
     },
 };
 
+#[cfg(any(test, feature = "test-support"))]
+std::thread_local! {
+    static OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Restores the previous override on the thread that created the guard.
+///
+/// ```compile_fail,E0277
+/// let guard = vork_scene::v2::experimental::override_for_test(true);
+/// std::thread::scope(|scope| {
+///     scope.spawn(move || drop(guard));
+/// });
+/// ```
+#[cfg(any(test, feature = "test-support"))]
+pub struct OverrideGuard {
+    previous: Option<bool>,
+    thread_affinity: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for OverrideGuard {
+    fn drop(&mut self) {
+        OVERRIDE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Override release admission on the current thread until the returned guard drops.
+#[cfg(any(test, feature = "test-support"))]
+pub fn override_for_test(enabled: bool) -> OverrideGuard {
+    let previous = OVERRIDE.with(|slot| slot.replace(Some(enabled)));
+    OverrideGuard {
+        previous,
+        thread_affinity: std::marker::PhantomData,
+    }
+}
+
 fn enabled() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(value) = OVERRIDE.with(std::cell::Cell::get) {
+        return value;
+    }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("VORK_EXPERIMENTAL").is_some_and(|v| v == "1"))
 }
@@ -80,8 +120,18 @@ pub fn admit_member(member: &str, location: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn release_version() -> &'static str {
+    let version = env!("CARGO_PKG_VERSION");
+    version.split('-').next().unwrap_or(version)
+}
+
 fn refusal(feature: &Feature, location: &str) -> String {
-    format!("{location} uses {}, held back from 0.9.0.{} Set VORK_EXPERIMENTAL=1 and retry.", feature.name, feature.guidance)
+    format!(
+        "{location} uses {}, held back from {}.{} Set VORK_EXPERIMENTAL=1 and retry.",
+        feature.name,
+        release_version(),
+        feature.guidance,
+    )
 }
 
 pub(super) fn stable_schema(mut schema: Value) -> Value {
@@ -127,6 +177,45 @@ mod tests {
         assert!(!super::super::schema::reference(&stable).contains("scene.$schema:"));
         check(&[FIXTURE], &serde_json::json!({"version": 2}), None).unwrap();
         let err = check(&[FIXTURE], &serde_json::json!({"$schema": null}), None).unwrap_err();
-        assert_eq!(err.to_string(), "scene/$schema uses editor schema fixture, held back from 0.9.0. Set VORK_EXPERIMENTAL=1 and retry.");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "scene/$schema uses editor schema fixture, held back from {}. Set VORK_EXPERIMENTAL=1 and retry.",
+                release_version(),
+            )
+        );
+    }
+
+    #[test]
+    fn override_for_test_is_thread_local_nestable_and_restored_on_drop() {
+        {
+            let _off = override_for_test(false);
+            assert!(!visible(OPEN_FLOOR_STOCK_FIRE));
+            assert!(admit_member(OPEN_FLOOR_STOCK_FIRE, "sim/smoke options").is_err());
+            {
+                let _on = override_for_test(true);
+                assert!(visible(OPEN_FLOOR_STOCK_FIRE));
+                assert!(visible(DENSE_SMOKE_COLLIDERS));
+                admit_member(OPEN_FLOOR_STOCK_FIRE, "sim/smoke options").unwrap();
+                admit_member(DENSE_SMOKE_COLLIDERS, "sim/smoke collider admission").unwrap();
+                // Another thread does not observe this thread's override.
+                let other_override = std::thread::spawn(|| OVERRIDE.with(std::cell::Cell::get))
+                    .join()
+                    .unwrap();
+                assert_eq!(other_override, None);
+            }
+            // Restored to outer override (false) after inner guard drops.
+            assert!(!visible(OPEN_FLOOR_STOCK_FIRE));
+            assert!(admit_member(OPEN_FLOOR_STOCK_FIRE, "sim/smoke options").is_err());
+        }
+        // Restored after panic unwind.
+        let _off = override_for_test(false);
+        let panicked = std::panic::catch_unwind(|| {
+            let _on = override_for_test(true);
+            assert!(visible(OPEN_FLOOR_STOCK_FIRE));
+            panic!("unwind test");
+        });
+        assert!(panicked.is_err());
+        assert!(!visible(OPEN_FLOOR_STOCK_FIRE));
     }
 }

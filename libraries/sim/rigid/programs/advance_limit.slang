@@ -4,12 +4,47 @@
 // Each active component certifies travel on its own time interval.
 struct Inputs { uint pair_capacity; uint pair_lanes; float contact_distance; };
 
+float childSupportLocal(uint shape, float3 localDir) {
+    uint sk = shape_kind_load(shape);
+    if (sk == 1u) {
+        float2 sp = shape_params_load(shape);
+        return sp.y * abs(localDir.y) + sp.x * sqrt(max(0., 1. - localDir.y * localDir.y));
+    }
+    if (sk == 2u) {
+        float2 sp = shape_params_load(shape);
+        return sp.y * abs(localDir.y) + sp.x;
+    }
+    // Spheres have isotropic support (+r cancels in after - before), and
+    // localSupportDot returns 0 for shapes with no box extents or vertices.
+    return localSupportDot(shape, localDir);
+}
+
 // Exact support of the rotated endpoint along one fixed separating axis.
 // The rotating point's projected second derivative is bounded by
 // radius * |omega| * |omega cross axis|. Linear interpolation therefore
 // overestimates its clearance by at most curvature * interval^2 / 8.
-float supportGrowth(PairPose pose, uint body, float3 axis, float interval, out float curvature) {
-    float3 w = angular_velocity_load(body);
+float supportGrowth(PairPose pose, uint body, uint shape, float3 axis, float interval, out float curvature) {
+    float3 w = pairSpin(pose,body);
+    uint sk = shape_kind_load(shape);
+    if (shape == body && (sk == 1u || sk == 2u)) {
+        float3 ay = rotatePairFeature(pairRotation(pose, body), float3(0., 1., 0.));
+        // Rotation around a cylinder or capsule's symmetry axis leaves its support invariant.
+        float3 wPerp = w - dot(w, ay) * ay;
+        float speed = length(wPerp);
+        float2 sp = shape_params_load(shape);
+        float rotRadius = sk == 2u ? sp.y : bound_radius_load(body);
+        curvature = rotRadius * speed * length(cross(wPerp, axis));
+        if (curvature == 0.) return 0.;
+        float3 unit = wPerp / speed;
+        float sine, cosine;
+        sincos(speed * interval, sine, cosine);
+        float3 rotatedAxis = cosine * axis - sine * cross(unit, axis) + (1. - cosine) * dot(unit, axis) * unit;
+        float ca = dot(ay, axis);
+        float cb = dot(ay, rotatedAxis);
+        if (sk == 2u) return sp.y * (abs(cb) - abs(ca));
+        return (sp.y * abs(cb) + sp.x * sqrt(max(0., 1. - cb * cb)))
+             - (sp.y * abs(ca) + sp.x * sqrt(max(0., 1. - ca * ca)));
+    }
     float speed = length(w);
     curvature = bound_radius_load(body) * speed * length(cross(w,axis));
     if (curvature == 0.) return 0.;
@@ -17,19 +52,39 @@ float supportGrowth(PairPose pose, uint body, float3 axis, float interval, out f
     float sine, cosine;
     sincos(speed*interval, sine, cosine);
     float3 rotatedAxis = cosine*axis - sine*cross(unit,axis) + (1.-cosine)*dot(unit,axis)*unit;
-    uint start = vertex_start_load(body), count = vertex_count_load(body);
-    float before = -3.4028234e38, after = before;
-    for (uint i = 0; i < count; ++i) {
-        float3 arm = pairVertex(pose, start+i) - pairCentre(pose, body);
-        before = max(before, dot(arm, axis));
-        after = max(after, dot(arm, rotatedAxis));
+    float4 q = pairRotation(pose, body);
+    float3 localAxis = unrotatePairFeature(q, axis);
+    float3 localRot = unrotatePairFeature(q, rotatedAxis);
+#ifdef RIGID_COMPOUND
+    float shift = 0.;
+    if (shape != body) {
+        float3 off = part_offset_load(shape);
+        float4 qr = part_rotation_load(shape);
+        shift = dot(off, localRot - localAxis);
+        localAxis = unrotatePairFeature(qr, localAxis);
+        localRot = unrotatePairFeature(qr, localRot);
     }
-    return after-before;
+    return shift + childSupportLocal(shape, localRot) - childSupportLocal(shape, localAxis);
+#else
+    return localSupportDot(shape, localRot) - localSupportDot(shape, localAxis);
+#endif
 }
 
-bool certified(PairPose pose, uint a, uint b, float3 axis, float distance, float linear, float interval) {
+float bodyAngularClosing(PairPose pose, uint body, uint shape, float3 axis) {
+    float3 w = pairSpin(pose, body);
+    uint sk = shape_kind_load(shape);
+    if (shape == body && (sk == 1u || sk == 2u)) {
+        float3 ay = rotatePairFeature(pairRotation(pose, body), float3(0., 1., 0.));
+        float3 wPerp = w - dot(w, ay) * ay;
+        float rotRadius = sk == 2u ? shape_params_load(shape).y : bound_radius_load(body);
+        return length(cross(wPerp, axis)) * rotRadius;
+    }
+    return length(cross(w, axis)) * bound_radius_load(body);
+}
+
+bool certified(PairPose pose, uint a, uint sa, uint b, uint sb, float3 axis, float distance, float linear, float interval) {
     float ca, cb;
-    float growth = supportGrowth(pose, a, axis, interval, ca) + supportGrowth(pose, b, -axis, interval, cb);
+    float growth = supportGrowth(pose, a, sa, axis, interval, ca) + supportGrowth(pose, b, sb, -axis, interval, cb);
     // At fraction u of the interval, clearance is bounded below by
     // distance + net*u - bend*u*(1-u). Minimize that quadratic including
     // both endpoints. A separating trajectory may start inside the shell
@@ -44,42 +99,41 @@ bool certified(PairPose pose, uint a, uint b, float3 axis, float distance, float
 // The reference face can turn away while its instantaneous world-space
 // normal fails to separate the shapes. Its support is constant along a
 // body-fixed axis. Certify all opposite vertices against that rotating plane.
-bool rotatingFaceCertified(PairPose pose, uint face, uint other, float3 axis, float distance, float dt) {
-    float3 wf = angular_velocity_load(face), wo = angular_velocity_load(other);
+bool rotatingFaceCertified(PairPose pose, uint face, uint faceShape, uint other, uint otherShape, float3 axis, float distance, float dt) {
+    if (faceShape != face || otherShape != other) return false;
+    float3 wf = pairSpin(pose,face), wo = pairSpin(pose,other);
     float3 axisRate = cross(wf,axis);
     float turn = length(axisRate);
-    uint count = vertex_count_load(other);
+    uint count = vertex_count_load(otherShape);
     if (turn == 0. || count == 0) return false;
     float3 delta = pairCentre(pose, other) - pairCentre(pose, face);
-    float3 travel = velocity_load(other) - velocity_load(face);
+    float3 travel = pairVelocity(pose,other) - pairVelocity(pose,face);
     float radius = bound_radius_load(other), spin = length(wo);
     // For d = n dot x, |d''| <= |n''| |x| + 2 |n'| |x'| + |x''|.
     // Integrating twice bounds each vertex from below by a concave
     // quadratic, whose minimum on the swept interval is at an endpoint.
     float curvature = length(wf)*turn*(length(delta)+length(travel)*dt+radius)
                     + 2.*turn*(length(travel)+spin*radius) + spin*spin*radius;
-    float current = 3.4028234e38, projected = current;
-    uint start = vertex_start_load(other);
-    for (uint i=0; i<count; ++i) {
-        float3 arm = pairVertex(pose, start+i) - pairCentre(pose, other);
-        float support = dot(axis,arm);
-        float rate = dot(axis,travel+cross(wo,arm)) + dot(axisRate,delta+arm);
-        current = min(current,support);
-        projected = min(projected,support+rate*dt);
-    }
+    float4 qOther = pairRotation(pose, other);
+    float3 localAxis = unrotatePairFeature(qOther, axis);
+    float3 localRate = unrotatePairFeature(qOther, cross(axis, wo) + axisRate);
+    float baseRate = dot(axis, travel) + dot(axisRate, delta);
+    float current = -localSupportDot(otherShape, -localAxis);
+    float projected = baseRate * dt - localSupportDot(otherShape, -(localAxis + localRate * dt));
     return distance + (projected-current) >= 0.5*curvature*dt*dt;
 }
 
-bool canAdvance(PairPose pose, uint a, uint b, uint kind, float3 axis, float distance, float linear, float dt) {
-    if (certified(pose, a,b,axis,distance,linear,dt)) return true;
+bool canAdvance(PairPose pose, uint a, uint sa, uint b, uint sb, uint kind, float3 axis, float distance, float linear, float dt) {
+    if (certified(pose, a,sa,b,sb,axis,distance,linear,dt)) return true;
     if (kind > 2) return false;
     // Any body-fixed projection is valid for a polyhedral SAT pair. Try
     // the witness owner's frame first and then the opposite frame.
     bool faceB = kind == 1;
     uint first = faceB ? b : a, second = faceB ? a : b;
+    uint firstS = faceB ? sb : sa, secondS = faceB ? sa : sb;
     float3 n = faceB ? -axis : axis;
-    return rotatingFaceCertified(pose, first,second,n,distance,dt)
-        || rotatingFaceCertified(pose, second,first,-n,distance,dt);
+    return rotatingFaceCertified(pose, first,firstS,second,secondS,n,distance,dt)
+        || rotatingFaceCertified(pose, second,secondS,first,firstS,-n,distance,dt);
 }
 
 // A manifold prefers a nearby face to an edge so that the contact patch
@@ -87,47 +141,45 @@ bool canAdvance(PairPose pose, uint a, uint b, uint kind, float3 axis, float dis
 // edge plane still has clearance. After a zero-time refinement, try a bounded
 // tile of geometric axes. Every candidate must certify the full swept
 // supports independently of the manifold, including its angular motion.
-float alternateInterval(PairPose pose, uint a, uint b, uint sweep, float shell, float remaining) {
-    uint facesA = face_count_load(a), facesB = face_count_load(b);
+float alternateInterval(PairPose pose, uint a, uint sa, uint b, uint sb, uint sweep, float shell, float remaining) {
+    uint facesA = face_count_load(sa), facesB = face_count_load(sb);
     if (facesA == 0 || facesB == 0) return 0.;
-    uint edgesA = edge_count_load(a), edgesB = edge_count_load(b);
+    uint edgesA = edge_count_load(sa), edgesB = edge_count_load(sb);
     uint faces = facesA + facesB;
     const uint tile = 8;
     float best = 0.;
-    float3 centres = pairCentre(pose, b) - pairCentre(pose, a);
-    float3 relative = velocity_load(b) - velocity_load(a);
+    float3 centres = shapeCentre(pose, b, sb) - shapeCentre(pose, a, sa);
+    float3 relative = pairVelocity(pose,b) - pairVelocity(pose,a);
     for (uint k = 0; k < tile; ++k) {
         uint i = (sweep - 1) * tile + k;
         // Form the product only when it is known to fit below this index.
         if (i >= faces && (edgesB == 0 || (i - faces) / max(edgesB,1u) >= edgesA))
             i %= faces + edgesA * edgesB;
         float3 axis;
-        if (i < facesA) axis = pairFaceNormal(pose, face_start_load(a) + i);
-        else if (i < faces) axis = pairFaceNormal(pose, face_start_load(b) + i - facesA);
+        if (i < facesA) axis = shapeFaceNormal(pose, a, sa, face_start_load(sa) + i);
+        else if (i < faces) axis = shapeFaceNormal(pose, b, sb, face_start_load(sb) + i - facesA);
         else {
             uint edge = i - faces;
-            uint ea = edge_start_load(a) + edge / edgesB, eb = edge_start_load(b) + edge % edgesB;
-            float3 da = pairVertex(pose, edge_end_load(ea)) - pairVertex(pose, edge_begin_load(ea));
-            float3 db = pairVertex(pose, edge_end_load(eb)) - pairVertex(pose, edge_begin_load(eb));
+            uint ea = edge_start_load(sa) + edge / edgesB, eb = edge_start_load(sb) + edge % edgesB;
+            float3 da = shapeVertex(pose, a, sa, edge_end_load(ea)) - shapeVertex(pose, a, sa, edge_begin_load(ea));
+            float3 db = shapeVertex(pose, b, sb, edge_end_load(eb)) - shapeVertex(pose, b, sb, edge_begin_load(eb));
             axis = cross(da,db);
             float length2 = dot(axis,axis);
-            if (length2 <= 0.) continue;
+            if (length2 <= 1e-14) continue;
             axis *= rsqrt(length2);
         }
         if (dot(axis,centres) < 0.) axis = -axis;
-        float high = -3.4028234e38, low = 3.4028234e38;
-        uint startA = vertex_start_load(a), startB = vertex_start_load(b);
-        for (uint v=0; v<vertex_count_load(a); ++v)
-            high = max(high,dot(pairVertex(pose, startA+v)-pairCentre(pose, a),axis));
-        for (uint v=0; v<vertex_count_load(b); ++v)
-            low = min(low,dot(pairVertex(pose, startB+v)-pairCentre(pose, b),axis));
+        float3 axisA = unrotatePairFeature(shapeRotation(pose, a, sa), axis);
+        float3 axisB = unrotatePairFeature(shapeRotation(pose, b, sb), axis);
+        float high = localSupportDot(sa, axisA);
+        float low = -localSupportDot(sb, -axisB);
         float distance = dot(centres,axis) + low - high + shell;
         if (distance <= 0.) continue;
         float linear = dot(relative,axis);
-        float closing = length(cross(angular_velocity_load(a),axis))*bound_radius_load(a)
-                      + length(cross(angular_velocity_load(b),axis))*bound_radius_load(b) - linear;
+        float closing = length(cross(pairSpin(pose,a),axis))*bound_radius_load(a)
+                      + length(cross(pairSpin(pose,b),axis))*bound_radius_load(b) - linear;
         if (closing <= 0. || distance >= closing*remaining ||
-            certified(pose, a,b,axis,distance,linear,remaining)) return remaining;
+            certified(pose, a,sa,b,sb,axis,distance,linear,remaining)) return remaining;
         best = max(best, distance / closing);
     }
     return min(best,remaining);
@@ -135,27 +187,28 @@ float alternateInterval(PairPose pose, uint a, uint b, uint sweep, float shell, 
 
 // The outgoing broad phase can reorder rows after the impulse solve.
 // Only an actual solved manifold may use the resting-contact certificate.
-bool solvedContact(uint pair, uint a, uint b) {
-    uint old = cachedPair(pair, a, b);
+bool solvedContact(uint pair, uint a, uint b, uint sa, uint sb) {
+    uint old = cachedPairKey(pair, a, b, sa, sb);
     return old != missingPair && cached_contacts_load(old) != 0;
 }
 
 void processPair(float tickDuration, uint pair, Inputs inputs) {
-    PairPose pose = samplePairPose(pair_a_load(pair), pair_b_load(pair), tickDuration);
     uint a = pair_a_load(pair), b = pair_b_load(pair);
+    uint sa = pairShapeA(pair), sb = pairShapeB(pair);
+    PairPose pose = samplePairPose(a, b, tickDuration);
     uint root = parent_load(inverse_mass_load(a)>0. ? a : b);
-    float remaining = local_left_load(root);
+    float remaining = min(local_left_load(root),pose.horizon);
     if (local_active_load(root)==0 ||
         (inverse_mass_load(a)>0. && inverse_mass_load(b)>0. && parent_load(b)!=root)) {
         safe_interval_store(pair,remaining); return;
     }
     float gap = separation_load(pair);
     float limit = remaining;
-    float3 relative = velocity_load(b) - velocity_load(a);
+    float3 relative = pairVelocity(pose,b) - pairVelocity(pose,a);
     float3 axis = normal_load(pair);
     float linear = dot(relative, axis);
-    float angularClosing = length(cross(angular_velocity_load(a),axis)) * bound_radius_load(a)
-                  + length(cross(angular_velocity_load(b),axis)) * bound_radius_load(b);
+    float angularClosing = bodyAngularClosing(pose, a, sa, axis)
+                  + bodyAngularClosing(pose, b, sb, axis);
     float closing = angularClosing - linear;
     if (closing > 0) {
         // Once the contact solver has acted, certify a small shell inside
@@ -171,13 +224,13 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         distance = max(0.,distance);
         if (limit < remaining) {
             uint kind = witness_kind_load(pair);
-            if (canAdvance(pose, a,b,kind,axis,distance,linear,remaining)) {
+            if (canAdvance(pose, a,sa,b,sb,kind,axis,distance,linear,remaining)) {
                 limit = remaining;
             } else {
                 float high = remaining;
                 for (uint i = 0; i < 5; ++i) {
                     float mid = 0.5 * (limit+high);
-                    if (canAdvance(pose, a,b,kind,axis,distance,linear,mid)) limit = mid;
+                    if (canAdvance(pose, a,sa,b,sb,kind,axis,distance,linear,mid)) limit = mid;
                     else high = mid;
                 }
             }
@@ -191,11 +244,11 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         // its own surface again. Certify that the centres cannot pass the
         // opposite support planes, including rotation throughout the step.
         float clearance = gap + radius - inputs.contact_distance;
-        if (clearance > 0. && solvedContact(pair,a,b) &&
-            canAdvance(pose, a,b,witness_kind_load(pair),axis,clearance,linear,remaining))
+        if (clearance > 0. && solvedContact(pair,a,b,sa,sb) &&
+            canAdvance(pose, a,sa,b,sb,witness_kind_load(pair),axis,clearance,linear,remaining))
             limit = remaining;
         else if (limit == 0. && local_step_load(root) == 0.)
-            limit = alternateInterval(pose, a,b,sweep,0.05*radius,remaining);
+            limit = alternateInterval(pose, a,sa,b,sb,sweep,0.05*radius,remaining);
     }
     safe_interval_store(pair, limit);
 }

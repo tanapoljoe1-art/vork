@@ -18,7 +18,7 @@ Bevels, normal maps, sweep elbows, implicit surfaces and stage order: vork help 
 Std extrude rounds inward with bevel_depth (metres) and bevel_resolution
 (quarter-circle steps); depth/bounds stay fixed.
 Missing NORMAL attributes use face normals; authored NORMAL values control smoothing.
-Std builders emit UVs but no TANGENT attribute.
+Imported assets and std builders expose UVs as TEXCOORD_0 (and TEXCOORD_n when present); std builders emit TEXCOORD_0 but no TANGENT attribute.
 Anisotropy uses TANGENT or material geometry_tangent; without either it uses a
 fallback frame, not the UV direction.
 Use bundled Aileron Bold (Aileron-Bold.otf) from the vork install's examples/2d/assets/ or your own font file.

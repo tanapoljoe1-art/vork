@@ -30,12 +30,18 @@
                 else {assert!((a[c]-b[c]).abs()<0.02+2e-6*reference[0][c].abs().max(b[c].abs()),"{a:?} != {b:?}");}
             }}
             let expected=distribution(width,height,&data[data.len()/2..]);
-            let size=expected.len() as u64*8;
+            let expected_packed=pack_distribution(width,height,&expected);
+            let size=expected_packed.len() as u64*4;
             let read=crate::gpu_memory::buffer(&r.device,&wgpu::BufferDescriptor {label:Some("CDF oracle"),size,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
             let mut encoder=r.device.create_command_encoder(&Default::default());encoder.copy_buffer_to_buffer(evaluated.distribution.as_ref().unwrap(),0,&read,0,size);r.queue.submit([encoder.finish()]);
             let(tx,rx)=std::sync::mpsc::channel();read.map_async(wgpu::MapMode::Read,..,move |v|{let _=tx.send(v);});r.wait(None)?;rx.recv()??;
-            let mapped=read.get_mapped_range(..);let values:&[[f32;2]]=bytemuck::cast_slice(&mapped);
-            for (a,b) in values.iter().zip(expected) {for c in 0..2 {assert!((a[c]-b[c]).abs()<2e-6,"CDF {a:?} != {b:?}");}}
+            let mapped=read.get_mapped_range(..);let values:&[u32]=bytemuck::cast_slice(&mapped);
+            let cells=(width*height) as usize;
+            for (a,b) in values[..cells].iter().zip(&expected) {let af=f32::from_bits(*a);assert!((af-b).abs()<2e-6,"CDF {af:?} != {b:?}");}
+            for (y,a) in values[cells..cells+height as usize].iter().enumerate() {let af=f32::from_bits(*a);let b=expected[(y+1)*width as usize-1];assert!((af-b).abs()<2e-6,"marginal {y}: {af:?} != {b:?}");}
+            let gpu_cdf:Vec<f32>=values[..cells].iter().map(|&u|f32::from_bits(u)).collect();
+            let repacked=pack_distribution(width,height,&gpu_cdf);
+            assert_eq!(&values[cells+height as usize..],&repacked[cells+height as usize..],"quantile tables diverged from packed CDF");
         }
         Ok(())
     }
@@ -227,7 +233,7 @@
         let original:Vec<f32>=(0..8*4).flat_map(|i|[0.5+(i%3) as f32*0.5,1.,2.,1.]).collect();
         let scaled:Vec<f32>=original.chunks_exact(4).flat_map(|p|[p[0]*1e38,p[1]*1e38,p[2]*1e38,p[3]]).collect();
         let a=distribution(8,4,&original);let b=distribution(8,4,&scaled);
-        for (a,b) in a.iter().zip(b) {for k in 0..2 {assert!(b[k].is_finite() && (a[k]-b[k]).abs()<1e-7);}}
+        for (a,b) in a.iter().zip(b) {assert!(b.is_finite() && (a-b).abs()<1e-7);}
     }
 
     #[test]
@@ -235,9 +241,76 @@
         let mut image=vec![0f32;8*4*4];image[(2*8)*4]=2e6;image[(2*8)*4+3]=1.;
         let cdf=distribution(8,4,&image);
         for y in 1..=3 {for x in [7,0,1] {
-            let at=y*8+x;let mass=cdf[at][0]-if at>0 {cdf[at-1][0]} else {0.};
+            let at=y*8+x;let mass=cdf[at]-if at>0 {cdf[at-1]} else {0.};
             assert!(mass>0.,"cell {x},{y}");
         }}
+    }
+
+    #[test]
+    fn packed_distribution_quantiles_bracket_exact_cdf_cells() {
+        let search = |table: &[u32], first: usize, stride: usize, mut lo: usize, mut hi: usize, base: f32, target: f32| {
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if f32::from_bits(table[first + mid * stride]) - base <= target { lo = mid + 1; } else { hi = mid; }
+            }
+            lo
+        };
+        let ulp = f32::from_bits(0x33800000);
+        let mut sparse = vec![0f32; 64 * 32 * 4];
+        for p in sparse.chunks_exact_mut(4) { p[3] = 1.; }
+        for (idx, val) in [(3, 5e5), (17 * 64 + 41, 1.), (31 * 64 + 63, 2e3)] {
+            for c in 0..3 { sparse[idx * 4 + c] = val; }
+        }
+        let mut black = vec![0f32; 16 * 8 * 4];
+        for p in black.chunks_exact_mut(4) { p[3] = 1.; }
+        let cases: Vec<(u32, u32, Vec<f32>)> = vec![
+            (64, 32, distribution(64, 32, &sparse)),
+            (16, 8, distribution(16, 8, &black)),
+            (2, 3, vec![0.375, 0.75, 0.75 + ulp, 0.75 + 2. * ulp, 0.875, 1.]),
+        ];
+        let mut samples = vec![0.0f32, f32::from_bits(1.0f32.to_bits() - 1), 1.0f32];
+        for i in 0..256u32 {
+            let edge = i as f32 / 256.0;
+            samples.push(edge);
+            if edge > 0.0 { samples.push(f32::from_bits(edge.to_bits() - 1)); }
+            if edge < 1.0 { samples.push(f32::from_bits(edge.to_bits() + 1)); }
+        }
+        for (w, h, cdf) in cases {
+            let packed = pack_distribution(w, h, &cdf);
+            let cells = (w * h) as usize;
+            let marginal_off = cells;
+            let marginal_q_off = cells + h as usize;
+            let row_q_off = marginal_q_off + 256;
+            for &uy in &samples {
+                let expected_row = search(&packed, w as usize - 1, w as usize, 0, h as usize - 1, 0.0, uy);
+                let rb = ((uy.max(0.0) * 256.0) as u32).min(255) as usize;
+                let rbounds = packed[marginal_q_off + rb];
+                let rlo = (rbounds & 0xffff) as usize;
+                let rhi = (rbounds >> 16) as usize;
+                assert!(rlo <= expected_row && expected_row <= rhi,
+                    "w={w} h={h} uy={uy}: row {expected_row} outside [{rlo}, {rhi}]");
+                let actual_row = search(&packed, marginal_off, 1, rlo, rhi, 0.0, uy);
+                assert_eq!(actual_row, expected_row);
+                let row_start = if actual_row > 0 { f32::from_bits(packed[marginal_off + actual_row - 1]) } else { 0.0 };
+                let row_mass = f32::from_bits(packed[marginal_off + actual_row]) - row_start;
+                let next_below = if row_mass > 0.0 { f32::from_bits(row_mass.to_bits() - 1) } else { 0.0 };
+                for &ux in &[0.0f32, 1.0/64.0, 0.25, 0.5, 63.0/64.0, f32::from_bits(1.0f32.to_bits() - 1), 1.0] {
+                    let target = (ux * row_mass).min(next_below);
+                    let expected_col = search(&packed, actual_row * w as usize, 1, 0, w as usize - 1, row_start, target);
+                    let cb = ((ux.max(0.0) * 64.0) as u32).min(63) as usize;
+                    let base = row_q_off + actual_row * 32;
+                    let w0 = packed[base + (cb >> 1)];
+                    let clo = if (cb & 1) == 0 { w0 & 0xffff } else { w0 >> 16 } as usize;
+                    let chi = if cb == 63 { w as usize - 1 }
+                        else if (cb & 1) == 0 { (w0 >> 16) as usize }
+                        else { (packed[base + (cb >> 1) + 1] & 0xffff) as usize };
+                    assert!(clo <= expected_col && expected_col <= chi,
+                        "w={w} h={h} row={actual_row} ux={ux}: col {expected_col} outside [{clo}, {chi}]");
+                    let actual_col = search(&packed, actual_row * w as usize, 1, clo, chi, row_start, target);
+                    assert_eq!(actual_col, expected_col);
+                }
+            }
+        }
     }
     #[test]
     fn filter_parameters_preserve_hdr_scale_and_abi() {
@@ -254,6 +327,95 @@
         }
     }
 
+    /// Extract a single top-level Slang function definition by signature using
+    /// brace matching (skipping comments and string literals), rather than
+    /// slicing up to an unrelated following symbol or comment.
+    fn extract_slang_function<'a>(source: &'a str, signature: &str) -> &'a str {
+        let bytes = source.as_bytes();
+        let sig = signature.as_bytes();
+        let mut i = 0;
+        let mut start = None;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"//") {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            } else if bytes[i..].starts_with(b"/*") {
+                i += 2;
+                while i + 1 < bytes.len() && !bytes[i..].starts_with(b"*/") { i += 1; }
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' { i += 2; continue; }
+                    if bytes[i] == quote { i += 1; break; }
+                    i += 1;
+                }
+            } else if bytes[i..].starts_with(sig) && (i == 0 || bytes[i - 1] == b'\n') {
+                start = Some(i);
+                i += sig.len();
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        let start = start.unwrap_or_else(|| panic!("Slang function signature not found: {signature}"));
+        let mut depth = 0usize;
+        let mut opened = false;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(b"//") {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            } else if bytes[i..].starts_with(b"/*") {
+                i += 2;
+                while i + 1 < bytes.len() && !bytes[i..].starts_with(b"*/") { i += 1; }
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' { i += 2; continue; }
+                    if bytes[i] == quote { i += 1; break; }
+                    i += 1;
+                }
+            } else if bytes[i] == b'{' {
+                depth += 1;
+                opened = true;
+                i += 1;
+            } else if bytes[i] == b'}' {
+                assert!(opened && depth > 0, "unbalanced closing brace in {signature}");
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..=i];
+                }
+                i += 1;
+            } else {
+                i += 1;
+            }
+        }
+        panic!("unterminated Slang function body for {signature}");
+    }
+
+    #[test]
+    fn prelude_function_extraction_isolates_single_function_bodies() {
+        let synthetic = r#"
+// float3 target(int x) { fake }
+float3 target(int x) {
+    // stray } in line comment
+    /* stray { and } in block comment */
+    let s = "} not a closing brace";
+    if (x > 0) { return float3(1.); }
+    return float3(0.);
+}
+float3 sibling(int x) { return float3(REG_FP32_GAMMA7); }
+"#;
+        let extracted = extract_slang_function(synthetic, "float3 target(");
+        assert!(extracted.starts_with("float3 target(int x) {"));
+        assert!(extracted.ends_with("return float3(0.);\n}"));
+        assert!(!extracted.contains("sibling"));
+        assert!(!extracted.contains("REG_FP32_GAMMA7"));
+    }
+
     // Instrument the undefined intrinsic domain so Vulkan's benign atan2(0,0)
     // cannot conceal the Metal failure. Exercise the production mapping itself.
     #[test]
@@ -261,8 +423,9 @@
     fn equirect_poles_never_evaluate_undefined_longitude() -> Result<()> {
         let r=Renderer::new()?;let d=&r.device;
         let prelude=include_str!("../shaders/vork_prelude.slang");
-        let mapping=prelude.split("float2 equirect_uv(").nth(1).unwrap().split("float2 environment_uv(").next().unwrap();
-        let mapping=format!("float2 checked_equirect_uv({mapping}").replace("atan2(","checked_atan2(");
+        let mapping=extract_slang_function(prelude,"float2 equirect_uv(")
+            .replacen("float2 equirect_uv(","float2 checked_equirect_uv(",1)
+            .replace("atan2(","checked_atan2(");
         let (width, height) = (256, 128);
         let spots = [(32, 40), (96, 80), (160, 40), (224, 80), (29, 0), (211, 127)];
         let mut lookups = String::new();
@@ -424,11 +587,25 @@ float checked_atan2(float y,float x) {{
         let pixels= pixels.into_iter().chain(pixels.map(|p|[p[0]*p[3],p[1]*p[3],p[2]*p[3],1.])).collect::<Vec<_>>();
         r.queue.write_texture(image.as_image_copy(),bytemuck::cast_slice(&pixels),
             wgpu::TexelCopyBufferLayout {offset:0,bytes_per_row:Some(32),rows_per_image:Some(2)},image.size());
-        let shader=r#"
+        // Replace only the load with an explicit coordinate assertion. This
+        // exercises production addressing without Vulkan robust access masking
+        // invalid reads. Extreme finite UVs catch integer conversion overflow.
+        let prelude=include_str!("../shaders/vork_prelude.slang");
+        let addressing=extract_slang_function(prelude,"float3 environment_radiance(")
+            .replacen("float3 environment_radiance(","float3 checked_environment_radiance(",1)
+            .replace("environment_texel(","checked_environment_texel(");
+        let shader=format!(r#"
 import vork_prelude;
+import vork_constants;
 [[vk::binding(0,0)]] Texture2DArray<uint4> source;
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> result;
-[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+float3 checked_environment_texel(Texture2DArray<uint4> image,int2 cell,bool residual) {{
+    uint width,height,layers;image.GetDimensions(width,height,layers);
+    if (any(cell<int2(0)) || any(cell>=int2(width,height))) {{result[6]=float4(0.);}}
+    return float3(0.);
+}}
+{addressing}
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {{
     result[0]=float4(environment_radiance(source,float2(.5,.5)),1.);
     result[1]=float4(environment_radiance(source,float2(.5,.5),0u,true),1.);
     result[2]=float4(environment_radiance(source,float2(0.,.25)),1.);
@@ -436,36 +613,20 @@ import vork_prelude;
     result[4]=float4(environment_radiance(source,float2(0.,.25),2u),1.);
     result[5]=float4(environment_radiance(source,float2(.5,.5),4u),1.);
     result[6]=float4(1.);
-    for (uint mode=0u;mode<8u;mode++) {
-        for (int x=-8;x<=8;x++) {for (int y=-8;y<=8;y++) {
+    for (uint mode=0u;mode<8u;mode++) {{
+        for (int x=-8;x<=8;x++) {{for (int y=-8;y<=8;y++) {{
             let uv=float2(float(x),float(y))*.25;
             checked_environment_radiance(source,uv,mode);
             checked_environment_radiance(source,uv*1e20,mode);
-        }}
-    }
+        }}}}
+    }}
     result[7]=float4(environment_radiance(source,float2(1e20,.25),0u),1.);
     // Seam: u=1/8 on a 2-texel row puts the sample at x=-0.25 (cell -1),
     // blending the last column into the first.
     result[8]=float4(environment_radiance(source,float2(.125,.25)),1.);
 
-}
-"#;
-        // Replace only the load with an explicit coordinate assertion. This
-        // exercises production addressing without Vulkan robust access masking
-        // invalid reads. Extreme finite UVs catch integer conversion overflow.
-        let prelude=include_str!("../shaders/vork_prelude.slang");
-        let addressing=prelude.split("float3 environment_radiance(").nth(1).unwrap()
-            .split("// Invocation-local").next().unwrap();
-        let addressing=format!("float3 checked_environment_radiance({addressing}")
-            .replace("environment_texel(","checked_environment_texel(");
-        let checked=r#"
-float3 checked_environment_texel(Texture2DArray<uint4> image,int2 cell,bool residual) {
-    uint width,height,layers;image.GetDimensions(width,height,layers);
-    if (any(cell<int2(0)) || any(cell>=int2(width,height))) {result[6]=float4(0.);}
-    return float3(0.);
-}
-"#;
-        let shader=format!("{checked}\n{addressing}\n{shader}");
+}}
+"#);
         let entries=[
             wgpu::BindGroupLayoutEntry {visibility:wgpu::ShaderStages::COMPUTE,..crate::pipelines::environment_texture_entry(0)},
             crate::pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage {read_only:false}),
@@ -506,7 +667,7 @@ float3 checked_environment_texel(Texture2DArray<uint4> image,int2 cell,bool resi
         let shader=r#"
 import environment_proposal;
 import vork_constants;
-[[vk::binding(0,0)]] StructuredBuffer<float2> cdf;
+[[vk::binding(0,0)]] StructuredBuffer<uint> cdf;
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> result;
 [shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let i=id.x;let u=float2((float(i)+.5)/65536.,(float(reversebits(i)>>16u)+.5)/65536.);
@@ -521,7 +682,8 @@ import vork_constants;
         let pipeline=crate::medium::test_pipeline(&r,shader,&crate::medium::Native::default(),&entries,(64,1,1))?;
         for row in [1u32,350,1022] {
             let at=row*2048+1024;
-            let values:Vec<[f32;2]>=(0..2048*1024).map(|i|[if i>=at {1.} else {0.},0.]).collect();
+            let raw:Vec<f32>=(0..2048*1024).map(|i|if i>=at {1.} else {0.}).collect();
+            let values=pack_distribution(2048,1024,&raw);
             let table=init(d,"HDR CDF",bytemuck::cast_slice(&values),wgpu::BufferUsages::STORAGE);
             let output=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:65536*16,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
             let read=d.create_buffer(&wgpu::BufferDescriptor {label:None,size:65536*16,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
@@ -550,7 +712,7 @@ import vork_constants;
 import environment_proposal;
 import vork_constants;
 import vork_prelude;
-[[vk::binding(0,0)]] StructuredBuffer<float2> cdf;
+[[vk::binding(0,0)]] StructuredBuffer<uint> cdf;
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> result;
 [shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let cell=id.x;let row=cell/8u;let col=cell%8u;
@@ -584,7 +746,8 @@ import vork_prelude;
             for p in pixels.chunks_exact_mut(4) {p[3]=1.;}
             if sparse {for (index,value) in [(3,500.),(17,1.)] {for channel in 0..3 {pixels[index*4+channel]=value;}}}
             let values=distribution(8,4,&pixels);
-            let table=init(d,"CDF test",bytemuck::cast_slice(&values),wgpu::BufferUsages::STORAGE);
+            let packed=pack_distribution(8,4,&values);
+            let table=init(d,"CDF test",bytemuck::cast_slice(&packed),wgpu::BufferUsages::STORAGE);
             let output=d.create_buffer(&wgpu::BufferDescriptor{label:None,size:512,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
             let readback=d.create_buffer(&wgpu::BufferDescriptor{label:None,size:512,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
             let bind=d.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,table.as_entire_binding()),entry(1,output.as_entire_binding())]});
@@ -596,7 +759,7 @@ import vork_prelude;
             d.poll(wgpu::PollType::Wait{submission_index:Some(submission),timeout:None})?;rx.recv()??;
             let mapped=readback.get_mapped_range(..);let actual:&[[f32;4]]=bytemuck::cast_slice(&mapped);
             for (i,v) in actual.iter().enumerate() {
-                let mass=values[i][0]-if i==0 {0.} else {values[i-1][0]};
+                let mass=values[i]-if i==0 {0.} else {values[i-1]};
                 let row=i/8;let angle=std::f64::consts::PI/4.;
                 let mean=((angle*row as f64).cos()+(angle*(row+1) as f64).cos()) as f32*0.5;
                 assert!(v.iter().all(|x|x.is_finite()),"sparse={sparse} cell{i}: {v:?}");
@@ -627,7 +790,7 @@ import vork_prelude;
 import environment_proposal;
 import vork_constants;
 import vork_prelude;
-[[vk::binding(0,0)]] StructuredBuffer<float2> cdf;
+[[vk::binding(0,0)]] StructuredBuffer<uint> cdf;
 [[vk::binding(1,0)]] RWStructuredBuffer<float4> result;
 [shader("compute")][numthreads(64,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
     let u=float2((float(id.x)+0.5)/65536.,0.75+asfloat(0x33800000u));
@@ -641,7 +804,7 @@ import vork_prelude;
         ];
         let pipeline=crate::medium::test_pipeline(&r,shader,&crate::medium::Native::default(),&entries,(64,1,1))?;
         let ulp=f32::from_bits(0x33800000);
-        let values:[[f32;2];6]=[[0.375,0.],[0.75,0.],[0.75+ulp,0.],[0.75+2.*ulp,0.],[0.875,0.],[1.,0.]];
+        let values=pack_distribution(2,3,&[0.375,0.75,0.75+ulp,0.75+2.*ulp,0.875,1.]);
         let table=init(d,"CDF test",bytemuck::cast_slice(&values),wgpu::BufferUsages::STORAGE);
         let bytes=65536*16;
         let output=d.create_buffer(&wgpu::BufferDescriptor{label:None,size:bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});

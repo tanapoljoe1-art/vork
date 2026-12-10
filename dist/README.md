@@ -5,7 +5,7 @@ Third-party licences apply independently.
 
 ## Notices
 
-Run `cargo fetch --locked`, then `scripts/generate-notice` after Cargo.lock changes.
+Run `cargo fetch --locked`, then `scripts/generate-notice` after Cargo.lock or dependency feature changes.
 `--check` fails on drift or missing licence text. The generator includes every locked
 external package (all targets, including build dependencies), native vendored header
 notices, LTC/three.js, NVENC, Blender OCIO/AgX attribution and asset licences.

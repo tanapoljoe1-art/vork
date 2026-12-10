@@ -32,8 +32,8 @@ fn same_paint(a: &crate::seams::BodyPaint, b: &crate::seams::BodyPaint) -> bool 
                 && ai.width == bi.width
                 && ai.height == bi.height
                 && ai.straight == bi.straight
-                && ai.external.as_ref().map(|e| (&e.key, e.upload_id))
-                    == bi.external.as_ref().map(|e| (&e.key, e.upload_id))
+                && ai.external.as_ref().map(crate::paint::ExternalTextureRef::identity)
+                    == bi.external.as_ref().map(crate::paint::ExternalTextureRef::identity)
                 && (Arc::ptr_eq(&ai.rgba_premultiplied, &bi.rgba_premultiplied)
                     || ai.rgba_premultiplied == bi.rgba_premultiplied)
         }

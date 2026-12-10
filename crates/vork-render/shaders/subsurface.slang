@@ -65,7 +65,8 @@ void subsurface_diffuse(uint3 tid : SV_DispatchThreadID) {
         } else {color+=c;ambient+=a;}
     }
     if (end==count) {
-        correction[p]=float4(color,0.);ambient_correction[p]=float4(ambient,0.);
+        correction[p]=float4(clamp(color,float3(-65504.),float3(65504.)),0.);
+        ambient_correction[p]=float4(clamp(ambient,float3(-65504.),float3(65504.)),0.);
     }
 }
 #endif

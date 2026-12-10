@@ -3,7 +3,7 @@
 
 use crate::types::InlineStyle;
 
-/// `TextMeasurer` (`utils/richtext/layout.ts:4`).
+/// Text width measurer injected into line wrapping and positioning.
 pub trait TextMeasurer {
     fn measure(&self, text: &str, style: &InlineStyle) -> f64;
 

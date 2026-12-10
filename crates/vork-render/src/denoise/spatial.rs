@@ -43,10 +43,14 @@ pub(crate) struct Stage {
     params: wgpu::Buffer,
 }
 impl Stage {
+    pub(crate) fn warm(r: &Renderer) {
+        let _ = r.pipelines.reconstruction
+            .get_or_init(|| std::sync::Arc::new(Pipelines::new(r)));
+    }
     pub(crate) fn new(
         r: &Renderer, accumulation: &wgpu::Buffer, output: &wgpu::Buffer,
         size: [u32; 2], samples: u32,
-    ) -> Result<Self> {
+    ) -> Self {
         let pipelines = r.pipelines.reconstruction
             .get_or_init(|| std::sync::Arc::new(Pipelines::new(r))).clone();
         let params = crate::gpu_memory::buffer_init(&r.device, "final reconstruction parameters",
@@ -59,7 +63,7 @@ impl Stage {
                 entry(2, output.as_entire_binding()),
             ],
         });
-        Ok(Self { pipelines, binding, params, groups: [size[0].div_ceil(8), size[1].div_ceil(8), 1] })
+        Self { pipelines, binding, params, groups: [size[0].div_ceil(8), size[1].div_ceil(8), 1] }
     }
     pub(crate) fn normalize_prefix(&self, queue: &wgpu::Queue, samples: u32) {
         queue.write_buffer(&self.params, 8, bytemuck::bytes_of(&samples));
@@ -181,7 +185,7 @@ mod tests {
             let accumulation = make(&accumulated);
             let _ = guides;
             let output = make(&vec![[0.; 4]; count]);
-            let stage = Stage::new(&r, &accumulation, &output, size, samples)?;
+            let stage = Stage::new(&r, &accumulation, &output, size, samples);
             let mut encoder = r.device.create_command_encoder(&Default::default());
             stage.encode(&mut encoder,None);
             let readback = r.device.create_buffer(&wgpu::BufferDescriptor {

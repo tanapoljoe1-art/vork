@@ -857,6 +857,7 @@ fn bake<'a>(
         refinement: None, vertex_ids: Vec::new(), point_centers: Vec::new(), point_widths: Vec::new(),
         point_normals: Vec::new(),
         shared_point_shape: false,
+        adaptive_point_lod: false,
     };
     tangent_frames(&mut result, &mut t, &mut b);
     let mut tangent_faces = reservation.fill(streams.tangent_faces, |_| NO_AUTHORED_FRAME)?;
@@ -1424,7 +1425,10 @@ mod tests {
                 assert!(refused.is::<Refused>(), "{refused:#}");
                 assert!(refused.to_string().contains("use at most level 1"), "{refused}");
                 drop(refused);
+                assert_eq!(heap.read().0, baseline);
                 scene.geometry.get_mut("cage").unwrap().subdivision.as_mut().unwrap().render_levels = 1;
+                // Mutating `scene` via DerefMut invalidates its pre-baseline cached solver admission.
+                let baseline = heap.baseline();
                 drop(prepare_within(Consumer::Host(bytes - 1), None, &buffers, &scene.geometry["cage"], cage.clone()).unwrap());
                 assert_eq!(heap.read().0, baseline);
             },

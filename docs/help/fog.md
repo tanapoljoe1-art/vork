@@ -31,9 +31,11 @@ Extinction = absorption + scattering. Invalid values refuse.
 MediumContext supplies position (carrier-local; world for the environment),
 world_position (metres), time (seconds), wavelength (nm; zero in RGB).
 Node scaling changes carrier bounds, not coefficient units.
-For finite carriers, the extinction proof supports arithmetic, squares and
-even integer powers, floor, abs, sqrt, exp, exp2, sin, cos, min, max, clamp,
-saturate, smoothstep with ordered edges, and dot products. A ratio whose terms
+For finite carriers, the extinction proof supports arithmetic, squares, even
+integer powers, pow on nonnegative bases (with positive exponents when the base
+can be zero), floor, fract, abs, sqrt, exp, exp2, sin, cos, min, max, clamp,
+saturate, mix/lerp, smoothstep with ordered edges, dot products, and integer
+bitmasks/right-shifts converted to float. A ratio whose terms
 are each weighted by a non-negative part of the denominator, such as
 a*c/max(a, 1e-6) or (a*u + b*v)/max(a + b, 1e-6), is bounded by the other
 factors; any other division uses the denominator's smallest value, which can

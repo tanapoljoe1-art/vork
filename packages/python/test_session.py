@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 import json
 import os
+import subprocess
 import tempfile
 import threading
 from textwrap import dedent
@@ -94,10 +95,11 @@ class SessionProtocol(unittest.TestCase):
                                 [{'reply': 'rgba8'}, {'reply': 'object_index'}]):
                         with self.assertRaisesRegex(TypeError, 'file destinations'):
                             session.render(out)
-                    self.assertEqual(session.render('still.png')['revision'], 1)
+                    self.assertEqual(session.render('still.png', at='1/24')['revision'], 1)
             requests = json.loads(capture.read_text())['requests']
             self.assertEqual([r['op'] for r in requests], ['open', 'render', 'close'])
             self.assertEqual(requests[1]['out'], ['still.png'])
+            self.assertEqual(requests[1]['at'], '1/24')
 
     def test_invalid_json_input_preserves_error_and_worker(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -246,6 +248,55 @@ class SessionProtocol(unittest.TestCase):
                 self.assertTrue(session._process.stdin.closed)
                 self.assertTrue(session._process.stdout.closed)
                 session.close()
+
+    def test_from_process_shares_state_and_protocol(self):
+        with subprocess.Popen([sys.executable, '-c', 'pass']) as bare:
+            with self.assertRaisesRegex(ValueError, 'stdin and stdout pipes'):
+                Session._from_process(bare)
+        with tempfile.TemporaryDirectory() as directory:
+            executable = os.path.join(directory, 'vork')
+            capture = os.path.join(directory, 'requests.json')
+            stderr_path = os.path.join(directory, 'worker.stderr')
+            write_executable(executable, WORKER)
+            env = {**os.environ, 'VORK_BIN': executable, 'VORK_ARGS_CAPTURE': capture}
+            with patch.dict(os.environ, {'VORK_BIN': executable, 'VORK_ARGS_CAPTURE': capture}):
+                with Session() as regular:
+                    regular_attrs = set(regular.__dict__)
+            with open(stderr_path, 'w', encoding='utf-8') as log:
+                process = subprocess.Popen(
+                    [executable, 'session'],
+                    env=env,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=log,
+                    text=True,
+                    encoding='utf-8',
+                )
+                with Session._from_process(process) as attached:
+                    self.assertEqual(set(attached.__dict__), regular_attrs)
+                    self.assertEqual(attached.open('shot.json')['revision'], 1)
+                    self.assertEqual(attached.render('a.png')['revision'], 1)
+                    self.assertEqual(attached.open({'version': 2, 'nodes': [{'energy': 2}]})['revision'], 2)
+                    self.assertEqual(attached.render('b.png')['revision'], 2)
+            with open(capture) as stream:
+                requests = json.load(stream)['requests']
+            self.assertEqual([r['id'] for r in requests], [1, 2, 3, 4, 5])
+            self.assertEqual([r['op'] for r in requests], ['open', 'render', 'open', 'render', 'close'])
+
+            failing = subprocess.Popen(
+                [executable, 'session'],
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                text=True,
+                encoding='utf-8',
+            )
+            with self.assertRaisesRegex(SessionError, 'injected frame timeout'):
+                with Session._from_process(failing) as attached:
+                    attached.render('lost.png')
+            self.assertEqual(attached._process.returncode, 4)
+            with self.assertRaisesRegex(SessionError, 'the GPU was lost; restart the session'):
+                attached.render('again.png')
 
 
 if __name__ == '__main__':

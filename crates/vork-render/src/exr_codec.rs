@@ -35,6 +35,9 @@ impl std::str::FromStr for ExrCodec {
     }
 }
 impl ExrCodec {
+    pub fn is_lossless(self) -> bool {
+        matches!(self, Self::None | Self::Rle | Self::Zips | Self::Zip | Self::Piz)
+    }
     pub(crate) fn encoding(self) -> Encoding {
         Encoding {
             compression: match self {

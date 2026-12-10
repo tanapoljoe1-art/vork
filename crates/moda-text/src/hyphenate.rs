@@ -1,6 +1,5 @@
 //! Hyphenation: Liang's algorithm over TeX's hyphenation patterns (`hyph/<lang>.json`, from hyph-utf8's
-//! `hyph-<lang>.tex`; each file keeps its source's notice). Mirrored by `utils/richtext/hyphenation.ts`, which reads
-//! the same files, so both lanes break words at the same points.
+//! `hyph-<lang>.tex`; each file keeps its source's notice).
 //!
 //! The patterns are the paragraph's language's (`--nf-lang`, [`HyphLang`]): US and British English, German (the 1996
 //! spelling), French, Spanish, Italian, Dutch, Portuguese, Danish, Polish, Norwegian, Estonian and Lithuanian,
@@ -27,7 +26,7 @@ use std::sync::OnceLock;
 
 use crate::paragraph_format::{HyphLang, Hyphenation};
 
-/// The shared pattern files (also imported by `utils/richtext/hyphenation.ts`), in [`HyphLang::ALL`]'s order.
+/// Embedded pattern files, in [`HyphLang::ALL`]'s order.
 pub const PATTERNS_JSON: [&str; HyphLang::COUNT] = [
     include_str!("hyph/en-us.json"),
     include_str!("hyph/en-gb.json"),

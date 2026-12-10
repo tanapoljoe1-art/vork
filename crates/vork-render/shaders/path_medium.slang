@@ -29,20 +29,57 @@ float medium_channel_mean(float3 density) {
 struct PathFreeFlight {
     float distance;
     float pdf;
-    float3 weight; // RGB transmittance divided by the sampled distance measure.
+    float3 weight; // RGB transmittance divided by the sampled distance measure, in log_scale units.
+    float log_scale; // Shared logarithmic rate unit for collision pdf/weight (0 for ordinary units).
+    float sampled_sigma;
+    float optical;
     bool event;
 };
 PathFreeFlight medium_free_flight(float3 extinction,float limit,float2 u,bool infinite=false) {
     let channel=min(uint(u.x*3.),2u);
     let sigma=extinction[channel];
-    let distance=sigma>0. ? -log(1.-u.y)/sigma : REG_FP32_MAX;
+    let optical=-log(1.-u.y);
+    let distance=sigma>0. ? optical/sigma : REG_FP32_MAX;
     PathFreeFlight result={};result.event=infinite ? sigma>0. : distance<limit;
     result.distance=result.event ? distance : limit;
+    result.sampled_sigma=sigma;
+    result.optical=optical;
     if(result.event && !isfinite(distance)) {result.weight=float3(0.);return result;}
-    let transmission=infinite && !result.event ? medium_infinite_transmittance(extinction) : exp(-extinction*result.distance);
+    if(!result.event) {
+        let transmission=infinite ? medium_infinite_transmittance(extinction) : exp(-extinction*limit);
+        result.pdf=medium_channel_mean(transmission);
+        result.weight=result.pdf>0. ? transmission/result.pdf : float3(0.);
+        return result;
+    }
+    // Compute optical depth from ratios (extinction/sigma)*optical so subnormal
+    // distances do not flush to zero before attenuation on FTZ GPUs.
+    let tau=optical>0. ? (extinction/sigma)*optical : float3(0.);
+    let transmission=exp(-tau);
     // Uniform spectral-channel mixture, including zero-extinction channels.
     // Collision density and boundary survival are different measures.
-    let density=result.event ? extinction*transmission : transmission;
+    let max_ext=max(extinction.x,max(extinction.y,extinction.z));
+    if(max_ext<1e18 && sigma>1e-18) {
+        let density=extinction*transmission;
+        result.pdf=medium_channel_mean(density);
+        result.weight=result.pdf>0. ? transmission/result.pdf : float3(0.);
+        return result;
+    }
+    // Keep collision density in a shared logarithmic unit at either end of the
+    // float range so neither density nor weight flushes to zero or overflows.
+    let neg_inf=asfloat(0xff800000u);
+    let positive=extinction>float3(0.);
+    let safe_ext=select(positive,extinction,float3(1.));
+    let log_density=select(positive,log(safe_ext)-tau,float3(neg_inf));
+    let peak_log=max(log_density.x,max(log_density.y,log_density.z));
+    if(abs(peak_log)<40.) {
+        let density=select(positive,exp(log_density),float3(0.));
+        result.pdf=medium_channel_mean(density);
+        result.weight=result.pdf>0. ? transmission/result.pdf : float3(0.);
+        return result;
+    }
+    // Keep medium_rescale(scattering, log_scale) finite for every channel.
+    result.log_scale=max(peak_log,log(max_ext)-80.);
+    let density=select(positive,exp(log_density-result.log_scale),float3(0.));
     result.pdf=medium_channel_mean(density);
     result.weight=result.pdf>0. ? transmission/result.pdf : float3(0.);
     return result;
@@ -50,10 +87,16 @@ PathFreeFlight medium_free_flight(float3 extinction,float limit,float2 u,bool in
 
 // A collision rate and its point coefficients share a logarithmic unit.
 float3 medium_rescale(float3 value, float log_scale) {
-    return log_scale == 0. ? value : sign(value)*exp(log(abs(value))-log_scale);
+    if (log_scale == 0.) return value;
+    let magnitude = abs(value);
+    let nonzero = magnitude > float3(0.);
+    let safe = select(nonzero, magnitude, float3(1.));
+    return select(nonzero, sign(value)*exp(log(safe)-log_scale), float3(0.));
 }
 float3 medium_scaled_density(float3 amplitude, float log_density, float log_scale) {
-    return exp(log(amplitude)+(log_density-log_scale));
+    let positive = amplitude > float3(0.);
+    let safe = select(positive, amplitude, float3(1.));
+    return select(positive, exp(log(safe)+(log_density-log_scale)), float3(0.));
 }
 struct MediumRate {
     float scaled;

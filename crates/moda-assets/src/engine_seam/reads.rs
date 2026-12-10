@@ -87,7 +87,6 @@ enum State {
     Missing,
     Failed,
     Heap(Weak<PreparedImage>),
-    External(ExternalImageMeta),
     Device(ExternalImageMeta),
 }
 
@@ -98,7 +97,6 @@ impl State {
             None => Self::Missing,
             Some(AssetEntry::Failed) => Self::Failed,
             Some(AssetEntry::Loaded(image)) => Self::Heap(Arc::downgrade(image)),
-            Some(AssetEntry::LoadedExternal(meta)) => Self::External(meta.clone()),
             Some(AssetEntry::DeviceFrame(meta, _)) => Self::Device(meta.clone()),
         }
     }
@@ -108,8 +106,7 @@ impl State {
         match (self, store.entries.get(key)) {
             (Self::Missing, None) | (Self::Failed, Some(AssetEntry::Failed)) => true,
             (Self::Heap(stamp), Some(AssetEntry::Loaded(image))) => stamp.as_ptr() == Arc::as_ptr(image),
-            (Self::External(stamp), Some(AssetEntry::LoadedExternal(meta)))
-            | (Self::Device(stamp), Some(AssetEntry::DeviceFrame(meta, _))) => stamp == meta,
+            (Self::Device(stamp), Some(AssetEntry::DeviceFrame(meta, _))) => stamp == meta,
             _ => false,
         }
     }
@@ -133,7 +130,7 @@ impl AssetReads {
             std::mem::discriminant(state).hash(h);
             match state {
                 State::Heap(stamp) => stamp.as_ptr().hash(h),
-                State::Device(meta) | State::External(meta) => {
+                State::Device(meta) => {
                     (meta.width, meta.height, meta.scale_factor.0.to_bits(), meta.scale_factor.1.to_bits(), meta.upload_id).hash(h);
                 }
                 _ => {}
@@ -193,7 +190,7 @@ mod tests {
 
     #[test]
     fn rebinding_preserves_other_readers_of_the_same_pixels() {
-        let _global = crate::report::tests::serial_globals();
+        let _global = serial_store();
         let entry = |v| crate::AssetEntry::Loaded(Arc::new(
             crate::PreparedImage::from_premultiplied(vec![v; 4], 1, 1)));
         let mut store = AssetStore::default();
@@ -219,8 +216,8 @@ mod tests {
     }
 
     #[test]
-    fn cached_child_reads_follow_publications_including_a_missing_stream() {
-        let _global = crate::report::tests::serial_globals();
+    fn cached_child_reads_follow_publications_including_a_missing_entry() {
+        let _global = serial_store();
         clear_store();
         let poster = Arc::new(crate::PreparedImage::from_premultiplied(vec![255; 4], 1, 1));
         let mut store = AssetStore::default();
@@ -228,7 +225,7 @@ mod tests {
         install_store(Arc::new(store.clone()));
 
         let child = CaptureReads::begin();
-        assert!(resolve_streaming("video:clip").is_none());
+        assert!(resolve_loaded("media:clip").is_none());
         assert!(resolve("poster").is_some());
         let child = child.finish().unwrap();
 
@@ -238,7 +235,7 @@ mod tests {
         store.insert("elsewhere".into(), crate::AssetEntry::Failed);
         install_store(Arc::new(store.clone()));
         assert!(parent.current());
-        store.insert("video:clip".into(), crate::AssetEntry::Loaded(poster));
+        store.insert("media:clip".into(), crate::AssetEntry::Loaded(poster));
         install_store(Arc::new(store));
         assert!(!parent.current());
         assert!(!child.current());

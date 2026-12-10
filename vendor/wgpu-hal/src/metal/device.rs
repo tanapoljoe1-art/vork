@@ -30,11 +30,32 @@ use objc2_metal::{
 use super::{ArchiveAdmission, ArchiveCheckpoint, ArchiveData, ArchivePipeline, compile_admission, conv, PassthroughShader, ShaderModuleSource};
 use crate::{
     auxil::map_naga_stage,
-    metal_shader::{place_binding, place_immediates, specialize_argument_arrays},
+    metal_shader::{
+        bind_target_for_entry, build_vertex_buffer_mappings, lower_naga_to_msl, place_binding,
+        place_immediates, specialize_argument_arrays,
+    },
     TlasInstance,
 };
 
-type MaterialUnits = Arc<[(String, String)]>;
+/// One Metal visible-function material unit linked into a path compute stage.
+#[derive(Debug, Clone)]
+pub struct MaterialUnit {
+    pub name: String,
+    pub source: String,
+    pub math_mode: wgt::ShaderMathMode,
+}
+
+impl MaterialUnit {
+    pub fn empty() -> Self {
+        Self {
+            name: String::new(),
+            source: String::new(),
+            math_mode: wgt::ShaderMathMode::Fast,
+        }
+    }
+}
+
+type MaterialUnits = Arc<[MaterialUnit]>;
 
 #[derive(Default)]
 pub(super) struct PendingMaterials {
@@ -42,7 +63,7 @@ pub(super) struct PendingMaterials {
 }
 
 impl PendingMaterials {
-    fn with<T>(&self, units: Vec<(String, String)>, create: impl FnOnce() -> T) -> T {
+    fn with<T>(&self, units: Vec<MaterialUnit>, create: impl FnOnce() -> T) -> T {
         let thread = std::thread::current().id();
         struct Clear<'a>(&'a PendingMaterials, std::thread::ThreadId);
         impl Drop for Clear<'_> {
@@ -66,17 +87,187 @@ impl PendingMaterials {
 
 // The native linker takes each function once. The visible table still has one
 // handle for every logical slot, including aliases of a previously linked unit.
-fn material_link_slots(units: &[(String, String)]) -> (Vec<usize>, Vec<usize>) {
-    let mut by_name = std::collections::HashMap::new();
+// Empty names mark unreachable slots left unset in the visible function table.
+fn material_link_slots(units: &[MaterialUnit]) -> (Vec<usize>, Vec<Option<usize>>) {
+    let mut by_key = std::collections::HashMap::new();
     let mut distinct = Vec::new();
-    let slots = units.iter().enumerate().map(|(slot, (name, _))| {
-        *by_name.entry(name).or_insert_with(|| {
+    let slots = units.iter().enumerate().map(|(slot, unit)| {
+        if unit.name.is_empty() { return None; }
+        Some(*by_key.entry((unit.name.as_str(), unit.math_mode)).or_insert_with(|| {
             let index = distinct.len();
             distinct.push(slot);
             index
-        })
+        }))
     }).collect();
     (distinct, slots)
+}
+
+const MAX_MATERIAL_BATCH_BYTES: usize = 1_048_576;
+
+struct ParsedMaterialUnit<'a> {
+    pragma_prefix: &'a str,
+    bindings_block: &'a str,
+    includes: Vec<&'a str>,
+    body_before_entry: String,
+    entry_tail: &'a str,
+}
+
+fn parse_material_unit<'a>(name: &str, source: &'a str) -> Option<ParsedMaterialUnit<'a>> {
+    let pragma_end: usize = source
+        .split_inclusive('\n')
+        .take_while(|line| line.starts_with("#pragma"))
+        .map(str::len)
+        .sum();
+    let (pragma_prefix, rest) = source.split_at(pragma_end);
+    let bindings_start = rest.find("struct VorkBindings {\n")?;
+    let func_alias = "using VorkFunction = void(thread void*, thread const VorkBindings*);\n";
+    let alias_rel = rest[bindings_start..].find(func_alias)?;
+    let bindings_end = bindings_start + alias_rel + func_alias.len();
+    let bindings_block = &rest[bindings_start..bindings_end];
+    let entry_marker = format!(
+        "[[visible]] void {name}(thread void* payload, thread const VorkBindings* bindings)\n{{"
+    );
+    let after_bindings = &rest[bindings_end..];
+    let entry_rel = after_bindings.find(&entry_marker)?;
+    let entry_tail = &after_bindings[entry_rel + entry_marker.len()..];
+    // Reject if the unit contains anything unexpected between bindings and entry.
+    if !after_bindings[..entry_rel].trim().is_empty() {
+        return None;
+    }
+    let mut includes = Vec::new();
+    let mut body_before_entry = String::with_capacity(bindings_start);
+    for line in rest[..bindings_start].lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("#include") {
+            includes.push(trimmed);
+        } else if trimmed == "using namespace metal;" {
+            continue;
+        } else {
+            body_before_entry.push_str(line);
+            body_before_entry.push('\n');
+        }
+    }
+    Some(ParsedMaterialUnit {
+        pragma_prefix,
+        bindings_block,
+        includes,
+        body_before_entry,
+        entry_tail,
+    })
+}
+
+fn plan_material_batches<'a>(
+    sorted: &[(&'a str, &'a str, wgt::ShaderMathMode)],
+    workers: usize,
+) -> Vec<Vec<(&'a str, &'a str, wgt::ShaderMathMode)>> {
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    let workers = workers.max(1);
+    let mut groups: std::collections::BTreeMap<
+        (wgt::ShaderMathMode, String, String),
+        Vec<(&'a str, &'a str, wgt::ShaderMathMode)>,
+    > = std::collections::BTreeMap::new();
+    let mut unbatchable: Vec<(&'a str, &'a str, wgt::ShaderMathMode)> = Vec::new();
+    for &(name, source, math_mode) in sorted {
+        if let Some(parsed) = parse_material_unit(name, source) {
+            groups
+                .entry((
+                    math_mode,
+                    parsed.pragma_prefix.to_owned(),
+                    parsed.bindings_block.to_owned(),
+                ))
+                .or_default()
+                .push((name, source, math_mode));
+        } else {
+            unbatchable.push((name, source, math_mode));
+        }
+    }
+    let mut batches = Vec::new();
+    for unit in unbatchable {
+        batches.push(vec![unit]);
+    }
+    for (_, group) in groups {
+        let target_chunks = workers.min(group.len());
+        let base_size = group.len() / target_chunks;
+        let extra = group.len() % target_chunks;
+        let mut offset = 0;
+        for chunk_idx in 0..target_chunks {
+            let count = base_size + usize::from(chunk_idx < extra);
+            let slice = &group[offset..offset + count];
+            offset += count;
+            let mut current = Vec::new();
+            let mut current_bytes = 0usize;
+            for &(name, source, math_mode) in slice {
+                if !current.is_empty()
+                    && current_bytes.saturating_add(source.len()) > MAX_MATERIAL_BATCH_BYTES
+                {
+                    batches.push(core::mem::take(&mut current));
+                    current_bytes = 0;
+                }
+                current.push((name, source, math_mode));
+                current_bytes = current_bytes.saturating_add(source.len());
+            }
+            if !current.is_empty() {
+                batches.push(current);
+            }
+        }
+    }
+    batches
+}
+
+fn combine_material_batch(units: &[(&str, &str, wgt::ShaderMathMode)]) -> Option<String> {
+    if units.len() < 2 {
+        return None;
+    }
+    let math_mode = units[0].2;
+    if units.iter().any(|&(_, _, mode)| mode != math_mode) {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(units.len());
+    for &(name, source, _) in units {
+        parsed.push((name, parse_material_unit(name, source)?));
+    }
+    let pragma_prefix = parsed[0].1.pragma_prefix;
+    let bindings_block = parsed[0].1.bindings_block;
+    let mut includes = Vec::new();
+    let mut seen_includes = std::collections::HashSet::new();
+    let mut total_len = pragma_prefix.len() + bindings_block.len() + 256;
+    for (_, unit) in &parsed {
+        if unit.pragma_prefix != pragma_prefix || unit.bindings_block != bindings_block {
+            return None;
+        }
+        for &inc in &unit.includes {
+            if seen_includes.insert(inc) {
+                includes.push(inc);
+                total_len += inc.len() + 1;
+            }
+        }
+        total_len += unit.body_before_entry.len() + unit.entry_tail.len() + 256;
+    }
+    let mut out = String::with_capacity(total_len);
+    out.push_str(pragma_prefix);
+    for inc in includes {
+        out.push_str(inc);
+        out.push('\n');
+    }
+    out.push_str("using namespace metal;\n");
+    out.push_str(bindings_block);
+    for (idx, (name, unit)) in parsed.into_iter().enumerate() {
+        use core::fmt::Write as _;
+        let _ = writeln!(out, "namespace vork_batch_{idx} {{");
+        out.push_str(&unit.body_before_entry);
+        out.push_str(
+            "inline void evaluate(thread void* payload, thread const VorkBindings* bindings)\n{",
+        );
+        out.push_str(unit.entry_tail);
+        out.push_str("\n}\n");
+        let _ = writeln!(
+            out,
+            "[[visible]] void {name}(thread void* payload, thread const VorkBindings* bindings) {{ vork_batch_{idx}::evaluate(payload, bindings); }}"
+        );
+    }
+    Some(out)
 }
 
 /// Metal caller and function-table descriptor inputs. Slot numbers index
@@ -84,7 +275,7 @@ fn material_link_slots(units: &[(String, String)]) -> (Vec<usize>, Vec<usize>) {
 #[derive(Debug)]
 pub struct StageTables {
     distinct: Vec<usize>,
-    slots: Vec<usize>,
+    slots: Vec<Option<usize>>,
     visible_count: usize,
     stack_depth: Option<usize>,
     intersection: Option<(&'static str, usize, usize)>,
@@ -101,11 +292,13 @@ impl StageTables {
         }
 
         let mut bytes = b"metal-stage-tables-v1\0".to_vec();
-        for indices in [&self.distinct, &self.slots] {
-            number(&mut bytes, indices.len());
-            for &index in indices {
-                number(&mut bytes, index);
-            }
+        number(&mut bytes, self.distinct.len());
+        for &index in &self.distinct {
+            number(&mut bytes, index);
+        }
+        number(&mut bytes, self.slots.len());
+        for &index in &self.slots {
+            number(&mut bytes, index.unwrap_or(usize::MAX));
         }
         number(&mut bytes, self.visible_count);
         bytes.push(u8::from(self.stack_depth.is_some()));
@@ -124,7 +317,7 @@ impl StageTables {
         bytes
     }
 
-    pub fn new(entry: &str, units: Option<&[(String, String)]>) -> Self {
+    pub fn new(entry: &str, units: Option<&[MaterialUnit]>) -> Self {
         let (distinct, slots) = material_link_slots(units.unwrap_or_default());
         Self {
             visible_count: units.map_or(0, |_| slots.len().max(1)),
@@ -212,57 +405,55 @@ fn create_depth_stencil_desc(
     desc
 }
 
-const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> naga::back::msl::VertexFormat {
-    match format {
-        wgt::VertexFormat::Uint8 => naga::back::msl::VertexFormat::Uint8,
-        wgt::VertexFormat::Uint8x2 => naga::back::msl::VertexFormat::Uint8x2,
-        wgt::VertexFormat::Uint8x4 => naga::back::msl::VertexFormat::Uint8x4,
-        wgt::VertexFormat::Sint8 => naga::back::msl::VertexFormat::Sint8,
-        wgt::VertexFormat::Sint8x2 => naga::back::msl::VertexFormat::Sint8x2,
-        wgt::VertexFormat::Sint8x4 => naga::back::msl::VertexFormat::Sint8x4,
-        wgt::VertexFormat::Unorm8 => naga::back::msl::VertexFormat::Unorm8,
-        wgt::VertexFormat::Unorm8x2 => naga::back::msl::VertexFormat::Unorm8x2,
-        wgt::VertexFormat::Unorm8x4 => naga::back::msl::VertexFormat::Unorm8x4,
-        wgt::VertexFormat::Snorm8 => naga::back::msl::VertexFormat::Snorm8,
-        wgt::VertexFormat::Snorm8x2 => naga::back::msl::VertexFormat::Snorm8x2,
-        wgt::VertexFormat::Snorm8x4 => naga::back::msl::VertexFormat::Snorm8x4,
-        wgt::VertexFormat::Uint16 => naga::back::msl::VertexFormat::Uint16,
-        wgt::VertexFormat::Uint16x2 => naga::back::msl::VertexFormat::Uint16x2,
-        wgt::VertexFormat::Uint16x4 => naga::back::msl::VertexFormat::Uint16x4,
-        wgt::VertexFormat::Sint16 => naga::back::msl::VertexFormat::Sint16,
-        wgt::VertexFormat::Sint16x2 => naga::back::msl::VertexFormat::Sint16x2,
-        wgt::VertexFormat::Sint16x4 => naga::back::msl::VertexFormat::Sint16x4,
-        wgt::VertexFormat::Unorm16 => naga::back::msl::VertexFormat::Unorm16,
-        wgt::VertexFormat::Unorm16x2 => naga::back::msl::VertexFormat::Unorm16x2,
-        wgt::VertexFormat::Unorm16x4 => naga::back::msl::VertexFormat::Unorm16x4,
-        wgt::VertexFormat::Snorm16 => naga::back::msl::VertexFormat::Snorm16,
-        wgt::VertexFormat::Snorm16x2 => naga::back::msl::VertexFormat::Snorm16x2,
-        wgt::VertexFormat::Snorm16x4 => naga::back::msl::VertexFormat::Snorm16x4,
-        wgt::VertexFormat::Float16 => naga::back::msl::VertexFormat::Float16,
-        wgt::VertexFormat::Float16x2 => naga::back::msl::VertexFormat::Float16x2,
-        wgt::VertexFormat::Float16x4 => naga::back::msl::VertexFormat::Float16x4,
-        wgt::VertexFormat::Float32 => naga::back::msl::VertexFormat::Float32,
-        wgt::VertexFormat::Float32x2 => naga::back::msl::VertexFormat::Float32x2,
-        wgt::VertexFormat::Float32x3 => naga::back::msl::VertexFormat::Float32x3,
-        wgt::VertexFormat::Float32x4 => naga::back::msl::VertexFormat::Float32x4,
-        wgt::VertexFormat::Uint32 => naga::back::msl::VertexFormat::Uint32,
-        wgt::VertexFormat::Uint32x2 => naga::back::msl::VertexFormat::Uint32x2,
-        wgt::VertexFormat::Uint32x3 => naga::back::msl::VertexFormat::Uint32x3,
-        wgt::VertexFormat::Uint32x4 => naga::back::msl::VertexFormat::Uint32x4,
-        wgt::VertexFormat::Sint32 => naga::back::msl::VertexFormat::Sint32,
-        wgt::VertexFormat::Sint32x2 => naga::back::msl::VertexFormat::Sint32x2,
-        wgt::VertexFormat::Sint32x3 => naga::back::msl::VertexFormat::Sint32x3,
-        wgt::VertexFormat::Sint32x4 => naga::back::msl::VertexFormat::Sint32x4,
-        wgt::VertexFormat::Unorm10_10_10_2 => naga::back::msl::VertexFormat::Unorm10_10_10_2,
-        wgt::VertexFormat::Unorm8x4Bgra => naga::back::msl::VertexFormat::Unorm8x4Bgra,
-
-        wgt::VertexFormat::Float64
-        | wgt::VertexFormat::Float64x2
-        | wgt::VertexFormat::Float64x3
-        | wgt::VertexFormat::Float64x4 => {
-            unimplemented!()
-        }
+pub(crate) fn tlas_instance_layout() -> crate::TlasInstanceLayout {
+    crate::TlasInstanceLayout {
+        stride: size_of::<MTLIndirectAccelerationStructureInstanceDescriptor>() as u32,
+        transform: [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11],
+        custom_index: (core::mem::offset_of!(MTLIndirectAccelerationStructureInstanceDescriptor, userID) / 4) as u32,
+        mask: (core::mem::offset_of!(MTLIndirectAccelerationStructureInstanceDescriptor, mask) / 4) as u32,
+        mask_shift: 0,
+        triangle_flags: (core::mem::offset_of!(MTLIndirectAccelerationStructureInstanceDescriptor, options) / 4) as u32,
+        disable_triangle_culling: MTLAccelerationStructureInstanceOptions::DisableTriangleCulling.bits(),
+        force_non_opaque: MTLAccelerationStructureInstanceOptions::NonOpaque.bits(),
     }
+}
+
+pub(crate) fn tlas_instance_to_bytes(instance: TlasInstance) -> Vec<u8> {
+    let temp = MTLIndirectAccelerationStructureInstanceDescriptor {
+        transformationMatrix: MTLPackedFloat4x3 {
+            columns: [
+                MTLPackedFloat3 {
+                    x: instance.transform[0],
+                    y: instance.transform[4],
+                    z: instance.transform[8],
+                },
+                MTLPackedFloat3 {
+                    x: instance.transform[1],
+                    y: instance.transform[5],
+                    z: instance.transform[9],
+                },
+                MTLPackedFloat3 {
+                    x: instance.transform[2],
+                    y: instance.transform[6],
+                    z: instance.transform[10],
+                },
+                MTLPackedFloat3 {
+                    x: instance.transform[3],
+                    y: instance.transform[7],
+                    z: instance.transform[11],
+                },
+            ],
+        },
+        options: MTLAccelerationStructureInstanceOptions::None,
+        mask: instance.mask as u32,
+        intersectionFunctionTableOffset: 0,
+        userID: instance.custom_data,
+        accelerationStructureID: unsafe { MTLResourceID::from_raw(instance.blas_address) },
+    };
+
+    wgt::bytemuck_wrapper!(unsafe struct Desc(MTLIndirectAccelerationStructureInstanceDescriptor));
+
+    bytemuck::bytes_of(&Desc::wrap(temp)).to_vec()
 }
 
 /// A unique temporary path for binary archive bytes handed between Metal and wgpu.
@@ -631,56 +822,312 @@ impl super::Device {
     }
 
     /// Scope the visible functions to this synchronous path pipeline request.
-    pub fn with_stage_materials<T>(&self, units: Vec<(String, String)>, create: impl FnOnce() -> T) -> T {
+    pub fn with_stage_materials<T>(&self, units: Vec<MaterialUnit>, create: impl FnOnce() -> T) -> T {
         self.pending_materials.with(units, create)
     }
 
-    fn material_function(
-        &self,
+    fn material_function_from_library(
+        library: &ProtocolObject<dyn MTLLibrary>,
         name: &str,
-        source: &str,
-    ) -> Result<Retained<ProtocolObject<dyn objc2_metal::MTLFunction>>, String> {
+        source_bytes: u64,
+    ) -> Result<Retained<ProtocolObject<dyn MTLFunction>>, String> {
         use objc2_metal::{MTLFunctionDescriptor, MTLFunctionOptions};
-        let library = self.compile_passthrough_msl(Some("separate material"), source)?;
         let descriptor = MTLFunctionDescriptor::new();
         descriptor.setName(Some(&NSString::from_str(name)));
         descriptor.setOptions(MTLFunctionOptions::CompileToBinary);
         // A device-wide binary archive also retains each added function's bitcode.
         // Independently edited units belong to their linked tables.
-        compile_admission::service().compile(Some("material function"), source.len() as u64, || {
+        compile_admission::service().compile(Some("material function"), source_bytes, || {
             library.newFunctionWithDescriptor_error(&descriptor)
                 .map_err(|error| compile_admission::Failure::new(&error, format!("{error:?}")))
         })
     }
 
-    fn compile_passthrough_msl(&self, label: crate::Label<'_>, source: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
-        let safe_math = super::passthrough_safe_math(source);
-        if let Some(packaged) = super::PACKAGED_LIBRARY.get().and_then(|load| load(source, safe_math)) {
-            match packaged.and_then(|bytes| {
-                super::library_from_metallib::new_library_from_metallib_bytes(&self.shared.device, &bytes)
-                    .map_err(|_| ())
-            }) {
-                Ok(library) => {
-                    log::debug!("Loaded packaged Metal library for {label:?}");
-                    return Ok(library);
-                }
-                Err(_) => {
-                    static WARNING: std::sync::Once = std::sync::Once::new();
-                    WARNING.call_once(|| diagnostic!("warning: could not load a packaged Metal shader library, recompiling from source"));
+    fn compile_material_units(
+        &self,
+        units: &[MaterialUnit],
+        distinct: &[usize],
+    ) -> Result<
+        (
+            std::collections::HashMap<super::MaterialFunctionKey, Retained<ProtocolObject<dyn MTLFunction>>>,
+            usize,
+        ),
+        String,
+    > {
+        let mut resolved = std::collections::HashMap::with_capacity(distinct.len());
+        let mut wait_for: Vec<(super::MaterialFunctionKey, Arc<super::InFlightMaterial>)> = Vec::new();
+        let mut to_compile: Vec<(&str, &str, wgt::ShaderMathMode, Arc<super::InFlightMaterial>)> = Vec::new();
+        {
+            let mut cache = self.material_functions.lock();
+            for &index in distinct {
+                let unit = &units[index];
+                let key = (unit.name.clone(), unit.math_mode);
+                if let Some(entry) = cache.cached.get(&key) {
+                    resolved.insert(key, entry.raw.clone());
+                } else if let Some(flight) = cache.in_flight.get(&key) {
+                    wait_for.push((key, Arc::clone(flight)));
+                } else {
+                    let flight = Arc::new(super::InFlightMaterial {
+                        result: std::sync::Mutex::new(None),
+                        ready: std::sync::Condvar::new(),
+                    });
+                    cache.in_flight.insert(key, Arc::clone(&flight));
+                    to_compile.push((unit.name.as_str(), unit.source.as_str(), unit.math_mode, flight));
                 }
             }
+        }
+
+        // Ensure every in-flight entry is always removed and notified, even on error or panic.
+        struct InFlightGuard<'a> {
+            cache: &'a Mutex<super::MaterialFunctionCache>,
+            entries: Vec<(super::MaterialFunctionKey, Arc<super::InFlightMaterial>)>,
+            completed: std::collections::HashMap<
+                super::MaterialFunctionKey,
+                Result<Retained<ProtocolObject<dyn MTLFunction>>, String>,
+            >,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.entries.is_empty() {
+                    return;
+                }
+                {
+                    let mut cache = self.cache.lock();
+                    for (key, _) in &self.entries {
+                        cache.in_flight.remove(key);
+                    }
+                }
+                for (key, flight) in &self.entries {
+                    let outcome = self.completed.remove(key).unwrap_or_else(|| {
+                        Err("material compilation aborted before producing function".to_owned())
+                    });
+                    let mut slot = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+                    *slot = Some(outcome);
+                    flight.ready.notify_all();
+                }
+            }
+        }
+
+        let built = to_compile.len();
+        if !to_compile.is_empty() {
+            let mut guard = InFlightGuard {
+                cache: &self.material_functions,
+                entries: to_compile
+                    .iter()
+                    .map(|(name, _, math_mode, flight)| (((*name).to_owned(), *math_mode), Arc::clone(flight)))
+                    .collect(),
+                completed: std::collections::HashMap::with_capacity(built),
+            };
+            // Sort deterministically by function name and math mode so batched MTLLibrary inputs
+            // stay stable across processes and hit the system Metal shader cache.
+            let mut sorted: Vec<(&str, &str, wgt::ShaderMathMode)> = to_compile
+                .iter()
+                .map(|&(name, source, math_mode, _)| (name, source, math_mode))
+                .collect();
+            sorted.sort_unstable_by_key(|&(name, _, math_mode)| (name, math_mode));
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(12)
+                .min(built);
+            let batches = plan_material_batches(&sorted, workers);
+
+            struct WorkQueue<'a> {
+                lib_batches: std::collections::VecDeque<Vec<(&'a str, &'a str, wgt::ShaderMathMode)>>,
+                bin_jobs: std::collections::VecDeque<(
+                    Retained<ProtocolObject<dyn MTLLibrary>>,
+                    &'a str,
+                    wgt::ShaderMathMode,
+                    u64,
+                )>,
+                active_libs: usize,
+                failed: Option<String>,
+            }
+            let queue = std::sync::Mutex::new(WorkQueue {
+                lib_batches: batches.into(),
+                bin_jobs: std::collections::VecDeque::new(),
+                active_libs: 0,
+                failed: None,
+            });
+            let wake = std::sync::Condvar::new();
+            let compiled = Mutex::new(std::collections::HashMap::with_capacity(built));
+
+            enum Job<'a> {
+                Lib(Vec<(&'a str, &'a str, wgt::ShaderMathMode)>),
+                Bin(Retained<ProtocolObject<dyn MTLLibrary>>, &'a str, wgt::ShaderMathMode, u64),
+            }
+
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let job = {
+                            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if q.failed.is_some() {
+                                    return;
+                                }
+                                if let Some(batch) = q.lib_batches.pop_front() {
+                                    q.active_libs += 1;
+                                    break Some(Job::Lib(batch));
+                                }
+                                if let Some((lib, name, math_mode, bytes)) = q.bin_jobs.pop_front() {
+                                    break Some(Job::Bin(lib, name, math_mode, bytes));
+                                }
+                                if q.active_libs == 0 {
+                                    break None;
+                                }
+                                q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(job) = job else { return };
+                        match job {
+                            Job::Lib(batch) => {
+                                let outcome: Result<
+                                    Vec<(Retained<ProtocolObject<dyn MTLLibrary>>, &str, wgt::ShaderMathMode, u64)>,
+                                    String,
+                                > = autoreleasepool(|_| {
+                                    if batch.len() >= 2 {
+                                        if let Some(combined) = combine_material_batch(&batch) {
+                                            if let Ok(lib) = self.compile_passthrough_msl(
+                                                Some("batched material library"),
+                                                &combined,
+                                                batch[0].2,
+                                            ) {
+                                                return Ok(batch
+                                                    .iter()
+                                                    .map(|&(name, source, math_mode)| {
+                                                        (lib.clone(), name, math_mode, source.len() as u64)
+                                                    })
+                                                    .collect());
+                                            }
+                                        }
+                                    }
+                                    let mut individual = Vec::with_capacity(batch.len());
+                                    for &(name, source, math_mode) in &batch {
+                                        let lib = self.compile_passthrough_msl(
+                                            Some("separate material"),
+                                            source,
+                                            math_mode,
+                                        )?;
+                                        individual.push((lib, name, math_mode, source.len() as u64));
+                                    }
+                                    Ok(individual)
+                                });
+                                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                q.active_libs -= 1;
+                                match outcome {
+                                    Ok(items) => q.bin_jobs.extend(items),
+                                    Err(err) => {
+                                        if q.failed.is_none() {
+                                            q.failed = Some(err);
+                                        }
+                                    }
+                                }
+                                wake.notify_all();
+                            }
+                            Job::Bin(lib, name, math_mode, bytes) => {
+                                let result = autoreleasepool(|_| {
+                                    Self::material_function_from_library(&lib, name, bytes)
+                                });
+                                match result {
+                                    Ok(function) => {
+                                        compiled.lock().insert((name.to_owned(), math_mode), function);
+                                    }
+                                    Err(err) => {
+                                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                        if q.failed.is_none() {
+                                            q.failed = Some(err);
+                                        }
+                                        wake.notify_all();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let failed = queue.into_inner().unwrap_or_else(|e| e.into_inner()).failed;
+            let compiled = compiled.into_inner();
+            if let Some(err) = failed {
+                for (key, function) in compiled {
+                    guard.completed.insert(key, Ok(function));
+                }
+                for (key, _) in &guard.entries {
+                    guard.completed.entry(key.clone()).or_insert_with(|| Err(err.clone()));
+                }
+                return Err(err);
+            }
+            for (key, function) in compiled {
+                guard.completed.insert(key.clone(), Ok(function.clone()));
+                resolved.insert(key, function);
+            }
+            drop(guard);
+        }
+
+        for (key, flight) in wait_for {
+            let mut slot = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            let outcome = loop {
+                if let Some(outcome) = slot.as_ref() {
+                    break outcome.clone();
+                }
+                slot = flight.ready.wait(slot).unwrap_or_else(|e| e.into_inner());
+            };
+            resolved.insert(key, outcome?);
+        }
+
+        Ok((resolved, built))
+    }
+
+    fn try_packaged_library(
+        &self,
+        label: crate::Label<'_>,
+        source: &str,
+        math_mode: wgt::ShaderMathMode,
+    ) -> Option<Retained<ProtocolObject<dyn MTLLibrary>>> {
+        let packaged = super::PACKAGED_LIBRARY.get().and_then(|load| load(source, math_mode))?;
+        match packaged.and_then(|bytes| {
+            super::library_from_metallib::new_library_from_metallib_bytes(&self.shared.device, &bytes)
+                .map_err(|_| ())
+        }) {
+            Ok(library) => {
+                log::debug!("Loaded packaged Metal library for {label:?}");
+                if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+                    diagnostic!("Metal library packaged {label:?} bytes={}", source.len());
+                }
+                Some(library)
+            }
+            Err(_) => {
+                static WARNING: std::sync::Once = std::sync::Once::new();
+                WARNING.call_once(|| diagnostic!("warning: could not load a packaged Metal shader library, recompiling from source"));
+                None
+            }
+        }
+    }
+
+    fn compile_passthrough_msl(
+        &self,
+        label: crate::Label<'_>,
+        source: &str,
+        math_mode: wgt::ShaderMathMode,
+    ) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+        if let Some(library) = self.try_packaged_library(label, source, math_mode) {
+            return Ok(library);
+        }
+        if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+            diagnostic!("Metal library source {label:?} bytes={}", source.len());
         }
         let options = MTLCompileOptions::new();
         // Match Naga modules: honor invariant vertex positions in passthrough MSL.
         if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
             options.setPreserveInvariance(true);
         }
-        // The source pragma makes arithmetic safe, but metal_stdlib picks
-        // its function implementations (sqrt, rsqrt, trig, normalize...)
-        // from the compile options. Fast ones carry fast-math flags, so
-        // their results depend on the surrounding code. A module that
-        // declares safe math compiles with precise library functions.
-        if safe_math {
+        // metal_stdlib picks its function implementations (sqrt, rsqrt, trig,
+        // normalize...) from the compile options, independently of any source
+        // pragmas. Fast ones carry fast-math flags, so their results depend on
+        // the surrounding code. A module whose descriptor requests safe math
+        // compiles with MTLMathMode::Safe and precise FP32 library functions.
+        if math_mode.is_safe() {
             if available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
                 options.setMathMode(objc2_metal::MTLMathMode::Safe);
                 options.setMathFloatingPointFunctions(
@@ -713,76 +1160,35 @@ impl super::Device {
         match stage.module.source {
             ShaderModuleSource::Naga(ref naga_shader) => {
                 let stage_bit = map_naga_stage(naga_stage);
-                let (module, module_info) = naga::back::pipeline_constants::process_overrides(
-                    &naga_shader.module,
-                    &naga_shader.info,
-                    Some((naga_stage, stage.entry_point)),
-                    stage.constants,
-                )
-                .map_err(|e| {
-                    crate::PipelineError::PipelineConstants(stage_bit, format!("MSL: {e:?}"))
-                })?;
-
                 let ep_resources = &layout.per_stage_map[naga_stage];
-
-                let bounds_check_policy = if stage.module.bounds_checks.bounds_checks {
-                    naga::proc::BoundsCheckPolicy::Restrict
-                } else {
-                    naga::proc::BoundsCheckPolicy::Unchecked
+                let lang_version = match self.shared.private_caps.msl_version {
+                    #[allow(deprecated)]
+                    MTLLanguageVersion::Version1_0 => (1, 0),
+                    MTLLanguageVersion::Version1_1 => (1, 1),
+                    MTLLanguageVersion::Version1_2 => (1, 2),
+                    MTLLanguageVersion::Version2_0 => (2, 0),
+                    MTLLanguageVersion::Version2_1 => (2, 1),
+                    MTLLanguageVersion::Version2_2 => (2, 2),
+                    MTLLanguageVersion::Version2_3 => (2, 3),
+                    MTLLanguageVersion::Version2_4 => (2, 4),
+                    MTLLanguageVersion::Version3_0 => (3, 0),
+                    MTLLanguageVersion::Version3_1 => (3, 1),
+                    MTLLanguageVersion::Version3_2 => (3, 2),
+                    // Newer version, fall back to 3.2
+                    _ => (3, 2),
                 };
-
-                let options = naga::back::msl::Options {
-                    lang_version: match self.shared.private_caps.msl_version {
-                        #[allow(deprecated)]
-                        MTLLanguageVersion::Version1_0 => (1, 0),
-                        MTLLanguageVersion::Version1_1 => (1, 1),
-                        MTLLanguageVersion::Version1_2 => (1, 2),
-                        MTLLanguageVersion::Version2_0 => (2, 0),
-                        MTLLanguageVersion::Version2_1 => (2, 1),
-                        MTLLanguageVersion::Version2_2 => (2, 2),
-                        MTLLanguageVersion::Version2_3 => (2, 3),
-                        MTLLanguageVersion::Version2_4 => (2, 4),
-                        MTLLanguageVersion::Version3_0 => (3, 0),
-                        MTLLanguageVersion::Version3_1 => (3, 1),
-                        MTLLanguageVersion::Version3_2 => (3, 2),
-                        // Newer version, fall back to 3.2
-                        _ => (3, 2),
-                    },
-                    inline_samplers: Default::default(),
-                    spirv_cross_compatibility: false,
-                    fake_missing_bindings: false,
-                    per_entry_point_map: naga::back::msl::EntryPointResourceMap::from([(
-                        stage.entry_point.to_owned(),
-                        ep_resources.clone(),
-                    )]),
-                    bounds_check_policies: naga::proc::BoundsCheckPolicies {
-                        index: bounds_check_policy,
-                        buffer: bounds_check_policy,
-                        image_load: bounds_check_policy,
-                        // TODO: support bounds checks on binding arrays
-                        binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
-                    },
-                    zero_initialize_workgroup_memory: stage.zero_initialize_workgroup_memory,
-                    force_loop_bounding: stage.module.bounds_checks.force_loop_bounding,
-                };
-
-                let pipeline_options = naga::back::msl::PipelineOptions {
-                    entry_point: Some((naga_stage, stage.entry_point.to_owned())),
-                    allow_and_force_point_size: match primitive_class {
-                        MTLPrimitiveTopologyClass::Point => true,
-                        _ => false,
-                    },
-                    vertex_pulling_transform: true,
-                    vertex_buffer_mappings: vertex_buffer_mappings.to_vec(),
-                };
-
-                let (source, info) = naga::back::msl::write_string(
-                    &module,
-                    &module_info,
-                    &options,
-                    &pipeline_options,
-                )
-                .map_err(|e| crate::PipelineError::Linkage(stage_bit, format!("MSL: {e:?}")))?;
+                let (module, module_info, source, info) = lower_naga_to_msl(
+                    naga_shader,
+                    stage.module.bounds_checks,
+                    stage.entry_point,
+                    stage.constants,
+                    stage.zero_initialize_workgroup_memory,
+                    ep_resources,
+                    vertex_buffer_mappings,
+                    matches!(primitive_class, MTLPrimitiveTopologyClass::Point),
+                    naga_stage,
+                    lang_version,
+                )?;
 
                 log::debug!(
                     "Naga generated shader for entry point '{}' and stage {:?}\n{}",
@@ -791,38 +1197,50 @@ impl super::Device {
                     &source
                 );
 
-                let options = MTLCompileOptions::new();
-                options.setLanguageVersion(self.shared.private_caps.msl_version);
-                // WGSL defines no fast-math license, and SPIR-V backends do not
-                // reassociate it. Metal's default fast math let GPU-composed
-                // placements differ from the same CPU-authored transforms.
-                if available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
-                    options.setMathMode(objc2_metal::MTLMathMode::Safe);
-                    options.setMathFloatingPointFunctions(
-                        objc2_metal::MTLMathFloatingPointFunctions::Precise,
-                    );
+                let packaged = if self.shared.private_caps.msl_version == MTLLanguageVersion::Version3_2 {
+                    self.try_packaged_library(label, &source, wgt::ShaderMathMode::Safe)
                 } else {
-                    #[allow(deprecated)]
-                    options.setFastMathEnabled(false);
-                }
+                    None
+                };
+                let library = if let Some(library) = packaged {
+                    library
+                } else {
+                    if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+                        diagnostic!("Metal library source {label:?} bytes={}", source.len());
+                    }
+                    let options = MTLCompileOptions::new();
+                    options.setLanguageVersion(self.shared.private_caps.msl_version);
+                    // WGSL defines no fast-math license, and SPIR-V backends do not
+                    // reassociate it. Metal's default fast math let GPU-composed
+                    // placements differ from the same CPU-authored transforms.
+                    if available!(macos = 15.0, ios = 18.0, tvos = 18.0, visionos = 2.0) {
+                        options.setMathMode(objc2_metal::MTLMathMode::Safe);
+                        options.setMathFloatingPointFunctions(
+                            objc2_metal::MTLMathFloatingPointFunctions::Precise,
+                        );
+                    } else {
+                        #[allow(deprecated)]
+                        options.setFastMathEnabled(false);
+                    }
 
-                // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
-                if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
-                    options.setPreserveInvariance(true);
-                }
+                    // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
+                    if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
+                        options.setPreserveInvariance(true);
+                    }
 
-                let source_string = NSString::from_str(&source);
-                let library = compile_admission::service()
-                    .compile(label, source.len() as u64, || {
-                        self.shared
-                            .device
-                            .newLibraryWithSource_options_error(&source_string, Some(&options))
-                            .map_err(|err| compile_admission::Failure::new(&err, format!("Metal: {err}")))
-                    })
-                    .map_err(|err| {
-                        log::debug!("Naga generated shader:\n{source}");
-                        crate::PipelineError::Linkage(stage_bit, err)
-                    })?;
+                    let source_string = NSString::from_str(&source);
+                    compile_admission::service()
+                        .compile(label, source.len() as u64, || {
+                            self.shared
+                                .device
+                                .newLibraryWithSource_options_error(&source_string, Some(&options))
+                                .map_err(|err| compile_admission::Failure::new(&err, format!("Metal: {err}")))
+                        })
+                        .map_err(|err| {
+                            log::debug!("Naga generated shader:\n{source}");
+                            crate::PipelineError::Linkage(stage_bit, err)
+                        })?
+                };
 
                 let ep_index = module
                     .entry_points
@@ -910,7 +1328,7 @@ impl super::Device {
                 let library = if let Some(source) = &shader.source {
                     let source = specialize_argument_arrays(source, &layout.argument_array_counts[naga_stage])
                         .map_err(|e| crate::PipelineError::Linkage(map_naga_stage(naga_stage), e))?;
-                    self.compile_passthrough_msl(label, &source)
+                    self.compile_passthrough_msl(label, &source, shader.math_mode)
                         .map_err(|e| crate::PipelineError::Linkage(map_naga_stage(naga_stage), e))?
                 } else {
                     shader.library.as_ref().unwrap().clone()
@@ -928,7 +1346,7 @@ impl super::Device {
                     },
                     wg_memory_sizes: vec![],
                     sized_bindings: vec![],
-                    immutable_buffer_mask: 0,
+                    immutable_buffer_mask: layout.immutable_buffers[naga_stage],
                 })
             }
         }
@@ -1353,9 +1771,8 @@ impl crate::Device for super::Device {
             shared: Arc::clone(&self.shared),
             queue_shared: Arc::clone(&desc.queue.shared),
             raw_cmd_buf: None,
-            timestamp_event: None,
-            timestamp_value: 0,
             timestamp_barrier_needed: true,
+            cmd_buf_resolved_timestamps: false,
             state: super::CommandState::default(),
             temp: super::Temp::default(),
             counters: Arc::clone(&self.counters),
@@ -1391,6 +1808,7 @@ impl crate::Device for super::Device {
             need_sizes_buffer: bool,
             resources: naga::back::msl::BindingMap,
             argument_array_counts: Vec<(u32, u32)>,
+            immutable_buffers: usize,
         }
 
         let mut stage_data = super::NAGA_STAGES.map(|stage| StageInfo {
@@ -1402,6 +1820,7 @@ impl crate::Device for super::Device {
             need_sizes_buffer: false,
             resources: Default::default(),
             argument_array_counts: Vec::new(),
+            immutable_buffers: 0,
         });
         let mut bind_group_infos = [const { None }; crate::MAX_BIND_GROUPS];
 
@@ -1411,6 +1830,9 @@ impl crate::Device for super::Device {
 
             // handle the immediate data buffer assignment and shader overrides
             info.pc_buffer = place_immediates(info.pc_limit, &mut info.counters.buffers);
+            if let Some(slot) = info.pc_buffer.filter(|&slot| (slot as usize) < usize::BITS as usize) {
+                info.immutable_buffers |= 1usize << slot;
+            }
         }
 
         // Second, place the described resources
@@ -1441,52 +1863,13 @@ impl crate::Device for super::Device {
                         &mut info.argument_array_counts,
                     ) else { continue };
 
-                    let mut target = naga::back::msl::BindTarget::default();
-                    // Bindless path
-                    if entry.count.is_some() {
-                        target.buffer = Some(binding.buffer as _);
-                    } else {
-                        match entry.ty {
-                            wgt::BindingType::Buffer { ty, .. } => {
-                                target.buffer = Some(binding.buffer as _);
-                                if let wgt::BufferBindingType::Storage { read_only } = ty {
-                                    target.mutable = !read_only;
-                                }
-                            }
-                            wgt::BindingType::Sampler { .. } => {
-                                target.sampler =
-                                    Some(naga::back::msl::BindSamplerTarget::Resource(
-                                        info.counters.samplers as _,
-                                    ));
-                            }
-                            wgt::BindingType::Texture { .. } => {
-                                target.texture = Some(info.counters.textures as _);
-                            }
-                            wgt::BindingType::StorageTexture { access, .. } => {
-                                target.texture = Some(info.counters.textures as _);
-                                target.mutable = match access {
-                                    wgt::StorageTextureAccess::ReadOnly => false,
-                                    wgt::StorageTextureAccess::WriteOnly => true,
-                                    wgt::StorageTextureAccess::ReadWrite => true,
-                                    wgt::StorageTextureAccess::Atomic => true,
-                                };
-                            }
-                            wgt::BindingType::AccelerationStructure { .. } => {
-                                target.buffer = Some(binding.buffer as _);
-                            }
-                            wgt::BindingType::ExternalTexture => {
-                                target.external_texture =
-                                    Some(naga::back::msl::BindExternalTextureTarget {
-                                        planes: [
-                                            info.counters.textures as _,
-                                            (info.counters.textures + 1) as _,
-                                            (info.counters.textures + 2) as _,
-                                        ],
-                                        params: binding.buffer as _,
-                                    });
-                            }
-                        }
-                    }
+                    let target = bind_target_for_entry(
+                        entry,
+                        &binding,
+                        info.counters.textures,
+                        info.counters.samplers,
+                        &mut info.immutable_buffers,
+                    );
 
                     let [_, textures, samplers] = binding.slots;
                     info.counters.textures += u32::from(textures);
@@ -1538,6 +1921,7 @@ impl crate::Device for super::Device {
         let total_counters = stage_data.map_ref(|info| info.counters.clone());
 
         let argument_array_counts = stage_data.map_ref(|info| info.argument_array_counts.clone());
+        let immutable_buffers = stage_data.map_ref(|info| info.immutable_buffers);
         let per_stage_map = stage_data.map(|info| naga::back::msl::EntryPointResources {
             immediates_buffer: info
                 .pc_buffer
@@ -1557,6 +1941,7 @@ impl crate::Device for super::Device {
             total_immediates: desc.immediate_size,
             per_stage_map,
             argument_array_counts,
+            immutable_buffers,
         })
     }
 
@@ -1850,6 +2235,7 @@ impl crate::Device for super::Device {
                         source: None,
                         source_bytes: file.len() as u64,
                         num_workgroups,
+                        math_mode: wgt::ShaderMathMode::Fast,
                     }),
                     // This goes unused for passthrough shaders
                     bounds_checks: wgt::ShaderRuntimeChecks::unchecked(),
@@ -1858,10 +2244,11 @@ impl crate::Device for super::Device {
             crate::ShaderInput::Msl {
                 shader: source,
                 num_workgroups,
+                math_mode,
             } => {
                 let flexible = source.contains("[];");
                 let library = if flexible { None } else {
-                    Some(self.compile_passthrough_msl(desc.label, source).map_err(crate::ShaderError::Compilation)?)
+                    Some(self.compile_passthrough_msl(desc.label, source, math_mode).map_err(crate::ShaderError::Compilation)?)
                 };
 
                 Ok(super::ShaderModule {
@@ -1870,6 +2257,7 @@ impl crate::Device for super::Device {
                         source: flexible.then(|| source.to_owned()),
                         source_bytes: source.len() as u64,
                         num_workgroups,
+                        math_mode,
                     }),
                     // This goes unused for passthrough shaders
                     bounds_checks: wgt::ShaderRuntimeChecks::unchecked(),
@@ -1966,44 +2354,10 @@ impl crate::Device for super::Device {
                     ms_info = None;
 
                     // Collect vertex buffer mappings
-                    let mut vertex_buffer_mappings =
-                        Vec::<naga::back::msl::VertexBufferMapping>::new();
-                    for (i, vbl) in vertex_buffers.iter().enumerate() {
-                        let mut attributes = Vec::<naga::back::msl::AttributeMapping>::new();
-                        for attribute in vbl.attributes.iter() {
-                            attributes.push(naga::back::msl::AttributeMapping {
-                                shader_location: attribute.shader_location,
-                                offset: attribute.offset as u32,
-                                format: convert_vertex_format_to_naga(attribute.format),
-                            });
-                        }
-
-                        let mapping = naga::back::msl::VertexBufferMapping {
-                            id: self.shared.private_caps.max_vertex_buffers - 1 - i as u32,
-                            stride: if vbl.array_stride > 0 {
-                                vbl.array_stride.try_into().unwrap()
-                            } else {
-                                vbl.attributes
-                                    .iter()
-                                    .map(|attribute| attribute.offset + attribute.format.size())
-                                    .max()
-                                    .unwrap_or(0)
-                                    .try_into()
-                                    .unwrap()
-                            },
-                            step_mode: match (vbl.array_stride == 0, vbl.step_mode) {
-                                (true, _) => naga::back::msl::VertexBufferStepMode::Constant,
-                                (false, wgt::VertexStepMode::Vertex) => {
-                                    naga::back::msl::VertexBufferStepMode::ByVertex
-                                }
-                                (false, wgt::VertexStepMode::Instance) => {
-                                    naga::back::msl::VertexBufferStepMode::ByInstance
-                                }
-                            },
-                            attributes,
-                        };
-                        vertex_buffer_mappings.push(mapping);
-                    }
+                    let vertex_buffer_mappings = build_vertex_buffer_mappings(
+                        vertex_buffers,
+                        self.shared.private_caps.max_vertex_buffers,
+                    );
 
                     // Setup vertex shader
                     {
@@ -2419,6 +2773,10 @@ impl crate::Device for super::Device {
             )?;
 
             descriptor.setComputeFunction(Some(&cs.function));
+            let wg_threads = cs.wg_size.width * cs.wg_size.height * cs.wg_size.depth;
+            if wg_threads > 0 && wg_threads % 32 == 0 {
+                descriptor.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(true);
+            }
             let units = if desc.stage.entry_point == "path_raygen" {
                 self.pending_materials.current()
             } else { None };
@@ -2440,6 +2798,24 @@ impl crate::Device for super::Device {
             // https://developer.apple.com/documentation/metal/mtlpipelinebufferdescriptor/mutability
             if available!(macos = 10.13, ios = 11.0, tvos = 11.0, visionos = 1.0) {
                 Self::set_buffers_mutability(&descriptor.buffers(), cs.immutable_buffer_mask);
+            }
+            let wg_threads = cs.wg_size.width
+                .saturating_mul(cs.wg_size.height)
+                .saturating_mul(cs.wg_size.depth);
+            if wg_threads > 0 && wg_threads % 64 == 0 {
+                descriptor.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(true);
+            }
+            // Path compute kernels compile as uber-kernels on Apple Silicon; without a
+            // threadgroup-size hint the AGX backend settles at 384 threads/group on Apple8,
+            // costing 5-10% occupancy while >=768 spills. Requesting 512 keeps spills flat
+            // on Apple9 and improves both occupancy and pipeline compile time.
+            if available!(macos = 10.15, ios = 13.0, tvos = 13.0, visionos = 1.0)
+                && self.shared.device.supportsFamily(objc2_metal::MTLGPUFamily::Apple7)
+                && desc.stage.entry_point == "path_raygen"
+                && wg_threads > 0
+                && wg_threads <= 512
+            {
+                descriptor.setMaxTotalThreadsPerThreadgroup(512);
             }
 
             let cs_info = super::PipelineStageInfo {
@@ -2485,52 +2861,35 @@ impl crate::Device for super::Device {
                     )
                 })?;
 
-            let (raw, material_table, material_slots) = if let Some(units) = units.as_ref().filter(|u| !u.is_empty()) {
+            let (raw, material_table, material_slots) = if let Some(units) = units.as_ref().filter(|_| !tables.distinct.is_empty()) {
                 use objc2_metal::{MTLVisibleFunctionTable, MTLVisibleFunctionTableDescriptor};
                 let fail = |message: String| crate::PipelineError::Linkage(wgt::ShaderStages::COMPUTE, message);
                 let mut functions = Vec::new();
                 let start = std::time::Instant::now();
-                let mut cache = self.material_functions.lock();
                 // The table can contain aliases. Install each distinct miss once,
+                // without holding the cache mutex across Metal compilation or linking,
                 // then reconstruct the original slot order for the handles.
                 let (distinct, slots) = (&tables.distinct, &tables.slots);
-                let missing: Vec<_> = distinct.iter().map(|&i| &units[i])
-                    .filter(|(name, _)| !cache.contains_key(name)).collect();
-                let built = missing.len();
-                let jobs = parking_lot::Mutex::new(missing.into_iter());
-                let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4).min(built);
-                let mut new_functions = std::collections::HashMap::new();
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::new();
-                    for _ in 0..workers {
-                        handles.push(scope.spawn(|| {
-                            let mut compiled = Vec::new();
-                            loop {
-                                let Some((name, source)) = jobs.lock().next() else { break };
-                                let function = autoreleasepool(|_| self.material_function(name, source))?;
-                                compiled.push((name.clone(), function));
-                            }
-                            Ok::<_, String>(compiled)
-                        }));
-                    }
-                    for handle in handles {
-                        new_functions.extend(handle.join().expect("material compiler panicked")?);
-                    }
-                    Ok::<_, String>(())
-                }).map_err(fail)?;
-                drop(jobs);
-                let mut link_bytes = cs_source_bytes;
+                let (resolved, built) = self.compile_material_units(units, distinct).map_err(fail)?;
                 for &index in distinct {
-                    let (name, source) = &units[index];
-                    link_bytes = link_bytes.saturating_add(source.len() as u64);
-                    let function = cache.get(name).map(|entry| &entry.raw)
-                        .unwrap_or_else(|| &new_functions[name]);
-                    functions.push(function.clone());
+                    let unit = &units[index];
+                    let key = (unit.name.clone(), unit.math_mode);
+                    functions.push(resolved[&key].clone());
                 }
                 let compiled = start.elapsed();
+                let trace_link = std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some();
                 let additional = NSArray::from_retained_slice(&functions);
-                let linked = compile_admission::service().compile(desc.label, link_bytes, || {
-                    raw.newComputePipelineStateWithAdditionalBinaryFunctions_error(&additional)
+                // Every attached function is already compiled to binary via CompileToBinary.
+                // Charge only the caller source bytes for link admission so linking does not
+                // drain unrelated compiler work in flight.
+                let linked = compile_admission::service().compile(desc.label, cs_source_bytes, || {
+                    let started = trace_link.then(std::time::Instant::now);
+                    let result = raw.newComputePipelineStateWithAdditionalBinaryFunctions_error(&additional);
+                    if let Some(started) = started {
+                        diagnostic!("Metal native material link {:?} functions={} elapsed_ms={:.3} success={}",
+                            desc.label, functions.len(), started.elapsed().as_secs_f64()*1000., result.is_ok());
+                    }
+                    result
                         .map_err(|e| compile_admission::Failure::new(&e, format!("Metal material link: {e}")))
                 }).map_err(fail)?;
                 let descriptor = MTLVisibleFunctionTableDescriptor::new();
@@ -2540,20 +2899,28 @@ impl crate::Device for super::Device {
                     linked.functionHandleWithFunction(function).ok_or_else(|| fail("material handle unavailable".into()))
                 }).collect::<Result<Vec<_>, _>>()?;
                 for (slot, index) in slots.iter().copied().enumerate() {
-                    let handle = &handles[index];
-                    unsafe { table.setFunction_atIndex(Some(handle), slot) };
+                    if let Some(index) = index {
+                        let handle = &handles[index];
+                        unsafe { table.setFunction_atIndex(Some(handle), slot) };
+                    }
                 }
-                if std::env::var_os("VORK_TRACE_PATH_LIBRARIES").is_some() {
+                if trace_link {
                     diagnostic!("Metal material table {} slots, {} distinct functions, {built} newly compiled, compile {:?}, link and table {:?}", slots.len(), functions.len(), compiled, start.elapsed() - compiled);
                 }
                 // Publish only after every fallible link and table operation succeeds.
                 // Each slot keeps its function available to other installations.
-                cache.extend(new_functions.into_iter().map(|(name, raw)| {
-                    (name, super::MaterialFunction { raw, table_slots: 0 })
-                }));
-                let material_slots = units.iter().map(|(name, _)| {
-                    cache.get_mut(name).unwrap().table_slots += 1;
-                    name.clone()
+                let mut cache = self.material_functions.lock();
+                let material_slots = units.iter().filter(|unit| !unit.name.is_empty()).map(|unit| {
+                    let key = (unit.name.clone(), unit.math_mode);
+                    cache
+                        .cached
+                        .entry(key.clone())
+                        .or_insert_with(|| super::MaterialFunction {
+                            raw: resolved[&key].clone(),
+                            table_slots: 0,
+                        })
+                        .table_slots += 1;
+                    key
                 }).collect();
                 (linked, Some(table), material_slots)
             } else if units.is_some() {
@@ -2588,10 +2955,10 @@ impl crate::Device for super::Device {
         if !pipeline.material_slots.is_empty() {
             let mut cache = self.material_functions.lock();
             for name in pipeline.material_slots {
-                let entry = cache.get_mut(&name).unwrap();
+                let entry = cache.cached.get_mut(&name).unwrap();
                 entry.table_slots -= 1;
                 if entry.table_slots == 0 {
-                    cache.remove(&name);
+                    cache.cached.remove(&name);
                 }
             }
         }
@@ -2929,45 +3296,11 @@ impl crate::Device for super::Device {
     }
 
     fn tlas_instance_layout(&self) -> Option<crate::TlasInstanceLayout> {
-        Some(crate::TlasInstanceLayout { stride: core::mem::size_of::<MTLIndirectAccelerationStructureInstanceDescriptor>() as u32, transform: [0,3,6,9,1,4,7,10,2,5,8,11], custom_index: (core::mem::offset_of!(MTLIndirectAccelerationStructureInstanceDescriptor, userID) / 4) as u32, mask: (core::mem::offset_of!(MTLIndirectAccelerationStructureInstanceDescriptor, mask) / 4) as u32, mask_shift: 0, triangle_flags: (core::mem::offset_of!(MTLIndirectAccelerationStructureInstanceDescriptor, options) / 4) as u32, disable_triangle_culling: MTLAccelerationStructureInstanceOptions::DisableTriangleCulling.bits() as u32, force_non_opaque: MTLAccelerationStructureInstanceOptions::NonOpaque.bits() as u32 })
+        Some(tlas_instance_layout())
     }
 
     fn tlas_instance_to_bytes(&self, instance: TlasInstance) -> Vec<u8> {
-        let temp = MTLIndirectAccelerationStructureInstanceDescriptor {
-            transformationMatrix: MTLPackedFloat4x3 {
-                columns: [
-                    MTLPackedFloat3 {
-                        x: instance.transform[0],
-                        y: instance.transform[4],
-                        z: instance.transform[8],
-                    },
-                    MTLPackedFloat3 {
-                        x: instance.transform[1],
-                        y: instance.transform[5],
-                        z: instance.transform[9],
-                    },
-                    MTLPackedFloat3 {
-                        x: instance.transform[2],
-                        y: instance.transform[6],
-                        z: instance.transform[10],
-                    },
-                    MTLPackedFloat3 {
-                        x: instance.transform[3],
-                        y: instance.transform[7],
-                        z: instance.transform[11],
-                    },
-                ],
-            },
-            options: MTLAccelerationStructureInstanceOptions::None,
-            mask: instance.mask as u32,
-            intersectionFunctionTableOffset: 0,
-            userID: instance.custom_data,
-            accelerationStructureID: unsafe { MTLResourceID::from_raw(instance.blas_address) },
-        };
-
-        wgt::bytemuck_wrapper!(unsafe struct Desc(MTLIndirectAccelerationStructureInstanceDescriptor));
-
-        bytemuck::bytes_of(&Desc::wrap(temp)).to_vec()
+        tlas_instance_to_bytes(instance)
     }
 
     fn get_internal_counters(&self) -> wgt::HalCounters {
@@ -2988,25 +3321,47 @@ mod compute_pipeline_tests {
 
     #[test]
     fn material_link_preserves_aliased_slot_order() {
-        let units = ["b", "a", "b", "c", "a"].map(|name| (name.to_owned(), String::new()));
+        let units = ["b", "", "a", "b", "c", "a"].map(|name| MaterialUnit {
+            name: name.to_owned(),
+            source: String::new(),
+            math_mode: wgt::ShaderMathMode::Fast,
+        });
         let (distinct, slots) = material_link_slots(&units);
-        assert_eq!(distinct, [0, 1, 3]);
-        assert_eq!(slots, [0, 1, 0, 2, 1]);
+        assert_eq!(distinct, [0, 2, 4]);
+        assert_eq!(slots, [Some(0), None, Some(1), Some(0), Some(2), Some(1)]);
         for (slot, index) in slots.into_iter().enumerate() {
-            assert_eq!(units[distinct[index]].0, units[slot].0);
+            match index {
+                Some(index) => assert_eq!(units[distinct[index]].name, units[slot].name),
+                None => assert!(units[slot].name.is_empty()),
+            }
         }
+        // Distinct math modes for the same function name never alias.
+        let mixed = [
+            MaterialUnit { name: "m".into(), source: String::new(), math_mode: wgt::ShaderMathMode::Fast },
+            MaterialUnit { name: "m".into(), source: String::new(), math_mode: wgt::ShaderMathMode::Safe },
+        ];
+        let (distinct, slots) = material_link_slots(&mixed);
+        assert_eq!(distinct, [0, 1]);
+        assert_eq!(slots, [Some(0), Some(1)]);
     }
 
     #[test]
     fn failed_caller_releases_scoped_materials() {
         let pending = PendingMaterials::default();
         for entered_hal in [false, true] {
-            let result = pending.with(vec![("material".into(), "source".into())], || {
-                if entered_hal {
-                    assert_eq!(pending.current().unwrap()[0].0, "material");
-                }
-                Err::<(), _>("caller failed")
-            });
+            let result = pending.with(
+                vec![MaterialUnit {
+                    name: "material".into(),
+                    source: "source".into(),
+                    math_mode: wgt::ShaderMathMode::Fast,
+                }],
+                || {
+                    if entered_hal {
+                        assert_eq!(pending.current().unwrap()[0].name, "material");
+                    }
+                    Err::<(), _>("caller failed")
+                },
+            );
             assert!(result.is_err());
             assert!(pending.current().is_none(), "next table-free request inherited a material");
         }
@@ -3033,6 +3388,7 @@ mod compute_pipeline_tests {
                 crate::ShaderInput::Msl {
                     shader: "kernel void path_raygen() {}",
                     num_workgroups: (1, 1, 1),
+                    math_mode: wgt::ShaderMathMode::Fast,
                 },
             )
         }.unwrap();
@@ -3052,22 +3408,38 @@ mod compute_pipeline_tests {
         let bad_caller = unsafe {
             device.create_shader_module(
                 &crate::ShaderModuleDescriptor { label: None, runtime_checks: Default::default() },
-                crate::ShaderInput::Msl { shader: "kernel void another_entry() {}", num_workgroups: (1, 1, 1) },
+                crate::ShaderInput::Msl {
+                    shader: "kernel void another_entry() {}",
+                    num_workgroups: (1, 1, 1),
+                    math_mode: wgt::ShaderMathMode::Fast,
+                },
             )
         }.unwrap();
         let caller_request = crate::ComputePipelineDescriptor {
             stage: crate::ProgrammableStage { module: &bad_caller, ..descriptor.stage.clone() },
             ..descriptor
         };
-        let result = device.with_stage_materials(vec![("unexpected".into(), "#error stale unit".into())],
-            || unsafe { device.create_compute_pipeline(&caller_request) });
+        let result = device.with_stage_materials(
+            vec![MaterialUnit {
+                name: "unexpected".into(),
+                source: "#error stale unit".into(),
+                math_mode: wgt::ShaderMathMode::Fast,
+            }],
+            || unsafe { device.create_compute_pipeline(&caller_request) },
+        );
         assert!(matches!(result, Err(crate::PipelineError::EntryPoint(naga::ShaderStage::Compute))), "{result:?}");
         let plain = unsafe { device.create_compute_pipeline(&descriptor) }.unwrap();
         assert!(plain.material_table.is_none());
         unsafe { device.destroy_compute_pipeline(plain); device.destroy_shader_module(bad_caller); }
 
-        let result = device.with_stage_materials(vec![("broken_material".into(), "#error deliberate material test failure".into())],
-            || unsafe { device.create_compute_pipeline(&descriptor) });
+        let result = device.with_stage_materials(
+            vec![MaterialUnit {
+                name: "broken_material".into(),
+                source: "#error deliberate material test failure".into(),
+                math_mode: wgt::ShaderMathMode::Fast,
+            }],
+            || unsafe { device.create_compute_pipeline(&descriptor) },
+        );
         assert!(matches!(
             result,
             Err(crate::PipelineError::Linkage(stages, ref message))
@@ -3085,6 +3457,270 @@ mod compute_pipeline_tests {
             device.destroy_pipeline_layout(layout);
         }
         assert_eq!(live.read(), before);
+    }
+
+    #[test]
+    fn batched_material_libraries_preserve_pragmas_and_isolate_namespaces() {
+        let bindings = "struct VorkBindings {\n    constant void* b0;\n};\nusing VorkFunction = void(thread void*, thread const VorkBindings*);\n";
+        let unit = |pragma: &str, name: &str, value: u32| {
+            format!(
+                "{pragma}#include <metal_stdlib>\nusing namespace metal;\nstruct Helper {{ uint x; }};\n{bindings}[[visible]] void {name}(thread void* payload, thread const VorkBindings* bindings)\n{{\n    Helper h = {{ {value}u }};\n    *static_cast<thread uint*>(payload) = h.x;\n}}\n"
+            )
+        };
+        let a = unit("", "material_a", 1);
+        let b = unit("", "material_b", 2);
+        // Safe-math units are partitioned by explicit ShaderMathMode even when
+        // a leading comment precedes the pragma or no pragma is present.
+        let c = unit("// leading comment\n#pragma METAL fp math_mode(safe)\n", "material_c", 3);
+        let d = unit("// leading comment\n#pragma METAL fp math_mode(safe)\n", "material_d", 4);
+        let e = unit("", "material_e", 5);
+        let sorted = [
+            ("material_a", a.as_str(), wgt::ShaderMathMode::Fast),
+            ("material_b", b.as_str(), wgt::ShaderMathMode::Fast),
+            ("material_c", c.as_str(), wgt::ShaderMathMode::Safe),
+            ("material_d", d.as_str(), wgt::ShaderMathMode::Safe),
+            ("material_e", e.as_str(), wgt::ShaderMathMode::Safe),
+        ];
+        // Fast-math and safe-math units must never share a batch even with identical pragmas.
+        let batches = plan_material_batches(&sorted, 1);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].iter().map(|&(n, _, _)| n).collect::<Vec<_>>(), vec!["material_a", "material_b"]);
+        assert!(batches[0].iter().all(|&(_, _, m)| m == wgt::ShaderMathMode::Fast));
+        assert_eq!(batches[1].iter().map(|&(n, _, _)| n).collect::<Vec<_>>(), vec!["material_c", "material_d", "material_e"]);
+        assert!(batches[1].iter().all(|&(_, _, m)| m == wgt::ShaderMathMode::Safe));
+
+        let combined_fast = combine_material_batch(&batches[0]).expect("fast batch combines");
+        assert_eq!(combined_fast.matches("#include <metal_stdlib>").count(), 1);
+        assert_eq!(combined_fast.matches("struct VorkBindings {").count(), 1);
+        assert!(combined_fast.contains("namespace vork_batch_0 {"));
+        assert!(combined_fast.contains("namespace vork_batch_1 {"));
+        assert!(combined_fast.contains("[[visible]] void material_a("));
+        assert!(combined_fast.contains("[[visible]] void material_b("));
+
+        let combined_safe = combine_material_batch(&batches[1]).expect("safe batch combines");
+        assert!(combined_safe.contains("[[visible]] void material_c("));
+        assert!(combined_safe.contains("[[visible]] void material_d("));
+        assert!(combined_safe.contains("[[visible]] void material_e("));
+        assert!(combine_material_batch(&[
+            ("material_a", a.as_str(), wgt::ShaderMathMode::Fast),
+            ("material_e", e.as_str(), wgt::ShaderMathMode::Safe),
+        ]).is_none());
+    }
+
+    #[test]
+    fn passthrough_safe_math_policy_applies_without_leading_pragmas() {
+        use objc2_metal::{MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder};
+        autoreleasepool(|_| {
+            let raw = objc2_metal::MTLCreateSystemDefaultDevice().expect("Metal GPU required");
+            let queue = raw.newCommandQueue().expect("Metal command queue required");
+            let device = unsafe { super::super::Device::device_from_raw(raw.clone(), wgt::Features::empty()) };
+            let cases = [
+                "// leading comment before pragma\n#pragma METAL fp math_mode(safe)\n",
+                "\n#pragma METAL fp math_mode(safe)\n",
+                "#define VORK_MARKER 1\n#pragma METAL fp math_mode(safe)\n",
+                "// no pragma at all\n",
+            ];
+            let bind_group_layout = unsafe {
+                device.create_bind_group_layout(&crate::BindGroupLayoutDescriptor {
+                    label: None,
+                    flags: crate::BindGroupLayoutFlags::empty(),
+                    entries: &[
+                        wgt::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgt::ShaderStages::COMPUTE,
+                            ty: wgt::BindingType::Buffer {
+                                ty: wgt::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgt::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgt::ShaderStages::COMPUTE,
+                            ty: wgt::BindingType::Buffer {
+                                ty: wgt::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                    ],
+                })
+            }
+            .unwrap();
+            let pipeline_layout = unsafe {
+                device.create_pipeline_layout(&crate::PipelineLayoutDescriptor {
+                    label: None,
+                    flags: crate::PipelineLayoutFlags::empty(),
+                    bind_group_layouts: &[Some(&bind_group_layout)],
+                    immediate_size: 0,
+                })
+            }
+            .unwrap();
+            let flex_group_layout = unsafe {
+                device.create_bind_group_layout(&crate::BindGroupLayoutDescriptor {
+                    label: None,
+                    flags: crate::BindGroupLayoutFlags::empty(),
+                    entries: &[
+                        wgt::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgt::ShaderStages::COMPUTE,
+                            ty: wgt::BindingType::Buffer {
+                                ty: wgt::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgt::BindGroupLayoutEntry {
+                            binding: 1,
+                            visibility: wgt::ShaderStages::COMPUTE,
+                            ty: wgt::BindingType::Buffer {
+                                ty: wgt::BufferBindingType::Storage { read_only: false },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: None,
+                        },
+                        wgt::BindGroupLayoutEntry {
+                            binding: 2,
+                            visibility: wgt::ShaderStages::COMPUTE,
+                            ty: wgt::BindingType::Buffer {
+                                ty: wgt::BufferBindingType::Storage { read_only: true },
+                                has_dynamic_offset: false,
+                                min_binding_size: None,
+                            },
+                            count: core::num::NonZeroU32::new(1),
+                        },
+                    ],
+                })
+            }
+            .unwrap();
+            let flex_pipeline_layout = unsafe {
+                device.create_pipeline_layout(&crate::PipelineLayoutDescriptor {
+                    label: None,
+                    flags: crate::PipelineLayoutFlags::empty(),
+                    bind_group_layouts: &[Some(&flex_group_layout)],
+                    immediate_size: 0,
+                })
+            }
+            .unwrap();
+
+            let dispatch = |pipeline: &super::super::ComputePipeline| -> (u32, f32) {
+                let input = raw.newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared).unwrap();
+                let output = raw.newBufferWithLength_options(8, MTLResourceOptions::StorageModeShared).unwrap();
+                unsafe {
+                    let ptr = input.contents().cast::<f32>().as_ptr();
+                    ptr.add(0).write(f32::NAN);
+                    ptr.add(1).write(100_000.0_f32);
+                }
+                let cmd = queue.commandBuffer().unwrap();
+                let enc = cmd.computeCommandEncoder().unwrap();
+                enc.setComputePipelineState(&pipeline.raw);
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(&input), 0, 0);
+                    enc.setBuffer_offset_atIndex(Some(&output), 0, 1);
+                }
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: 1, height: 1, depth: 1 },
+                    MTLSize { width: 1, height: 1, depth: 1 },
+                );
+                enc.endEncoding();
+                cmd.commit();
+                cmd.waitUntilCompleted();
+                unsafe {
+                    let out = output.contents().cast::<u32>().as_ptr();
+                    (*out.add(0), f32::from_bits(*out.add(1)))
+                }
+            };
+
+            let run = |prefix: &str, flexible: bool, math_mode: wgt::ShaderMathMode| -> (u32, f32) {
+                let (extra_decl, extra_arg, layout) = if flexible {
+                    (
+                        "struct DummyTable { uint device* handles[]; };\n",
+                        ", DummyTable constant* unused_table [[buffer(2)]]",
+                        &flex_pipeline_layout,
+                    )
+                } else {
+                    ("", "", &pipeline_layout)
+                };
+                let source = format!(
+                    r#"{prefix}#include <metal_stdlib>
+using namespace metal;
+{extra_decl}kernel void check(device const float* input [[buffer(0)]], device uint* out_bits [[buffer(1)]]{extra_arg},
+    uint i [[thread_position_in_grid]]) {{
+    if (i != 0) return;
+    out_bits[0] = uint(isnan(input[0]));
+    out_bits[1] = as_type<uint>(sin(input[1]));
+}}
+"#
+                );
+                let module = unsafe {
+                    device.create_shader_module(
+                        &crate::ShaderModuleDescriptor {
+                            label: Some("safe math policy test"),
+                            runtime_checks: wgt::ShaderRuntimeChecks::unchecked(),
+                        },
+                        crate::ShaderInput::Msl {
+                            shader: &source,
+                            num_workgroups: (1, 1, 1),
+                            math_mode,
+                        },
+                    )
+                }
+                .expect("create passthrough shader module");
+                let pipeline = unsafe {
+                    device.create_compute_pipeline(&crate::ComputePipelineDescriptor {
+                        label: Some("safe math policy pipeline"),
+                        layout,
+                        stage: crate::ProgrammableStage {
+                            module: &module,
+                            entry_point: "check",
+                            constants: &Default::default(),
+                            zero_initialize_workgroup_memory: false,
+                        },
+                        cache: None,
+                    })
+                }
+                .expect("create passthrough compute pipeline");
+                let result = dispatch(&pipeline);
+                unsafe {
+                    device.destroy_compute_pipeline(pipeline);
+                    device.destroy_shader_module(module);
+                }
+                result
+            };
+
+            let expected_sin = 100_000.0_f32.sin();
+            // Sanity check: fast math degrades sin(100000.0f) via fast FP32 library functions.
+            let (_, fast_sin) = run(cases[0], false, wgt::ShaderMathMode::Fast);
+            assert!(
+                (fast_sin - expected_sin).abs() > 1e-3,
+                "expected fast FP32 sin(100000) to diverge from precise sin ({expected_sin}), got {fast_sin}"
+            );
+            // Every prefix variant must preserve NaN and use precise FP32 sin under ShaderMathMode::Safe,
+            // both when compiled eagerly in create_shader_module and lazily for flexible argument tables.
+            for flexible in [false, true] {
+                for prefix in cases {
+                    let (is_nan, safe_sin) = run(prefix, flexible, wgt::ShaderMathMode::Safe);
+                    assert_eq!(
+                        is_nan, 1,
+                        "expected isnan(NaN)==1 under Safe math (flexible={flexible}) for prefix {prefix:?}"
+                    );
+                    assert!(
+                        (safe_sin - expected_sin).abs() < 1e-5,
+                        "expected precise sin(100000) ({expected_sin}) under Safe math (flexible={flexible}) for prefix {prefix:?}, got {safe_sin}"
+                    );
+                }
+            }
+            unsafe {
+                device.destroy_pipeline_layout(flex_pipeline_layout);
+                device.destroy_bind_group_layout(flex_group_layout);
+                device.destroy_pipeline_layout(pipeline_layout);
+                device.destroy_bind_group_layout(bind_group_layout);
+            }
+        });
     }
 }
 

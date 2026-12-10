@@ -1,7 +1,7 @@
-//! `BlendPathPoint` (the TS `PathPoint` mirror) ↔ `flo_curves::SimpleBezierPath`.
+//! Conversion between `BlendPathPoint` and `flo_curves::SimpleBezierPath`.
 //!
-//! Every segment becomes a cubic: flo_curves only knows cubics, and the TS
-//! `PathPoint` shape carries lines / quadratics / SVG arcs as well. The inverse
+//! Every segment becomes a cubic: `flo_curves` only knows cubics, while
+//! `BlendPathPoint` carries lines, quadratics, and SVG arcs as well. The inverse
 //! direction re-detects lines (a cubic whose control points are collinear with
 //! its chord) so that `rect ∪ rect` comes back as `line` points rather than as
 //! degenerate curves.
@@ -23,12 +23,6 @@ pub(crate) type Segment = (Coord2, Coord2, Coord2);
 
 fn lerp(a: (f64, f64), b: (f64, f64), t: f64) -> Coord2 {
     Coord2(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)
-}
-
-pub(super) fn is_elevated_line(p0: Coord2, c1: Coord2, c2: Coord2, p3: Coord2) -> bool {
-    let from = (p0.0, p0.1);
-    let to = (p3.0, p3.1);
-    c1 == lerp(from, to, 1.0 / 3.0) && c2 == lerp(from, to, 2.0 / 3.0)
 }
 
 fn near(a: Coord2, b: Coord2) -> bool {
@@ -158,7 +152,7 @@ pub(crate) fn points_to_subpaths(
                 };
                 let beziers = arc_to_beziers(cursor.0, cursor.1, &params);
                 if beziers.is_empty() {
-                    // Degenerate arc → line to the endpoint (TS does the same).
+                    // Degenerate arc -> line to the endpoint.
                     let from = (cursor.0, cursor.1);
                     let to = (end.0, end.1);
                     segments.push((lerp(from, to, 1.0 / 3.0), lerp(from, to, 2.0 / 3.0), end));
@@ -289,7 +283,7 @@ fn cubic_area_term(p0: Coord2, p1: Coord2, p2: Coord2, p3: Coord2) -> f64 {
 /// Inverse mapping: a solved `SimpleBezierPath` back to `PathPoint`s. Emits a
 /// `Move` for the start anchor, then a `Line` for every collinear cubic and a
 /// `Curve` otherwise. The closing segment is dropped when it is a straight line
-/// back to the start — the TS node carries `closed: true` and supplies it —
+/// back to the start — the path node carries `closed: true` and supplies it —
 /// unless that would leave the ring fewer than three points.
 pub(crate) fn subpath_to_points(path: &SimpleBezierPath, out: &mut Vec<BlendPathPoint>) {
     let (start, segments) = path;
@@ -353,8 +347,8 @@ fn cubic_is_line(p0: Coord2, c1: Coord2, c2: Coord2, p3: Coord2) -> bool {
 
 /// Flatten a solved subpath to a polyline (uniform de Casteljau sampling, the
 /// same 16 segments per curve `flattenPathToPolyline` uses). Used for area /
-/// containment checks: by the tests, and by the pathfinder's face splitting,
-/// which only needs to know which ring nests in which.
+/// containment checks in the tests.
+#[cfg(test)]
 pub(crate) fn flatten_subpath(path: &SimpleBezierPath, per_curve: usize) -> Vec<(f64, f64)> {
     let (start, segments) = path;
     let mut out = vec![(start.0, start.1)];

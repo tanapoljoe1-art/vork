@@ -3,9 +3,8 @@
 use crate::{
     animation,
     buffers::ProgramBuffers,
-    compute::Cursor,
+    compute::{Cursor, instance_shutter::ArchivePose},
     install::{Draw, EvalNode, MeshRoot},
-    rigid_publication::ArchivePose,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -149,6 +148,7 @@ struct Output {
     name: String,
     reader: Arc<Mutex<Playback>>,
     instances: bool,
+    pose_archive: bool,
     columns: BTreeMap<String, Target>,
     count: Option<Target>,
     dims: Option<[u32; 3]>,
@@ -173,6 +173,10 @@ impl Output {
             vork_take::Hold::PastEnd { last } => format!(
                 "after the take ends at {}s, so it holds the last sample. Publish the take with a render.duration \
                  that covers this render", last.as_f64()),
+            vork_take::Hold::MissingTicks { held } => format!(
+                "where the take holds the sample at {}s because it lacks the consecutive simulation ticks needed \
+                 for interpolation. Frame-sampled takes can skip ticks. Republish the producer with \
+                 `vork take publish --ticks` to record every tick", held.as_f64()),
             vork_take::Hold::Unrecorded { held } => format!(
                 "which the take did not record, so it holds the sample at {}s. This output is exact only at its \
                  recorded times, because something other than the simulation changes it between ticks or the take \
@@ -196,13 +200,14 @@ impl Output {
         columns: impl ExactSizeIterator<Item = &'a Array> + Clone,
     ) -> Result<u64> {
         use vork_take::Topology;
-        match (topology, self.dims, &self.indices, self.instances) {
-            (Topology::Grid { dimensions, .. }, Some(dims), None, false) => {
+        match (topology, self.dims, &self.indices, self.instances, self.pose_archive) {
+            (Topology::Grid { dimensions, .. }, Some(dims), None, false, false) => {
                 ensure!(*dimensions == dims, "take grid dimensions differ for {}", self.name);
             }
-            (Topology::Points, None, None, false)
-            | (Topology::Triangles, None, Some(_), false)
-            | (Topology::Instances { .. }, None, None, true) => {}
+            (Topology::Points, None, None, false, false)
+            | (Topology::Triangles, None, Some(_), false, false) => {}
+            (Topology::Instances { .. }, None, None, true, true) if self.count.is_none() => {}
+            (Topology::InstanceRows, None, None, true, false) => {}
             _ => anyhow::bail!("take topology differs for {}", self.name),
         }
         ensure!(
@@ -232,7 +237,7 @@ impl Output {
                     && usize::from(array.components) == target.element.width(),
                 "take type differs for {}", target.name
             );
-            if self.dims.is_some() || self.indices.is_some() || self.instances {
+            if self.dims.is_some() || self.indices.is_some() || (self.instances && self.count.is_none()) {
                 ensure!(live == u64::from(target.capacity), "incomplete take geometry");
             } else {
                 ensure!(live <= u64::from(target.capacity),
@@ -304,7 +309,7 @@ impl Takes {
                 let reader = match readers.entry((path.clone(), generation.to_owned())) {
                     std::collections::btree_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let reader = if opened.held(&path)?.is_some() {
+                        let reader = if opened.has_take(&path)? {
                             let archive = opened.take(&path)?;
                             ensure!(archive.generation() == generation, "take generation mismatch");
                             Playback::Native(archive)
@@ -315,18 +320,36 @@ impl Takes {
                         Arc::clone(entry.insert(Arc::new(Mutex::new(reader))))
                     }
                 };
+                let mut pose_archive = false;
                 {
                     let reader = reader.lock().unwrap();
                     let zero = Germ::point(Time::ZERO.exact());
                     reader.held_time(name, &zero)?;
                     if instances {
                         let Playback::Native(archive) = &*reader else {
-                            anyhow::bail!("rigid instance playback requires a native .vtake archive");
+                            anyhow::bail!("instanced take playback requires a native .vtake archive");
                         };
-                        ensure!(matches!(archive.topology(name, &zero)?, vork_take::Topology::Instances { .. }),
-                            "take output {name:?} does not contain rigid instances");
-                        ensure!(archive.has_column(name, &zero, "turn")?,
-                            "take output {name:?}: this take was published before rigid takes recorded per-tick turn; publish it again");
+                        match archive.topology(name, &zero)? {
+                            vork_take::Topology::InstanceRows => {}
+                            vork_take::Topology::Instances { .. } => {
+                                ensure!(count.is_none(),
+                                    "take output {name:?} contains fixed instanced poses; remove instances.count");
+                                ensure!(archive.has_column(name, &zero, "turn")?,
+                                    "take output {name:?}: this take was published before instanced takes recorded per-tick turn; publish it again");
+                                let has_key = |key: &str| columns.iter().any(|(semantic, _)| *semantic == key);
+                                ensure!(
+                                    ["id", "TRANSLATION", "ROTATION", "POSITION", "turn"].into_iter().all(has_key),
+                                    "take output {name:?} contains instanced poses and requires ids, TRANSLATION, ROTATION, POSITION and turn"
+                                );
+                                for key in ["POSITION", "turn"] {
+                                    let buf = columns.iter().find(|(s, _)| *s == key).unwrap().1;
+                                    ensure!(scene.buffers[buf].element_type == BufferType::Vec3,
+                                        "take output {name:?}: instanced pose attribute {key} requires a vec3 buffer");
+                                }
+                                pose_archive = true;
+                            }
+                            _ => anyhow::bail!("take output {name:?} does not contain instances"),
+                        }
                     }
                 }
                 load_ns += start.elapsed().as_nanos() as u64;
@@ -350,6 +373,7 @@ impl Takes {
                     node_name: mesh.name.clone(),
                     volume: !instances && matches!(g.topology,Topology::Volume),
                     node, name: name.into(), reader, columns, count, dims, indices, instances,
+                    pose_archive,
                     residency: Default::default(),
                 });
                 Ok(())
@@ -363,14 +387,17 @@ impl Takes {
                     .with_context(|| format!("node {:?}, take {}", mesh.name, base.join(file).display()))?;
             }
             if let Some(inst) = instances && let Some(file) = &inst.take {
-                add((file, &inst.generation, &inst.output), inst.take_columns().collect(), None, None, None, true)
+                add((file, &inst.generation, &inst.output), inst.take_columns().collect(), inst.count.as_ref(), None, None, true)
                     .with_context(|| format!("node {:?}, take {}", mesh.name, base.join(file).display()))?;
             }
         }
         let canonical_inputs = scene.compute_materials().any(|(_, material, _)| {
             material.buffer_inputs().any(|(_, buffer)| names.contains(buffer))
-                || material.inputs.values().any(|input| matches!(input, vork_scene::Input::Geometry(binding)
-                    if outputs.iter().any(|o| !o.instances && nodes[o.node].node.name == binding.geometry)))
+                || material.inputs.values().any(|input| match input {
+                    vork_scene::Input::Geometry(binding) => outputs.iter().any(|o| !o.instances && nodes[o.node].node.name == binding.geometry),
+                    vork_scene::Input::Geometries(binding) => binding.geometries.iter().any(|g| outputs.iter().any(|o| !o.instances && nodes[o.node].node.name == *g)),
+                    _ => false,
+                })
         });
         Ok((!outputs.is_empty()).then_some(Self {
             canonical_inputs,
@@ -414,8 +441,36 @@ impl Takes {
 
     pub fn has_destination(&self, name: &str) -> bool { self.names.contains(name) }
 
+    pub fn has_pose_archive(&self, node: usize) -> bool {
+        self.outputs.iter().any(|output| output.node == node && output.pose_archive)
+    }
+
     pub fn varies(&self, names: &BTreeSet<String>) -> bool {
         !self.names.is_disjoint(names)
+    }
+
+    /// Sub-tick elapsed seconds since the held sample for a non-volume take
+    /// driving any buffer in `sources`. Returns `None` if no take drives them.
+    pub fn sub_tick_elapsed(&self, sources: &[String], time: &Request) -> Result<Option<f32>> {
+        let Some(output) = self.outputs.iter().find(|output| {
+            !output.volume
+                && output
+                    .columns
+                    .values()
+                    .chain(output.count.iter())
+                    .any(|target| sources.contains(&target.name))
+        }) else {
+            return Ok(None);
+        };
+        let mut samples = self.animation.samples();
+        self.animation
+            .sample_request_into(time.numeric()?, time, &mut samples)?;
+        let scene = time.exact()?;
+        let Some(at) = self.animation.local_instant(&samples, output.node, &scene) else {
+            return Ok(Some(0.));
+        };
+        let reader = output.reader.lock().unwrap();
+        Ok(Some(reader.elapsed_in_interval(&output.name, &at)?))
     }
 
     pub fn publish_sources(&self, cursor: &mut Cursor) {
@@ -468,7 +523,7 @@ impl Takes {
     }
     /// Stage the certified upper endpoints for this shutter sample. The
     /// held tick stays in the ordinary take destinations and pose history.
-    pub fn rigid_upper(
+    pub fn instance_shutter_upper(
         &self,
         time: &Request,
         enabled: bool,
@@ -484,7 +539,7 @@ impl Takes {
             return Ok(());
         }
         self.visit(time, |output, at| {
-            let Some(pose) = poses.get(&output.node).filter(|_| output.instances) else { return Ok(()); };
+            let Some(pose) = poses.get(&output.node).filter(|_| output.pose_archive) else { return Ok(()); };
             let mut reader = output.reader.lock().unwrap();
             let Playback::Native(reader) = &mut *reader else { unreachable!("native take admitted at install"); };
             let Some((next, weight)) = reader.interval(&output.name, at)? else { return Ok(()); };
@@ -503,7 +558,7 @@ impl Takes {
             }
             let held_ids = reader.read_column(&output.name, at, "id")?;
             let next_ids = reader.read_column(&output.name, &next, "id")?;
-            ensure!(held_ids.1 == next_ids.1, "rigid take {} changed row identities during an advance", output.name);
+            ensure!(held_ids.1 == next_ids.1, "instanced take {} changed row identities during an advance", output.name);
             // The interpolation reads the upper centre and the advance's turn.
             // The placement bridge checks both, as it does for live poses.
             let mut bytes = Vec::with_capacity((1 + pose.rows as usize * 6) * 4);
@@ -515,7 +570,7 @@ impl Takes {
                 output.check_column(&array, &data, next_time)?;
                 bytes.extend_from_slice(&data);
             }
-            let staging = crate::init(device, "rigid take shutter pose", &bytes, wgpu::BufferUsages::COPY_SRC);
+            let staging = crate::init(device, "instanced take shutter pose", &bytes, wgpu::BufferUsages::COPY_SRC);
             encoder.copy_buffer_to_buffer(&staging, 0, upper, pose.weight * 4, bytes.len() as u64);
             self.load_ns.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             Ok(())
@@ -591,6 +646,37 @@ mod tests {
     use vork_take::{Scalar, Topology, Writer};
 
     #[test]
+    fn rigid_tick_gap_warns_how_to_republish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rigid.vtake");
+        let mut writer = Writer::new(dir.path(), "generation".into())?;
+        writer.set_clock("pieces", vork_take::Clock { t0: Time::ZERO, dt: Time::new(1, 60)? })?;
+        let id = Array { scalar: Scalar::U32, components: 1, count: 1, semantic: "id".into() };
+        for tick in [18, 20, 21] {
+            writer.append("pieces", Time::new(tick, 60)?, Topology::Instances { certified: true },
+                &[(id.clone(), &0u32.to_le_bytes())])?;
+        }
+        writer.publish(&path)?;
+        let output = Output {
+            volume: false, node_name: "node".into(), node: 0, name: "pieces".into(),
+            reader: Arc::new(Mutex::new(Playback::open(&path, "generation")?)),
+            instances: true, pose_archive: true, count: None, dims: None, indices: None,
+            residency: Default::default(), columns: BTreeMap::new(),
+        };
+        let reader = output.reader.lock().unwrap();
+        let warnings = crate::warnings::Collector::default();
+        let _scope = warnings.enter();
+        for at in [Time::new(18, 60)?, Time::new(41, 120)?] {
+            output.warn_unfaithful_hold(&reader, &Germ::point(at.exact()))?;
+        }
+        assert!(warnings.snapshot().is_empty());
+        output.warn_unfaithful_hold(&reader, &Germ::point(Time::new(32, 100)?.exact()))?;
+        assert!(warnings.snapshot().iter().any(|w| w.code == "take_sample_held"
+            && w.dropped.contains("--ticks")));
+        Ok(())
+    }
+
+    #[test]
     fn native_point_columns_are_admitted_before_reading_payloads() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("points.vtake");
@@ -617,7 +703,7 @@ mod tests {
         };
         let output = Output {
             volume: false, node_name: "node".into(), node: 0, name: "points".into(),
-            reader: Arc::clone(&reader), instances: false, count: None, dims: None,
+            reader: Arc::clone(&reader), instances: false, pose_archive: false, count: None, dims: None,
             indices: None, residency: Default::default(),
             columns: BTreeMap::from([
                 ("POSITION".into(), target("position", BufferType::Vec3)),
@@ -635,6 +721,99 @@ mod tests {
             let error = output.admit_columns(sample.topology(), sample.columns()).unwrap_err();
             assert!(error.to_string().starts_with(expected), "{error:#}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sub_tick_elapsed_matches_point_take_and_ignores_unrelated_buffers() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("points.vtake");
+        let mut writer = Writer::new(directory.path(), "generation".into())?;
+        let position = Array { scalar: Scalar::F32, components: 3, count: 1, semantic: "POSITION".into() };
+        for tick in [0, 1, 2] {
+            writer.append("points", Time::new(tick, 4)?, Topology::Points, &[(position.clone(), &[0; 12])])?;
+        }
+        writer.publish(&path)?;
+        let target = |name: &str, element| Target { name: name.into(), element, capacity: 1, pages: Vec::new() };
+        let takes = Takes {
+            animation: Arc::new(animation::Plan::default()),
+            outputs: vec![Output {
+                volume: false, node_name: "rain".into(), node: 0, name: "points".into(),
+                reader: Arc::new(Mutex::new(Playback::open(&path, "generation")?)),
+                instances: false, pose_archive: false, count: None, dims: None, indices: None,
+                residency: Default::default(),
+                columns: BTreeMap::from([("POSITION".into(), target("rain_pos", BufferType::Vec3))]),
+            }],
+            names: BTreeSet::from(["rain_pos".into()]),
+            canonical_inputs: false,
+            load_ns: Default::default(),
+        };
+        let owned = ["rain_pos".to_owned()];
+        let foreign = ["other_pos".to_owned()];
+        assert_eq!(takes.sub_tick_elapsed(&foreign, &Request::Numeric(0.125))?, None);
+        assert_eq!(takes.sub_tick_elapsed(&owned, &Request::Numeric(0.0))?, Some(0.0));
+        assert!((takes.sub_tick_elapsed(&owned, &Request::Numeric(0.125))?.unwrap() - 0.125).abs() < 1e-6);
+        assert!((takes.sub_tick_elapsed(&owned, &Request::Numeric(0.375))?.unwrap() - 0.125).abs() < 1e-6);
+        assert_eq!(takes.sub_tick_elapsed(&owned, &Request::Numeric(0.5))?, Some(0.0));
+        assert_eq!(takes.sub_tick_elapsed(&owned, &Request::Numeric(0.75))?, Some(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn instance_rows_admit_fixed_and_counted_columns_without_ids() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("inst.vtake");
+        let mut writer = Writer::new(directory.path(), "generation".into())?;
+        let tr = |count| Array { scalar: Scalar::F32, components: 3, count, semantic: "TRANSLATION".into() };
+        let heat = |count| Array { scalar: Scalar::F32, components: 1, count, semantic: "heat".into() };
+        writer.append("streaks", Time::ZERO, Topology::InstanceRows, &[
+            (tr(2), &[0; 24]),
+            (heat(2), &[0; 8]),
+        ])?;
+        writer.append("streaks", Time::integer(1), Topology::InstanceRows, &[
+            (tr(1), &[0; 12]),
+            (heat(1), &[0; 4]),
+        ])?;
+        writer.append("streaks", Time::integer(2), Topology::InstanceRows, &[
+            (tr(3), &[0; 36]),
+            (heat(3), &[0; 12]),
+        ])?;
+        writer.publish(&path)?;
+
+        let reader = Arc::new(Mutex::new(Playback::open(&path, "generation")?));
+        let target = |name: &str, element, capacity| Target {
+            name: name.into(), element, capacity, pages: Vec::new(),
+        };
+        let make_output = |counted: bool| Output {
+            volume: false, node_name: "streaks".into(), node: 0, name: "streaks".into(),
+            reader: Arc::clone(&reader), instances: true, pose_archive: false,
+            count: counted.then(|| target("count", BufferType::U32, 1)),
+            dims: None, indices: None, residency: Default::default(),
+            columns: BTreeMap::from([
+                ("TRANSLATION".into(), target("t", BufferType::Vec3, 2)),
+                ("heat".into(), target("h", BufferType::F32, 2)),
+            ]),
+        };
+        let fixed = make_output(false);
+        let counted = make_output(true);
+        let mut reader = reader.lock().unwrap();
+        let Playback::Native(reader) = &mut *reader else { unreachable!() };
+        let at = |tick| Germ::point(Time::integer(tick).exact());
+
+        let s0 = reader.sample("streaks", &at(0))?;
+        assert_eq!(fixed.admit_columns(s0.topology(), s0.columns())?, 2);
+        assert_eq!(counted.admit_columns(s0.topology(), s0.columns())?, 2);
+        let err = fixed.admit_columns(&Topology::Instances { certified: true }, s0.columns()).unwrap_err();
+        assert!(err.to_string().contains("take topology differs"), "{err:#}");
+
+        let s1 = reader.sample("streaks", &at(1))?;
+        assert_eq!(counted.admit_columns(s1.topology(), s1.columns())?, 1);
+        let err = fixed.admit_columns(s1.topology(), s1.columns()).unwrap_err();
+        assert!(err.to_string().contains("incomplete take geometry"), "{err:#}");
+
+        let s2 = reader.sample("streaks", &at(2))?;
+        let err = counted.admit_columns(s2.topology(), s2.columns()).unwrap_err();
+        assert!(err.to_string().contains("take count or stride"), "{err:#}");
         Ok(())
     }
 }

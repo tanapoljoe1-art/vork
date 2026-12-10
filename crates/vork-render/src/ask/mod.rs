@@ -50,7 +50,7 @@ impl Question {
         );
         let kinds = [
             "node", "field", "buffer", "image", "asset", "geometry", "grid", "text", "path", "audio",
-            "pixel", "ray", "material",
+            "pixel", "ray", "material", "clip", "view",
         ];
         let found: Vec<_> = kinds
             .into_iter()
@@ -62,7 +62,7 @@ impl Question {
         );
         let kind = found[0];
         ensure!(
-            matches!(kind, "node" | "field" | "buffer" | "image" | "asset" | "audio" | "text" | "path" | "material" | "ray"),
+            matches!(kind, "node" | "field" | "buffer" | "image" | "asset" | "audio" | "text" | "path" | "material" | "ray" | "clip" | "view"),
             "not built yet: {kind} answers"
         );
         ensure!(
@@ -71,6 +71,7 @@ impl Question {
         );
         // A ray is addressed by its geometry, not by a name.
         let ray = (kind == "ray").then(|| ray::Ray::parse(&object[kind])).transpose()?;
+        if kind == "view" { ensure!(object[kind] == "camera", "ask: view must be camera"); }
         let name = if ray.is_some() {
             String::new()
         } else {
@@ -89,6 +90,7 @@ impl Question {
             })
             .transpose()?;
         match (kind, read.as_deref()) {
+            ("clip", None) if name == "info" => {}
             ("node", Some("coverage" | "luminance")) => {
                 bail!("not built yet: node {}", read.as_deref().unwrap())
             }
@@ -97,6 +99,7 @@ impl Question {
             | ("text", Some("size"))
             | ("path", Some("length"))
             | ("field" | "ray", None)
+            | ("view", None | Some("target"))
             | ("buffer", None | Some("count"))
             | ("image" | "asset", Some("info"))
             | ("audio", None | Some("loudness" | "spectrum")) => {}
@@ -107,7 +110,7 @@ impl Question {
             _ => bail!("ask: {kind} has no requested property; see vork help ask"),
         }
         let mut allowed = vec![kind, "read"];
-        if kind != "asset" {
+        if !matches!(kind, "asset" | "clip") {
             allowed.push("at");
         }
         let file = if kind == "audio" {
@@ -310,7 +313,7 @@ impl Reader {
         self.batch(questions(value)?, renderer)
     }
     fn batch(&self, questions: Vec<Question>, renderer: Option<&crate::Renderer>) -> Result<Value> {
-        if !questions.iter().any(|q| matches!(q.kind.as_str(), "asset" | "material")) {
+        if !questions.iter().any(|q| matches!(q.kind.as_str(), "asset" | "material" | "clip")) {
             return self.scene_batch(questions, renderer);
         }
         let files = std::cell::OnceCell::new();
@@ -320,6 +323,15 @@ impl Reader {
         let mut slots = Vec::new();
         for (index, q) in questions.into_iter().enumerate() {
             match q.kind.as_str() {
+                "clip" => {
+                    let render = &self.scene.render;
+                    let count = crate::shot::clip_frame_count(render)?;
+                    answers[index] = json!({
+                        "duration": render.duration, "fps": render.fps, "resolution": render.resolution,
+                        "frame_count": count, "first_frame": 0, "last_frame": count - 1,
+                        "frame_duration": format!("{}/{}", render.fps.denominator(), render.fps.numerator()),
+                    });
+                }
                 "asset" => {
                     if files.get().is_none() {
                         let _ = files.set(asset::Files::new(
@@ -378,9 +390,15 @@ impl Reader {
         }
     }
 
-    /// CPU inputs that hold every terrain in `reads`: the kept ones, decoded
-    /// once per open, with only the terrain they still lack built onto them.
-    fn cpu_scene<'a>(&self, kept: &'a std::cell::RefCell<Option<Built>>, reads: &std::collections::BTreeSet<String>) -> Result<std::cell::Ref<'a, CpuScene>> {
+    /// CPU inputs that hold every terrain in `reads` and animated custom-material
+    /// bindings for `questions`: the kept ones, decoded once per open, with only
+    /// what this batch still lacks built onto them.
+    fn cpu_scene<'a>(
+        &self,
+        kept: &'a std::cell::RefCell<Option<Built>>,
+        reads: &std::collections::BTreeSet<String>,
+        questions: &[Question],
+    ) -> Result<std::cell::Ref<'a, CpuScene>> {
         {
             let mut slot = kept.borrow_mut();
             if slot.is_none() {
@@ -394,6 +412,46 @@ impl Reader {
                 // A partly extended view is never kept.
                 *slot = None;
                 return Err(error);
+            }
+            let mut all_materials = false;
+            let mut needed_materials = std::collections::BTreeSet::new();
+            for question in questions {
+                match question.kind.as_str() {
+                    "field" if matches!(question.name.as_str(), "" | "materials") => {
+                        all_materials = true;
+                        break;
+                    }
+                    "field" => {
+                        if let Some(path) = question.name.strip_prefix("materials.")
+                            && let Some((name, _)) = fields::named(
+                                path,
+                                built.cpu.scene.materials.keys().map(String::as_str),
+                            )
+                        {
+                            needed_materials.insert(name.to_owned());
+                        }
+                    }
+                    "view" if question.read.is_none() => {
+                        for node in &built.cpu.nodes {
+                            if let vork_scene::NodeKind::Camera { material: Some(name), .. } = &node.node.kind {
+                                needed_materials.insert(name.clone());
+                            }
+                        }
+                    }
+                    "node" if question.read.as_deref() == Some("screen") => {
+                        for node in &built.cpu.nodes {
+                            if let vork_scene::NodeKind::Camera { material: Some(name), .. } = &node.node.kind {
+                                needed_materials.insert(name.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if all_materials {
+                built.cpu.bind_materials(None)?;
+            } else if !needed_materials.is_empty() {
+                built.cpu.bind_materials(Some(&needed_materials))?;
             }
         }
         Ok(std::cell::Ref::map(kept.borrow(), |built| &built.as_ref().unwrap().cpu))
@@ -436,13 +494,22 @@ impl Reader {
                 for question in &questions {
                     Self::deferred_reads(&known, question, &mut reads);
                 }
-                answer(&*self.cpu_scene(kept, &reads)?, questions, gpu)
+                let cpu = self.cpu_scene(kept, &reads, &questions)?;
+                answer(&*cpu, questions, gpu)
             }
             ReaderKind::Canvas { audio, worlds } => {
                 ensure!(
                     !questions.iter().any(|q| q.ray.is_some()),
-                    "ask: rays require a 3D scene"
+                    anyhow::anyhow!("ask: rays require a 3D scene")
+                        .context(crate::failure::FailureKind::Requires3dScene)
                 );
+                if let Some(q) = questions
+                    .iter()
+                    .find(|q| !matches!(q.kind.as_str(), "audio" | "image" | "node" | "path" | "text"))
+                {
+                    return Err(anyhow::anyhow!("ask: {} is unavailable on a canvas", q.kind)
+                        .context(crate::failure::FailureKind::Requires3dScene));
+                }
                 let scene = self.resources.as_ref().unwrap_or(&self.scene);
                 let base = &self.base;
                 let opened = &self.opened;
@@ -489,10 +556,15 @@ impl Reader {
                             continue;
                         }
                     }
-                    ensure!(q.read.as_deref() != Some("rig"), "ask: rig reads require a 3D scene");
+                    ensure!(
+                        q.read.as_deref() != Some("rig"),
+                        anyhow::anyhow!("ask: rig reads require a 3D scene")
+                            .context(crate::failure::FailureKind::Requires3dScene)
+                    );
                     ensure!(
                         q.instance.is_none() && q.camera.is_none(),
-                        "ask: canvas nodes have no instance or camera selector"
+                        anyhow::anyhow!("ask: canvas nodes have no instance or camera selector")
+                            .context(crate::failure::FailureKind::Requires3dScene)
                     );
                     let mut values = Vec::with_capacity(q.times.len());
                     for time in &q.times {
@@ -663,6 +735,11 @@ fn answer_at<'a>(
                 }
                 "image" => scene.image_info(&question.name, pose, &request)?,
                 "field" => fields::read(scene, pose, &request, &question.name)?,
+                "view" => match question.read.as_deref() {
+                    None => scene.camera_view(pose)?,
+                    Some("target") => scene.camera_target(pose)?,
+                    _ => unreachable!(),
+                },
                 "ray" => scene.ray(pose, &request, question.ray.as_ref().unwrap())?,
                 other => bail!("not built yet: {other} answers"),
             };

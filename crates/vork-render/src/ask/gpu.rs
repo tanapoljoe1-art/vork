@@ -30,11 +30,11 @@ pub(super) fn admit(scene: &v2::Scene, questions: &[Question]) -> Result<()> {
         );
         // The columns checkpoints keep are the ones a tick leaves; install
         // leaves out the same attempt scratch.
-        if scratch.is_none() { scratch = Some(scene.rigid_attempt_scratch()?); }
+        if scratch.is_none() { scratch = Some(scene.attempt_scratch()?); }
         ensure!(
             !scratch.as_ref().unwrap().contains(name),
-            "ask: buffer {name:?} is rigid solver scratch, reset on every tick attempt, so it holds no value \
-             between ticks; ask the bodies' state buffers (see vork help rigid), or bind it in a material to keep it"
+            "ask: buffer {name:?} is solver scratch, reset on every tick attempt, so it holds no value \
+             between ticks; ask the solver's state buffers (see vork help sim), or bind it in a material to keep it"
         );
         if question.read.is_some() {
             values = values.saturating_add(COUNT_VALUES * question.times.len() as u64);
@@ -350,7 +350,7 @@ mod tests {
                     "NORMAL": {"type": "vec3", "data": [[0, 0, 1], [0, 0, 1], [0, 0, 1]]}}}},
                 "nodes": [{"type": "camera", "name": "camera"},
                     {"type": "mesh", "name": "floor", "geometry": "piece", "translation": [0, -0.25, 0]}]},
-            "options": {"name": "rig", "dt": "1/60", "body": [{"geometry": "piece", "mass": 1, "friction": 0.5,
+            "options": {"name": "rig", "dt": (1.0 / 60.0), "body": [{"geometry": "piece", "mass": 1, "friction": 0.5,
                 "translation": [0, 0.5, 0], "shape": {"type": "sphere", "radius": 0.1}}],
                 "collider": [{"node": "floor", "friction": 0.5, "shape": {"type": "box", "size": [4, 0.5, 4]}}]}
         });
@@ -368,7 +368,7 @@ mod tests {
         let path = directory.path().join("scene.json");
         std::fs::write(&path, serde_json::to_vec(&rigid_drop()?)?)?;
         let scene = std::sync::Arc::new(super::super::evaluation::load(&path)?);
-        let scratch = scene.rigid_attempt_scratch()?;
+        let scratch = scene.attempt_scratch()?;
         assert!(scratch.iter().any(|name| name.ends_with("safe_interval")), "{scratch:?}");
         let state: Vec<String> = scene.simulation.as_ref().unwrap().state.iter()
             .filter(|name| scene.writes_buffer(name)).cloned().collect();
@@ -380,7 +380,7 @@ mod tests {
         assert!(answers.as_array().unwrap().iter().all(|answer| answer["count"].is_u64()), "{answers}");
         for name in state.iter().filter(|name| scratch.contains(*name)) {
             let refused = reader.ask(&json!([{"buffer": name, "read": "count", "at": 0.5}]), Some(&r)).unwrap_err().to_string();
-            assert!(refused.contains("rigid solver scratch"), "{name}: {refused}");
+            assert!(refused.contains("solver scratch"), "{name}: {refused}");
         }
         Ok(())
     }

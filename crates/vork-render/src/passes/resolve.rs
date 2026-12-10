@@ -4,12 +4,15 @@ use crate::*;
 
 pub(crate) struct Resources {
     pub pixels: wgpu::Buffer,
+    pub(crate) accumulation: wgpu::Buffer,
+    pub(crate) noisy_accumulation: Option<wgpu::Buffer>,
     pub(crate) invalid_bitmap: std::ops::Range<u64>,
     pub(crate) output_layout: wgpu::BindGroupLayout,
     pub(crate) display_inputs: Option<wgpu::Buffer>,
     pub(crate) compositor_inputs: crate::compositor::FrameInputs,
     pub nonfinite: wgpu::Buffer,
     pub(crate) display_base: Option<u32>,
+    pub(crate) planes: crate::ring::OutputPlaneLayout,
     pub(crate) denoiser: Option<crate::denoise::Stage>,
     pub(crate) reconstruction: Option<crate::denoise::spatial::Stage>,
 }
@@ -29,7 +32,7 @@ impl Resources {
         reflections: &passes::reflections::Resources,
         ao: &passes::ao::Resources,
         output: &wgpu::Texture,
-        planes: u32,
+        plane_layout: crate::ring::OutputPlaneLayout,
         exposure_samples: u32,
         rays: Option<&crate::rt::FrameRays>,
         path_material: &crate::materials::FrameMaterials,
@@ -42,7 +45,8 @@ impl Resources {
         graph: &crate::graph::Graph,
         dependencies: crate::compositor::Dependencies,
     ) -> Result<(Self, wgpu::BindGroup)> {
-        let needs_source=dependencies.beauty;
+        let planes = plane_layout.total;
+        let needs_source=dependencies.beauty || dependencies.noisy_image;
         let denoiser=denoiser.filter(|_|needs_source);
         let reconstruct=reconstruct && needs_source;
         let resolve_pipeline = &view_desc.output_resolve;
@@ -78,9 +82,8 @@ impl Resources {
         // Resolve stages unassociated scene-linear colour for the display program.
         let pixels = buffer("packed PNG pixels", invalid_bitmap.end,
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
-        let catcher_base=planes.saturating_sub(4 + if !capture {4} else {0});
         // Offline preparation compiled the portable stages during install. Only a draw records transport.
-        if !r.noop() && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,catcher_base,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies)?;}
+        if !r.noop() && graph.runs(crate::graph::Pass::Path) {passes::path::record(s,r,uniform,lights,analytic_light_tree,cluster_config,cluster_lights,objects,rays,path_material,resolved,&targets.aov_values,targets,&targets.catcher,&pixels,plane_layout,(invalid_bitmap.start / 4) as u32,recorder,view_desc,dependencies)?;}
         let accumulation = buffer(
             "linear sample accumulation",
             if needs_source && (exposure_samples > 1 || !compositor.is_empty() || s.has_catchers || denoiser.is_some() || reconstruct) {
@@ -122,7 +125,18 @@ impl Resources {
                 wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             )
         });
-        let reconstruction = reconstruct.then(|| crate::denoise::spatial::Stage::new(r, &accumulation, denoised.as_ref().unwrap(), [w,h], exposure_samples)).transpose()?;
+        let noisy_accumulation = (denoiser.is_some() && dependencies.noisy_image).then(|| {
+            buffer(
+                "raw noisy accumulation",
+                u64::from(w) * u64::from(h) * constants::ACCUMULATION_PIXEL_BYTES,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            )
+        });
+        let reconstruction = reconstruct.then(|| crate::denoise::spatial::Stage::new(
+            r, &accumulation, denoised.as_ref().unwrap(), [w,h], exposure_samples,
+        ));
         let denoiser = denoiser.filter(|_|s.plan.effects.denoise)
             .map(|settings| {
                 let mut stage=crate::denoise::Stage::new(
@@ -152,7 +166,11 @@ impl Resources {
                 r,
                 uniform,
                 targets,
+                &pixels,
+                plane_layout.light_group_base,
+                &view_desc.light_groups.names,
                 &accumulation,
+                noisy_accumulation.as_ref().unwrap_or(&accumulation),
                 compositor,
                 &compositor_inputs,
                 [w, h],
@@ -246,7 +264,7 @@ impl Resources {
             crate::graph::Dispatch::new(resolve_pipeline, resolve_bind.clone(), full).all_targets(),
         );
         let display_inputs = if capture { None } else { s.display_program.frame_inputs(r) };
-        let display_base = (!capture).then_some(planes - 4);
+        let display_base = plane_layout.display_base;
         if !capture {
             let stage = &s.display_program;
             dispatches.push(stage.dispatch(r, uniform, display_inputs.as_ref(), pixels.as_entire_binding(), shader_errors.context("display diagnostics")?, [output_width,output_height]));
@@ -258,7 +276,7 @@ impl Resources {
             true,
             dispatches,
         );
-        Ok((Self { pixels, invalid_bitmap, output_layout:resolve_pipeline.get_bind_group_layout(1), display_inputs, compositor_inputs, denoiser, reconstruction, nonfinite:targets.nonfinite.clone(), display_base }, output_bind))
+        Ok((Self { pixels, accumulation, noisy_accumulation, invalid_bitmap, output_layout:resolve_pipeline.get_bind_group_layout(1), display_inputs, compositor_inputs, denoiser, reconstruction, nonfinite:targets.nonfinite.clone(), display_base, planes: plane_layout }, output_bind))
     }
 }
 

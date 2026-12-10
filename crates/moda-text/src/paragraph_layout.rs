@@ -1,7 +1,5 @@
-//! Paragraph aggregation — ports of `utils/richtext/paragraphLayout.ts`
-//! (`layoutParagraphsToLines`, the measurement-injected shared core) and
-//! `utils/richtext/layoutList.ts` (`layoutListParagraph` — UL-only wrap-width
-//! reduction).
+//! Paragraph layout aggregation: wrapping paragraphs into lines (with list
+//! hanging-indent width reduction) and accumulating total height and max width.
 
 use crate::measure::TextMeasurer;
 use crate::types::{Line, Paragraph};
@@ -16,8 +14,7 @@ pub struct LaidOutParagraph {
     pub list_kind: Option<String>,
     pub list_level: i64,
     pub font_size: f64,
-    /// `paragraphColor` (paragraphLayout.ts:64): runs[0].style.color ??
-    /// baseStyle.color — the bullet-color fallback (Gate 2).
+    /// Bullet-color fallback: `runs[0].style.color` else `base_style.color`.
     pub paragraph_color: Option<String>,
     /// E7.16: the item's number (ol) and its marker style (`crate::list_markers`).
     pub list_index: Option<i64>,
@@ -39,7 +36,7 @@ pub(crate) fn empty_line_height_px<M: TextMeasurer>(para: &Paragraph, measurer: 
         .unwrap_or(16.0 * 1.2)
 }
 
-/// `getParagraphListStyle` (`lists.ts:65-71`).
+/// Return `(kind, level)` when `para` is a `ul` or `ol` list item.
 fn paragraph_list_style(para: &Paragraph) -> Option<(&str, i64)> {
     let meta = para.list_metadata.as_ref()?;
     if meta.kind != "ul" && meta.kind != "ol" {
@@ -48,8 +45,8 @@ fn paragraph_list_style(para: &Paragraph) -> Option<(&str, i64)> {
     Some((meta.kind.as_str(), meta.level))
 }
 
-/// `layoutListParagraph` (`layoutList.ts:6-22`): a list item wraps in the
-/// width its hanging indent leaves (E7.16: numbered items too).
+/// Lay out a list paragraph within the width left after its hanging indent
+/// (both unordered and ordered items).
 fn layout_list_paragraph<M: TextMeasurer>(
     para: &Paragraph,
     max_width_px: f64,
@@ -71,8 +68,7 @@ fn layout_list_paragraph<M: TextMeasurer>(
     layout_paragraph_with_policy(para, available, measurer, word_segmenter, policy)
 }
 
-/// `layoutParagraphsToLines` (`paragraphLayout.ts:30-83`) without a word
-/// segmenter — the MSDF path.
+/// Lay out paragraphs into lines without a word segmenter.
 pub fn layout_paragraphs_to_lines<M: TextMeasurer>(
     paragraphs: &[Paragraph],
     box_width_px: f64,
@@ -88,8 +84,8 @@ pub fn layout_paragraphs_to_lines<M: TextMeasurer>(
     )
 }
 
-/// `layoutParagraphsToLines` with the vector engine's optional word
-/// segmenter threaded through (paragraphLayout.ts:35,52-54).
+/// Lay out paragraphs into lines with an optional word segmenter threaded
+/// through (for scripts like Thai/Khmer/Lao).
 pub fn layout_paragraphs_to_lines_with_segmenter<M: TextMeasurer>(
     paragraphs: &[Paragraph],
     box_width_px: f64,
@@ -149,7 +145,7 @@ pub(crate) fn layout_paragraphs_with<M: TextMeasurer>(
 
     let mut laid_out: Vec<LaidOutParagraph> = Vec::new();
     for para in paragraphs {
-        // paragraphLayout.ts:45-46 — `??` (nullish): runs[0] else baseStyle else defaults
+        // Fallback chain: runs[0] else base_style else defaults.
         let base_font_size = para
             .runs
             .first()
@@ -168,7 +164,7 @@ pub(crate) fn layout_paragraphs_with<M: TextMeasurer>(
         });
         let mut lines = wrap(para, list_indent, base_font_size);
         if lines.is_empty() {
-            // empty paragraph → one synthetic line (paragraphLayout.ts:56-58); box text's lines are whole pixels
+            // Empty paragraph → one synthetic line; box text's lines are whole pixels.
             let lh = base_line_box_px;
             lines = vec![Line {
                 segments: Vec::new(),
@@ -213,7 +209,7 @@ pub(crate) fn layout_paragraphs_with<M: TextMeasurer>(
         });
     }
 
-    // Aggregate the same way the draw paths advance penY (paragraphLayout.ts:69-80)
+    // Aggregate total height and max width the same way the draw paths advance pen_y.
     let mut total_height_px = 0.0;
     let mut max_line_width_px = 0.0f64;
     for (p, lp) in laid_out.iter().enumerate() {

@@ -2,20 +2,16 @@
 [[vk::binding(27,0)]] StructuredBuffer<uint> path_environment_images : register(t17);
 #ifdef VORK_CAMERA_ENVIRONMENT
 export float4 camera_environment_image(uint address,float2 uv) {
-    return environment_image_sample(path_environment_images,uv,
-        uint2(material_words[address],material_words[address+1u]),
-        uint3(material_words[address+2u],material_words[address+3u],material_words[address+4u]),
-        material_words[address+5u]);
+    return environment_image_at(path_environment_images,material_words,address,uv);
 }
 #endif
 // `linked` callers have already applied the light's receiver links themselves: a
 // medium scatter weights each component by its own carrier's groups, so no one
 // receiver set stands for the scattering point.
-float3 path_environment_rgb(float3 direction, uint event, uint groups, float3 origin, bool linked=false,
+float3 path_environment_rgb_only(float3 direction, uint event, uint groups, float3 origin, bool linked=false,
     bool replay_camera_environment=false, float3 replayed_camera_rgb=float3(0.)) {
-    let distant=event==REG_RAY_CAMERA ? camera_distant_lights(frame,lights,direction) : float3(0.);
-    if ((frame.environment_links.x&event)==0u || (event!=REG_RAY_CAMERA && !linked && !light_receives(frame.environment_links.x,frame.environment_links.y,groups))) {return distant;}
-    var radiance=frame.radiance.xyz+distant;
+    if ((frame.environment_links.x&event)==0u || (event!=REG_RAY_CAMERA && !linked && !light_receives(frame.environment_links.x,frame.environment_links.y,groups))) {return float3(0.);}
+    var radiance=frame.radiance.xyz;
     if (frame.environment.x>0.) {
         float3 source;
 #ifdef VORK_CAMERA_ENVIRONMENT
@@ -43,6 +39,11 @@ float3 path_environment_rgb(float3 direction, uint event, uint groups, float3 or
         radiance+=source*frame.environment.x*frame.environment_color.rgb;
     }
     return radiance;
+}
+float3 path_environment_rgb(float3 direction, uint event, uint groups, float3 origin, bool linked=false,
+    bool replay_camera_environment=false, float3 replayed_camera_rgb=float3(0.)) {
+    let distant=event==REG_RAY_CAMERA ? camera_distant_lights(frame,lights,direction) : float3(0.);
+    return distant + path_environment_rgb_only(direction,event,groups,origin,linked,replay_camera_environment,replayed_camera_rgb);
 }
 float3 path_environment(float3 direction, uint event, uint groups, float3 origin=float3(0.), bool linked=false) {
     return path_spectrum(path_environment_rgb(direction,event,groups,origin,linked),true);

@@ -45,6 +45,9 @@ impl Compiler {
     ) -> Result<BTreeMap<String, Vec<(String, String)>>> {
         self.version()?;
         let work = Workspace::new()?;
+        for &(name, body) in KERNEL_MODULES {
+            fs::write(work.0.join(format!("{name}.slang")), body)?;
+        }
         fs::write(work.0.join("help.slang"), source)?;
         let output = compiler_output(
             Command::new(&self.executable)
@@ -232,7 +235,7 @@ pub(super) fn missing_members(directory: &Path, diagnostics: &str) -> Result<Opt
 /// Enum identity annotates reflected fields. An empty layout has nothing to
 /// recover, so its AST is never read.
 pub(super) fn reflect(directory: &Path, inputs: &mut InputLayout) -> Result<()> {
-    if inputs.fields.is_empty() {
+    if !inputs.fields.iter().any(|field| matches!(field.ty, Type::Int | Type::Uint)) {
         return Ok(());
     }
     let mut enums = BTreeMap::<String, Vec<String>>::new();

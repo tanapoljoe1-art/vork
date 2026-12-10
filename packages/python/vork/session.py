@@ -4,13 +4,14 @@ import os
 import subprocess
 import threading
 from functools import partial
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar, Union
 
 from ._call_keys import CALL_KEYS as _CALL_KEYS
-from ._engine import engine as _engine
+from ._engine import engine as _engine, _missing
 
 # The reply field carrying the reuse class (reused, updated, reinstalled, reloaded, replaced or recompiled); named once so a rename is one edit.
 _REUSE_FIELD = 'reuse'
+_SessionT = TypeVar('_SessionT', bound='Session')
 
 
 class SessionError(RuntimeError):
@@ -37,13 +38,23 @@ class Session:
         if gpu_memory_mib is not None:
             args += ['--gpu-memory-mib', str(gpu_memory_mib)]
         try:
-            self._process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                             text=True, encoding='utf-8')
+            process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       text=True, encoding='utf-8')
         except FileNotFoundError:
-            raise RuntimeError(
-                f"vork executable not found: {executable!r}. Add the directory containing "
-                "vork to PATH (for example, export PATH=\"$HOME/.local/bin:$PATH\"), "
-                "or set VORK_BIN to the full path to the vork executable.") from None
+            raise _missing(executable) from None
+        self._init_process(process)
+
+    @classmethod
+    def _from_process(cls: type[_SessionT], process: 'subprocess.Popen[str]') -> _SessionT:
+        """Initialize a Session around an already-open `vork session` process."""
+        session = cls.__new__(cls)
+        session._init_process(process)
+        return session
+
+    def _init_process(self, process: 'subprocess.Popen[str]') -> None:
+        if process.stdin is None or process.stdout is None:
+            raise ValueError('vork session process requires stdin and stdout pipes')
+        self._process = process
         self._lock = threading.Lock()
         self._next = 1
         self._closed = False
@@ -151,8 +162,13 @@ class Session:
             self._process.stdin.write(message)
             self._process.stdin.flush()
             line = self._process.stdout.readline()
-        except (BrokenPipeError, OSError, ValueError):
+        except BrokenPipeError:
             line = ''
+        except (OSError, ValueError) as exc:
+            if self._process.poll() is not None:
+                line = ''
+            else:
+                raise RuntimeError(f"vork session I/O failed during {body['op']}: {exc}") from exc
         if not line:
             code = self._process.poll()
             message = f"vork session ended (exit {code}) before replying to {body['op']}"

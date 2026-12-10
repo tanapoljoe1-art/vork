@@ -10,10 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "packages/python"))
-from vork.cloth import attach
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "bench/rigid/research"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vtake_bytes import column_bytes
 
 VORK = os.environ["VORK_BIN"]
@@ -48,10 +45,32 @@ def scene():
 
 def cloth():
     doc = scene()
-    doc["nodes"].append({"type": "mesh", "name": "cloth", "geometry": "patch", "materials": ["glow"]})
-    attach(doc, "cloth", pins=[0], dt="1/8", iterations=2, acceleration="return float3(0);")
-    prefix = doc["nodes"][-1]["geometry"].removesuffix("mesh")
-    doc["programs"]["release"] = {"schedule": "simulation", "dispatch": 1, "source": """
+    doc["buffers"]["cloth_p"] = deepcopy(doc["buffers"]["vertices"])
+    doc["buffers"]["cloth_v"] = {"type": "vec3", "data": [[0.0, 0.0, 0.0]] * 3}
+    doc["buffers"]["cloth_mass"] = {"type": "f32", "data": [0.0, 1.0, 1.0]}
+    doc["geometry"]["cloth_mesh"] = {
+        "attributes": {"POSITION": "cloth_p"},
+        "indices": "indices",
+    }
+    doc["nodes"].append({"type": "mesh", "name": "cloth", "geometry": "cloth_mesh", "materials": ["glow"]})
+    doc["programs"] = {
+        "step": {
+            "schedule": "simulation",
+            "dispatch": 3,
+            "source": """
+struct Inputs {};
+void compute(ComputeContext c, Inputs inputs) {
+    uint i = c.id.x;
+    if (i >= p_count) return;
+    float3 v = velocity_load(i);
+    if (c.frame > 0) p_store(i, p_load(i) + v * c.dt);
+}
+""",
+        },
+        "release": {
+            "schedule": "simulation",
+            "dispatch": 1,
+            "source": """
 struct Inputs {};
 void compute(ComputeContext c, Inputs inputs) {
     if (c.frame == 3) {
@@ -60,11 +79,25 @@ void compute(ComputeContext c, Inputs inputs) {
         velocity_store(0, float3((mass_load(0) * 32.0) * c.dt, 0., 0.));
     }
 }
-"""}
-    doc["materials"]["release"] = {"program": "release", "inputs": {
-        "mass": {"buffer": prefix + "mass"}, "velocity": {"buffer": prefix + "velocity"},
-    }}
-    doc["simulation"]["steps"].append("release")
+""",
+        },
+    }
+    doc["materials"]["step"] = {
+        "program": "step",
+        "inputs": {"p": {"buffer": "cloth_p"}, "velocity": {"buffer": "cloth_v"}},
+    }
+    doc["materials"]["release"] = {
+        "program": "release",
+        "inputs": {"mass": {"buffer": "cloth_mass"}, "velocity": {"buffer": "cloth_v"}},
+    }
+    doc["simulation"] = {
+        "t0": 0,
+        "dt": "1/8",
+        "seed": 1,
+        "state": ["cloth_p", "cloth_v", "cloth_mass"],
+        "init": ["step"],
+        "steps": ["step", "release"],
+    }
     return doc
 
 

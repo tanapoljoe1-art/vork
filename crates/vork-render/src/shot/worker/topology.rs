@@ -99,7 +99,9 @@ impl Edit {
         replacement.count = mesh.indices.len().try_into()?;
         replacement.vertex_count = mesh.vertices.len().try_into()?;
         replacement.exit_geometry = None;
-        let Some(rays) = rays.prepare_triangles(renderer, &world.draws, &world.materials, index, &replacement, world.ray_history.is_some())? else { return Ok(None) };
+        let keep_ray_history = world.ray_history.is_some()
+            || world.reusable_slot.as_ref().is_some_and(|slot| slot.rays.is_some());
+        let Some(rays) = rays.prepare_triangles(renderer, &world.draws, &world.materials, index, &replacement, keep_ray_history)? else { return Ok(None) };
         Ok(Some(Self { draw: index, replacement, rays, bound_rows, columns: columns.into_iter().map(str::to_owned).collect() }))
     }
 

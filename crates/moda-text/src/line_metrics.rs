@@ -1,13 +1,13 @@
-//! Half-leading baselines — port of `utils/richtext/lineMetrics.ts`.
+//! Half-leading baseline calculation and fallback font metrics.
 
-/// `DEFAULT_ASCENT_FALLBACK_RATIO` (`fontDefaults.ts:18`).
+/// Fallback ascent ratio (fraction of font size) when font metrics are absent.
 pub const DEFAULT_ASCENT_FALLBACK_RATIO: f64 = 0.8;
-/// `DEFAULT_DESCENT_FALLBACK_RATIO` (`fontDefaults.ts:24`).
+/// Fallback descent ratio (fraction of font size) when font metrics are absent.
 pub const DEFAULT_DESCENT_FALLBACK_RATIO: f64 = 0.2;
 
 use crate::types::{InlineStyle, Line};
 
-/// `FontMetricsProvider` (`utils/richtext/types.ts:14`).
+/// Supplies font ascent/descent (and optional cap/x height) for a run's style.
 pub trait FontMetricsProvider {
     fn metrics(&self, style: &InlineStyle) -> (f64, f64); // (ascent, descent)
     /// (cap height, x height) in px — area type's first-baseline options (`crate::area`). Without the font's own
@@ -32,10 +32,9 @@ pub struct BaselineResult {
     pub descent: f64,
 }
 
-/// `computeBaselineForLine` (`lineMetrics.ts:8-24`) +
-/// `computeBaselineForLineWithFallback` (`lineMetrics.ts:33-45`): half-leading
-/// baseline (negative leading allowed), 0.8/0.2-em fallback when the provider
-/// has no metrics for any segment or the style of an empty line.
+/// Compute the half-leading baseline for a line (negative leading allowed),
+/// falling back to 0.8/0.2-em metrics when the provider has no metrics for
+/// any segment or the style of an empty line.
 pub fn compute_baseline_for_line_with_fallback<P: FontMetricsProvider>(
     line: &Line,
     line_height_px: f64,

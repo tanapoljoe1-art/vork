@@ -13,3 +13,6 @@ serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtri
 [features]
 # Exercise both feature graphs without changing Moda's dependencies.
 preserve_order = ["serde_json/preserve_order"]
+
+[dev-dependencies]
+vork-limits = { path = "../vork-limits" }

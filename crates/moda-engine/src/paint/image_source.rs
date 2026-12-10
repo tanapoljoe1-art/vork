@@ -1,20 +1,10 @@
-//! image_source.rs — minimal pattern-texture sourcing for M3b (data URIs).
+//! image_source.rs — pattern-texture sourcing (`data:` URIs + `moda-assets`
+//! delegation for preloaded/external bindings) with placeholder fallback.
 //!
-//! SEAM NOTE (M3b → M3c/M4): the real asset pipeline (HTTP fetch, ICC→sRGB
-//! via moxcms, resvg SVG raster, disk cache, fit/align `imageFillProperties`)
-//! belongs to `moda-assets` (M3c). At M3b time that crate is an empty stub
-//! being built concurrently, so this module implements ONLY what the
-//! patterns/distort-pattern fixture axes need: `data:` URI decode (PNG/JPEG via
-//! the pinned `image` crate) + Chromium-parity premultiply. At integration
-//! (M4) `resolve_pattern_source` should delegate non-data URLs to moda-assets
-//! and keep the placeholder mapping below.
-//!
-//! Placeholder semantics (copy the bug — Q-22,
-//! `WebGPUPathRenderer.ts:212-231, 1232-1454`;
-//! `WebGPUConstants.ts PATH_RENDERER_DEFAULTS`):
+//! Placeholder semantics:
 //! - loading  → 1×1 grey (0.9, 0.9, 0.9), force-tiled, filters/perspective off
 //! - failed   → 1×1 rose (0.85, 0.74, 0.74), same flags
-//! - no src   → 1×1 white fallback, NOT a placeholder (filters still apply)
+//! - no src   → 1×1 white fallback, not a placeholder (filters still apply)
 
 use std::sync::{Arc, OnceLock};
 
@@ -39,11 +29,9 @@ pub enum PatternTextureState {
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// Premultiplied RGBA8 (the browser uploads with
-    /// `copyExternalImageToTexture(..., premultipliedAlpha: true)`). EMPTY when
-    /// `external` is `Some`: the wasm editor lane keeps decoded pixels off the
-    /// heap, so there are no bytes here — the texture is filled from the
-    /// installed `ExternalImageUploader` at bind time.
+    /// Premultiplied RGBA8. EMPTY when `external` is `Some`: GPU-resident
+    /// publications (`DeviceFrame` or `CaptureTexture`) stay on the device and
+    /// never materialize bytes on the CPU heap.
     pub rgba_premultiplied: Arc<Vec<u8>>,
     /// Whether `rgba_premultiplied` holds straight (unassociated) colour instead
     /// (`moda_assets::PreparedImage::straight`): decoded texels kept for an engine that converts them to its
@@ -56,20 +44,68 @@ pub struct DecodedImage {
 impl DecodedImage {
     pub(crate) fn same_pixels(&self, other: &Self) -> bool {
         match (&self.external, &other.external) {
-            (Some(a), Some(b)) => a.key == b.key && a.upload_id == b.upload_id,
+            (Some(a), Some(b)) => a.identity() == b.identity(),
             (None, None) => Arc::ptr_eq(&self.rgba_premultiplied, &other.rgba_premultiplied),
             _ => false,
         }
     }
 }
 
-/// The sampled source and its pixel revision. Device frames retain the published
-/// texture. Browser and registered capture sources resolve their GPU image by key.
+/// A GPU-resident pattern texture source and its pixel revision.
 #[derive(Debug, Clone)]
-pub struct ExternalTextureRef {
-    pub key: String,
-    pub upload_id: u64,
-    pub texture: Option<Arc<wgpu::Texture>>,
+pub enum ExternalTextureRef {
+    /// Immutable device-local footage frame (`AssetEntry::DeviceFrame`).
+    DeviceFrame { key: String, upload_id: u64, texture: Arc<wgpu::Texture> },
+    /// Thread-local `CaptureTexture` publication borrowed directly by `key`.
+    Capture { key: String, upload_id: u64 },
+}
+
+impl ExternalTextureRef {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::DeviceFrame { key, .. } | Self::Capture { key, .. } => key,
+        }
+    }
+
+    pub(crate) fn key_capacity(&self) -> usize {
+        match self {
+            Self::DeviceFrame { key, .. } | Self::Capture { key, .. } => key.capacity(),
+        }
+    }
+
+    pub fn upload_id(&self) -> u64 {
+        match self {
+            Self::DeviceFrame { upload_id, .. } | Self::Capture { upload_id, .. } => *upload_id,
+        }
+    }
+
+    pub fn identity(&self) -> (bool, &str, u64) {
+        match self {
+            Self::DeviceFrame { key, upload_id, .. } => (true, key, *upload_id),
+            Self::Capture { key, upload_id } => (false, key, *upload_id),
+        }
+    }
+
+    pub fn device_frame(&self) -> Option<(u64, &Arc<wgpu::Texture>)> {
+        match self {
+            Self::DeviceFrame { upload_id, texture, .. } => Some((*upload_id, texture)),
+            Self::Capture { .. } => None,
+        }
+    }
+
+    pub fn texture(&self) -> Option<&Arc<wgpu::Texture>> {
+        match self {
+            Self::DeviceFrame { texture, .. } => Some(texture),
+            Self::Capture { .. } => None,
+        }
+    }
+
+    pub fn capture_key(&self) -> Option<&str> {
+        match self {
+            Self::Capture { key, .. } => Some(key),
+            Self::DeviceFrame { .. } => None,
+        }
+    }
 }
 
 /// A resolved pattern texture: either real decoded bytes or a 1×1 placeholder.
@@ -80,10 +116,9 @@ pub struct PatternTexture {
     /// placeholder tag).
     pub key: String,
     pub image: DecodedImage,
-    /// M3c: uploaded / natural texel ratio per axis — the production
-    /// `CachedTexture.scaleFactor`. `fillPatternScale` is divided by this
-    /// at instance packing (`WebGPUPathRenderer.ts:1338-1345`). (1, 1) for
-    /// the inline data-URI fallback path and all placeholders.
+    /// Uploaded / natural texel ratio per axis; `fill_pattern_scale` is divided
+    /// by this at instance packing. `(1.0, 1.0)` for inline data-URI fallbacks
+    /// and placeholders.
     pub scale_factor: (f64, f64),
 }
 
@@ -152,40 +187,30 @@ pub fn resolve_pattern_source(src: Option<&str>) -> PatternTexture {
             }
         };
     }
-    if let Some(rest) = src.strip_prefix("data:") {
-        match decode_data_uri(rest) {
+    if src.starts_with("data:") {
+        match moda_assets::source::decode_data_uri(src)
+            .map_err(|e| e.to_string())
+            .and_then(|(_, bytes)| decode_image_bytes(&bytes))
+        {
             Ok(img) => PatternTexture {
                 state: PatternTextureState::Loaded,
                 key: src.to_string(),
                 image: img,
                 scale_factor: (1.0, 1.0),
             },
-            Err(_) => {
-                moda_assets::report::record(moda_assets::report::RuntimeEvent::PlaceholderBaked {
-                    src: src.to_string(),
-                    state: "failed".into(),
-                });
-                one_by_one(PatternTextureState::Failed, "__failed", FAILED_RGBA)
-            }
+            Err(_) => one_by_one(PatternTextureState::Failed, "__failed", FAILED_RGBA),
         }
     } else {
         // SEAM: store-less fallback — non-data URLs bake the loading
         // placeholder (what an un-arrived texture bakes into a browser
         // export on timeout).
-        moda_assets::report::record(moda_assets::report::RuntimeEvent::PlaceholderBaked {
-            src: src.to_string(),
-            state: "never-prefetched".into(),
-        });
         one_by_one(PatternTextureState::Loading, "__loading", LOADING_RGBA)
     }
 }
 
-/// Map a store-resolved `Loaded` asset to a `PatternTexture`. Heap bytes
-/// (native / SVG / shader) carry pixels; an external (browser-decoded) raster
-/// or live video frame carries only its upload reference — `rgba_premultiplied`
-/// stays empty and the texture is filled from the external uploader at bind time.
-/// Factored out so the image (`resolve_pattern_source`) and video
-/// streaming (`resolve_video_source`) paths share identical texel handling.
+/// Map a store- or capture-resolved `Loaded` asset to a `PatternTexture`. Heap
+/// bytes carry decoded pixels; GPU-resident `DeviceFrame` and `Capture`
+/// publications leave `rgba_premultiplied` empty and carry their GPU reference.
 pub(crate) fn loaded_to_pattern_texture(
     key: &str,
     resolved: moda_assets::engine_seam::ResolvedAsset,
@@ -193,9 +218,13 @@ pub(crate) fn loaded_to_pattern_texture(
     use moda_assets::engine_seam::ResolvedPixels;
     let (rgba_premultiplied, external) = match resolved.pixels {
         ResolvedPixels::Heap(bytes) => (bytes, None),
-        ResolvedPixels::External { key, upload_id, texture } => (
+        ResolvedPixels::DeviceFrame { key, upload_id, texture } => (
             Arc::new(Vec::new()),
-            Some(ExternalTextureRef { key, upload_id, texture }),
+            Some(ExternalTextureRef::DeviceFrame { key, upload_id, texture }),
+        ),
+        ResolvedPixels::Capture { key, upload_id } => (
+            Arc::new(Vec::new()),
+            Some(ExternalTextureRef::Capture { key, upload_id }),
         ),
     };
     PatternTexture {
@@ -210,36 +239,6 @@ pub(crate) fn loaded_to_pattern_texture(
         },
         scale_factor: resolved.scale_factor,
     }
-}
-
-/// Resolve a `'video'` fill's texture: prefer the LIVE streaming frame installed
-/// under the per-node key `video:<nodeId>` (by the VideoPlaybackController),
-/// falling back to the poster URL when none has arrived — the
-/// poster-vs-streaming rule in `docs/roadmap/canvas/video-nodes.md`.
-///
-/// Phase 0 (poster-only) always took the poster arm because the streaming key
-/// was never installed; Phase 1 lights it up. With no live frame this is
-/// byte-identical to `resolve_pattern_source(poster_src)`, so an idle video, a
-/// never-played video, and a static export all still render the poster exactly
-/// as before — which is what keeps the `mutation_replay` plan byte-exact for any
-/// fixture that doesn't install a live frame.
-pub fn resolve_video_source(stream_key: &str, poster_src: Option<&str>) -> PatternTexture {
-    if let Some(resolved) = moda_assets::engine_seam::resolve_streaming_binding(stream_key) {
-        return loaded_to_pattern_texture(stream_key, resolved);
-    }
-    resolve_pattern_source(poster_src)
-}
-
-fn decode_data_uri(rest: &str) -> Result<DecodedImage, String> {
-    // data:[<mediatype>][;base64],<data>
-    let (meta, payload) = rest.split_once(',').ok_or("malformed data URI")?;
-    let bytes = if meta.ends_with(";base64") || meta.contains(";base64;") {
-        base64_decode(payload)?
-    } else {
-        // Percent-decoded text payloads (e.g. data: SVG) are out of M3b scope.
-        return Err("non-base64 data URI".into());
-    };
-    decode_image_bytes(&bytes)
 }
 
 /// Decode PNG/JPEG bytes to premultiplied RGBA8 (sRGB).
@@ -260,50 +259,12 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
 
 pub use moda_assets::decode::premultiply_in_place;
 
-/// Tiny RFC-4648 base64 decoder (standard alphabet, '=' padding, whitespace
-/// tolerated) — avoids a new dependency for fixture data URIs.
-pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    fn val(c: u8) -> Result<u32, String> {
-        match c {
-            b'A'..=b'Z' => Ok((c - b'A') as u32),
-            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err(format!("invalid base64 byte {c}")),
-        }
-    }
-    let mut out = Vec::with_capacity(s.len() / 4 * 3);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for &c in s.as_bytes() {
-        if c.is_ascii_whitespace() || c == b'=' {
-            continue;
-        }
-        acc = (acc << 6) | val(c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The 16×16 PNG data URI used by the patterns/basic-repeat fixtures.
     const FIXTURE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAARElEQVR42mO8Y2TEAANhGqvg7BN5PnC23iOEGiYGEgHtNTAaRd0h6O4tHTcGtR9+ndAg6G7k+BmEfmAhxt3I8TMI/QAA7mAX9A/NHxMAAAAASUVORK5CYII=";
-
-    #[test]
-    fn base64_round_trip() {
-        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
-        assert_eq!(base64_decode("aGVsbG8h").unwrap(), b"hello!");
-        assert_eq!(base64_decode("aA==").unwrap(), b"h");
-        assert!(base64_decode("a-b").is_err());
-    }
 
     #[test]
     fn decodes_fixture_png_data_uri() {
@@ -345,30 +306,20 @@ mod tests {
     }
 
     #[test]
-    fn video_source_falls_back_to_poster_without_a_live_frame() {
-        // No store installed ⇒ no streaming entry for the per-node key, so a
-        // `'video'` fill resolves its poster exactly like a pattern fill (the
-        // P0 poster-only behavior, and the static-export / idle path in P1).
-        // This is the branch that keeps `mutation_replay` byte-exact when no
-        // live frame is fed.
-        let stream_key = "video:node-abc";
-        let via_video = resolve_video_source(stream_key, Some(FIXTURE_PNG));
-        let via_poster = resolve_pattern_source(Some(FIXTURE_PNG));
-        assert_eq!(via_video.state, PatternTextureState::Loaded);
-        assert_eq!(
-            (via_video.image.width, via_video.image.height),
-            (via_poster.image.width, via_poster.image.height)
-        );
-        assert_eq!(
-            &*via_video.image.rgba_premultiplied,
-            &*via_poster.image.rgba_premultiplied
-        );
-        // No poster + no live frame ⇒ the white fallback (filters still apply),
-        // not a placeholder — identical to a pattern fill with no src.
-        assert_eq!(
-            resolve_video_source(stream_key, None).state,
-            PatternTextureState::Fallback
-        );
+    fn resolves_pending_capture_publication_as_capture_ref() {
+        let slot = format!("{}gpu/test-resolve", crate::effects::PIXEL_SINK_SRC_PREFIX);
+        let capture = crate::external_texture::CaptureTexture::pending_as(&slot, [64, 32]);
+        let tex = resolve_pattern_source(Some(&slot));
+        assert_eq!(tex.state, PatternTextureState::Loaded);
+        assert_eq!((tex.image.width, tex.image.height), (64, 32));
+        assert!(tex.image.rgba_premultiplied.is_empty());
+        match tex.image.external.as_ref().expect("capture external ref") {
+            ExternalTextureRef::Capture { key, upload_id } => {
+                assert_eq!(key, &slot);
+                assert_eq!(*upload_id, capture.upload_id);
+            }
+            other => panic!("expected Capture ref, got {other:?}"),
+        }
+        drop(capture);
     }
-
 }

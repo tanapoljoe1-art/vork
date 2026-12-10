@@ -97,6 +97,8 @@ class GeneratedTypes(unittest.TestCase):
     def test_render_options_map_to_cli_flags(self):
         self.assertEqual(render_arguments('shot.json', 'a.png', at=0, set={'resolution': [64, 32]}),
                          ['render', 'shot.json', '--out', 'a.png', '--at', '0', '--set', 'resolution=[64,32]'])
+        self.assertEqual(render_arguments('shot.json', 'a.png', at='1/24'),
+                         ['render', 'shot.json', '--out', 'a.png', '--at', '1/24'])
         for size in ('16x24', '16,24'):
             self.assertEqual(render_arguments('shot.json', 'a.png', set={'resolution': size})[-2:],
                              ['--set', 'resolution=' + size])
@@ -115,6 +117,77 @@ class GeneratedTypes(unittest.TestCase):
                 render_arguments('shot.json', 'frames/', set={key: 1})
         self.assertEqual(render_arguments('shot.json', 'frames/', frame_start=3, frame_end=7),
                          ['render', 'shot.json', '--out', 'frames/', '--frame-start', '3', '--frame-end', '7'])
+
+    def test_at_time_accepts_float_or_rational_string_across_entry_points(self):
+        from typing import Optional, Union
+
+        expected = Optional[Union[float, str]]
+        for fn in (vork.render, render_arguments, vork.Session.render, vork.export_asset):
+            self.assertEqual(get_type_hints(fn)['at'], expected, fn.__qualname__)
+
+    def test_examples_do_not_import_private_vork_modules(self):
+        import ast
+        from pathlib import Path
+
+        examples = Path(__file__).resolve().parents[2] / 'examples'
+        if not examples.is_dir():
+            self.skipTest('examples directory unavailable')
+        offenders = []
+        for path in sorted(examples.rglob('*.py')):
+            tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('vork._'):
+                    offenders.append(f'{path.relative_to(examples)}:{node.lineno}: {node.module}')
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith('vork._'):
+                            offenders.append(f'{path.relative_to(examples)}:{node.lineno}: {alias.name}')
+        self.assertEqual(offenders, [])
+
+    def test_generated_builder_contracts_resolve_and_match_rust_schemas(self):
+        import inspect
+        import json
+        from pathlib import Path
+        import vork.sim.contract as sim_contract
+
+        for value in vars(sim_contract).values():
+            if is_typeddict(value):
+                get_type_hints(value)
+
+        # VolumeSource is a discriminated union, not a widened float | Vector field.
+        self.assertIs(get_type_hints(sim_contract.ScalarVolumeSource)['value'], float)
+        self.assertEqual(get_type_hints(sim_contract.VelocityVolumeSource)['value'], sim_contract.Vector)
+        self.assertNotIn('blend_rate', get_type_hints(sim_contract.ScalarVolumeSource))
+        self.assertIn('blend_rate', get_type_hints(sim_contract.ScalarBlendVolumeSource))
+
+        # RigidCollider omits node-owned placement/motion fields and forbids mass on triangle meshes.
+        primitive_fields = set(get_type_hints(sim_contract.RigidPrimitiveCollider))
+        mesh_fields = set(get_type_hints(sim_contract.RigidMeshCollider))
+        self.assertIn('mass', primitive_fields)
+        self.assertNotIn('mass', mesh_fields)
+        for field in ('translation', 'rotation', 'velocity', 'angular_velocity'):
+            self.assertNotIn(field, primitive_fields)
+            self.assertNotIn(field, mesh_fields)
+        for struct in (
+            sim_contract.RigidBody,
+            sim_contract.RigidFrame,
+        ):
+            self.assertEqual(get_type_hints(struct)['rotation'], sim_contract.Rotation)
+        self.assertIn('euler', get_type_hints(sim_contract.RotationEuler))
+
+        # Per D-024, every simulation builder with dt accepts numeric seconds or rational strings.
+        for struct in (sim_contract.SmokeOptions, sim_contract.RigidOptions, sim_contract.ParticleOptions):
+            self.assertEqual(get_type_hints(struct)['dt'], str | float, struct.__name__)
+
+        # Std helper defaults match the Rust-emitted builders.schema.json.
+        builders = json.loads((Path(__file__).resolve().parent / '../ts/builders.schema.json').read_text())
+        sky_sig = inspect.signature(vork.sky)
+        for key, prop in builders['std']['helpers']['sky']['schema']['properties'].items():
+            self.assertEqual(sky_sig.parameters[key].default, prop['default'], key)
+        env_sig = inspect.signature(vork.environment_image)
+        env_props = builders['std']['helpers']['environment']['schema']['properties']
+        self.assertEqual(env_sig.parameters['threshold'].default, env_props['threshold']['default'])
+        self.assertEqual(env_sig.parameters['fps'].default, env_props['fps']['x-sdk-default'])
 
 
 if __name__ == '__main__':

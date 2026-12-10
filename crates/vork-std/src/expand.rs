@@ -332,8 +332,8 @@ impl<'a> PackedTerrain<'a> {
 /// neither copied nor evaluated and stands as empty geometry. A generator
 /// defines only its own content-named buffers, with no morphs, take or
 /// bindings, so nothing else in the scene depends on what it would build.
-pub(crate) fn expand_drawn(document: &serde_json::Map<String, Value>, base: &Path,
-    nodes: &std::collections::HashSet<&str>) -> Result<Value> {
+pub(crate) fn expand_drawn_with_geometries(document: &serde_json::Map<String, Value>, base: &Path,
+    nodes: &std::collections::HashSet<&str>, extra_geometries: &std::collections::HashSet<&str>) -> Result<Value> {
     fn named<'a>(list: &'a Value, nodes: &std::collections::HashSet<&str>, out: &mut std::collections::HashSet<&'a str>) {
         for node in list.as_array().into_iter().flatten() {
             if node["name"].as_str().is_some_and(|name| nodes.contains(name)) {
@@ -364,7 +364,7 @@ pub(crate) fn expand_drawn(document: &serde_json::Map<String, Value>, base: &Pat
     let mut copy = Value::Object(document.iter().map(|(key, value)| (key.clone(), match (key.as_str(), value) {
         ("nodes", _) => copy_nodes(value, nodes),
         ("geometry", Value::Object(table)) => Value::Object(table.iter().map(|(name, shape)| {
-            let evaluated = drawn.contains(name.as_str()) || !is_generator(shape);
+            let evaluated = drawn.contains(name.as_str()) || extra_geometries.contains(name.as_str()) || !is_generator(shape);
             (name.clone(), if evaluated { shape.clone() } else { unevaluated() })
         }).collect()),
         _ => value.clone(),

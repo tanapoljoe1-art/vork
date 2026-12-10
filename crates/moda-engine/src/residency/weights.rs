@@ -151,7 +151,7 @@ impl Allocations {
                         BodyPaint::Gradient(g) => size_of_val(&**g) + self.gradient_stops(&g.fill_stops) + self.gradient_stops(&g.stroke_stops),
                         BodyPaint::Pattern(p) => size_of_val(&**p) + p.texture.key.capacity()
                             + self.array(&p.texture.image.rgba_premultiplied)
-                            + p.texture.image.external.as_ref().map_or(0, |e| e.key.capacity()),
+                            + p.texture.image.external.as_ref().map_or(0, |e| e.key_capacity()),
                     };
                     node_id.capacity() + size_of_val(&**instance) + payload + self.shared(geometry, |_, g| geometry_heap(g))
                 }

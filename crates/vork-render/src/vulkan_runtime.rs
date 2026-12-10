@@ -13,21 +13,25 @@ pub(crate) fn instance(desc: wgpu::InstanceDescriptor, loss: &crate::failure::Se
         "Vulkan loader unavailable (libvulkan.so.1). Install libvulkan1 (Debian/Ubuntu), vulkan-loader (Fedora), or vulkan-icd-loader (Arch)"
     })?;
     #[cfg(target_os = "windows")]
-    { drop(entry); Ok(wgpu::Instance::new(desc)) }
+    { drop(entry); let _ = loss; Ok(wgpu::Instance::new(desc)) }
     #[cfg(target_os = "linux")]
     nvidia_instance(desc, entry, loss)
 }
 
-/// RADV publishes Mesa's package version in driverInfo, and also encodes it
-/// in driverVersion. conformanceVersion is the Vulkan CTS version.
-pub(crate) fn radv_aco_scratch_wrap(id: vk::DriverId, info: &str, packed: u32) -> bool {
-    if id != vk::DriverId::MESA_RADV {
+/// Mesa lavapipe before 26.2 (upstream 63b89856, "gallivm: don't deref a NULL
+/// buffer descriptor with an empty exec mask") can segfault in Gallivm when
+/// pipelines are created with a `VkPipelineCache` (`sorted_glass_keeps_ray_boundary_identity`).
+/// Lavapipe publishes Mesa's package version in `driverInfo` and encodes it in `driverVersion`.
+pub(crate) fn lavapipe_gallivm_cache_bug(id: vk::DriverId, info: &str, packed: u32) -> bool {
+    if id != vk::DriverId::MESA_LLVMPIPE {
         return false;
     }
     let version = mesa_release(info).unwrap_or_else(|| (
-        vk::api_version_major(packed), vk::api_version_minor(packed), vk::api_version_patch(packed),
+        vk::api_version_major(packed),
+        vk::api_version_minor(packed),
+        vk::api_version_patch(packed),
     ));
-    version < (25, 3, 4)
+    version < (26, 2, 0)
 }
 
 fn mesa_release(info: &str) -> Option<(u32, u32, u32)> {
@@ -39,22 +43,86 @@ fn mesa_release(info: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch[..end].parse().ok()?))
 }
 
+fn physical_device_driver_properties(
+    shared: &wgpu::hal::vulkan::InstanceShared,
+    physical: vk::PhysicalDevice,
+) -> Option<(vk::DriverId, String, u32)> {
+    if shared.instance_api_version() < vk::API_VERSION_1_1 {
+        return None;
+    }
+    let instance = shared.raw_instance();
+    let base = unsafe { instance.get_physical_device_properties(physical) };
+    let has_driver_properties = base.api_version >= vk::API_VERSION_1_2
+        || unsafe { instance.enumerate_device_extension_properties(physical) }
+            .ok()
+            .is_some_and(|exts| exts.iter().any(|ext| {
+                ext.extension_name_as_c_str()
+                    .is_ok_and(|name| name == ash::khr::driver_properties::NAME)
+            }));
+    if !has_driver_properties {
+        return None;
+    }
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    let driver_version = properties.properties.driver_version;
+    let info = driver
+        .driver_info_as_c_str()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    Some((driver.driver_id, info, driver_version))
+}
+
+pub(crate) fn device_has_lavapipe_cache_bug(device: &wgpu::Device) -> bool {
+    let Some(hal) = (unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    physical_device_driver_properties(hal.shared_instance(), hal.raw_physical_device())
+        .is_some_and(|(id, info, packed)| lavapipe_gallivm_cache_bug(id, &info, packed))
+}
+
+pub(crate) fn adapter_has_lavapipe_cache_bug(adapter: &wgpu::Adapter) -> bool {
+    let Some(hal) = (unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }) else {
+        return false;
+    };
+    physical_device_driver_properties(hal.shared_instance(), hal.raw_physical_device())
+        .is_some_and(|(id, info, packed)| lavapipe_gallivm_cache_bug(id, &info, packed))
+}
+
 #[cfg(test)]
 #[test]
-fn radv_aco_scratch_wrap_uses_the_mesa_release() {
-    let radv = vk::DriverId::MESA_RADV;
+fn lavapipe_gallivm_cache_bug_gates_only_affected_mesa_releases() {
+    let lavapipe = vk::DriverId::MESA_LLVMPIPE;
     let old = vk::make_api_version(0, 25, 2, 8);
-    let fixed = vk::make_api_version(0, 25, 3, 4);
-    for info in ["Mesa 24.3.10", "Mesa 25.2.8-0ubuntu0.24.04.1", "Mesa 25.3.0", "Mesa 25.3.3"] {
-        assert!(radv_aco_scratch_wrap(radv, info, fixed), "{info}");
+    let fixed = vk::make_api_version(0, 26, 2, 0);
+    for info in [
+        "Mesa 24.3.10",
+        "Mesa 25.2.8-0ubuntu0.24.04.4 (LLVM 20.1.2)",
+        "Mesa 26.0.8",
+        "Mesa 26.1.9",
+    ] {
+        assert!(lavapipe_gallivm_cache_bug(lavapipe, info, fixed), "{info}");
     }
-    for info in ["Mesa 25.3.4", "Mesa 25.3.4-1", "Mesa 25.3.10", "Mesa 26.0.0", "Mesa 26.1.2 (git-abcdef)"] {
-        assert!(!radv_aco_scratch_wrap(radv, info, old), "{info}");
+    for info in [
+        "Mesa 26.2.0",
+        "Mesa 26.2.0-devel (git-abcdef)",
+        "Mesa 26.2.1",
+        "Mesa 27.0.0",
+    ] {
+        assert!(!lavapipe_gallivm_cache_bug(lavapipe, info, old), "{info}");
     }
-    assert!(radv_aco_scratch_wrap(radv, "?", old));
-    assert!(!radv_aco_scratch_wrap(radv, "?", fixed));
-    for id in [vk::DriverId::AMD_PROPRIETARY, vk::DriverId::NVIDIA_PROPRIETARY, vk::DriverId::MESA_LLVMPIPE] {
-        assert!(!radv_aco_scratch_wrap(id, "Mesa 25.2.8", old), "{id:?}");
+    assert!(lavapipe_gallivm_cache_bug(lavapipe, "?", old));
+    assert!(!lavapipe_gallivm_cache_bug(lavapipe, "?", fixed));
+    assert!(lavapipe_gallivm_cache_bug(lavapipe, "", old));
+    assert!(!lavapipe_gallivm_cache_bug(lavapipe, "", fixed));
+    for id in [
+        vk::DriverId::GOOGLE_SWIFTSHADER,
+        vk::DriverId::MESA_RADV,
+        vk::DriverId::NVIDIA_PROPRIETARY,
+        vk::DriverId::AMD_PROPRIETARY,
+        vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+    ] {
+        assert!(!lavapipe_gallivm_cache_bug(id, "Mesa 25.2.8", old), "{id:?}");
     }
 }
 
@@ -141,7 +209,7 @@ fn supports_direct_loading(entry: &ash::Entry) -> Result<bool> {
 /// The CLI can retry a legacy loader in a fresh process with an EGL manifest.
 /// Return the failed default probe so the retry can report both attempts.
 #[cfg(target_os = "linux")]
-pub fn legacy_vulkan_failure(setup: bool) -> Option<anyhow::Error> {
+pub fn legacy_vulkan_failure() -> Option<anyhow::Error> {
     let entry = unsafe { ash::Entry::load() }.ok()?;
     if supports_direct_loading(&entry).ok()? { return None; }
     let desc = wgpu::InstanceDescriptor {
@@ -156,7 +224,7 @@ pub fn legacy_vulkan_failure(setup: bool) -> Option<anyhow::Error> {
         Ok(selected) => selected,
         Err(error) => return Some(error),
     };
-    legacy_adapter_failure(setup, selected, |requirements| {
+    legacy_adapter_failure(selected, |requirements| {
         let (adapter, _) = pollster::block_on(crate::default_render_adapter(
             &instance, wgpu::Backends::VULKAN, preferred, requirements, &Default::default(),
         ))?;
@@ -166,11 +234,11 @@ pub fn legacy_vulkan_failure(setup: bool) -> Option<anyhow::Error> {
 
 #[cfg(target_os = "linux")]
 fn legacy_adapter_failure(
-    setup: bool, selected: Option<crate::GpuSelection>,
+    selected: Option<crate::GpuSelection>,
     probe: impl FnOnce(crate::AdapterRequirements) -> Result<wgpu::AdapterInfo>,
 ) -> Option<anyhow::Error> {
-    // Discovery checks eligibility for the operation without starting the ray runtime.
-    let requirements = crate::AdapterRequirements::new(setup, wgpu::Features::empty(), selected);
+    // Discovery checks eligibility without starting the ray runtime.
+    let requirements = crate::AdapterRequirements::new(wgpu::Features::empty(), selected);
     let info = match probe(requirements) {
         Ok(info) => info,
         Err(error) => return Some(error),
@@ -369,14 +437,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_egl_retry_keeps_raster_adapter_for_setup() {
+    fn legacy_egl_retry_requires_ray_queries_without_starting_ray_runtime() {
         let info = wgpu::AdapterInfo {
             name: "Vulkan test adapter".into(), vendor: crate::constants::NVIDIA_VENDOR_ID, device: 0,
             device_type: wgpu::DeviceType::DiscreteGpu, device_pci_bus_id: String::new(),
             driver: "NVIDIA".into(), driver_info: String::new(), backend: wgpu::Backend::Vulkan,
             subgroup_min_size: 32, subgroup_max_size: 32, transient_saves_memory: false,
         };
-        let probe = |setup, features| legacy_adapter_failure(setup, None, |requirements| {
+        let probe = |features| legacy_adapter_failure(None, |requirements| {
             requirements.check_driver(&info, features, true, || -> Result<()> {
                 panic!("legacy discovery must leave the ray runtime unrequested")
             })?;
@@ -384,10 +452,9 @@ mod tests {
         });
         let full = wgpu::Features::all();
         let raster = full - wgpu::Features::EXPERIMENTAL_RAY_QUERY;
-        assert!(probe(true, raster).is_none());
-        let error = probe(false, raster).unwrap();
+        let error = probe(raster).unwrap();
         assert!(error.root_cause().to_string().contains("EXPERIMENTAL_RAY_QUERY"), "{error:#}");
-        assert!(probe(false, full).is_none());
+        assert!(probe(full).is_none());
     }
 
     #[test]

@@ -43,6 +43,7 @@ thread_local! {
     pub(super) static PREFERRED_ORDINAL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static RELOCATED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static GROW_ALLOCATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static GROW_PIPELINE_REBUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(super) static GROW_ROLE_ATTEMPTS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(super) static GROW_ALLOCATION_CAP: std::cell::Cell<Option<(&'static str, u64)>> = const { std::cell::Cell::new(None) };
     /// Stand in for a preferred layout too hard to settle in the backtracking budget.

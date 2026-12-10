@@ -8,6 +8,25 @@ use super::*;
 /// The default profile when a render call names none.
 pub const DEFAULT_PROFILE: &str = "std/final";
 
+/// Denoising mode for a render call: off, per-frame OIDN, or cross-frame sequence denoising.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum DenoiseMode {
+    Enabled(bool),
+    Named(DenoisePreset),
+}
+impl Default for DenoiseMode {
+    fn default() -> Self { Self::Enabled(false) }
+}
+impl From<bool> for DenoiseMode {
+    fn from(value: bool) -> Self { Self::Enabled(value) }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoisePreset {
+    Sequence,
+}
+
 /// User intent. Technique controls belong to the renderer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -21,9 +40,9 @@ pub struct RenderSettings {
     #[serde(deserialize_with = "deserialize_samples", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u32")]
     pub samples: Option<std::num::NonZeroU32>,
-    /// Enable optional scene-linear OIDN. Off retains profile-owned reconstruction.
-    #[schemars(extend("x-source" = "vork", "x-help-path" = "settings.denoise", "x-help" = "bool; optional OIDN on/off; off retains profile reconstruction"))]
-    pub denoise: bool,
+    /// Enable optional scene-linear OIDN (`true`), cross-frame sequence denoising (`"sequence"`), or disable (`false`).
+    #[schemars(extend("x-source" = "vork", "x-help-path" = "settings.denoise", "x-help" = "bool|\"sequence\"; optional OIDN on/off or cross-frame sequence denoising; off retains profile reconstruction"))]
+    pub denoise: DenoiseMode,
 }
 
 fn deserialize_samples<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<std::num::NonZeroU32>, D::Error> {
@@ -88,6 +107,12 @@ pub struct PathBounces {
     pub volume: u32,
     #[schemars(range(max = 255))]
     pub transparent: u32,
+}
+
+impl PathBounces {
+    /// Internal per-path safety bound for transparent crossings (cutouts, thin
+    /// transparent sheets, and submerged lower-priority dielectric boundaries).
+    pub const TRANSPARENT_CROSSING_LIMIT: u32 = 64;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -198,7 +223,7 @@ impl Field {
                 ensure!((MIN_RENDER_SAMPLES..=MAX_RENDER_SAMPLES).contains(&samples), "{}", expected());
                 Self::Samples
             }
-            "denoise" => { bool::deserialize(value).context("--set denoise: expected bool")?; Self::Denoise }
+            "denoise" => { DenoiseMode::deserialize(value).context("--set denoise: expected bool or \"sequence\"")?; Self::Denoise }
             "resolution" => Self::resolution(<[u32; 2]>::deserialize(value).context(RESOLUTION)?)?,
             "camera" => Self::Camera(String::deserialize(value).context("--set camera: expected a camera name")?),
             "fps" => {
@@ -229,6 +254,9 @@ impl CallOverrides {
         if key == "camera" && !text.starts_with('"') {
             return Ok(serde_json::Value::String(text.to_owned()));
         }
+        if key == "denoise" && text == "sequence" {
+            return Ok(serde_json::Value::String("sequence".to_owned()));
+        }
         if key == "resolution" && !text.starts_with('[') {
             let mut sizes = text.split(['x', ',']).map(|v| v.trim().parse::<u32>());
             let (Some(Ok(width)), Some(Ok(height)), None) = (sizes.next(), sizes.next(), sizes.next()) else { anyhow::bail!(RESOLUTION) };
@@ -254,13 +282,14 @@ impl CallOverrides {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "../../../test_scene_fixtures.rs"]
+mod test_scene_fixtures;
+
 /// Internal test fixtures force providers without making them authoring settings.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_test_settings(scene: &str, settings: &str) -> serde_json::Result<serde_json::Value> {
-    let mut scene: serde_json::Value = serde_json::from_str(scene)?;
-    let settings: serde_json::Value = serde_json::from_str(settings)?;
-    scene["render"]["settings"] = settings;
-    Ok(scene)
+    test_scene_fixtures::with_test_settings(scene, settings)
 }
 
 /// Resolve internal overrides for diagnostics compiled only with test support.
@@ -275,6 +304,9 @@ pub fn test_settings(base: &Settings, overrides: &serde_json::Map<String, serde_
     value.as_object_mut().unwrap().extend(overrides.clone());
     let mut settings: Settings = serde_json::from_value(value)?;
     settings.fallback = base.fallback;
+    if overrides.contains_key("samples") && let Some(fallback) = &mut settings.fallback {
+        fallback.keep_samples = true;
+    }
     // A provider override on the same integrator retains its profile's internal policy.
     if !overrides.contains_key("integrator") {
         settings.approximate_field_boundaries = base.approximate_field_boundaries;
@@ -289,30 +321,14 @@ pub fn test_settings(base: &Settings, overrides: &serde_json::Map<String, serde_
 /// repo's convention, a scene file plus its sibling `X.profile.json`; returns that profile.
 #[cfg(any(test, feature = "test-support"))]
 pub fn write_authored(path: &Path, scene: &serde_json::Value) -> Result<Option<Profile>> {
-    let mut scene = scene.clone();
-    let settings = scene.get_mut("render").and_then(|r| r.as_object_mut()).and_then(|r| r.remove("settings"));
-    std::fs::write(path, serde_json::to_vec(&scene)?)?;
-    let Some(settings) = settings else { return Ok(None) };
-    let sibling = path.with_file_name(format!("{}.profile.json", path.file_stem().unwrap_or_default().to_string_lossy()));
-    let forced = sibling.with_extension("test-settings.json");
-    std::fs::write(forced, serde_json::to_vec(&settings)?)?;
-    let strategy = if settings["integrator"] == "path" { "std/path" } else { "std/final" };
-    let text = serde_json::to_vec(&serde_json::json!({"version": 1, "base":strategy, "reconstruct":"none"}))?;
-    std::fs::write(&sibling, &text)?;
-    Profile::parse(&sibling.to_string_lossy(), &text).map(Some)
+    test_scene_fixtures::write_authored_with(path, scene, Profile::parse)
 }
 
 /// Testing aid: replace a scene document's integrator settings, keeping its
 /// sample budgets (as an integrator switch did before settings left the scene).
 #[cfg(any(test, feature = "test-support"))]
 pub fn replace_integrator(scene: &mut serde_json::Value, integrator: serde_json::Value) {
-    let settings = &mut scene["render"]["settings"];
-    let kept: serde_json::Map<_, _> = settings.as_object().into_iter().flatten()
-        .filter(|(key, _)| matches!(key.as_str(), "seed" | "samples"))
-        .map(|(key, value)| (key.clone(), value.clone())).collect();
-    let mut replaced = integrator.as_object().cloned().unwrap_or_default();
-    replaced.extend(kept);
-    *settings = replaced.into();
+    test_scene_fixtures::replace_integrator(scene, integrator);
 }
 
 impl Scene {
@@ -324,7 +340,7 @@ impl Scene {
     }
     /// Apply resolved settings and check the scene's requirements against them.
     pub fn apply_settings(&mut self, settings: Settings) -> Result<()> {
-        self.render.settings = settings;
+        self.render_mut().settings = settings;
         self.validate()
     }
 }
@@ -388,6 +404,19 @@ mod tests {
 
         let explicit: Settings = serde_json::from_str(r#"{"filtering":"spatial_gather"}"#).unwrap();
         assert_eq!(explicit.filtering, RasterFiltering::SpatialGather);
+    }
+
+    #[test]
+    fn test_techniques_keep_explicit_samples_on_denoiser_fallback() {
+        let base = Profile::load("std/final").unwrap().resolve(&Default::default()).unwrap();
+        for (overrides, expected) in [
+            (serde_json::json!({"samples": 2}), 2),
+            (serde_json::json!({"seed": 1}), base.undenoised_samples()),
+        ] {
+            let mut settings = test_settings(&base, overrides.as_object().unwrap()).unwrap();
+            settings.without_fast_denoiser();
+            assert_eq!(settings.samples, expected);
+        }
     }
 
     #[test]
@@ -460,13 +489,47 @@ mod tests {
             ("path", serde_json::json!({"bounces":{"total":2}}), "secondary.bounces"),
             ("settings", serde_json::json!({"denoise":false}), "reconstruct"),
             ("raster", serde_json::json!({"filtering":"whole_image_oidn"}), "reconstruct=auto"),
-            ("clay", serde_json::json!({"lighting":{"studio":{}}}), "fragment=std/studio"),
+            ("clay", serde_json::json!({"lighting":{"studio":{"ambient":0.2}}}), "fragment=std/studio"),
             ("resolution", serde_json::json!([16,16]), "render.resolution"),
         ] {
             let mut file = serde_json::json!({"version":1,"base":"std/final"});
             file[field]=value;
             let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap()).unwrap_err();
             assert!(error.to_string().contains(replacement), "{error}");
+        }
+    }
+
+    #[test]
+    fn profile_files_point_call_override_keys_to_their_destinations() {
+        for &key in CallOverrides::KEYS {
+            let (value, expected): (serde_json::Value, &[&str]) = match key {
+                "resolution" => (serde_json::json!([1920, 1080]), &["render.resolution", "--set resolution"]),
+                "fps" => (serde_json::json!(24), &["render.fps", "--set fps"]),
+                "camera" => (serde_json::json!("main"), &["render.camera", "--set camera"]),
+                "samples" => (serde_json::json!(16), &["sampling.samples", "--set samples"]),
+                "seed" => (serde_json::json!(42), &["sampling.seed", "--set seed"]),
+                "denoise" => (serde_json::json!("sequence"), &["reconstruct", "sequence", "--set denoise"]),
+                other => panic!("unexpected CallOverrides key {other}"),
+            };
+            let mut file = serde_json::json!({"version": 1, "base": "std/final"});
+            file[key] = value;
+            let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("remove this field"), "{key}: {error}");
+            for needle in expected {
+                assert!(error.contains(needle), "{key}: missing {needle:?} in {error}");
+            }
+        }
+        for file in [
+            serde_json::json!({"version": 1, "base": "std/final", "denoise": {"sequence": true}}),
+            serde_json::json!({"version": 1, "base": "std/final", "sampling": {"denoise": "sequence"}}),
+            serde_json::json!({"version": 1, "base": "std/final", "settings": {"denoise": false}}),
+        ] {
+            let error = Profile::parse("custom", &serde_json::to_vec(&file).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("reconstruct") && error.contains("sequence"), "{error}");
         }
     }
 
@@ -630,9 +693,12 @@ mod tests {
         let settings = profile.resolve(&Default::default()).unwrap();
         let path = settings.integrator.path().unwrap();
         let q = path.quality;
-        assert!(!q.caustics.photon);
+        assert!(q.caustics.photon);
         let b = q.bounces;
-        assert_eq!([b.total,b.diffuse,b.glossy,b.transmission,b.volume,b.transparent], [12,4,4,12,12,8]);
+        assert_eq!(
+            [b.total, b.diffuse, b.glossy, b.transmission, b.volume, b.transparent],
+            [12, 4, 4, 12, 12, PathBounces::TRANSPARENT_CROSSING_LIMIT],
+        );
         assert_eq!([q.sample_clamp.direct.to_bits(),q.sample_clamp.indirect.to_bits()], [0,0x41200000]);
         assert_eq!([q.adaptive.noise_threshold.to_bits(),q.light_sampling_threshold.to_bits()], [0x3c23d70a;2]);
         assert!(q.caustics.reflective && q.caustics.refractive && q.adaptive.enabled);
@@ -917,6 +983,43 @@ mod tests {
         scene.apply_settings(path.resolve(&intent.settings).unwrap()).unwrap();
         assert_eq!(scene.render.settings.seed,42);
     }
+    #[test]
+    fn denoise_sequence_setting_resolves_for_call_and_profile() {
+        for input in ["denoise=sequence", r#"denoise="sequence""#] {
+            let (k, v) = CallOverrides::parse(input).unwrap();
+            assert_eq!((k.as_str(), v), ("denoise", serde_json::json!("sequence")));
+        }
+        assert!(CallOverrides::parse("denoise=temporal").is_err());
+        let call = CallOverrides::resolve([("denoise".into(), serde_json::json!("sequence"))]).unwrap();
+        for name in ["std/path", "std/final"] {
+            let settings = Profile::load(name).unwrap().resolve(&call.settings).unwrap();
+            assert_eq!(settings.integrator.denoiser(), Some(&Denoiser { sequence: true }), "{name}");
+            assert_eq!(settings.explicit_denoise, Some(true), "{name}");
+            assert_eq!(settings.fallback, None, "{name}");
+        }
+        let profile = Profile::parse("seq.json", br#"{"version":1,"base":"std/path","reconstruct":"sequence"}"#).unwrap();
+        let settings = profile.resolve(&Default::default()).unwrap();
+        assert_eq!(settings.integrator.denoiser(), Some(&Denoiser { sequence: true }));
+    }
+
+    #[test]
+    fn non_object_secondary_lobes_report_expected_bounces_shape() {
+        for lobe in ["diffuse", "glossy", "transmission"] {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "base": "std/path",
+                "secondary": { (lobe): 4 }
+            }))
+            .unwrap();
+            let error = Profile::parse("custom", &bytes).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("secondary.{lobe} must be an object"))
+                    && error.contains(r#"{"bounces": 4}"#),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn scene_files_carry_no_settings() {
         for text in [r#"{"version":2,"nodes":[{"type":"camera"}],"render":{"settings":{"seed":4}}}"#,

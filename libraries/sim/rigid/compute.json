@@ -8,6 +8,56 @@
     }
   ],
   "buffers": {
+    "motion_range": {"type":"uvec2","dims":[4,1,1]},
+    "motion_keys": {"type":"vec4","dims":[4,1,1]},
+    "pin_horizon": {"type":"u32","dims":[4,1,1]},
+    "impact_latch": {"type":"u32","dims":[1,1,1]},
+    "cached_latch": {"type":"u32","dims":[1,1,1]},
+    "joint_kind": {"type":"u32","dims":[1,1,1]},
+    "joint_flags": {"type":"u32","dims":[1,1,1]},
+    "joint_endpoint": {"type":"u32","dims":[2,1,1]},
+    "joint_broken": {"type":"u32","dims":[1,1,1]},
+    "joint_history": {"type":"u32","dims":[1,1,1]},
+    "joint_seed": {"type":"u32","dims":[1,1,1]},
+    "joint_angle": {"type":"f32","dims":[1,1,1]},
+    "joint_next_angle": {"type":"f32","dims":[1,1,1]},
+    "joint_limits": {"type":"vec4","dims":[1,1,1]},
+    "joint_dof_limits": {"type":"vec2","dims":[6,1,1]},
+    "joint_dof_spring": {"type":"vec4","dims":[6,1,1]},
+    "support_velocity": {"type":"vec3","dims":[1,1,1]},
+    "support_spin": {"type":"vec3","dims":[1,1,1]},
+    "joint_iter_linear": {"type":"vec3","dims":[1,1,1]},
+    "joint_iter_angular": {"type":"vec3","dims":[1,1,1]},
+    "joint_spring_linear": {"type":"vec3","dims":[1,1,1]},
+    "joint_spring_angular": {"type":"vec3","dims":[1,1,1]},
+    "joint_spring_support_linear": {"type":"vec3","dims":[1,1,1]},
+    "joint_spring_support_angular": {"type":"vec3","dims":[1,1,1]},
+    "joint_reaction": {"type":"vec3","dims":[1,1,1]},
+    "joint_support_linear": {"type":"vec3","dims":[1,1,1]},
+    "joint_support_angular": {"type":"vec3","dims":[1,1,1]},
+    "joint_couple": {"type":"vec3","dims":[1,1,1]},
+    "joint_translation": {"type":"vec3","dims":[2,1,1]},
+    "joint_rotation": {"type":"vec4","dims":[2,1,1]},
+    "glue_parent": {"type":"u32","dims":[4,1,1]},
+    "glue_anchor": {"type":"u32","dims":[4,1,1]},
+    "glue_count": {"type":"u32","dims":[4,1,1]},
+    "glue_com": {"type":"vec4","dims":[4,1,1]},
+    "glue_rest_com": {"type":"vec4","dims":[4,1,1]},
+    "glue_vcom": {"type":"vec4","dims":[4,1,1]},
+    "glue_wcom": {"type":"vec4","dims":[4,1,1]},
+    "glue_phys_vcom": {"type":"vec4","dims":[4,1,1]},
+    "glue_phys_wcom": {"type":"vec4","dims":[4,1,1]},
+    "glue_rest_pos": {"type":"vec3","dims":[4,1,1]},
+    "glue_rest_rot": {"type":"vec4","dims":[4,1,1]},
+    "load_count": {"type":"u32","dims":[1,1,1]},
+    "load_link": {"type":"uvec2","dims":[1,1,1]},
+    "load_span": {"type":"vec2","dims":[1,1,1]},
+    "load_linear": {"type":"vec3","dims":[1,1,1]},
+    "load_angular": {"type":"vec3","dims":[1,1,1]},
+    "event_count": {"type":"u32","dims":[1,1,1]},
+    "event_epoch": {"type":"u32","dims":[4,1,1]},
+    "event_words": {"type":"uvec4","dims":[5,1,1]},
+    "impact_onset": {"type":"u32","dims":[1,1,1]},
     "cached_constraint_count": {"type":"u32","dims":[4,1,1]},
     "corner_ring": {"type":"u32","dims":[1,1,1]},
     "support_rotation": {"type":"vec4","dims":[4,1,1]},
@@ -15,6 +65,9 @@
     "support_moment": {"type":"vec3","dims":[4,1,1]},
     "capacities": {"type":"u32","data":[1,8],"dims":[2,1,1]},
     "tick_velocity": {"type":"vec3","dims":[1,1,1]},
+    "physical_velocity": {"type":"vec3","dims":[1,1,1]},
+    "physical_spin": {"type":"vec3","dims":[1,1,1]},
+    "has_push": {"type":"u32","dims":[1,1,1]},
     "tick_changed": {"type":"u32","dims":[1,1,1]},
     "tube_lower": {"type":"vec3","dims":[1,1,1]},
     "tube_upper": {"type":"vec3","dims":[1,1,1]},
@@ -257,7 +310,15 @@
       ]
     },
     "colour_claims": {"type":"u32","dims":[128,1,1]},
-    "dense_counts": {"type":"u32","dims":[33,1,1]},
+    "dense_impact": {"type":"u32","dims":[4,1,1]},
+    "dense_counts": {"type":"u32","dims":[104,1,1]},
+    "dense_dispatch": {"type":"u32","dims":[318,1,1]},
+    "dense_roots": {"type":"u32","dims":[8,1,1]},
+    "dense_pairs": {"type":"u32","dims":[4,1,1]},
+    "clock_scratch": {"type":"u32","dims":[8,1,1]},
+    "scan_blocks": {"type":"u32","dims":[4,1,1]},
+    "scan_super": {"type":"u32","dims":[4,1,1]},
+    "radix_hist": {"type":"u32","dims":[4112,1,1]},
     "colour_sizes": {
       "type": "u32",
       "dims": [4, 1, 1]
@@ -354,7 +415,7 @@
         1
       ]
     },
-    "face_normal": {
+    "box_half": {
       "type": "vec3",
       "dims": [
         4,
@@ -388,14 +449,6 @@
     },
     "feature_b": {
       "type": "u32",
-      "dims": [
-        4,
-        1,
-        1
-      ]
-    },
-    "vertex": {
-      "type": "vec3",
       "dims": [
         4,
         1,
@@ -517,6 +570,14 @@
       ]
     },
     "island_rest": {
+      "type": "u32",
+      "dims": [
+        4,
+        1,
+        1
+      ]
+    },
+    "sleep_root": {
       "type": "u32",
       "dims": [
         4,
@@ -667,6 +728,10 @@
     "member_rows": {"type":"u32","dims":[4,1,1]},
     "member_index": {"type":"u32","dims":[4,1,1]},
     "graph_cache": {"type":"u32","dims":[2,1,1]},
+    "bounds_grew": {"type":"u32","data":[0]},
+    "sat_queue": {"type":"u32","dims":[4,1,1]},
+    "sat_queue_count": {"type":"u32","data":[0]},
+    "pair_scratch": {"type":"u32","dims":[4,1,1]},
     "cached_count": {
       "type": "u32",
       "dims": [
@@ -755,8 +820,9 @@
         1
       ]
     },
+    "impact_impulse": {"type":"vec4","dims":[4,1,1]},
     "target_speed": {
-      "type": "f32",
+      "type": "vec2",
       "dims": [
         4,
         1,
@@ -831,6 +897,14 @@
         1,
         1
       ]
+    },
+    "shape_kind": {
+      "type": "u32",
+      "dims": [4, 1, 1]
+    },
+    "shape_params": {
+      "type": "vec2",
+      "dims": [4, 1, 1]
     },
     "local_max": {
       "type": "vec3",
@@ -936,6 +1010,7 @@
         1
       ]
     },
+    "mesh_edge_info": {"type":"vec4","dims":[1,1,1]},
     "inradius": {
       "type": "f32",
       "dims": [
@@ -947,6 +1022,8 @@
     "ccd_status": {"type": "u32", "dims": [10, 1, 1], "data": [4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 0, 4294967295, 0]}
   },
   "programs": {
+    "end_episodes": {"program":"sim/rigid_end_episodes","dispatch":64,"schedule":"simulation"},
+    "joint_load": {"program":"sim/rigid_joint_load","dispatch":1,"schedule":"simulation"},
     "advance_limit": {"program":"sim/rigid_advance_limit","dispatch":1,"schedule":"simulation"},
     "advance_pose": {
       "program": "sim/rigid_advance_pose",
@@ -968,6 +1045,11 @@
     },
     "convex_axes": {
       "program": "sim/rigid_convex_axes",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
+    "convex_axes_sat": {
+      "program": "sim/rigid_convex_axes_sat",
       "dispatch": 1,
       "schedule": "simulation"
     },
@@ -1031,6 +1113,11 @@
       "dispatch": 1,
       "schedule": "simulation"
     },
+    "analytic_contact": {
+      "program": "sim/rigid_analytic_contact",
+      "dispatch": 1,
+      "schedule": "simulation"
+    },
     "swept_bounds": {
       "program": "sim/rigid_swept_bounds",
       "dispatch": 1,
@@ -1056,6 +1143,11 @@
       "schedule": "simulation",
       "dispatch": 1
     },
+    "glue_rigid": {
+      "program": "sim/rigid_glue_rigid",
+      "schedule": "simulation",
+      "dispatch": 1
+    },
     "clock": {
       "program": "sim/rigid_clock",
       "schedule": "simulation",
@@ -1073,9 +1165,84 @@
     }
   },
   "materials": {
+    "end_episodes": {"program":"end_episodes","inputs": {
+        "pair_lanes": 64,
+        "sleep_skip": 0,
+        "asleep": {"buffer":"asleep"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "work_counts": {"buffer":"work_counts"},
+        "remaining": {"buffer":"remaining"},
+        "cached_count": {"buffer":"cached_count"},
+        "required": {"buffer":"required"},
+        "cached_latch": {"buffer":"cached_latch"},
+        "cached_a": {"buffer":"cached_a"},
+        "cached_b": {"buffer":"cached_b"},
+        "local_active": {"buffer":"local_active"},
+        "local_reset": {"buffer":"local_reset"},
+        "pair_a": {"buffer":"pair_a"},
+        "pair_b": {"buffer":"pair_b"},
+        "local_left": {"buffer":"local_left"},
+        "event_count": {"buffer":"event_count"},
+        "event_words": {"buffer":"event_words"},
+        "event_epoch": {"buffer":"event_epoch"}
+    }},
+    "joint_load": {"program":"joint_load","inputs": {
+        "parent": {"buffer":"parent"},
+        "pin_horizon": {"buffer":"pin_horizon"},
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
+        "work_counts": {"buffer":"work_counts"},
+        "joint_kind": {"buffer":"joint_kind"},
+        "joint_flags": {"buffer":"joint_flags"},
+        "joint_endpoint": {"buffer":"joint_endpoint"},
+        "joint_broken": {"buffer":"joint_broken"},
+        "joint_history": {"buffer":"joint_history"},
+        "joint_seed": {"buffer":"joint_seed"},
+        "joint_angle": {"buffer":"joint_angle"},
+        "joint_next_angle": {"buffer":"joint_next_angle"},
+        "joint_limits": {"buffer":"joint_limits"},
+        "joint_reaction": {"buffer":"joint_reaction"},
+        "joint_support_linear": {"buffer":"joint_support_linear"},
+        "joint_support_angular": {"buffer":"joint_support_angular"},
+        "asleep": {"buffer":"asleep"},
+        "local_active": {"buffer":"local_active"},
+        "joint_couple": {"buffer":"joint_couple"},
+        "joint_translation": {"buffer":"joint_translation"},
+        "joint_rotation": {"buffer":"joint_rotation"},
+        "load_count": {"buffer":"load_count"},
+        "load_link": {"buffer":"load_link"},
+        "load_span": {"buffer":"load_span"},
+        "load_linear": {"buffer":"load_linear"},
+        "load_angular": {"buffer":"load_angular"},
+        "event_words": {"buffer":"event_words"},
+        "event_count": {"buffer":"event_count"},
+        "event_epoch": {"buffer":"event_epoch"},
+        "required": {"buffer":"required"},
+        "remaining": {"buffer":"remaining"},
+        "remaining_word": {"buffer":"remaining_word"},
+        "ccd_status": {"buffer":"ccd_status"},
+        "advance": {"buffer":"advance"},
+        "local_reset": {"buffer":"local_reset"},
+        "local_step": {"buffer":"local_step"},
+        "local_left": {"buffer":"local_left"},
+        "rotation": {"buffer":"rotation"},
+        "position": {"buffer":"position"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "operation":0
+    }},
     "advance_limit": {
       "program": "advance_limit",
       "inputs": {
+        "neighbor_start": {"buffer":"neighbor_start"},
+        "neighbor_vertex": {"buffer":"neighbor_vertex"},
+        "shape_kind": {"buffer":"shape_kind"},
+        "shape_params": {"buffer":"shape_params"},
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "start_position": {"buffer":"start_position"},
         "start_rotation": {"buffer":"start_rotation"},
         "rotation": {"buffer":"rotation"},
@@ -1092,7 +1259,7 @@
         "local_step": {"buffer":"local_step"},
         "face_count": {"buffer":"face_count"},
         "face_start": {"buffer":"face_start"},
-        "face_normal": {"buffer":"face_normal"},
+        "box_half": {"buffer":"box_half"},
         "edge_count": {"buffer":"edge_count"},
         "edge_start": {"buffer":"edge_start"},
         "edge_begin": {"buffer":"edge_begin"},
@@ -1102,7 +1269,6 @@
         "parent": {"buffer":"parent"},
         "inverse_mass": {"buffer":"inverse_mass"},
         "position": {"buffer":"position"},
-        "vertex": {"buffer":"vertex"},
         "vertex_start": {"buffer":"vertex_start"},
         "vertex_count": {"buffer":"vertex_count"},
         "pair_lanes": 1,
@@ -1150,6 +1316,9 @@
         "local_step": {"buffer":"local_step"},
         "local_reset": {"buffer":"local_reset"},
         "tick_velocity": {"buffer":"tick_velocity"},
+        "physical_velocity": {"buffer":"physical_velocity"},
+        "physical_spin": {"buffer":"physical_spin"},
+        "has_push": {"buffer":"has_push", "rollback":"attempt_scratch"},
         "tick_changed": {"buffer":"tick_changed"},
         "start_position": {"buffer":"start_position"},
         "start_rotation": {"buffer":"start_rotation"},
@@ -1202,6 +1371,8 @@
     "build_bounds": {
       "program": "build_bounds",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "skip_if_unmodified": 0,
         "sorted": {
           "buffer": "sorted"
         },
@@ -1212,10 +1383,10 @@
           "buffer": "swept_min"
         },
         "tree_max": {
-          "buffer": "tree_max"
+          "buffer": "tree_max", "rollback":"attempt_scratch"
         },
         "tree_min": {
-          "buffer": "tree_min"
+          "buffer": "tree_min", "rollback":"attempt_scratch"
         },
         "body_count": 1,
         "subtree": 256,
@@ -1228,15 +1399,24 @@
     "dense_colour": {
       "program": "dense_colour",
       "inputs": {
-        "phase":0, "round_index":0, "lanes":64, "pair_capacity":4, "min_rows":512, "body_count":4,
+        "phase":0, "round_index":0, "lanes":64, "pair_capacity":4, "min_rows":512, "body_count":4, "indirect_slot":65535,
         "batch": {"buffer":"batch"},
         "colour_sizes": {"buffer":"colour_sizes"},
         "colour_offsets": {"buffer":"colour_offsets"},
         "required": {"buffer":"required"},
         "remaining": {"buffer":"remaining"},
         "graph_cache": {"buffer":"graph_cache"},
-        "colour_claims": {"buffer":"colour_claims"},
+        "colour_claims": {"buffer":"colour_claims","rollback":"attempt_scratch"},
         "dense_counts": {"buffer":"dense_counts"},
+        "dense_dispatch": {"buffer":"dense_dispatch","rollback":"attempt_scratch"},
+        "dense_roots": {"buffer":"dense_roots"},
+        "dense_pairs": {"buffer":"dense_pairs"},
+        "dense_impact": {"buffer":"dense_impact","rollback":"attempt_scratch"},
+        "target_speed": {"buffer":"target_speed"},
+        "impact_onset": {"buffer":"impact_onset"},
+        "speculative": {"buffer":"speculative"},
+        "local_active": {"buffer":"local_active"},
+        "asleep": {"buffer":"asleep"},
         "parent": {"buffer":"parent"},
         "island_size": {"buffer":"island_size"},
         "island_first": {"buffer":"island_first"},
@@ -1255,6 +1435,15 @@
     "dense_solve": {
       "program": "dense_solve",
       "inputs": {
+        "dense_impact": {"buffer":"dense_impact"},
+        "impact_onset": {"buffer":"impact_onset"},
+        "impact_impulse": {"buffer":"impact_impulse","rollback":"attempt_scratch"},
+        "physical_velocity": {"buffer":"physical_velocity","rollback":"attempt_scratch"},
+        "physical_spin": {"buffer":"physical_spin","rollback":"attempt_scratch"},
+        "has_push": {"buffer":"has_push","rollback":"attempt_scratch"},
+        "physical":0, "capture":0, "indirect_slot":0, "push":0,
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "colour_index":0, "warm_start":0, "lanes":64, "pair_capacity":4, "min_rows":512,
         "local_left": {"buffer":"local_left"},
         "start_position": {"buffer":"start_position"},
@@ -1287,12 +1476,14 @@
         "colour_offsets": {"buffer":"colour_offsets"},
         "required": {"buffer":"required"},
         "tangent_impulse": {"buffer":"tangent_impulse"},
-        "target_speed": {"buffer":"target_speed"},
+        "target_speed": {"buffer":"target_speed","rollback":"attempt_scratch"},
         "velocity": {"buffer":"velocity"},
         "remaining": {"buffer":"remaining"},
         "dense_counts": {"buffer":"dense_counts"},
-        "parent": {"buffer":"parent"},
-        "colour_rows": {"buffer":"colour_claims"}
+        "dense_dispatch": {"buffer":"dense_dispatch"},
+        "dense_roots": {"buffer":"dense_roots"},
+        "dense_pairs": {"buffer":"dense_pairs"},
+        "parent": {"buffer":"parent"}
       }
     },
     "color_pairs": {
@@ -1308,14 +1499,14 @@
         "island_size": {"buffer":"island_size"},
         "island_pairs": {"buffer":"island_pairs"},
         "colour_end": {"buffer":"colour_end"},
-        "colour_sizes": {"buffer": "colour_sizes"},
+        "colour_sizes": {"buffer": "colour_sizes","rollback":"attempt_scratch"},
         "colour_offsets": {"buffer": "colour_offsets"},
         "colour_pairs": {"buffer": "colour_pairs"},
         "batch": {
-          "buffer": "batch"
+          "buffer": "batch", "rollback":"attempt_scratch"
         },
         "colour": {
-          "buffer": "colour"
+          "buffer": "colour", "rollback":"attempt_scratch"
         },
         "colour_count": {
           "buffer": "colour_count"
@@ -1327,7 +1518,7 @@
           "buffer": "inverse_mass"
         },
         "mask": {
-          "buffer": "mask"
+          "buffer": "mask", "rollback":"attempt_scratch"
         },
         "pair_a": {
           "buffer": "pair_a"
@@ -1340,6 +1531,15 @@
         },
         "body_count": 1,
         "pair_capacity": 1,
+        "lanes": 64,
+        "active": 1,
+        "colour_roots": 0,
+        "phase": 0,
+        "shift": 0,
+        "groups": 1,
+        "radix_hist": {"buffer":"radix_hist", "rollback":"attempt_scratch"},
+        "support_incoming": {"buffer":"support_incoming"},
+        "support_order": {"buffer":"support_order"},
         "remaining": {
           "buffer": "remaining"
         }
@@ -1348,6 +1548,13 @@
     "convex_axes": {
       "program": "convex_axes",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "sat_queue": {"buffer":"sat_queue","rollback":"attempt_scratch"},
+        "sat_queue_count": {"buffer":"sat_queue_count"},
+        "skip_if_unmodified": 0,
+        "phase": 0,
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "bound_radius": {"buffer":"bound_radius"},
         "neighbor_start": {"buffer":"neighbor_start"},
         "neighbor_vertex": {"buffer":"neighbor_vertex"},
@@ -1369,43 +1576,19 @@
         "cached_b": {"buffer":"cached_b"},
         "cached_count": {"buffer":"cached_count"},
         "same_pose": 0,
-        "axis_lanes": 16,
+        "axis_lanes": 1,
         "pair_lanes": 1,
-        "edge_begin": {
-          "buffer": "edge_begin"
-        },
-        "edge_count": {
-          "buffer": "edge_count"
-        },
-        "edge_end": {
-          "buffer": "edge_end"
-        },
-        "edge_face_a": {
-          "buffer": "edge_face_a"
-        },
-        "edge_face_b": {
-          "buffer": "edge_face_b"
-        },
-        "edge_start": {
-          "buffer": "edge_start"
-        },
         "face_count": {
           "buffer": "face_count"
         },
-        "face_normal": {
-          "buffer": "face_normal"
-        },
-        "face_start": {
-          "buffer": "face_start"
-        },
-        "face_vertex": {
-          "buffer": "face_vertex"
+        "box_half": {
+          "buffer": "box_half"
         },
         "feature_a": {
-          "buffer": "feature_a"
+          "buffer": "feature_a", "rollback":"attempt_scratch"
         },
         "feature_b": {
-          "buffer": "feature_b"
+          "buffer": "feature_b", "rollback":"attempt_scratch"
         },
         "normal": {
           "buffer": "normal"
@@ -1422,9 +1605,6 @@
         "separation": {
           "buffer": "separation"
         },
-        "vertex": {
-          "buffer": "vertex"
-        },
         "vertex_count": {
           "buffer": "vertex_count"
         },
@@ -1434,6 +1614,10 @@
         "witness_kind": {
           "buffer": "witness_kind"
         },
+        "face_start": {"buffer":"face_start"},
+        "inradius": {"buffer":"inradius"},
+        "mesh_edge_info": {"buffer":"mesh_edge_info"},
+        "mesh_body_start": 4,
         "pair_capacity": 1,
         "contact_distance": 1,
         "remaining": {
@@ -1441,9 +1625,62 @@
         }
       }
     },
+    "convex_axes_sat": {
+      "program": "convex_axes_sat",
+      "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "sat_queue": {"buffer":"sat_queue"},
+        "sat_queue_count": {"buffer":"sat_queue_count"},
+        "skip_if_unmodified": 0,
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
+        "bound_radius": {"buffer":"bound_radius"},
+        "neighbor_start": {"buffer":"neighbor_start"},
+        "neighbor_vertex": {"buffer":"neighbor_vertex"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "local_left": {"buffer":"local_left"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "position": {"buffer":"position"},
+        "rotation": {"buffer":"rotation"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "local_normal": {"buffer":"local_normal"},
+        "pair_lanes": 1,
+        "edge_begin": {"buffer":"edge_begin"},
+        "edge_count": {"buffer":"edge_count"},
+        "edge_end": {"buffer":"edge_end"},
+        "edge_face_a": {"buffer":"edge_face_a"},
+        "edge_face_b": {"buffer":"edge_face_b"},
+        "edge_start": {"buffer":"edge_start"},
+        "face_count": {"buffer":"face_count"},
+        "box_half": {"buffer":"box_half"},
+        "face_start": {"buffer":"face_start"},
+        "face_vertex": {"buffer":"face_vertex"},
+        "feature_a": {"buffer":"feature_a"},
+        "feature_b": {"buffer":"feature_b"},
+        "normal": {"buffer":"normal"},
+        "pair_a": {"buffer":"pair_a"},
+        "pair_b": {"buffer":"pair_b"},
+        "required": {"buffer":"required"},
+        "separation": {"buffer":"separation"},
+        "vertex_count": {"buffer":"vertex_count"},
+        "vertex_start": {"buffer":"vertex_start"},
+        "witness_kind": {"buffer":"witness_kind"},
+        "inradius": {"buffer":"inradius"},
+        "mesh_edge_info": {"buffer":"mesh_edge_info"},
+        "mesh_body_start": 4,
+        "pair_capacity": 1,
+        "contact_distance": 1,
+        "remaining": {"buffer":"remaining"}
+      }
+    },
     "edge_contact": {
       "program": "edge_contact",
       "inputs": {
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "inverse_mass": {"buffer":"inverse_mass"},
         "local_left": {"buffer":"local_left"},
         "velocity": {"buffer":"velocity"},
@@ -1456,7 +1693,6 @@
         "local_vertex": {"buffer":"local_vertex"},
         "face_start": {"buffer":"face_start"},
         "local_normal": {"buffer":"local_normal"},
-        "face_normal": {"buffer":"face_normal"},
         "pair_lanes": 1,
         "anchor_a": {
           "buffer": "anchor_a"
@@ -1497,9 +1733,6 @@
         "required": {
           "buffer": "required"
         },
-        "vertex": {
-          "buffer": "vertex"
-        },
         "witness_kind": {
           "buffer": "witness_kind"
         },
@@ -1512,6 +1745,8 @@
     "face_contact": {
       "program": "face_contact",
       "inputs": {
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "inverse_mass": {"buffer":"inverse_mass"},
         "local_left": {"buffer":"local_left"},
         "velocity": {"buffer":"velocity"},
@@ -1532,13 +1767,13 @@
           "buffer": "anchor_b"
         },
         "clip_edge": {
-          "buffer": "clip_edge"
+          "buffer": "clip_edge", "rollback":"attempt_scratch"
         },
         "clip_point": {
-          "buffer": "clip_point"
+          "buffer": "clip_point", "rollback":"attempt_scratch"
         },
         "clip_required": {
-          "buffer": "clip_required"
+          "buffer": "clip_required", "rollback":"attempt_scratch"
         },
         "contact_count": {
           "buffer": "contact_count"
@@ -1555,8 +1790,8 @@
         "face_count": {
           "buffer": "face_count"
         },
-        "face_normal": {
-          "buffer": "face_normal"
+        "box_half": {
+          "buffer": "box_half"
         },
         "face_start": {
           "buffer": "face_start"
@@ -1582,9 +1817,6 @@
         "separation": {
           "buffer": "separation"
         },
-        "vertex": {
-          "buffer": "vertex"
-        },
         "witness_kind": {
           "buffer": "witness_kind"
         },
@@ -1598,6 +1830,9 @@
     "islands": {
       "program": "islands",
       "inputs": {
+        "phase": 0,
+        "sleep_skip": 0,
+        "sleep_root": {"buffer":"sleep_root"},
         "member_index": {"buffer":"member_index"},
         "member_size": {"buffer":"member_size"},
         "member_first": {"buffer":"member_first"},
@@ -1622,10 +1857,10 @@
           "buffer": "inverse_mass"
         },
         "island_rest": {
-          "buffer": "island_rest"
+          "buffer": "island_rest", "rollback":"attempt_scratch"
         },
         "island_support": {
-          "buffer": "island_support"
+          "buffer": "island_support", "rollback":"attempt_scratch"
         },
         "pair_a": {
           "buffer": "pair_a"
@@ -1660,6 +1895,8 @@
     "kinematic_velocity": {
       "program": "kinematic_velocity",
       "inputs": {
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "wake_distance": 0.00001,
         "support_position": {"buffer":"support_position"},
         "support_rotation": {"buffer":"support_rotation"},
@@ -1699,6 +1936,9 @@
     "order_pairs": {
       "program": "order_pairs",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "sat_queue_count": {"buffer":"sat_queue_count","rollback":"attempt_scratch"},
+        "skip_if_unmodified": 0,
         "counts": {
           "buffer": "counts"
         },
@@ -1723,6 +1963,10 @@
     "pair_offsets": {
       "program": "pair_offsets",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "skip_if_unmodified": 0,
+        "event_count": {"buffer":"event_count"},
+        "event_words": {"buffer":"event_words"},
         "capacity": 1,
         "capacities": {"buffer":"capacities"},
         "ccd_status": {"buffer":"ccd_status"},
@@ -1731,12 +1975,16 @@
           "buffer": "counts"
         },
         "offsets": {
-          "buffer": "offsets"
+          "buffer": "offsets", "rollback":"attempt_scratch"
         },
         "required": {
           "buffer": "required"
         },
         "body_count": 1,
+        "lanes": 64,
+        "phase": 0,
+        "scan_blocks": {"buffer":"scan_blocks", "rollback":"attempt_scratch"},
+        "scan_super": {"buffer":"scan_super", "rollback":"attempt_scratch"},
         "remaining": {
           "buffer": "remaining"
         }
@@ -1745,6 +1993,17 @@
     "prepare_contacts": {
       "program": "prepare_contacts",
       "inputs": {
+        "sleep_skip": 0,
+        "asleep": {"buffer":"asleep"},
+        "impact_impulse": {"buffer":"impact_impulse", "rollback":"attempt_scratch"},
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys","rollback":"attempt_scratch"},
+        "cached_latch": {"buffer":"cached_latch"},
+        "impact_latch": {"buffer":"impact_latch","rollback":"attempt_scratch"},
+        "event_count": {"buffer":"event_count"},
+        "event_epoch": {"buffer":"event_epoch"},
+        "event_words": {"buffer":"event_words","rollback":"attempt_scratch"},
+        "impact_onset": {"buffer":"impact_onset","rollback":"attempt_scratch"},
         "initial_overlap": {"buffer":"initial_overlap"},
         "start_position": {"buffer":"start_position"},
         "start_rotation": {"buffer":"start_rotation"},
@@ -1769,12 +2028,12 @@
         "cached_local_a": {"buffer": "cached_local_a"},
         "cached_local_b": {"buffer": "cached_local_b"},
         "rotation": {"buffer": "rotation"},
-        "separation": {"buffer": "separation"},
+        "separation": {"buffer": "separation","rollback":"attempt_scratch"},
         "anchor_a": {
-          "buffer": "anchor_a"
+          "buffer": "anchor_a", "rollback":"attempt_scratch"
         },
         "anchor_b": {
-          "buffer": "anchor_b"
+          "buffer": "anchor_b", "rollback":"attempt_scratch"
         },
         "angular_velocity": {
           "buffer": "angular_velocity"
@@ -1783,19 +2042,19 @@
           "buffer": "bounciness"
         },
         "contact_count": {
-          "buffer": "contact_count"
+          "buffer": "contact_count", "rollback":"attempt_scratch"
         },
         "feature_in": {
-          "buffer": "feature_in"
+          "buffer": "feature_in", "rollback":"attempt_scratch"
         },
         "feature_out": {
-          "buffer": "feature_out"
+          "buffer": "feature_out", "rollback":"attempt_scratch"
         },
         "friction": {
           "buffer": "friction"
         },
         "normal": {
-          "buffer": "normal"
+          "buffer": "normal", "rollback":"attempt_scratch"
         },
         "normal_impulse": {
           "buffer": "normal_impulse", "rollback":"attempt_scratch"
@@ -1845,15 +2104,19 @@
         "velocity": {
           "buffer": "velocity"
         },
+        "acceleration": {
+          "buffer": "acceleration"
+        },
         "witness_kind": {
-          "buffer": "witness_kind"
+          "buffer": "witness_kind", "rollback":"attempt_scratch"
         },
         "pair_capacity": 1,
         "interval": 1,
         "slop": 1,
         "correction_fraction": 1,
         "max_correction_speed": 1,
-        "restitution_threshold": 1,
+        "restitution_threshold": 0.004,
+        "gravity": [0, 0, 0],
         "remaining": {
           "buffer": "remaining"
         }
@@ -1903,9 +2166,22 @@
     "query_pairs": {
       "program": "query_pairs",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "pair_scratch": {"buffer":"pair_scratch"},
+        "skip_if_unmodified": 0,
+        "active_count": 0,
+        "scratch_stride": 0,
+        "sleep_skip": 0,
+        "asleep": {"buffer":"asleep"},
+        "changed": {"buffer":"changed"},
+        "rest": {"buffer":"rest"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "sleep_root": {"buffer":"sleep_root"},
+        "island_support": {"buffer":"island_support"},
+        "island_rest": {"buffer":"island_rest"},
         "tick_velocity": {"buffer":"tick_velocity"},
         "counts": {
-          "buffer": "counts"
+          "buffer": "counts", "rollback":"attempt_scratch"
         },
         "inverse_mass": {
           "buffer": "inverse_mass"
@@ -1914,10 +2190,10 @@
           "buffer": "offsets"
         },
         "pair_a": {
-          "buffer": "pair_a"
+          "buffer": "pair_a", "rollback":"attempt_scratch"
         },
         "pair_b": {
-          "buffer": "pair_b"
+          "buffer": "pair_b", "rollback":"attempt_scratch"
         },
         "sorted": {
           "buffer": "sorted"
@@ -1975,6 +2251,16 @@
     "solve_contacts": {
       "program": "solve_contacts",
       "inputs": {
+        "dense_impact": {"buffer":"dense_impact","rollback":"attempt_scratch"},
+        "target_speed": {"buffer":"target_speed"},
+        "physical_velocity": {"buffer":"physical_velocity", "rollback":"attempt_scratch"},
+        "physical_spin": {"buffer":"physical_spin", "rollback":"attempt_scratch"},
+        "has_push": {"buffer":"has_push", "rollback":"attempt_scratch"},
+        "colour_pairs": {"buffer":"colour_pairs"},
+        "impact_impulse": {"buffer":"impact_impulse", "rollback":"attempt_scratch"},
+        "impact_onset": {"buffer":"impact_onset"},
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "local_left": {"buffer":"local_left"},
         "start_position": {"buffer":"start_position"},
         "start_rotation": {"buffer":"start_rotation"},
@@ -2040,7 +2326,7 @@
           "buffer": "tangent_impulse"
         },
         "target_speed": {
-          "buffer": "target_speed"
+          "buffer": "target_speed", "rollback":"attempt_scratch"
         },
         "velocity": {
           "buffer": "velocity"
@@ -2058,7 +2344,7 @@
       "program": "sort_bounds",
       "inputs": {
         "sorted": {
-          "buffer": "sorted"
+          "buffer": "sorted", "rollback":"attempt_scratch"
         },
         "swept_max": {
           "buffer": "swept_max"
@@ -2066,17 +2352,101 @@
         "swept_min": {
           "buffer": "swept_min"
         },
+        "counts": {
+          "buffer": "counts"
+        },
+        "offsets": {
+          "buffer": "offsets"
+        },
+        "support_order": {
+          "buffer": "support_order"
+        },
+        "clock_scratch": {
+          "buffer": "clock_scratch",
+          "rollback": "attempt_scratch"
+        },
+        "radix_hist": {
+          "buffer": "radix_hist",
+          "rollback": "attempt_scratch"
+        },
         "body_count": 1,
         "run": 0,
         "stride": 0,
+        "phase": 0,
+        "shift": 0,
+        "groups": 1,
         "remaining": {
           "buffer": "remaining"
         }
       }
     },
+    "analytic_contact": {
+      "program": "analytic_contact",
+      "inputs": {
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
+        "start_position": {"buffer":"start_position"},
+        "start_rotation": {"buffer":"start_rotation"},
+        "rotation": {"buffer":"rotation"},
+        "position": {"buffer":"position"},
+        "velocity": {"buffer":"velocity"},
+        "angular_velocity": {"buffer":"angular_velocity"},
+        "inverse_mass": {"buffer":"inverse_mass"},
+        "local_left": {"buffer":"local_left"},
+        "cached_a": {"buffer":"cached_a"},
+        "cached_b": {"buffer":"cached_b"},
+        "cached_count": {"buffer":"cached_count"},
+        "pair_a": {"buffer":"pair_a"},
+        "pair_b": {"buffer":"pair_b"},
+        "required": {"buffer":"required"},
+        "remaining": {"buffer":"remaining"},
+        "sphere_radius": {"buffer":"sphere_radius"},
+        "shape_kind": {"buffer":"shape_kind"},
+        "shape_params": {"buffer":"shape_params"},
+        "local_vertex": {"buffer":"local_vertex"},
+        "local_normal": {"buffer":"local_normal"},
+        "vertex_start": {"buffer":"vertex_start"},
+        "vertex_count": {"buffer":"vertex_count"},
+        "neighbor_start": {"buffer":"neighbor_start"},
+        "neighbor_vertex": {"buffer":"neighbor_vertex"},
+        "face_start": {"buffer":"face_start"},
+        "face_count": {"buffer":"face_count"},
+        "corner_start": {"buffer":"corner_start"},
+        "corner_count": {"buffer":"corner_count"},
+        "corner_vertex": {"buffer":"corner_vertex"},
+        "edge_start": {"buffer":"edge_start"},
+        "edge_count": {"buffer":"edge_count"},
+        "edge_begin": {"buffer":"edge_begin"},
+        "edge_end": {"buffer":"edge_end"},
+        "normal": {"buffer":"normal"},
+        "separation": {"buffer":"separation"},
+        "witness_kind": {"buffer":"witness_kind"},
+        "contact_count": {"buffer":"contact_count"},
+        "anchor_a": {"buffer":"anchor_a"},
+        "anchor_b": {"buffer":"anchor_b"},
+        "feature_in": {"buffer":"feature_in"},
+        "feature_out": {"buffer":"feature_out"},
+        "box_half": {"buffer":"box_half"},
+        "inradius": {"buffer":"inradius"},
+        "bound_radius": {"buffer":"bound_radius"},
+        "mesh_edge_info": {"buffer":"mesh_edge_info"},
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "skip_if_unmodified": 0,
+        "pair_capacity": 1,
+        "pair_lanes": 1,
+        "contact_distance": 0.001,
+        "same_pose": 0,
+        "mesh_body_start": 4
+      }
+    },
     "sphere_contact": {
       "program": "sphere_contact",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "contact_distance": 0.001,
+        "skip_if_unmodified": 0,
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "start_position": {"buffer":"start_position"},
         "start_rotation": {"buffer":"start_rotation"},
         "rotation": {"buffer":"rotation"},
@@ -2093,6 +2463,13 @@
         "cached_a": {"buffer":"cached_a"},
         "cached_b": {"buffer":"cached_b"},
         "cached_count": {"buffer":"cached_count"},
+        "cached_axes": {"buffer":"cached_axes"},
+        "cached_kind": {"buffer":"cached_kind"},
+        "cached_normal": {"buffer":"cached_normal"},
+        "bound_radius": {"buffer":"bound_radius"},
+        "vertex_count": {"buffer":"vertex_count"},
+        "neighbor_start": {"buffer":"neighbor_start"},
+        "neighbor_vertex": {"buffer":"neighbor_vertex"},
         "same_pose": 0,
         "pair_lanes": 1,
         "anchor_a": {
@@ -2116,8 +2493,8 @@
         "face_count": {
           "buffer": "face_count"
         },
-        "face_normal": {
-          "buffer": "face_normal"
+        "box_half": {
+          "buffer": "box_half"
         },
         "face_start": {
           "buffer": "face_start"
@@ -2149,9 +2526,6 @@
         "sphere_radius": {
           "buffer": "sphere_radius"
         },
-        "vertex": {
-          "buffer": "vertex"
-        },
         "witness_kind": {
           "buffer": "witness_kind"
         },
@@ -2164,6 +2538,10 @@
     "swept_bounds": {
       "program": "swept_bounds",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew","rollback":"attempt_scratch"},
+        "track_growth": 0,
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
         "tick_velocity": {"buffer":"tick_velocity"},
         "tube_lower": {"buffer":"tube_lower"},
         "tube_upper": {"buffer":"tube_upper"},
@@ -2185,10 +2563,10 @@
           "buffer": "rotation"
         },
         "swept_max": {
-          "buffer": "swept_max"
+          "buffer": "swept_max", "rollback":"attempt_scratch"
         },
         "swept_min": {
-          "buffer": "swept_min"
+          "buffer": "swept_min", "rollback":"attempt_scratch"
         },
         "velocity": {
           "buffer": "velocity"
@@ -2206,15 +2584,6 @@
         "posed_position": {"buffer":"posed_position"},
         "posed_rotation": {"buffer":"posed_rotation"},
         "pose_unchanged": {"buffer":"pose_unchanged"},
-        "face_count": {
-          "buffer": "face_count"
-        },
-        "face_normal": {
-          "buffer": "face_normal"
-        },
-        "face_start": {
-          "buffer": "face_start"
-        },
         "inverse_inertia_x": {
           "buffer": "inverse_inertia_x"
         },
@@ -2233,26 +2602,11 @@
         "local_inverse_z": {
           "buffer": "local_inverse_z"
         },
-        "local_normal": {
-          "buffer": "local_normal"
-        },
-        "local_vertex": {
-          "buffer": "local_vertex"
-        },
         "position": {
           "buffer": "position"
         },
         "rotation": {
           "buffer": "rotation"
-        },
-        "vertex": {
-          "buffer": "vertex"
-        },
-        "vertex_count": {
-          "buffer": "vertex_count"
-        },
-        "vertex_start": {
-          "buffer": "vertex_start"
         },
         "remaining": {
           "buffer": "remaining"
@@ -2262,6 +2616,17 @@
     "cache_contacts": {
       "program": "cache_contacts",
       "inputs": {
+        "bounds_grew": {"buffer":"bounds_grew"},
+        "impact_impulse": {"buffer":"impact_impulse"},
+        "motion_range": {"buffer":"motion_range"},
+        "motion_keys": {"buffer":"motion_keys"},
+        "work_counts": {"buffer":"work_counts"},
+        "cached_latch": {"buffer":"cached_latch"},
+        "impact_latch": {"buffer":"impact_latch"},
+        "impact_onset": {"buffer":"impact_onset"},
+        "event_count": {"buffer":"event_count"},
+        "event_words": {"buffer":"event_words"},
+        "event_epoch": {"buffer":"event_epoch"},
         "inverse_mass": {"buffer":"inverse_mass"},
         "local_left": {"buffer":"local_left"},
         "velocity": {"buffer":"velocity"},
@@ -2374,8 +2739,8 @@
         "local_centre": {
           "buffer": "local_centre"
         },
-        "collider": {
-          "geometry": "fixture"
+        "colliders": {
+          "geometries": ["fixture"]
         },
         "body": 0
       }
@@ -2412,10 +2777,61 @@
         "interval": 0.004166666666666667
       }
     },
+    "glue_rigid": {
+      "program": "glue_rigid",
+      "inputs": {
+        "phase": 0,
+        "body_count": 4,
+        "pair_capacity": 1,
+        "remaining": {"buffer": "remaining"},
+        "required": {"buffer": "required"},
+        "advance": {"buffer": "advance"},
+        "local_active": {"buffer": "local_active"},
+        "local_reset": {"buffer": "local_reset"},
+        "local_step": {"buffer": "local_step"},
+        "asleep": {"buffer": "asleep"},
+        "changed": {"buffer": "changed"},
+        "inverse_mass": {"buffer": "inverse_mass"},
+        "position": {"buffer": "position"},
+        "rotation": {"buffer": "rotation"},
+        "velocity": {"buffer": "velocity"},
+        "angular_velocity": {"buffer": "angular_velocity"},
+        "physical_velocity": {"buffer": "physical_velocity"},
+        "physical_spin": {"buffer": "physical_spin"},
+        "has_push": {"buffer": "has_push"},
+        "inertia_x": {"buffer": "inertia_x"},
+        "inertia_y": {"buffer": "inertia_y"},
+        "inertia_z": {"buffer": "inertia_z"},
+        "parent": {"buffer": "parent"},
+        "member_first": {"buffer": "member_first"},
+        "member_size": {"buffer": "member_size"},
+        "member_rows": {"buffer": "member_rows"},
+        "motion_range": {"buffer": "motion_range"},
+        "joint_kind": {"buffer": "joint_kind"},
+        "joint_endpoint": {"buffer": "joint_endpoint"},
+        "joint_broken": {"buffer": "joint_broken"},
+        "glue_parent": {"buffer": "glue_parent", "rollback": "attempt_scratch"},
+        "glue_anchor": {"buffer": "glue_anchor", "rollback": "attempt_scratch"},
+        "glue_count": {"buffer": "glue_count", "rollback": "attempt_scratch"},
+        "glue_com": {"buffer": "glue_com", "rollback": "attempt_scratch"},
+        "glue_rest_com": {"buffer": "glue_rest_com", "rollback": "attempt_scratch"},
+        "glue_vcom": {"buffer": "glue_vcom", "rollback": "attempt_scratch"},
+        "glue_wcom": {"buffer": "glue_wcom", "rollback": "attempt_scratch"},
+        "glue_phys_vcom": {"buffer": "glue_phys_vcom", "rollback": "attempt_scratch"},
+        "glue_phys_wcom": {"buffer": "glue_phys_wcom", "rollback": "attempt_scratch"},
+        "glue_rest_pos": {"buffer": "glue_rest_pos"},
+        "glue_rest_rot": {"buffer": "glue_rest_rot"}
+      }
+    },
     "clock": {
       "program": "clock",
       "inputs": {
+        "motion_range": {"buffer":"motion_range"},
+        "pin_horizon": {"buffer":"pin_horizon"},
+        "event_count": {"buffer":"event_count"},
+        "event_epoch": {"buffer":"event_epoch"},
         "tick_velocity": {"buffer":"tick_velocity", "rollback":"attempt_scratch"},
+        "has_push": {"buffer":"has_push", "rollback":"attempt_scratch"},
         "turn": {"buffer":"turn"},
         "tick_changed": {"buffer":"tick_changed", "rollback":"attempt_scratch"},
         "tube_lower": {"buffer":"tube_lower", "rollback":"attempt_scratch"},
@@ -2456,8 +2872,10 @@
         "safe_interval": {
           "buffer": "safe_interval"
         },
+        "clock_scratch": {"buffer":"clock_scratch", "rollback":"attempt_scratch"},
         "operation": 1,
         "pair_capacity": 1,
+        "lanes": 64,
         "sweep_cap": 1
       }
     },
@@ -2476,7 +2894,7 @@
         "colour_pairs": {"buffer":"colour_pairs"},
         "island_first": {"buffer":"island_first"},
         "island_size": {"buffer":"island_size"},
-        "support_moment": {"buffer":"support_moment"},
+        "support_moment": {"buffer":"support_moment","rollback":"attempt_scratch"},
         "anchor_a": {"buffer":"anchor_a"},
         "anchor_b": {"buffer":"anchor_b"},
         "acceleration": {
@@ -2519,22 +2937,22 @@
           "buffer": "required"
         },
         "support_count": {
-          "buffer": "support_count"
+          "buffer": "support_count", "rollback":"attempt_scratch"
         },
         "support_head": {
-          "buffer": "support_head"
+          "buffer": "support_head", "rollback":"attempt_scratch"
         },
         "support_incoming": {
-          "buffer": "support_incoming"
+          "buffer": "support_incoming", "rollback":"attempt_scratch"
         },
         "support_load": {
-          "buffer": "support_load"
+          "buffer": "support_load", "rollback":"attempt_scratch"
         },
         "support_next": {
-          "buffer": "support_next"
+          "buffer": "support_next", "rollback":"attempt_scratch"
         },
         "support_order": {
-          "buffer": "support_order"
+          "buffer": "support_order", "rollback":"attempt_scratch"
         },
         "velocity": {
           "buffer": "velocity"
@@ -2545,12 +2963,21 @@
           0
         ],
         "interval": 0.004166666666666667,
-        "pair_capacity": 1
+        "pair_capacity": 1,
+        "lanes": 64,
+        "max_rows": 0,
+        "phase": 0,
+        "body_count": 4,
+        "parent": {"buffer":"parent"},
+        "clock_scratch": {"buffer":"clock_scratch", "rollback":"attempt_scratch"}
       }
     },
     "wake_changes": {
       "program": "wake_changes",
       "inputs": {
+        "phase": 0,
+        "sleep_skip": 0,
+        "asleep": {"buffer":"asleep"},
         "local_active": {"buffer":"local_active"},
         "cached_constraint_count": {"buffer":"cached_constraint_count"},
         "graph_cache": {"buffer":"graph_cache"},
@@ -2600,6 +3027,57 @@
   "simulation": {
     "dt": 0.004166666666666667,
     "state": [
+      "bounds_grew",
+      "sat_queue",
+      "sat_queue_count",
+      "pair_scratch",
+      "cached_latch", "impact_latch",
+      "joint_kind",
+      "joint_flags",
+      "joint_endpoint",
+      "joint_broken",
+      "joint_history",
+      "joint_seed",
+      "joint_angle",
+      "joint_next_angle",
+      "joint_limits",
+      "joint_dof_limits",
+      "joint_dof_spring",
+      "joint_iter_linear",
+      "joint_iter_angular",
+      "joint_spring_linear",
+      "joint_spring_angular",
+      "joint_spring_support_linear",
+      "joint_spring_support_angular",
+      "joint_reaction",
+      "joint_couple",
+      "joint_support_linear",
+      "joint_support_angular",
+      "joint_translation",
+      "joint_rotation",
+      "glue_parent",
+      "glue_anchor",
+      "glue_count",
+      "glue_com",
+      "glue_rest_com",
+      "glue_vcom",
+      "glue_wcom",
+      "glue_phys_vcom",
+      "glue_phys_wcom",
+      "glue_rest_pos",
+      "glue_rest_rot",
+      "event_count",
+      "event_epoch",
+      "motion_range",
+      "motion_keys",
+      "pin_horizon",
+      "event_words",
+      "impact_onset",
+      "load_count",
+      "load_link",
+      "load_span",
+      "load_linear",
+      "load_angular",
       "cached_constraint_count",
       "member_first",
       "member_size",
@@ -2621,6 +3099,9 @@
       "support_moment",
       "capacities",
       "tick_velocity",
+      "physical_velocity",
+      "physical_spin",
+      "has_push",
       "tick_changed",
       "tube_lower",
       "tube_upper",
@@ -2672,7 +3153,15 @@
       "colour",
       "colour_count",
       "colour_claims",
+      "dense_impact",
       "dense_counts",
+      "dense_dispatch",
+      "dense_roots",
+      "dense_pairs",
+      "clock_scratch",
+      "scan_blocks",
+      "scan_super",
+      "radix_hist",
       "colour_sizes",
       "colour_offsets",
       "colour_pairs",
@@ -2685,12 +3174,10 @@
       "edge_face_b",
       "edge_start",
       "face_count",
-      "face_normal",
       "face_start",
       "face_vertex",
       "feature_a",
       "feature_b",
-      "vertex",
       "vertex_count",
       "vertex_start",
       "neighbor_start",
@@ -2710,6 +3197,7 @@
       "changed",
       "island_rest",
       "island_support",
+      "sleep_root",
       "parent",
       "rest",
       "end_position",
@@ -2740,6 +3228,7 @@
       "support_next",
       "support_order",
       "tangent_impulse",
+      "impact_impulse",
       "target_speed",
       "instance_id",
       "instance_position",
@@ -2754,6 +3243,9 @@
       "inverse_inertia_y",
       "inverse_inertia_z",
       "sphere_radius",
+      "box_half",
+      "shape_kind",
+      "shape_params",
       "local_max",
       "local_min",
       "local_vertex",
@@ -2767,6 +3259,7 @@
       "mesh_upper",
       "mesh_leaf",
       "mesh_escape",
+      "mesh_edge_info",
       "inradius",
       "ccd_status"
     ],
@@ -2774,6 +3267,7 @@
       "publish_instances"
     ],
     "steps": [
+      "joint_load",
       "advance_limit",
       "advance_pose",
       "build_bounds",
@@ -2781,6 +3275,7 @@
       "dense_colour",
       "dense_solve",
       "convex_axes",
+      "convex_axes_sat",
       "edge_contact",
       "face_contact",
       "islands",
@@ -2793,11 +3288,14 @@
       "solve_contacts",
       "sort_bounds",
       "sphere_contact",
+      "analytic_contact",
       "swept_bounds",
       "pose_shape",
+      "end_episodes",
       "cache_contacts",
       "sample_collider",
       "free_velocity",
+      "glue_rigid",
       "clock",
       "support_load",
       "wake_changes"

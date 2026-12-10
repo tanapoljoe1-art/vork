@@ -2,13 +2,9 @@
 //!
 //! A run stores its features the way it stores every other run style: in the
 //! rich-text HTML, as the CSS `font-feature-settings` property on the run's
-//! `<span style>` (`"smcp" 1, "ss01" 1, "liga" 0`). The browser's editing DOM
-//! renders that natively, SVG export copies it, and here the parser reads it
+//! `<span style>` (`"smcp" 1, "ss01" 1, "liga" 0`). The parser reads it
 //! into [`crate::types::InlineStyle::font_features`], which the vector lane
 //! hands to rustybuzz (`vector::hb::shape_features_hb`).
-//!
-//! Mirrors `utils/richtext/fontFeatures.ts` (`parseFontFeatureSettings`,
-//! `serializeFontFeatureSettings`); keep the two in step.
 
 /// One `font-feature-settings` entry: a four-byte OpenType tag and its value
 /// (0 = off, 1 = on, n = alternate index for `salt`/`cvXX`/`swsh`).
@@ -33,8 +29,8 @@ fn is_tag_char(b: u8) -> bool {
 /// Parse a CSS `font-feature-settings` value. `normal` (or anything
 /// unparseable) is the empty list. Each entry is `"tag"` (value 1), `"tag" on`,
 /// `"tag" off` or `"tag" <integer>`, comma-separated; single or double quotes.
-/// An invalid entry is skipped rather than failing the whole declaration (the
-/// browser drops the whole declaration; skipping is kinder to hand-written
+/// An invalid entry is skipped rather than failing the whole declaration (CSS
+/// drops the whole declaration; skipping is kinder to hand-written
 /// markup and never changes a valid one). A tag set twice keeps the last value,
 /// as in CSS.
 pub fn parse_font_feature_settings(value: &str) -> Vec<FontFeature> {

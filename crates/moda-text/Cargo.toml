@@ -13,14 +13,13 @@ doctest = false
 
 [dependencies]
 moda-assets = { path = "../moda-assets", default-features = false }
+moda-color = { path = "../moda-color" }
 half = "2"
 moda-shaders = { path = "../moda-shaders" }
 moda-scene = { path = "../moda-scene" }
 vork-inputs = { path = "../vork-inputs" }
 blake3 = "1"
 serde_json = "1"
-# The canonical plain text (unit-transform indexing).
-moda-plain-text = { path = "../moda-plain-text" }
 scraper = "0.27"
 ego-tree = "0.11"
 unicode-segmentation = "1"

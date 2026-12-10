@@ -47,7 +47,7 @@ impl EffectPlan {
     pub(crate) fn fuse_controls(self) -> bool {
         #[cfg(test)]
         if self.force_standalone_controls {return false;}
-        !(self.implicit || self.indirect || self.reflections || self.denoise || self.compositor)
+        !(self.path || self.implicit || self.indirect || self.reflections || self.denoise || self.compositor)
     }
 
     /// Shared admission for the standalone controls pass and its pipeline.
@@ -55,7 +55,7 @@ impl EffectPlan {
     /// one whose pipeline was excluded during installation.
     pub(crate) fn standalone_controls(self, outputs: Option<crate::compositor::Dependencies>) -> bool {
         !self.fuse_controls()
-            && !(self.implicit && self.path)
+            && !self.path
             && outputs.is_none_or(|o| o.controls() || (!self.path && (o.beauty || o.aovs || o.catcher)))
     }
 
@@ -134,6 +134,7 @@ pub(crate) struct ScenePlan {
     /// Maximum spatial visibility passes per stratum; selected per exposure.
     pub visibility_samples: u32,
     pub aovs: bool,
+    pub crypto: bool,
     /// Raster colour is decoupled: each scene-time stratum collects spatial visibility and
     /// every visibility slot is shaded once per scene-time sample (passes/decoupled.rs).
     pub decoupled: bool,
@@ -151,9 +152,15 @@ pub(crate) fn effective_shutter(render: &vork_scene::Render) -> Option<&vork_sce
     render.motion_blur.as_ref().filter(|_| !render.settings.pinhole_instant)
 }
 
+/// Whether the exposure runs per-sample strata (path transport or active raster shutter).
+pub(crate) fn has_per_sample_exposure(render: &vork_scene::Render, allow_shutter: bool) -> bool {
+    render.settings.integrator.is_path()
+        || (allow_shutter && effective_shutter(render).is_some_and(|m| m.shutter > 0.))
+}
+
 /// Exposure strata and the visibility budget each stratum integrates.
 pub(crate) fn sampling_counts(render: &vork_scene::Render, allow_shutter: bool) -> (u32, u32) {
-    let per_stratum = render.settings.integrator.is_path() || (allow_shutter && effective_shutter(render).is_some_and(|m| m.shutter > 0.));
+    let per_stratum = has_per_sample_exposure(render, allow_shutter);
     (if per_stratum { render.settings.samples } else { 1 }, if per_stratum { 1 } else { render.settings.samples })
 }
 
@@ -233,9 +240,13 @@ impl ScenePlan {
             visibility_samples,
             samples,
             aovs: !render.aovs.is_empty(),
+            crypto: false,
             decoupled: !effects.path,
             screen_refraction: !effects.path && render.settings.integrator.raster().is_some_and(|r| match r.refraction {
-                vork_scene::Refraction::Screen => draws.iter().any(|draw| materials[draw.material].transmissive),
+                // An all-transparent camera has no opaque image to capture.
+                // Keep the two diffusion captures when subsurface is active.
+                vork_scene::Refraction::Screen => (effects.subsurface || flags.iter().any(|draw| !draw.transparent))
+                    && draws.iter().any(|draw| materials[draw.material].transmissive),
                 _ => false,
             }),
             effects,

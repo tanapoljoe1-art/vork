@@ -76,6 +76,7 @@ pub(crate) fn upload_chunk(
             attribute_offsets: offsets.clone(),
         })),
         pulled_points: false,
+        adaptive_point_lod: false,
         point_placement: None,
         implicit: None,
         sort_order: 0,

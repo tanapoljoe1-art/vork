@@ -15,7 +15,7 @@ pub(super) fn fits_scene(view: Option<&View>, canvas: bool) -> bool {
 }
 
 pub(super) fn require_compatible_scene(view: Option<&View>, canvas: bool) -> Result<()> {
-    ensure_usage!(fits_scene(view, canvas), "view requires a 3D world; the open scene is a 2D canvas");
+    anyhow::ensure!(fits_scene(view, canvas), anyhow::anyhow!("view requires a 3D world; the open scene is a 2D canvas").context(FailureKind::InvalidView));
     Ok(())
 }
 
@@ -51,21 +51,25 @@ impl PartialEq for View {
 impl View {
     /// Refuse what no scene could render, before a request can stop another.
     pub fn validate(&self) -> Result<()> {
-        ensure_usage!(self.translation.iter().all(|v| v.is_finite()), "view.translation must be finite");
+        self.validate_inputs().context(FailureKind::InvalidView)
+    }
+
+    fn validate_inputs(&self) -> Result<()> {
+        anyhow::ensure!(self.translation.iter().all(|v| v.is_finite()), "view.translation must be finite");
         if let Some(rotation) = self.rotation {
             let q = rotation.quaternion();
-            ensure_usage!(q.iter().all(|v| v.is_finite()) && q.iter().map(|v| v * v).sum::<f32>() > 0.,
+            anyhow::ensure!(q.iter().all(|v| v.is_finite()) && q.iter().map(|v| v * v).sum::<f32>() > 0.,
                 "view.rotation must be a finite, nonzero quaternion or Euler triple");
         }
         for (name, input) in &self.inputs {
-            ensure_usage!(matches!(input, Input::Number(_) | Input::Vector(_) | Input::Bool(_) | Input::Token(_)),
+            anyhow::ensure!(matches!(input, Input::Number(_) | Input::Vector(_) | Input::Bool(_) | Input::Token(_)),
                 "view.{name}: std/camera inputs are numbers, vectors, booleans or enum tokens");
             let finite = match input {
                 Input::Number(v) => v.is_finite(),
                 Input::Vector(v) => v.iter().all(|v| v.is_finite()),
                 _ => true,
             };
-            ensure_usage!(finite, "view.{name} must be finite");
+            anyhow::ensure!(finite, "view.{name} must be finite");
         }
         Ok(())
     }
@@ -87,16 +91,61 @@ impl View {
         edited.render.camera = Some(Node::SESSION_VIEW_NAME.into());
         Ok(scene)
     }
+
+    /// Pre-attach a dormant `~view` root camera at the end of `scene.nodes` so
+    /// switching from the scene camera (`view: None`) to a free orbit
+    /// (`view: Some(...)`) reuses the installation in place without perturbing
+    /// authored node indices or changing the active scene camera.
+    pub(crate) fn attach_dormant(mut scene: Arc<Scene>) -> Result<Arc<Scene>> {
+        if scene.nodes.last().is_some_and(|node| node.is_session_view()) {
+            return Ok(scene);
+        }
+        fn active_camera_transform(nodes: &[Node], target: Option<&str>, parent: glam::Mat4) -> Option<Transform> {
+            for node in nodes {
+                let world = parent * node.transform.matrix();
+                if matches!(node.kind, vork_scene::v2::NodeKind::Camera { .. })
+                    && target.is_none_or(|name| node.name == name)
+                {
+                    let (_, rot, trans) = world.to_scale_rotation_translation();
+                    return Some(Transform {
+                        translation: trans.to_array(),
+                        rotation: Some(rot.to_array()),
+                        scale: [1.; 3],
+                    });
+                }
+                if let Some(found) = active_camera_transform(&node.children, target, world) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let transform = active_camera_transform(&scene.nodes, scene.render.camera.as_deref(), glam::Mat4::IDENTITY)
+            .unwrap_or_default();
+        let node = Node::session_view(transform)?;
+        let material: Material = serde_json::from_value(serde_json::json!({"program": "std/camera"}))?;
+        let edited = Arc::make_mut(&mut scene);
+        edited.nodes.push(node);
+        edited.materials.insert(Node::SESSION_VIEW_MATERIAL.into(), material);
+        Ok(scene)
+    }
 }
 
 impl InstalledScene {
-    /// The installed view camera's node, when this installation draws a session view.
+    /// The installed view camera's node, when this installation has a session view slot.
     pub(crate) fn view_node(&self) -> Option<usize> {
         self.session_view
     }
 
+    /// Whether the session view camera (`~view`) is currently selected as the active camera.
+    pub(crate) fn view_active(&self) -> bool {
+        self.session_view.is_some_and(|index| self.camera == index)
+    }
+
     /// The installed view's placement and inputs, to report an in-place move.
     pub(crate) fn view_state(&self) -> Option<(Transform, Table<Input>)> {
+        if !self.view_active() {
+            return None;
+        }
         let index = self.view_node()?;
         Some((self.nodes[index].node.transform.clone(), self.scene.materials.get(Node::SESSION_VIEW_MATERIAL)?.inputs.clone()))
     }
@@ -109,10 +158,11 @@ impl InstalledScene {
         let same_pose = self.nodes[index].node.transform == transform;
         let same_optics = previous.inputs == view.inputs;
         if same_pose && same_optics { return Ok(true); }
-        // The conditions of a camera edit through open (`plan_values`).
-        if !self.footage.is_empty() || self.compute.is_some() || self.scene.simulation.is_some()
-            || !self.image_order.is_empty() || self.displacement.is_some() || self.probes.is_some() || self.fibre.is_some()
-            || (!same_pose && !self.editable_camera_poses.get(index).copied().unwrap_or(false))
+        // The session view is a synthetic static root camera that no simulation,
+        // footage, displacement, probe volume or fibre atlas references. Keep
+        // the installation in place when optics stay within IN_PLACE_OPTICS and
+        // camera_view_proofs pass below.
+        if !self.image_order.is_empty()
             || previous.inputs.keys().chain(view.inputs.keys())
                 .any(|k| previous.inputs.get(k) != view.inputs.get(k) && !IN_PLACE_OPTICS.contains(&k.as_str())) {
             return Ok(false);
@@ -123,7 +173,7 @@ impl InstalledScene {
             let values = view.inputs.iter().map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
                 .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
             Some(self.camera_programs[id].program.inputs.pack(&values, |name, _| anyhow::bail!("view.{name}: std/camera inputs are numeric"))
-                .map_err(|error| error.context("view").context(FailureKind::Usage))?)
+                .map_err(|error| error.context("view").context(FailureKind::InvalidView))?)
         };
         // Propose on the installed node and put it back if a proof fails.
         let node = &mut self.nodes[index];
@@ -140,7 +190,7 @@ impl InstalledScene {
         })();
         let proofs = match calibrated {
             Ok(()) => self.camera_view_proofs(&self.nodes),
-            Err(error) => Err(error.context("view").context(FailureKind::Usage)),
+            Err(error) => Err(error.context("view").context(FailureKind::InvalidView)),
         };
         let exterior = match proofs {
             Ok(Ok(exterior)) => exterior,
@@ -150,8 +200,9 @@ impl InstalledScene {
                 return refused.map(|_| false);
             }
         };
+        self.release_reusable_slot();
         self.transients.submit.lock().unwrap().invalidate_captures();
-        if !same_pose { self.camera_obstructions = Default::default(); }
+        if !same_pose { self.camera_obstructions.remove(index); }
         if let Some(exterior) = exterior { self.camera_exterior = exterior; }
         if let Some(words) = words {
             let camera = &mut self.camera_programs[id];

@@ -13,7 +13,12 @@ Next release (from 0.8.0)
   Read resolved blocks from render_settings.profile.blocks in picture receipts.
 - Keep std/final for motion blur and set render.motion_blur in the scene.
   Final uses a pinhole for open apertures. Use std/path for lens blur.
-- Use sim/smoke. Port smoke_source injection to source, a full smoke update to modifier, and smoke_force to force.
+- Use sim/smoke. Port smoke_source injection to sources, a full smoke update to modifier, and smoke_force to force.
+- sim/smoke now uses one unified schema: replace domain.{origin,resolution} with domain.{center,size,voxel_size},
+  source/radius with sources (sphere or {"program":"..."} entries), turbulence with shaping.turbulence,
+  buoyancy_scale with buoyancy, top-level extinction/emission with look.{extinction,emission}, and
+  TypeScript coolingRate/burnRate with cooling_rate/burn_rate. Default boundary is y_min closed
+  with the other five faces open.
 
 0.8.0 (from 0.7.0)
 - The instance attribute name id is now reserved. Rename a custom id column and its material bindings.

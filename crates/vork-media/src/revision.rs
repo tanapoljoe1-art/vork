@@ -19,26 +19,8 @@ pub enum MediaBinding {
 
 impl MediaBinding {
     pub fn from_file(file: &File, metadata: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let _ = file;
-            if metadata.ino() != 0 {
-                return Self::File { volume: metadata.dev(), index: metadata.ino().into() };
-            }
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx};
-            let _ = metadata;
-            let mut info = FILE_ID_INFO::default();
-            // The live handle and the entire writable FILE_ID_INFO outlive the call.
-            if unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileIdInfo,
-                (&raw mut info).cast(), std::mem::size_of::<FILE_ID_INFO>() as u32) } != 0 {
-                let index = u128::from_le_bytes(info.FileId.Identifier);
-                if index != 0 { return Self::File { volume: info.VolumeSerialNumber, index }; }
-            }
+        if let Some((volume, index)) = vork_inputs::file_identity(file, metadata) {
+            return Self::File { volume, index };
         }
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -46,10 +28,37 @@ impl MediaBinding {
     }
 }
 
+/// Stream facts extracted from the first video track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoStream {
+    pub codec_name: Option<String>,
+    pub pix_fmt: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub time_base: Option<String>,
+    pub duration: Option<String>,
+    pub avg_frame_rate: Option<String>,
+    pub color_space: Option<String>,
+    pub color_transfer: Option<String>,
+    pub color_primaries: Option<String>,
+    pub attached_pic: bool,
+    pub alpha_mode: bool,
+    pub rotation: Option<i64>,
+    pub frame_cropping: bool,
+}
+
+/// Stream facts extracted from the first audio track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioStream {
+    pub codec_name: Option<String>,
+    pub time_base: Option<String>,
+    pub channels: Option<u32>,
+}
+
 /// The first video and audio streams selected by the pixel reader and mixer.
 pub struct Streams {
-    pub video: Option<serde_json::Value>,
-    pub audio: Option<serde_json::Value>,
+    pub video: Option<VideoStream>,
+    pub audio: Option<AudioStream>,
     pub format_duration: Option<String>,
     #[cfg(vork_avformat)]
     pub(crate) video_parameters: Option<crate::native::VideoParameters>,
@@ -66,8 +75,8 @@ pub struct ApertureFrame {
 
 impl Streams {
     pub(crate) fn new(
-        video: Option<serde_json::Value>,
-        audio: Option<serde_json::Value>,
+        video: Option<VideoStream>,
+        audio: Option<AudioStream>,
         format_duration: Option<String>,
     ) -> Self {
         Self {
@@ -102,14 +111,14 @@ impl Streams {
         std::ptr::null()
     }
 
-    pub fn video(&self) -> Result<&serde_json::Value> {
+    pub fn video(&self) -> Result<&VideoStream> {
         self.video.as_ref().context("video width missing")
     }
 
     pub fn video_size(&self) -> Result<[u32; 2]> {
         let video = self.video()?;
-        Ok([video["width"].as_u64().context("video width missing")?.try_into()?,
-            video["height"].as_u64().context("video height missing")?.try_into()?])
+        Ok([video.width.context("video width missing")?,
+            video.height.context("video height missing")?])
     }
 }
 
@@ -401,7 +410,7 @@ impl MediaRevision {
         Ok(streams)
     }
 
-    fn external_streams(&self) -> Result<Streams> {
+    pub(crate) fn external_streams(&self) -> Result<Streams> {
         let fields = concat!(
             "stream=codec_type,codec_name,pix_fmt,width,height,time_base,duration,avg_frame_rate,",
             "color_transfer,color_primaries,color_space,channels:stream_tags=alpha_mode:",
@@ -416,11 +425,40 @@ impl MediaRevision {
         let format = probe["format"]["format_name"].as_str().unwrap_or("");
         self.check_format(format)?;
         let all = probe["streams"].as_array().context("media has no streams")?;
-        let first = |kind: &str| all.iter().find(|s| s["codec_type"] == kind).cloned();
+        let first = |kind: &str| all.iter().find(|s| s["codec_type"] == kind);
+        let text = |v: &serde_json::Value| v.as_str().map(str::to_owned);
+        let color = |v: &serde_json::Value| v.as_str().filter(|s| *s != "unknown").map(str::to_owned);
+        let duration = |v: &serde_json::Value| v.as_str().filter(|s| *s != "N/A").map(str::to_owned);
+        let video = first("video").map(|s| {
+            let side_data = s["side_data_list"].as_array().map(Vec::as_slice).unwrap_or_default();
+            VideoStream {
+                codec_name: text(&s["codec_name"]),
+                pix_fmt: text(&s["pix_fmt"]),
+                width: s["width"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                height: s["height"].as_u64().and_then(|v| u32::try_from(v).ok()),
+                time_base: text(&s["time_base"]),
+                duration: duration(&s["duration"]),
+                avg_frame_rate: text(&s["avg_frame_rate"]),
+                color_space: color(&s["color_space"]),
+                color_transfer: color(&s["color_transfer"]),
+                color_primaries: color(&s["color_primaries"]),
+                attached_pic: s["disposition"]["attached_pic"].as_u64() == Some(1),
+                alpha_mode: s["tags"].as_object().is_some_and(|tags| {
+                    tags.iter().any(|(k, v)| k.eq_ignore_ascii_case("alpha_mode") && v == "1")
+                }),
+                rotation: side_data.iter().find_map(|side| side["rotation"].as_i64()),
+                frame_cropping: side_data.iter().any(|side| side["side_data_type"] == "Frame Cropping"),
+            }
+        });
+        let audio = first("audio").map(|s| AudioStream {
+            codec_name: text(&s["codec_name"]),
+            time_base: text(&s["time_base"]),
+            channels: s["channels"].as_u64().and_then(|v| u32::try_from(v).ok()),
+        });
         let mut streams = Streams::new(
-            first("video"),
-            first("audio"),
-            probe["format"]["duration"].as_str().map(str::to_owned),
+            video,
+            audio,
+            duration(&probe["format"]["duration"]),
         );
         // If independently installed tools disagree, an older FFprobe can
         // omit crop metadata that the pixel decoder will apply.
@@ -592,15 +630,15 @@ mod tests {
         std::fs::write(&late_audio, [v, va].concat())?;
         let streams = MediaRevision::open(&late_audio)?.streams()?;
         let audio = streams.audio.as_ref().context("missing late audio")?;
-        assert_eq!(audio["codec_name"], "mp2");
-        assert_eq!(audio["channels"], 1);
+        assert_eq!(audio.codec_name.as_deref(), Some("mp2"));
+        assert_eq!(audio.channels, Some(1));
 
         let late_video = dir.path().join("late-video.ts");
         std::fs::write(&late_video, [a, av].concat())?;
         let revision = MediaRevision::open(&late_video)?;
         let streams = revision.streams()?;
         assert_eq!(streams.video_size()?, [160, 96]);
-        assert_eq!(streams.video()?["avg_frame_rate"], "25/1");
+        assert_eq!(streams.video()?.avg_frame_rate.as_deref(), Some("25/1"));
         assert_eq!(revision.first_picture_pts()?, revision.picture_index()?.first_pts());
         Ok(())
     }
@@ -618,7 +656,7 @@ mod tests {
         ensure!(status.success(), "create audio-first movie");
         let revision = MediaRevision::open(&path)?;
         let streams = revision.streams()?;
-        assert_eq!(streams.audio.as_ref().unwrap()["channels"], 1);
+        assert_eq!(streams.audio.as_ref().unwrap().channels, Some(1));
         assert_eq!(streams.video_size()?, [32, 16]);
         assert!(revision.inspection.lock().unwrap().clock.is_none());
         let origin = revision.first_picture_pts()?;

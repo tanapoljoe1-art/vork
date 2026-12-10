@@ -22,7 +22,7 @@ void count(float4 rgba) {
     InterlockedAdd(group_counts[REG_EXPOSURE_COVERAGE_SLOT], weight);
     if (weight < 255u) InterlockedAdd(group_counts[REG_EXPOSURE_UNCOVERED_SLOT], 1u);
     // Rec.709 luma of the display-encoded values.
-    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float luma = dot(c, REG_LUMINANCE);
     if (max(c.r, max(c.g, c.b)) >= REG_EXPOSURE_CLIPPED) InterlockedAdd(group_counts[REG_EXPOSURE_CLIPPED_SLOT], weight);
     if (luma < REG_EXPOSURE_NEAR_BLACK) InterlockedAdd(group_counts[REG_EXPOSURE_NEAR_BLACK_SLOT], weight);
     InterlockedAdd(group_counts[REG_EXPOSURE_LUMA_SLOT], uint(round(saturate(luma) * REG_EXPOSURE_LUMA_SCALE)) * weight);

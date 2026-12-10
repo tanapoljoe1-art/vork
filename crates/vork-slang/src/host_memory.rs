@@ -384,12 +384,65 @@ mod platform {
     use super::Sample;
     use std::mem::size_of;
     use windows_sys::Win32::System::{
-        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        JobObjects::{
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOBOBJECT_LIMIT_VIOLATION_INFORMATION,
+            JobObjectExtendedLimitInformation, JobObjectLimitViolationInformation,
+            QueryInformationJobObject,
+        },
+        ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
         Threading::GetCurrentProcess,
     };
 
     pub struct Monitor;
+
+    fn job_available(private_usage: u64) -> u64 {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: passing a null job handle queries the current process's job
+        // object (if any) into an initialized output buffer of matching size.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                std::ptr::null_mut(),
+                JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return u64::MAX;
+        }
+        let flags = limits.BasicLimitInformation.LimitFlags;
+        let mut available = u64::MAX;
+        if flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0 && limits.ProcessMemoryLimit > 0 {
+            available = available.min((limits.ProcessMemoryLimit as u64).saturating_sub(private_usage));
+        }
+        if flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && limits.JobMemoryLimit > 0 {
+            let mut usage = JOBOBJECT_LIMIT_VIOLATION_INFORMATION::default();
+            // SAFETY: passing a null job handle queries the current process's job
+            // object into an initialized output buffer of matching size.
+            // JobMemory holds the kernel's current aggregate commit across the job.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    std::ptr::null_mut(),
+                    JobObjectLimitViolationInformation,
+                    (&mut usage as *mut JOBOBJECT_LIMIT_VIOLATION_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_LIMIT_VIOLATION_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            let job_usage = if ok != 0 {
+                usage.JobMemory.max(private_usage)
+            } else {
+                // Fall back to the job's high-water mark so an unreadable
+                // aggregate counter never overstates headroom.
+                (limits.PeakJobMemoryUsed as u64).max(private_usage)
+            };
+            available = available.min((limits.JobMemoryLimit as u64).saturating_sub(job_usage));
+        }
+        available
+    }
 
     impl Monitor {
         pub fn new() -> Option<Self> {
@@ -397,8 +450,8 @@ mod platform {
         }
 
         pub fn sample(&self) -> Option<Sample> {
-            let mut rss = PROCESS_MEMORY_COUNTERS {
-                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            let mut rss = PROCESS_MEMORY_COUNTERS_EX {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
                 ..Default::default()
             };
             let mut system = MEMORYSTATUSEX {
@@ -406,23 +459,224 @@ mod platform {
                 ..Default::default()
             };
             // SAFETY: the pseudo-handle and initialized output buffers are valid.
+            // K32GetProcessMemoryInfo accepts PROCESS_MEMORY_COUNTERS_EX via its cb field.
             unsafe {
                 if K32GetProcessMemoryInfo(
                     GetCurrentProcess(),
-                    &mut rss,
-                    size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                    (&mut rss as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                    size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
                 ) == 0
                     || GlobalMemoryStatusEx(&mut system) == 0
                 {
                     return None;
                 }
             }
+            let system_available = system.ullAvailPhys.min(system.ullAvailPageFile);
+            let job = job_available(rss.PrivateUsage as u64);
             Some(Sample {
                 rss: rss.WorkingSetSize as u64,
                 peak: rss.PeakWorkingSetSize as u64,
-                available: system.ullAvailPhys.min(system.ullAvailPageFile),
-                source: "Windows physical and commit availability",
+                available: system_available.min(job),
+                source: if job < system_available {
+                    "Windows job memory limit"
+                } else {
+                    "Windows physical and commit availability"
+                },
             })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+            },
+        };
+
+        #[test]
+        fn job_object_memory_limit_bounds_host_admission() {
+            const CHILD: &str = "VORK_JOB_MEMORY_LIMIT_TEST";
+            if std::env::var_os(CHILD).is_none() {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "host_memory::platform::tests::job_object_memory_limit_bounds_host_admission",
+                    ])
+                    .env(CHILD, "1")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                return;
+            }
+            let mut rss = PROCESS_MEMORY_COUNTERS_EX {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                assert_ne!(
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&mut rss as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ),
+                    0
+                );
+            }
+            let remaining = 64usize << 20;
+            let limit = rss.PrivateUsage.saturating_add(remaining);
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            assert!(!job.is_null());
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            info.ProcessMemoryLimit = limit;
+            unsafe {
+                assert_ne!(
+                    SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    ),
+                    0
+                );
+                assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
+            }
+            let sample = Monitor::new().unwrap().sample().unwrap();
+            unsafe { CloseHandle(job) };
+            assert!(
+                sample.available <= remaining as u64,
+                "expected job memory limit <= {remaining}, got {}",
+                sample.available
+            );
+            assert_eq!(sample.source, "Windows job memory limit");
+        }
+
+        #[test]
+        fn shared_job_headroom_tracks_sibling_commit() {
+            use std::io::{BufRead, BufReader, Read, Write};
+            use std::process::{Command, Stdio};
+
+            const ROLE: &str = "VORK_SHARED_JOB_MEMORY_TEST";
+            const HELD: usize = 64 << 20;
+            const PROCESS_ROOM: usize = 128 << 20;
+            const JOB_ROOM: usize = 256 << 20;
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.args([
+                "--exact",
+                "host_memory::platform::tests::shared_job_headroom_tracks_sibling_commit",
+                "--nocapture",
+            ]);
+            match std::env::var(ROLE).as_deref() {
+                Ok("holder") => {
+                    let allocation = vec![1u8; HELD];
+                    println!("allocation ready");
+                    let _ = std::io::stdin().read_exact(&mut [0]);
+                    std::hint::black_box(allocation);
+                    return;
+                }
+                Ok("monitor") => {}
+                _ => {
+                    assert!(command.env(ROLE, "monitor").status().unwrap().success());
+                    return;
+                }
+            }
+
+            let mut rss = PROCESS_MEMORY_COUNTERS_EX {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                assert_ne!(
+                    K32GetProcessMemoryInfo(
+                        GetCurrentProcess(),
+                        (&mut rss as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                        size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ),
+                    0
+                );
+            }
+            let base_private = rss.PrivateUsage;
+            let process_limit = base_private.saturating_add(PROCESS_ROOM);
+            let job_limit = base_private
+                .saturating_mul(2)
+                .saturating_add(JOB_ROOM);
+
+            let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            assert!(!job.is_null());
+            let set_limits = |flags, proc_cap, job_cap| {
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = flags;
+                info.ProcessMemoryLimit = proc_cap;
+                info.JobMemoryLimit = job_cap;
+                unsafe {
+                    assert_ne!(
+                        SetInformationJobObject(
+                            job,
+                            JobObjectExtendedLimitInformation,
+                            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                        ),
+                        0
+                    );
+                }
+            };
+            set_limits(JOB_OBJECT_LIMIT_JOB_MEMORY, 0, job_limit);
+            unsafe {
+                assert_ne!(AssignProcessToJobObject(job, GetCurrentProcess()), 0);
+            }
+
+            let monitor = Monitor::new().unwrap();
+            let before = monitor.sample().unwrap();
+            let mut holder = command
+                .env(ROLE, "holder")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stdout = BufReader::new(holder.stdout.take().unwrap());
+            assert!(
+                (&mut stdout)
+                    .lines()
+                    .any(|line| line.unwrap() == "allocation ready")
+            );
+            let held = monitor.sample().unwrap();
+
+            // Adding a tighter per-process limit while the sibling holds HELD
+            // must subtract only this process's private commit from ProcessMemoryLimit.
+            set_limits(
+                JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY,
+                process_limit,
+                job_limit,
+            );
+            let process_capped = monitor.sample().unwrap();
+            set_limits(JOB_OBJECT_LIMIT_JOB_MEMORY, 0, job_limit);
+
+            holder.stdin.take().unwrap().write_all(b"x").unwrap();
+            assert!(holder.wait().unwrap().success());
+            let released = monitor.sample().unwrap();
+            unsafe { CloseHandle(job) };
+
+            assert_eq!(before.source, "Windows job memory limit");
+            assert_eq!(held.source, "Windows job memory limit");
+            assert_eq!(process_capped.source, "Windows job memory limit");
+            assert_eq!(released.source, "Windows job memory limit");
+            assert!(
+                before.available >= held.available + HELD as u64,
+                "before {before:?}, held {held:?}"
+            );
+            assert!(
+                process_capped.available <= process_limit as u64
+                    && process_capped.available < held.available
+                    && process_capped.available > (PROCESS_ROOM - HELD) as u64,
+                "process_capped {process_capped:?}, held {held:?}"
+            );
+            assert!(
+                released.available >= held.available + HELD as u64,
+                "held {held:?}, released {released:?}"
+            );
         }
     }
 }
@@ -507,6 +761,12 @@ pub(crate) fn child_rss(pid: u32) -> Option<u64> {
     platform::kib(&status, "VmRSS:")
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn child_peak_rss(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    platform::kib(&status, "VmHWM:").or_else(|| platform::kib(&status, "VmRSS:"))
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn child_rss(pid: u32) -> Option<u64> {
     use std::mem::{MaybeUninit, size_of};
@@ -525,8 +785,26 @@ pub(crate) fn child_rss(pid: u32) -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn child_peak_rss(pid: u32) -> Option<u64> {
+    use std::mem::MaybeUninit;
+    let mut usage = MaybeUninit::<libc::rusage_info_v4>::uninit();
+    // SAFETY: proc_pid_rusage writes at most rusage_info_v4 for RUSAGE_INFO_V4.
+    let peak = unsafe {
+        let status = libc::proc_pid_rusage(
+            pid as i32,
+            libc::RUSAGE_INFO_V4,
+            usage.as_mut_ptr().cast(),
+        );
+        (status == 0)
+            .then(|| usage.assume_init().ri_lifetime_max_phys_footprint)
+            .filter(|&bytes| bytes > 0)
+    };
+    peak.or_else(|| child_rss(pid))
+}
+
 #[cfg(target_os = "windows")]
-pub(crate) fn child_rss(pid: u32) -> Option<u64> {
+fn windows_child_memory(pid: u32) -> Option<(u64, u64)> {
     use std::mem::size_of;
     use windows_sys::Win32::{
         Foundation::CloseHandle,
@@ -547,11 +825,29 @@ pub(crate) fn child_rss(pid: u32) -> Option<u64> {
         }
         let ok = K32GetProcessMemoryInfo(handle, &mut counters, counters.cb);
         CloseHandle(handle);
-        (ok != 0).then_some(counters.WorkingSetSize as u64)
+        (ok != 0).then_some((
+            counters.WorkingSetSize as u64,
+            counters.PeakWorkingSetSize as u64,
+        ))
     }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn child_rss(pid: u32) -> Option<u64> {
+    windows_child_memory(pid).map(|(current, _)| current)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn child_peak_rss(pid: u32) -> Option<u64> {
+    windows_child_memory(pid).map(|(current, peak)| peak.max(current))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn child_rss(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn child_peak_rss(_pid: u32) -> Option<u64> {
     None
 }

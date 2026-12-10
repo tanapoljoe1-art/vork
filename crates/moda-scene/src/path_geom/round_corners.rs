@@ -1,20 +1,10 @@
-//! Path corner rounding for an arbitrary `BlendPathPoint` list — the native
-//! half of the "live corners" primitive: a node-level radius and style, and
-//! each anchor's own (`PathPoint.cornerRadius` / `cornerStyle`).
+//! Path corner rounding for an arbitrary `BlendPathPoint` list ("live corners"):
+//! supports a node-level radius and style, plus per-anchor overrides
+//! (`cornerRadius` / `cornerStyle`).
 //!
-//! This is a line-for-line port of `core/geometry/roundPathCorners.ts`. Every
-//! constant (`EPS`, `MIN_TURN`, `MAX_TURN`, `CUBIC_LENGTH_SAMPLES`), the
-//! cumulative-chord arc-length sampling and its linear inversion, the subpath
-//! split, the ring detection, the corner plan, the cubic handle lengths and the
-//! emission order are the TS algorithm's, not a re-derivation: the two lanes are
-//! pinned against ONE shared fixture (`fixtures/path-corner-parity/cases.json`,
-//! read by `tests/round_corners_parity.rs` here and by
-//! `packages/editor/test/roundPathCornersParity.test.ts`), so any divergence is a
-//! test failure rather than a silent export/canvas mismatch.
-//!
-//! Deliberately does NOT reuse `moda-engine`'s `tess/dash.rs` arc-length walk:
-//! that one flattens adaptively for stroking and would land on different split
-//! parameters, breaking parity by more than the fixture's 1e-9 tolerance.
+//! Uses cumulative-chord arc-length sampling (`CUBIC_LENGTH_SAMPLES`) with linear
+//! inversion rather than adaptive stroking flattening so split parameters remain
+//! deterministic and independent of rendering tessellation tolerances.
 //!
 //! Corner styles (Illustrator's Corners dialog, Absolute rounding): every style
 //! trims the two edges at the same points, the tangent points of a circle of the
@@ -24,7 +14,7 @@
 //! - `Inverted`: a concave circular arc centred on the vertex;
 //! - `Chamfer`: a straight line.
 //!
-//! Conventions inherited from the TS:
+//! Conventions:
 //! - Nothing to round (node radius `<= 0` or non-finite, and no anchor with a
 //!   positive radius of its own) returns the input UNCHANGED, so a caller can
 //!   invoke this unconditionally without perturbing an existing path.
@@ -135,8 +125,8 @@ impl PathCorners {
         }
     }
 
-    /// A node's settings: `cornerRadius` (`|| 0`, as JS reads it) and `cornerStyle`; its points' own go in
-    /// [`PathCorners::points`] (see [`parse_path_points`]).
+    /// A node's settings: `cornerRadius` (defaulting non-finite/absent to `0`) and `cornerStyle`;
+    /// its points' own settings go in [`PathCorners::points`] (see [`parse_path_points`]).
     pub fn of_node(node: &crate::types::RawNode) -> PathCorners {
         PathCorners {
             radius: node.f64("cornerRadius").filter(|v| v.is_finite()).unwrap_or(0.0),
@@ -279,7 +269,7 @@ pub fn round_path_corners_with<'a>(
 /// The radius beyond which `round_path_corners` stops changing the shape: the MAX over
 /// corners of `min(lenIn, lenOut)/2 / tan(turn/2)`, i.e. the radius at which the last
 /// corner hits its half-neighbour clamp. Larger values are a visual no-op, so this is the
-/// top of the radius slider (mirror of TS `maxUniformCornerRadius`). It is the largest
+/// top of the radius slider. It is the largest
 /// per-corner limit, not the smallest: a star's acute tips saturate long before its
 /// concave notches, and the notches must stay roundable. `f64::INFINITY` when the path
 /// has no corner to round (a circle, a straight run, a single segment).
@@ -440,10 +430,7 @@ fn round_subpath(
 // ---------------------------------------------------------------------------
 
 /// The turning angle at the vertex between two segments, or `None` when the
-/// vertex is degenerate, smooth, or a cusp — the shared front half of
-/// `planFillet`.
-// The two-sided comparison is the TS guard verbatim; a `RangeInclusive::contains`
-// rewrite would read further from the source this file is diffed against.
+/// vertex is degenerate, smooth, or a cusp.
 #[allow(clippy::manual_range_contains)]
 fn corner_turn(seg_in: &Seg, seg_out: &Seg, len_in: f64, len_out: f64) -> Option<f64> {
     corner_turn_side(seg_in, seg_out, len_in, len_out).map(|(turn, _)| turn)
@@ -928,7 +915,7 @@ fn same_point(a: Pt, b: Pt) -> bool {
     (a.x - b.x).abs() < EPS && (a.y - b.y).abs() < EPS
 }
 
-/// TS `clamp` (ternary), not `f64::clamp`: NaN bounds must not panic here.
+/// Non-panicking clamp (unlike `f64::clamp`, NaN bounds do not panic).
 fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
     if v < lo {
         lo

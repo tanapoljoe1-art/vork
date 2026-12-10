@@ -2,8 +2,7 @@
 //! break only where a dictionary finds a word boundary. Without this the complex-script tier's wrap saw a whole
 //! sentence as one word and broke it per character, mid-word ("ร้า|น").
 //!
-//! The dictionaries are ICU's (`icu_segmenter`, the same data the browser's `Intl.Segmenter` and line breaker use);
-//! the TS twin is `segmentSeaWords` (`renderers/webgpu/text/vector/cjkLineBreaking.ts`). Only boundaries with a SEA
+//! Uses ICU's word dictionaries (`icu_segmenter`). Only boundaries with a SEA
 //! letter on both sides are break opportunities: punctuation, digits and Latin around a SEA run stay with it, as the
 //! wrap kept them before. A boundary inside a cluster is dropped: ICU4X's dictionary returns some (Khmer
 //! "អាចបង់ប្រាក់" as "អាចប|ង់ប|្|រាក់"), and each piece is shaped on its own, so a cut before a mark or after a
@@ -22,7 +21,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::paragraph_format::LineBreaking;
 
-/// Codepoints segmented by dictionary (`SEA_SEGMENTATION_RANGES`, complexScripts.ts).
+/// Southeast Asian script codepoints segmented by dictionary (Thai, Lao, Khmer, Myanmar).
 pub fn is_sea_script_codepoint(cp: u32) -> bool {
     matches!(cp,
         0x0E00..=0x0E7F // Thai

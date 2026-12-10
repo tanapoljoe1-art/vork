@@ -8,9 +8,7 @@
 //!
 //! Bullets are geometry (the draw walks tessellate a disc, a ring or a square); numbers are text,
 //! shaped in the item's first run style and right-aligned against the text start, one marker gap
-//! before it. The editing surface draws the same thing with native CSS list markers (the rules in
-//! `packages/editor/src/components/text/richtext-editor.css`); the TS twin of this module is
-//! `packages/editor/src/utils/richtext/listMarkers.ts`.
+//! before it.
 
 /// A list's marker style (CSS `list-style-type`, the subset Moda draws).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,7 +149,7 @@ fn roman(n: i64, upper: bool) -> String {
 }
 
 /// The marker style a list element declares: CSS `list-style-type` (in `style`, or the `list-style` shorthand)
-/// wins over the `type` attribute, as in a browser.
+/// wins over the `type` attribute, matching CSS.
 pub fn declared_list_style(style_attr: Option<&str>, type_attr: Option<&str>) -> Option<ListStyle> {
     if let Some(style) = style_attr {
         for decl in style.split(';') {

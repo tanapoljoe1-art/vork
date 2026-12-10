@@ -36,10 +36,10 @@ impl Compiler {
                     let channel=match serde_json::from_value::<Input>(value.clone()) {
                         Ok(Input::Texture(t))=>format!("image:{}",t.image),
                         Ok(Input::Step(n))=>format!("step:{}",n.step),
-                        Ok(Input::Channel(c))=>c.channel.token().to_owned(),
+                        Ok(Input::Channel(c))=>c.image_key(),
                         Ok(Input::Coverage(c))=>c.image_key(),
-                        Ok(Input::Aov(a))=>a.image_key(),
-                        _=>anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"channel\": ...}}, {{\"aov\": ...}} or {{\"image\": ...}}; got {value}"),
+                        Ok(Input::Aov(a))=>anyhow::bail!("compositor input {name}: {{\"aov\": {:?}}} was retired in compositor programs; use {{\"channel\": \"aov:{}\"}}", a.aov, a.aov),
+                        _=>anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"channel\": ...}}, {{\"coverage\": ...}} or {{\"image\": ...}}; got {value}"),
                     };
                     let channel=channel.as_str();
                     let slot=if let Some(index)=channels.iter().position(|c|c==channel) {index as u32+1} else {channels.push(channel.to_owned());channels.len() as u32};

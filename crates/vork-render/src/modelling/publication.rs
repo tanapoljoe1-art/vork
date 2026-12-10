@@ -243,7 +243,7 @@ pub(crate) fn fragment(
     sidecar: Option<(&str, usize)>,
     write: &mut dyn FnMut(&[u8], Option<(&str, &[u8])>) -> Result<()>,
 ) -> Result<()> {
-    use sha2::{Digest, Sha256};
+    use crate::sha256::Sha256;
     let mut views = room.empty();
     let mut total = 0usize;
 

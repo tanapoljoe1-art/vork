@@ -52,8 +52,7 @@ test('smoke contract', () => {
   const cases = JSON.parse(readFileSync(new URL('../../../libraries/sim/smoke/contract-cases.json', import.meta.url)));
   for (const item of cases) {
     const scene = {version:2, nodes:[], ...item.scene};
-    const {burn_rate: burnRate, cooling_rate: coolingRate, ...options} = item.options;
-    const call = () => sim.smoke(scene, {name:'gas', ...options, burnRate, coolingRate});
+    const call = () => sim.smoke(scene, {name:'gas', ...item.options});
     if (item.error) assert.throws(call, error => error.message.includes(item.error));
     else {
       assert.ok(call().added.buffers.includes('gas_density'));
@@ -66,12 +65,20 @@ test('smoke contract', () => {
 
 test('TypeScript look controls lower to the source material', () => {
   const scene = { version: 2, nodes: [] };
-  sim.smoke(scene, {name: 'gas', coolingRate: 2.5, burnRate: 3,
-    source: [{rate: [1, 250, 2]}, {rate: [2, 500, 0]}]});
+  sim.smoke(scene, {
+    name: 'gas',
+    cooling_rate: 2.5,
+    burn_rate: 3,
+    sources: [
+      {shape: 'sphere', center: [0, 0.25, 0], radius: 0.2, field: 'density', operation: 'add', value: 1},
+      {shape: 'sphere', center: [0, 0.25, 0], radius: 0.2, field: 'temperature', operation: 'add', value: 500},
+      {shape: 'sphere', center: [0, 0.25, 0], radius: 0.2, field: 'fuel', operation: 'add', value: 2},
+    ],
+  });
   const inputs = scene.materials.gas_sources.inputs;
   assert.equal(inputs.cooling_rate, 2.5);
   assert.equal(inputs.burn_rate, 3);
-  assert.deepEqual(inputs.rate, [3, 750, 2]);
+  assert.equal(inputs.sphere_count, 3);
   const schema = JSON.parse(readFileSync(new URL("../scene.schema.json", import.meta.url)));
   const validate = new Ajv2020({strict: false, validateFormats: false}).compile(schema);
   assert.ok(validate(scene), JSON.stringify(validate.errors));
@@ -82,8 +89,52 @@ test('smoke preserves existing inline geometry larger than 64 MiB', () => {
   const data = Array(Math.ceil(64 * 1024 * 1024 / 11)).fill(1234567890);
   const scene = {version: 2, nodes: [], buffers: {indices: {type: 'u32', data}}};
   const result = sim.smoke(scene, {name: 'gas',
-    domain: {origin: [0,0,0], size: [1,1,1], resolution: [2,2,2]}});
+    domain: {center: [0.5, 0.5, 0.5], size: [1, 1, 1], voxel_size: 0.5}});
   assert.ok(result.added.buffers.includes('gas_density'));
   assert.equal(scene.buffers.indices.data.length, data.length);
   assert.equal(scene.buffers.indices.data.at(-1), 1234567890);
+});
+
+test('volume scatter feeds fracture and fracture rejects pieces', () => {
+  const scene = {version: 2, nodes: [], geometry: {box: {std: 'box', size: [0.6, 0.28, 0.24]}}};
+  const sites = geo.scatter(scene, 'sites', {geometry: 'box', volumeCount: 6, seed: 7});
+  assert.equal(sites.length, 6);
+  assert.deepEqual(sites, geo.scatter(scene, 'sites', {geometry: 'box', volumeCount: 6, seed: 7}));
+  const cut = geo.fracture(scene, 'brick', {input: 'box', sites});
+  assert.equal(cut.pieces.length, 6);
+  assert.ok(cut.adjacency.length > 0);
+  const rough = geo.fracture(scene, 'rough', {
+    input: 'box',
+    sites,
+    seed: 3,
+    noise: {amplitude: 0.01, wavelength: 0.06, detail: 0.015, octaves: 3},
+  });
+  assert.equal(rough.pieces.length, 6);
+  assert.ok(rough.adjacency.length > 0);
+  assert.ok(scene.geometry[rough.pieces[0].name].attributes.POSITION.data.length > 120);
+  assert.throws(() => geo.fracture(scene, 'bad', {input: 'box', pieces: 6}));
+});
+
+test('generated sim HELP.txt and contracts stay aligned with Rust builder schemas', () => {
+  const builders = JSON.parse(readFileSync(new URL('../builders.schema.json', import.meta.url), 'utf8'));
+  const simHelp = readFileSync(new URL('../../../libraries/sim/HELP.txt', import.meta.url), 'utf8');
+  const smokeLine = simHelp.split('\n').find(line => line.startsWith('vork sim smoke '));
+  assert.ok(smokeLine, 'libraries/sim/HELP.txt missing vork sim smoke line');
+  for (const field of ['sources?', 'shaping?', 'look?', 'buoyancy?', 'cooling_rate?', 'burn_rate?']) {
+    assert.ok(smokeLine.includes(field), `vork sim smoke help missing ${field}`);
+  }
+  for (const retired of ['buoyancy_scale?', 'source?', 'radius?', 'turbulence?', 'extinction?', 'emission?']) {
+    assert.equal(smokeLine.includes(retired), false, `vork sim smoke help still has retired ${retired}`);
+  }
+  const rigidColliderDefs = builders.sim.builders.rigid.schema.$defs;
+  assert.ok('mass' in rigidColliderDefs.RigidPrimitiveCollider.properties, 'missing mass on RigidPrimitiveCollider');
+  assert.equal('mass' in rigidColliderDefs.RigidMeshCollider.properties, false);
+  for (const field of ['translation', 'rotation', 'velocity', 'angular_velocity']) {
+    assert.equal(field in rigidColliderDefs.RigidPrimitiveCollider.properties, false, `unexpected ${field} on RigidPrimitiveCollider`);
+    assert.equal(field in rigidColliderDefs.RigidMeshCollider.properties, false, `unexpected ${field} on RigidMeshCollider`);
+  }
+  for (const name of ['smoke', 'rigid', 'particles']) {
+    const dtSchema = builders.sim.builders[name].schema.properties.dt;
+    assert.equal(dtSchema.anyOf?.[0]?.$ref, '#/$defs/Clock', `${name}.dt should use Clock`);
+  }
 });

@@ -58,25 +58,13 @@
     },
     "AovBinding": {
       "additionalProperties": false,
-      "description": "A render.aovs entry: an Aov handle for surface programs, or the AOV image in compositor programs.",
+      "description": "A render.aovs write handle for surface and hair programs.",
       "properties": {
         "aov": {
           "type": "string",
-          "x-help": "render.aovs name",
+          "x-help": "render.aovs name; surface/hair Aov write handle (compositor programs use {channel: \"aov:<name>\"})",
           "x-help-path": "material.aov.aov",
           "x-source": "vork (explicit contract/technique choice)"
-        },
-        "resolve": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AovResolve"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "x-help": "coverage; raster compositor scalar mask integrated over camera visibility samples",
-          "x-help-path": "material.aov.resolve"
         }
       },
       "required": [
@@ -593,13 +581,25 @@
     },
     "ChannelBinding": {
       "additionalProperties": false,
-      "description": "A kernel image channel read by a compositor program.",
+      "description": "A render channel read by a compositor program (`color`, `noisy_image`, `aov:<name>`, `lightgroup:<name>`, or control channel).",
       "properties": {
         "channel": {
           "$ref": "#/$defs/KernelChannel",
-          "x-help": "color|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher; compositor programs",
+          "x-help": "color|noisy_image|depth|view_normal|object_index|object_index_coverage|motion|shadow_catcher|aov:<name>|lightgroup:<name>; compositor programs",
           "x-help-path": "material.channel.channel",
           "x-source": "vork (explicit contract/technique choice)"
+        },
+        "resolve": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AovResolve"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "x-help": "coverage; raster compositor scalar mask for aov:<name> integrated over camera visibility samples",
+          "x-help-path": "material.channel.resolve"
         }
       },
       "required": [
@@ -957,6 +957,23 @@
         }
       ],
       "description": "SVG `stroke-dasharray`: `\"none\"` (solid) or the dash and gap lengths in px; an odd count repeats."
+    },
+    "DenoiseMode": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/DenoisePreset"
+        }
+      ],
+      "description": "Denoising mode for a render call: off, per-frame OIDN, or cross-frame sequence denoising."
+    },
+    "DenoisePreset": {
+      "enum": [
+        "sequence"
+      ],
+      "type": "string"
     },
     "Direction": {
       "description": "CSS `direction`.",
@@ -1537,6 +1554,25 @@
         }
       ]
     },
+    "GeometryArrayBinding": {
+      "additionalProperties": false,
+      "description": "Read-only evaluated geometry array of named mesh objects, sampled by the compute clock.",
+      "properties": {
+        "geometries": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "x-help": "mesh-node names; read-only geometry array at the program's canonical sample time",
+          "x-help-path": "material.geometries.geometries",
+          "x-source": "vork geometry chain"
+        }
+      },
+      "required": [
+        "geometries"
+      ],
+      "type": "object"
+    },
     "GeometryBinding": {
       "additionalProperties": false,
       "description": "Read-only evaluated geometry of a named mesh object, sampled by the compute clock.",
@@ -1573,7 +1609,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -1930,6 +1966,9 @@
           "$ref": "#/$defs/GeometryBinding"
         },
         {
+          "$ref": "#/$defs/GeometryArrayBinding"
+        },
+        {
           "$ref": "#/$defs/TextureBinding"
         },
         {
@@ -2098,16 +2137,29 @@
       "type": "object"
     },
     "KernelChannel": {
-      "enum": [
-        "color",
-        "depth",
-        "view_normal",
-        "object_index",
-        "object_index_coverage",
-        "motion",
-        "shadow_catcher"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "enum": [
+            "color",
+            "noisy_image",
+            "depth",
+            "view_normal",
+            "object_index",
+            "object_index_coverage",
+            "motion",
+            "shadow_catcher"
+          ],
+          "type": "string"
+        },
+        {
+          "pattern": "^aov:[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        {
+          "pattern": "^lightgroup:[A-Za-z_][A-Za-z0-9_]*$",
+          "type": "string"
+        }
+      ]
     },
     "Keys": {
       "anyOf": [
@@ -2400,6 +2452,16 @@
           "x-help-extra": "material.inputs (transmission): transmission_depth 0 = sqrt(tint) per solid interface; thin sheets = full tint; positive-depth solids = Beer absorption\nmaterial.inputs (animation): numeric scalar/vector/colour inputs on surface/environment/compute/compositor/display programs use ordinary tracks; geometry_thin_walled is structural; an omitted animated program input has a zero blend baseline (author inputs for another baseline)\nmaterial.inputs (coat): coat_color tints the base and emission; coat_darkening reduces reflected base light\nmaterial.inputs (approximations): base_diffuse_roughness uses Lambert diffuse; std/path evaluates transmission scatter on static closed solids with positive transmission depth; raster approximates scattering with Beer-only transmission\nmaterial.inputs.subsurface: thick: radius \u00d7 radius_scale; thin: diffuse reflection/transmission split by scatter_anisotropy",
           "x-help-path": "material.inputs",
           "x-source": "OpenPBR Surface 1.1.1 defaults (spec table)"
+        },
+        "lightgroup": {
+          "description": "Source light group name for an emitting surface, hair or medium material on `std/path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-help": "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped",
+          "x-help-path": "material.lightgroup",
+          "x-source": "Blender Object/World lightgroup"
         },
         "opacity": {
           "anyOf": [
@@ -2853,7 +2915,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -3201,7 +3263,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -3550,7 +3612,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -3884,7 +3946,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -4182,6 +4244,16 @@
               "x-help-path": "node.light_link_tags",
               "x-source": "vork (explicit contract/technique choice)"
             },
+            "lightgroup": {
+              "description": "Source light group name for `lightgroup:NAME` passes on `std/path`.",
+              "type": [
+                "string",
+                "null"
+              ],
+              "x-help": "string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); omit for lightgroup:ungrouped",
+              "x-help-path": "light.lightgroup",
+              "x-source": "Blender Light.lightgroup"
+            },
             "mask": {
               "description": "2D canvas only: the named node's picture masks this node, drawn in this node's\ncoordinates (SVG mask, userSpaceOnUse).",
               "type": [
@@ -4288,7 +4360,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -4754,7 +4826,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -5173,7 +5245,7 @@
                 0.0,
                 1.0
               ],
-              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ)",
+              "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
               "x-help-path": "node.rotation",
               "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
             },
@@ -5834,8 +5906,21 @@
                   "type": "null"
                 }
               ],
-              "x-help": "smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder",
+              "x-help": "typed entry selected by the simulation builder",
               "x-help-path": "program.sim_callback",
+              "x-source": "simulation invocation"
+            },
+            "sim_receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SimReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-help": "rigid|smoke_open_floor; typed diagnostic receipt selected by the simulation builder",
+              "x-help-path": "program.sim_receipt",
               "x-source": "simulation invocation"
             },
             "source": {
@@ -5905,8 +5990,21 @@
                   "type": "null"
                 }
               ],
-              "x-help": "smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder",
+              "x-help": "typed entry selected by the simulation builder",
               "x-help-path": "program.sim_callback",
+              "x-source": "simulation invocation"
+            },
+            "sim_receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SimReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-help": "rigid|smoke_open_floor; typed diagnostic receipt selected by the simulation builder",
+              "x-help-path": "program.sim_receipt",
               "x-source": "simulation invocation"
             },
             "source": {
@@ -5988,8 +6086,21 @@
                   "type": "null"
                 }
               ],
-              "x-help": "smoke_source|smoke_modifier|smoke_force|rigid_force; typed entry selected by the simulation builder",
+              "x-help": "typed entry selected by the simulation builder",
               "x-help-path": "program.sim_callback",
+              "x-source": "simulation invocation"
+            },
+            "sim_receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SimReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "x-help": "rigid|smoke_open_floor; typed diagnostic receipt selected by the simulation builder",
+              "x-help-path": "program.sim_receipt",
               "x-source": "simulation invocation"
             },
             "source": {
@@ -6050,6 +6161,7 @@
       "enum": [
         "auto",
         "oidn",
+        "sequence",
         "film",
         "none"
       ],
@@ -6086,6 +6198,16 @@
           "x-help": "camera-node-name|null; null = the only authored camera, else first imported; a camera cut track may select",
           "x-help-path": "render.camera",
           "x-source": "vork (explicit contract/technique choice)"
+        },
+        "cryptomatte_levels": {
+          "default": 6,
+          "description": "Cryptomatte rank count per pixel for `crypto_object`, `crypto_material` and `crypto_asset` on `std/path`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer",
+          "x-help": "even integer 2..=16; Cryptomatte rank count per pixel (default 6, three RGBA EXR layers per matte type)",
+          "x-help-path": "render.cryptomatte_levels",
+          "x-source": "Blender 5.2.1 ViewLayer.pass_cryptomatte_depth"
         },
         "duration": {
           "$ref": "#/$defs/Clock",
@@ -6490,10 +6612,10 @@
       "description": "User intent. Technique controls belong to the renderer.",
       "properties": {
         "denoise": {
+          "$ref": "#/$defs/DenoiseMode",
           "default": false,
-          "description": "Enable optional scene-linear OIDN. Off retains profile-owned reconstruction.",
-          "type": "boolean",
-          "x-help": "bool; optional OIDN on/off; off retains profile reconstruction",
+          "description": "Enable optional scene-linear OIDN (`true`), cross-frame sequence denoising (`\"sequence\"`), or disable (`false`).",
+          "x-help": "bool|\"sequence\"; optional OIDN on/off or cross-frame sequence denoising; off retains profile reconstruction",
           "x-help-path": "settings.denoise",
           "x-source": "vork"
         },
@@ -6533,7 +6655,16 @@
         "smoke_source",
         "smoke_modifier",
         "smoke_force",
-        "rigid_force"
+        "rigid_force",
+        "particle_force",
+        "particle_source"
+      ],
+      "type": "string"
+    },
+    "SimReceipt": {
+      "enum": [
+        "rigid",
+        "smoke_open_floor"
       ],
       "type": "string"
     },
@@ -7185,7 +7316,7 @@
       "type": "string"
     }
   },
-  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.1/packages/ts/scene.schema.json",
+  "$id": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.2/packages/ts/scene.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -7316,6 +7447,7 @@
         "aovs": [],
         "background": "environment",
         "camera": null,
+        "cryptomatte_levels": 6,
         "duration": "125/12",
         "fps": 24,
         "motion_blur": null,

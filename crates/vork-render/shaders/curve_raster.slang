@@ -7,15 +7,20 @@ public struct CurveRasterVertex {
     public float2 uv;
     public float t;
 };
+public float curve_raster_t(uint triangle, uint corner) {
+    let side = triangle < 128u;
+    let cap = triangle >= 136u;
+    let upper = side && ((triangle & 1u) == 0u ? corner == 2u : corner != 0u);
+    return side ? float(triangle / 16u + uint(upper)) / 8. : float(cap);
+}
 public CurveRasterVertex curve_raster_vertex(float4 a,float4 b,float4 c,float4 d,
         float3 preceding,float3 following,uint left,float inverse_count,uint triangle,uint corner) {
     // Eight angular lanes, eight longitudinal steps and two eight-triangle disks.
     let side=triangle<128u;
     let cap=triangle>=136u;
     let lane=side ? (triangle/2u)%8u : triangle%8u;
-    let upper=side && ((triangle&1u)==0u ? corner==2u : corner!=0u);
     let right=side ? ((triangle&1u)==0u ? corner==1u : corner!=2u) : (cap ? corner==2u : corner==1u);
-    let t=side ? float(triangle/16u+uint(upper))/8. : float(cap);
+    let t=curve_raster_t(triangle,corner);
     let q=lerp(b,c,t);
     let u=lerp(lerp(a,b,t),q,t);
     let v=lerp(q,lerp(c,d,t),t);

@@ -1,4 +1,6 @@
+#ifndef SKY_HOST
 import vork;
+#endif
 // Original RGB single-scattering implementation of the Nishita atmospheric
 // transport model. Blender 5.2 Sky Texture SINGLE_SCATTERING parameter semantics.
 // Physical density/optical coefficients follow the Earth atmosphere in
@@ -58,9 +60,18 @@ float3 sky_sun_transmission(float3 p,float3 sun,Inputs i) {
     }
     return exp(-optical_depth);
 }
+float3 sky_origin(Inputs i) {
+    return float3(0,SKY_GROUND+max(i.altitude,1),0);
+}
+// Blender +Y at rotation zero becomes -Z in the scene's Y-up frame.
+float3 sky_sun_direction(Inputs i) {
+    return float3(cos(i.sun_elevation)*sin(i.sun_rotation),sin(i.sun_elevation),
+        -cos(i.sun_elevation)*cos(i.sun_rotation));
+}
+#ifndef SKY_HOST
 float3 environment(EnvironmentContext ctx, Inputs i) { float3 direction=ctx.direction;
     direction=normalize(direction);
-    float3 o=float3(0,SKY_GROUND+max(i.altitude,1),0);
+    float3 o=sky_origin(i);
     // Blender 5.2.1 single scattering extends horizon radiance into the lower
     // hemisphere by max(1 - 2.5*sin(depression), 0)^3 (black at asin(0.4)).
     // Evaluate our own horizon transport; no ground or multiple scattering.
@@ -68,9 +79,7 @@ float3 environment(EnvironmentContext ctx, Inputs i) { float3 direction=ctx.dire
 
     if(horizon_fade==0) return float3(0);
     if(direction.y<0) direction=normalize(float3(direction.x,0,direction.z));
-    // Blender +Y at rotation zero becomes -Z in the scene's Y-up frame.
-    float3 sun=float3(cos(i.sun_elevation)*sin(i.sun_rotation),sin(i.sun_elevation),
-        -cos(i.sun_elevation)*cos(i.sun_rotation));
+    float3 sun=sky_sun_direction(i);
     float distance=max(sky_exit(o,direction,SKY_TOP),0);
     float mu=dot(direction,sun);
     float rayleigh_phase=3*(1+mu*mu)/(16*SKY_PI);
@@ -96,3 +105,4 @@ float3 environment(EnvironmentContext ctx, Inputs i) { float3 direction=ctx.dire
     radiance=max(radiance,float3(0));
     return radiance;
 }
+#endif

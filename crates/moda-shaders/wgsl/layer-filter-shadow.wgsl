@@ -1,5 +1,5 @@
 // #include "working-color.wgsl"
-// layer-filter-shadow — (native-only; hand-authored, no TS-renderer twin).
+// layer-filter-shadow — hand-authored drop/inner shadow pass.
 //
 // Drop and inner shadows of ANY node shape, from its coverage (moda-engine
 // layer_blur/exec.rs `shadow_capture`). The capture is the node's silhouette

@@ -1,27 +1,44 @@
 #!/usr/bin/env python3
-"""Write the Linux package's native footage capability from Cargo build messages."""
+"""Write the build receipt (footage reader and catalogue identities) from Cargo build messages."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
+
+PORTABLE_HEX = re.compile(r"[0-9a-f]{64}")
+NATIVE_PROTOCOL = re.compile(r"v[1-9][0-9]*")
 
 
-def compiled_reader(messages, legacy_reader=None):
-    readers = []
+def compiled_metadata(messages, legacy_reader=None):
+    records = []
     for line in messages:
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue  # Build wrapper progress and Cargo's stderr may share the log.
         if (record.get("reason") == "build-script-executed"
-                and record["package_id"].partition("#")[0].endswith("/crates/vork-render")):
-            reader = dict(record["env"]).get("VORK_NATIVE_FOOTAGE_READER")
-            if reader is None and legacy_reader and "vork_nvdecode" in record["cfgs"]:
+                and record["package_id"].partition("#")[0].replace("\\", "/").endswith("/crates/vork-render")):
+            env = dict(record.get("env", ()))
+            reader = env.get("VORK_NATIVE_FOOTAGE_READER")
+            if reader is None and legacy_reader and "vork_nvdecode" in record.get("cfgs", ()):
                 reader = legacy_reader
-            readers.append(reader)
-    if len(readers) != 1:
+            portable = env.get("VORK_PORTABLE_CATALOGUE")
+            if portable is not None:
+                if not isinstance(portable, str) or not PORTABLE_HEX.fullmatch(portable):
+                    raise ValueError(f"invalid VORK_PORTABLE_CATALOGUE in build script env: {portable!r}")
+                portable = f"vork-portable-catalogue-v1/{portable}/"
+            protocol = env.get("VORK_NATIVE_CATALOGUE_PROTOCOL")
+            if protocol is not None and (not isinstance(protocol, str) or not NATIVE_PROTOCOL.fullmatch(protocol)):
+                raise ValueError(f"invalid VORK_NATIVE_CATALOGUE_PROTOCOL in build script env: {protocol!r}")
+            records.append((reader, portable, protocol))
+    if len(records) != 1:
         raise ValueError("expected one vork-render build-script-executed message")
-    return readers[0]
+    return records[0]
+
+
+def compiled_reader(messages, legacy_reader=None):
+    return compiled_metadata(messages, legacy_reader)[0]
 
 
 def main():
@@ -40,15 +57,19 @@ def main():
     if args.legacy_nvdec and (args.requirements or not required):
         parser.error("--legacy-nvdec is only for an explicit historical reader requirement")
     with args.messages.open() as messages:
-        actual = compiled_reader(messages, required if args.legacy_nvdec else None)
+        actual, portable, protocol = compiled_metadata(messages, required if args.legacy_nvdec else None)
     if required and actual != required:
         raise ValueError(f"Linux package requires {required}, Cargo built {actual or 'portable footage'}")
     checksum = hashlib.sha256()
     with args.binary.open("rb") as binary:
         for block in iter(lambda: binary.read(1024 * 1024), b""):
             checksum.update(block)
-    args.receipt.write_text(json.dumps(dict(binary_sha256=checksum.hexdigest(),
-                                           native_footage_reader=actual), sort_keys=True) + "\n")
+    receipt = dict(binary_sha256=checksum.hexdigest(), native_footage_reader=actual)
+    if portable is not None:
+        receipt["portable_catalogue"] = portable
+    if protocol is not None:
+        receipt["native_catalogue_protocol"] = protocol
+    args.receipt.write_text(json.dumps(receipt, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

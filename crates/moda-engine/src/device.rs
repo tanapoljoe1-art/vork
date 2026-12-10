@@ -1,12 +1,11 @@
-//! device.rs — headless wgpu device acquisition (spike recipe,
-//! `research/spikes/wgpu-headless.md` §1; DECISION §1.5: one binary, three
-//! backends by env/flag).
+//! device.rs — headless wgpu device acquisition across Metal, Vulkan, and
+//! software Vulkan (lavapipe) backends selectable by env/flag.
 //!
 //! Backend selection precedence: explicit `--backend` flag → `WGPU_BACKEND`
 //! env var → auto (all backends, first adapter). `lavapipe` selects the
 //! Vulkan backend and REQUIRES a CPU-type adapter (Mesa llvmpipe via
 //! `VK_ICD_FILENAMES=…lvp_icd.x86_64.json`); it fails loudly when only a real
-//! GPU is present so the M1L kill test can't silently measure the wrong tier.
+//! GPU is present so software-backend runs cannot silently pick a hardware GPU.
 
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,14 +94,12 @@ pub struct GpuContext {
     /// NOT a raw capability read — it's forced on for wasm32 (browsers back
     /// COPY_SRC for canvas textures even though wgpu's webgpu backend doesn't
     /// advertise it) and uses real advertised caps on native; see
-    /// `new_async_for_surface`. When
-    /// true, backdrop-effect frames present DIRECTLY into the swapchain and copy
-    /// only the small backdrop region back out of it for the effect chain (the
-    /// WebGPU renderer's approach — `WebGPUContext` configures the canvas with
-    /// `RENDER_ATTACHMENT | COPY_SRC`). When false — notably Dawn's Android
-    /// Vulkan swapchains, which can't be a copy source — those frames fall back
-    /// to the offscreen target + full-frame blit. `false` on the native /
-    /// headless `new` path (no surface to query).
+    /// `new_async_for_surface`. When true, backdrop-effect frames present
+    /// DIRECTLY into the swapchain (configured with `RENDER_ATTACHMENT | COPY_SRC`)
+    /// and copy only the small backdrop region back out of it for the effect chain.
+    /// When false — notably Dawn's Android Vulkan swapchains, which can't be a
+    /// copy source — those frames fall back to the offscreen target + full-frame
+    /// blit. `false` on the native / headless `new` path (no surface to query).
     pub surface_copy_src: bool,
 }
 
@@ -238,10 +235,6 @@ impl GpuContext {
         Self::new_with_timestamps(choice, false)
     }
 
-    pub fn new_profiled(choice: BackendChoice) -> Result<GpuContext> {
-        Self::new_with_timestamps(choice, true)
-    }
-
     fn new_with_timestamps(choice: BackendChoice, profile: bool) -> Result<GpuContext> {
         // Headless: no display handle, no surface (wgpu 29 dedicated ctor).
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -262,16 +255,11 @@ impl GpuContext {
                         )
                     })?
             }
-            // HighPerformance: with both a discrete ICD and lavapipe visible
-            // (the Cloud Run GPU tier once the NVIDIA ICD manifest is baked —
-            // Dockerfile.agent-worker), the default no-preference request does
-            // not guarantee the discrete adapter wins; this makes the L4 the
-            // deterministic pick. Applies to every GpuContext::new caller —
-            // server render lane, CLI, moda-py, mobile FFI, desktop headless —
-            // a no-op on single-GPU mobile SoCs; on dual-GPU laptops it biases
-            // only export/headless work to the dGPU. The surface path
-            // (new_async_for_surface, the browser lane) keeps the
-            // no-preference default.
+            // HighPerformance: when both a discrete GPU ICD and lavapipe are
+            // visible, the default no-preference request does not guarantee the
+            // discrete adapter wins; this selects the discrete GPU deterministically
+            // for headless rendering. Surface creation (`new_async_for_surface`)
+            // keeps the no-preference default.
             _ => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 ..Default::default()
@@ -334,13 +322,10 @@ impl GpuContext {
         })
     }
 
-    /// Mirror `WebGPUDevice.requestDeviceForAdapter`
-    /// (`renderers/webgpu/gpu/core/WebGPUDevice.ts:50`): opt into
-    /// `maxTextureDimension2D = min(16384, adapter limit)` so full-resolution
-    /// photo pattern textures (browser uploads them un-downscaled up to the
-    /// device limit — see `moda_assets::constants::MAX_TEXTURE_DIMENSION`)
-    /// fit. wgpu's default limit is 8192, which would reject e.g. a 9000px
-    /// upload that the browser accepts.
+    /// Request `maxTextureDimension2D = min(16384, adapter limit)` so
+    /// full-resolution photo pattern textures fit up to the device limit
+    /// (see `moda_assets::constants::MAX_TEXTURE_DIMENSION`). wgpu's default
+    /// limit is 8192, which would reject larger textures that the adapter supports.
     fn device_descriptor(
         adapter: &wgpu::Adapter,
         profile: bool,
@@ -478,13 +463,12 @@ impl GpuContext {
         // On the WEB (wgpu's webgpu backend) `get_capabilities` HARDCODES surface
         // usages to RENDER_ATTACHMENT and never introspects the canvas, but
         // `configure` passes the requested usage straight through to
-        // `GPUCanvasContext.configure`, which every WebGPU browser backs for
-        // COPY_SRC — the production WebGPU renderer (`WebGPUContext`) configures
-        // the canvas `RENDER_ATTACHMENT | COPY_SRC` for ALL browsers. So the
-        // canvas (not the under-reporting capability) is authoritative: force it
-        // on for wasm32. On NATIVE backends the advertised usages are real —
-        // honor them (Dawn's Android Vulkan swapchains, notably, can't be a copy
-        // source). `false` when there is no surface (headless / readback).
+        // `GPUCanvasContext.configure`, which WebGPU canvases back for
+        // `RENDER_ATTACHMENT | COPY_SRC`. So the canvas (not the under-reporting
+        // capability) is authoritative: force it on for wasm32. On NATIVE backends
+        // the advertised usages are real — honor them (Dawn's Android Vulkan
+        // swapchains, notably, can't be a copy source). `false` when there is no
+        // surface (headless / readback).
         let surface_copy_src = compatible_surface
             .map(|s| {
                 cfg!(target_arch = "wasm32")

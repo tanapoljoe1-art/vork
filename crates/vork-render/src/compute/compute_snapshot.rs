@@ -292,8 +292,12 @@ impl Compute {
         for (&(buffer, start, bytes), backup) in touched.iter().zip(&backups) {
             encoder.copy_buffer_to_buffer(buffer, start, backup, 0, bytes);
         }
-        if let Some(group) = &mut cursor.executor { group.invalidate_generation(); }
         let original = std::mem::take(&mut cursor.contact_storage);
+        if !original.pages.is_empty()
+            && let Some(group) = &mut cursor.executor
+        {
+            group.invalidate_generation();
+        }
         let revisions = cursor.publications.clone();
         let placement = cursor.placement_revision;
         for &(page, offset, bytes) in &self.simulation_ranges {
@@ -422,23 +426,22 @@ impl Compute {
         encoder: &mut wgpu::CommandEncoder,
         cursor: &mut Cursor,
         target: u32,
+        include_scrub: bool,
     ) -> Option<u32> {
         let minimum = cursor.simulation.filter(|&tick| tick <= target);
         let mut eligible: Vec<_> = cursor
             .resident
             .iter()
-            .filter(|entry| {
-                minimum.is_none_or(|live| entry.tick > live)
-                    && entry.tick <= target
-                    && entry.payload.is_resident()
+            .chain(cursor.scrub_cache.iter().filter(|_| include_scrub))
+            .filter_map(|entry| {
+                (minimum.is_none_or(|live| entry.tick > live) && entry.tick <= target)
+                    .then(|| entry.payload.get().map(|buffer| (entry.tick, buffer, entry.arena_rows.clone())))
+                    .flatten()
             })
             .collect();
-        eligible.sort_by_key(|entry| std::cmp::Reverse(entry.tick));
-        for entry in eligible {
-            let Some(buffer) = entry.payload.get() else {
-                continue;
-            };
-            let pages = contacts::Generation::extents(self, &entry.arena_rows).ok()?;
+        eligible.sort_by_key(|(tick, _, _)| std::cmp::Reverse(*tick));
+        for (tick, buffer, arena_rows) in eligible {
+            let pages = contacts::Generation::extents(self, &arena_rows).ok()?;
             let Ok((replacement, ())) =
                 cursor
                     .contact_storage
@@ -457,9 +460,215 @@ impl Compute {
                 cursor.contact_storage = storage;
             }
             cursor.contact_storage.demands_fit = false;
-            return Some(entry.tick);
+            return Some(tick);
         }
         None
+    }
+
+    pub(super) fn scrub_stride(&self, cursor: &Cursor) -> u32 {
+        let bytes = self.snapshot_bytes(cursor);
+        if bytes > 0 && bytes <= SCRUB_CACHE_FINE_BYTES {
+            SCRUB_CACHE_FINE_STRIDE
+        } else {
+            CHECKPOINT_INTERVAL
+        }
+    }
+
+    pub(super) fn save_scrub_snapshot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cursor: &mut Cursor,
+        tick: u32,
+    ) {
+        if tick == 0 || self.snapshot_columns.is_empty() {
+            return;
+        }
+        cursor.scrub_cache.retain(|entry| entry.payload.is_resident());
+        if let Some(pos) = cursor.scrub_cache.iter().position(|entry| entry.tick == tick) {
+            if let Some(entry) = cursor.scrub_cache.remove(pos) {
+                cursor.scrub_cache.push_back(entry);
+            }
+            return;
+        }
+        let size = self.snapshot_bytes(cursor);
+        if size == 0 || size > self.device.limits().max_buffer_size || size > SCRUB_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        let headroom = crate::residency::gpu_headroom(&self.device);
+        let budget = headroom
+            .map_or(SCRUB_CACHE_MAX_BYTES, |free| (free / 4).min(SCRUB_CACHE_MAX_BYTES));
+        if size > budget {
+            return;
+        }
+        let mut held: u64 = cursor
+            .scrub_cache
+            .iter()
+            .filter_map(|entry| entry.payload.get().map(|buffer| buffer.size()))
+            .sum();
+        let mut reusable = None;
+        while cursor.scrub_cache.len() >= SCRUB_CACHE_MAX_ENTRIES || held + size > budget {
+            let Some(evicted) = cursor.scrub_cache.pop_front() else { break };
+            if let Some(buffer) = evicted.payload.take() {
+                let evicted_size = buffer.size();
+                held = held.saturating_sub(evicted_size);
+                if reusable.is_none() && evicted_size == size {
+                    reusable = std::sync::Arc::try_unwrap(buffer).ok();
+                }
+            }
+        }
+        let Some(buffer) = reusable.or_else(|| {
+            if headroom.is_some_and(|free| free < size) {
+                return None;
+            }
+            crate::gpu_memory::retention_buffer(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("scrub simulation checkpoint"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        }) else {
+            return;
+        };
+        let cache = crate::residency::Cache::new(&crate::gpu_memory::ledger(&self.device));
+        let mut dst = 0;
+        for (source, offset, bytes) in self.snapshot_segments(&cursor.contact_storage) {
+            encoder.copy_buffer_to_buffer(source, offset, &buffer, dst, bytes);
+            dst += bytes;
+        }
+        cache.insert(buffer, size);
+        cursor.scrub_cache.push_back(ResidentSnapshot {
+            tick,
+            payload: cache,
+            arena_rows: cursor.contact_storage.capacities(self),
+        });
+    }
+
+    fn frame_scrub_segments(&self) -> Vec<(&wgpu::Buffer, u64, u64)> {
+        let mut segments = Vec::new();
+        for range in &self.frame_ranges {
+            segments.push((&self.pages[range.page], range.offset, range.bytes));
+            if let Some(before) = &range.before_pose {
+                segments.push((before, 0, range.bytes));
+            }
+        }
+        for &(schedule, page, offset, bytes) in &self.previous_state.ranges {
+            if schedule == ComputeSchedule::Frame {
+                segments.push((&self.previous_state.pages[&page], offset, bytes));
+            }
+        }
+        segments
+    }
+
+    pub(super) fn save_frame_scrub(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cursor: &mut Cursor,
+        frame: u32,
+    ) {
+        if frame == 0 || self.frame_ranges.is_empty() {
+            return;
+        }
+        cursor.frame_scrub_cache.retain(|entry| entry.payload.is_resident());
+        if let Some(pos) = cursor.frame_scrub_cache.iter().position(|entry| entry.frame == frame) {
+            if let Some(entry) = cursor.frame_scrub_cache.remove(pos) {
+                cursor.frame_scrub_cache.push_back(entry);
+            }
+            return;
+        }
+        let segments = self.frame_scrub_segments();
+        let size: u64 = segments.iter().map(|&(_, _, bytes)| bytes).sum();
+        if size == 0 || size > self.device.limits().max_buffer_size || size > SCRUB_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        let headroom = crate::residency::gpu_headroom(&self.device);
+        let budget = headroom
+            .map_or(SCRUB_CACHE_MAX_BYTES, |free| (free / 4).min(SCRUB_CACHE_MAX_BYTES));
+        if size > budget {
+            return;
+        }
+        let mut held: u64 = cursor.frame_scrub_cache.iter().map(|entry| entry.bytes).sum();
+        let mut reusable = None;
+        while cursor.frame_scrub_cache.len() >= FRAME_SCRUB_CACHE_MAX_ENTRIES || held + size > budget {
+            let Some(evicted) = cursor.frame_scrub_cache.pop_front() else { break };
+            held = held.saturating_sub(evicted.bytes);
+            if let Some(buffer) = evicted.payload.take()
+                && reusable.is_none()
+                && buffer.size() == size
+            {
+                reusable = std::sync::Arc::try_unwrap(buffer).ok();
+            }
+        }
+        let Some(buffer) = reusable.or_else(|| {
+            if headroom.is_some_and(|free| free < size) {
+                return None;
+            }
+            crate::gpu_memory::retention_buffer(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("scrub frame checkpoint"),
+                    size,
+                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            )
+        }) else {
+            return;
+        };
+        let cache = crate::residency::Cache::new(&crate::gpu_memory::ledger(&self.device));
+        let mut dst = 0;
+        for (source, offset, bytes) in segments {
+            encoder.copy_buffer_to_buffer(source, offset, &buffer, dst, bytes);
+            dst += bytes;
+        }
+        cache.insert(buffer, size);
+        cursor.frame_scrub_cache.push_back(FrameScrubSnapshot {
+            frame,
+            payload: cache,
+            bytes: size,
+        });
+    }
+
+    fn restore_frame_scrub_between(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cursor: &mut Cursor,
+        minimum: Option<u32>,
+        target: u32,
+    ) -> Option<u32> {
+        cursor.frame_scrub_cache.retain(|entry| entry.payload.is_resident());
+        let best = cursor
+            .frame_scrub_cache
+            .iter()
+            .filter(|entry| minimum.is_none_or(|live| entry.frame > live) && entry.frame <= target)
+            .max_by_key(|entry| entry.frame)
+            .and_then(|entry| entry.payload.get().map(|buffer| (entry.frame, buffer)))?;
+        let mut src = 0;
+        for (dst, offset, bytes) in self.frame_scrub_segments() {
+            encoder.copy_buffer_to_buffer(&best.1, src, dst, offset, bytes);
+            src += bytes;
+        }
+        Some(best.0)
+    }
+
+    pub(super) fn restore_frame_scrub(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cursor: &mut Cursor,
+        target: u32,
+    ) -> Option<u32> {
+        self.restore_frame_scrub_between(encoder, cursor, None, target)
+    }
+
+    pub(super) fn restore_frame_scrub_ahead(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        cursor: &mut Cursor,
+        target: u32,
+    ) -> Option<u32> {
+        self.restore_frame_scrub_between(encoder, cursor, cursor.frame, target)
     }
     pub(super) fn retain_resident(
         &self,

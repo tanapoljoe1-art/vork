@@ -337,6 +337,7 @@ impl Graph {
             let Some(first) = f.first else { continue };
             let mut polling = HashSet::new();
             let mut negations = HashMap::new();
+            let mut strict_bounds = HashMap::new();
             let mut unsigned_steps = HashMap::new();
             for (&label, block) in &f.blocks {
                 let mut words = block.instructions.as_slice();
@@ -345,6 +346,10 @@ impl Graph {
                     match Op::from_u32(head & 0xffff) {
                         Some(Op::RayQueryProceedKHR) => { polling.insert(label); }
                         Some(Op::LogicalNot) => { negations.insert(words[2], words[3]); }
+                        Some(Op::ULessThan) => { strict_bounds.insert(words[2], (words[3], words[4], false)); }
+                        Some(Op::UGreaterThan) => { strict_bounds.insert(words[2], (words[4], words[3], false)); }
+                        Some(Op::UGreaterThanEqual) => { strict_bounds.insert(words[2], (words[3], words[4], true)); }
+                        Some(Op::ULessThanEqual) => { strict_bounds.insert(words[2], (words[4], words[3], true)); }
                         Some(Op::IAdd) if self.integer_widths.get(&words[1]) == Some(&32) => {
                             for (counter, amount) in [(words[3], words[4]), (words[4], words[3])] {
                                 if let Some(&stride) = self.constants.get(&amount) {
@@ -381,11 +386,14 @@ impl Graph {
                         if !regions[&header].contains(&label) || !seen.insert(label) { continue; }
                         let b = &f.blocks[&label];
                         let guard = b.condition.and_then(|id| {
-                            let negated = negations.get(&id);
-                            let (left, end) = self.comparisons.get(negated.unwrap_or(&id))?;
-                            let maximum = self.bounds.get(end).copied().unwrap_or(u32::MAX);
+                            let (base, negated) = match negations.get(&id) {
+                                Some(&inner) => (inner, true),
+                                None => (id, false),
+                            };
+                            let &(left, end, inverted) = strict_bounds.get(&base)?;
+                            let maximum = self.bounds.get(&end).copied().unwrap_or(u32::MAX);
                             crate::counted_loop::strict_unsigned_steps(maximum, stride)?;
-                            (left == counter).then_some(usize::from(negated.is_some()))
+                            (left == *counter).then_some(usize::from(inverted ^ negated))
                         });
                         for (index, &target) in b.edges.iter().enumerate() {
                             if Some(index) == guard { continue; }

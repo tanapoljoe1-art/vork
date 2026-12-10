@@ -16,17 +16,17 @@ const mesh = geometry => ({version:2,...geometry,nodes:[{type:'camera',name:'cam
 
 test('SDK geometry engines emit fragments accepted by the Rust kernel', async () => {
   const fixtures=[];
-  for (const shape of ['box','sphere','grid','cylinder','cone','torus','capsule','roundedBox'])
-    fixtures.push(mesh(sdk[shape](shape)));
-  const geometry=sdk.roundedBox('surface',{size:[2,0.01,2],radius:0}), instances={
-    buffers:{placements:{type:'vec3',data:[[0,0,0],[2,0,0],[4,0,0]]},live:{type:'u32',data:[2]}},
-    instances:{attributes:{TRANSLATION:'placements'},count:'live'},
-  };
-  fixtures.push({version:2,...geometry,materials:{...geometry.materials,live:{program:'live',inputs:{live:{buffer:'live'}}}},programs:{live:{schedule:'install',dispatch:1,source:'import vork; struct Inputs {} void compute(ComputeContext ctx, Inputs inputs) { live_store(0, 2u); }'}},buffers:{...geometry.buffers,...instances.buffers},nodes:[{type:'camera',name:'camera'},{type:'mesh',geometry:'surface',instances:instances.instances}]});
   const previousBinary=process.env.VORK_BIN;
   process.env.VORK_BIN=previousBinary ?? resolve(root,process.env.CARGO_TARGET_DIR ?? 'target','release','vork');
   const font = join(root,'crates/vork-std/tests/fonts/LiberationSans-Regular.ttf');
   try {
+    for (const shape of ['box','sphere','grid','cylinder','cone','torus','capsule','roundedBox'])
+      fixtures.push(mesh(sdk[shape](shape)));
+    const geometry=sdk.roundedBox('surface',{size:[2,0.01,2],radius:0}), instances={
+      buffers:{placements:{type:'vec3',data:[[0,0,0],[2,0,0],[4,0,0]]},live:{type:'u32',data:[2]}},
+      instances:{attributes:{TRANSLATION:'placements'},count:'live'},
+    };
+    fixtures.push({version:2,...geometry,materials:{...geometry.materials,live:{program:'live',inputs:{live:{buffer:'live'}}}},programs:{live:{schedule:'install',dispatch:1,source:'import vork; struct Inputs {} void compute(ComputeContext ctx, Inputs inputs) { live_store(0, 2u); }'}},buffers:{...geometry.buffers,...instances.buffers},nodes:[{type:'camera',name:'camera'},{type:'mesh',geometry:'surface',instances:instances.instances}]});
     for (const [builder, token, options] of [
       [sdk.sweep, 'sweep', {profile:[[0,0],[0.1,0],[0,0.1],[0,0]],path:[[0,0,0],[0,0,1]],scale:[0.5,0.25]}],
       [sdk.extrude, 'extrude', {outline:[[0,0],[1,0],[0,1]],bevelDepth:0.02,bevelResolution:4}],

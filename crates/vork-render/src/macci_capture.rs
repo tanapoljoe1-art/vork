@@ -14,11 +14,11 @@ pub(super) fn directory() -> Option<std::path::PathBuf> {
 // Callable libraries normally go straight to the Metal HAL. Include those
 // exact sources alongside the callers recorded by the no-op backend.
 #[cfg(target_os = "macos")]
-pub(super) fn path_materials(directory: &std::path::Path, units: &[(String, String)]) -> Result<()> {
-    for (name, source) in units {
-        let file = format!("material-{}", blake3::hash(source.as_bytes()));
-        std::fs::write(directory.join(format!("{file}.metal")), source)?;
-        std::fs::write(directory.join(format!("{file}.identity")), format!("path material\0{name}\0"))?;
+pub(super) fn path_materials(directory: &std::path::Path, units: &[wgpu::hal::metal::MaterialUnit]) -> Result<()> {
+    for unit in units {
+        let file = format!("material-{}", blake3::hash(unit.source.as_bytes()));
+        std::fs::write(directory.join(format!("{file}.metal")), &unit.source)?;
+        std::fs::write(directory.join(format!("{file}.identity")), format!("path material\0{}\0", unit.name))?;
     }
     Ok(())
 }

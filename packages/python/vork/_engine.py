@@ -1,8 +1,6 @@
 """Resolve and verify the renderer before starting SDK work."""
-from importlib.util import find_spec
 import os
 from pathlib import Path
-import platform
 import re
 import shutil
 import subprocess
@@ -12,16 +10,7 @@ from ._version import VERSION, WINDOWS_FALLBACK_VERSION
 
 
 def resolve_renderer():
-    target = {
-        ('linux', 'x86_64'): 'linux_x64',
-        ('darwin', 'arm64'): 'darwin_arm64',
-        ('win32', 'amd64'): 'windows_x64',
-    }.get((sys.platform, platform.machine().lower()))
-    spec = find_spec('vork_native_' + target) if target else None
-    if spec is not None:
-        executable = str(Path(spec.origin).parent / 'runtime' /
-                         ('vork.exe' if os.name == 'nt' else 'vork'))
-    elif not os.environ.get('VORK_BIN') and Path(__file__).with_name('install.sh').is_file():
+    if not os.environ.get('VORK_BIN') and Path(__file__).with_name('install.sh').is_file():
         from ._cli import installed_renderer
         executable = installed_renderer()
     else:

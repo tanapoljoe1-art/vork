@@ -50,7 +50,7 @@ def simulate(name, geometry, nodes, colliders, bodies, gravity, seconds, work, h
              "geometry": {"piece": PIECE, **geometry}}
     if tracks:
         scene["animation"] = [{"tracks": list(tracks)}]
-    options = {"name": "rig", "dt": f"1/{hz}", "gravity": gravity, "body": bodies, "collider": colliders}
+    options = {"name": "rig", "dt": 1 / hz, "gravity": gravity, "body": bodies, "collider": colliders}
     # Large solver buffers go to a sidecar beside the working directory.
     scene = json.loads(subprocess.check_output([VORK, "sim", "rigid", "-"], cwd=work,
                                                input=json.dumps({"scene": scene, "options": options}).encode()))["scene"]

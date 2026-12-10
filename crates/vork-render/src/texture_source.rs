@@ -373,7 +373,7 @@ fn usable_png_chromaticities(points: [(png::ScaledFloat, png::ScaledFloat); 4]) 
 /// it stands where the dimensions-only decoder of `bounded` stands for other callers.
 fn prepare(path: &std::path::Path, bytes: &[u8], max_side: u32, describe: bool, color: RasterColor) -> anyhow::Result<(image::DynamicImage, Description)> {
     let paint = color == RasterColor::CanvasPaint;
-    let format = if color.canvas() { image::guess_format(bytes) } else { file_format(path) };
+    let format = if color.canvas() { vork_std::hdr::guess_format(bytes) } else { file_format(path) };
     if !paint && format.is_err() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ies")) {
         return Ok((crate::ies::decode(bytes)?, Description::default()));
     }
@@ -556,7 +556,7 @@ fn convert_described(decoded:image::DynamicImage,description:Description,explici
             let mut pixels = decoded.into_rgba8();
             // Canvas paints have always accepted an unusable profile as stored
             // sRGB. The 8-bit transform also preserves the paint's ICC rounding.
-            let _ = moda_assets::decode::apply_icc_to_srgb(pixels.as_mut(), &icc, source);
+            let _ = apply_icc_to_srgb(pixels.as_mut(), &icc, source);
             return Ok(Raster(image::DynamicImage::ImageRgba8(pixels)));
         }
         return match convert_icc(&decoded, &icc, destination, pack_half) {
@@ -675,6 +675,41 @@ fn convert_icc(
         }
     }
     Ok(Some(ColourPixels::Raster(image::DynamicImage::ImageRgba32F(output))))
+}
+
+/// ICC -> sRGB in place on straight-alpha RGBA8 (alpha passes through).
+fn apply_icc_to_srgb(rgba: &mut [u8], icc: &[u8], source: image::ColorType) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use moxcms::{ColorProfile, DataColorSpace, Layout, TransformOptions};
+    anyhow::ensure!(rgba.len() % 4 == 0, "ICC input must contain whole RGBA pixels");
+    let src = ColorProfile::new_from_slice(icc).context("ICC parse")?;
+    let gray = src.color_space == DataColorSpace::Gray;
+    anyhow::ensure!(!gray || !source.has_color(), "gray ICC profile requires grayscale pixels");
+    let dst = ColorProfile::new_srgb();
+    let transform = src
+        .create_transform_8bit(
+            if gray { Layout::GrayAlpha } else { Layout::Rgba },
+            &dst,
+            Layout::Rgba,
+            TransformOptions::default(),
+        )
+        .context("ICC transform build")?;
+    let mut input = [0; 16 * 1024];
+    for output in rgba.chunks_mut(input.len()) {
+        let input = if gray {
+            let input = &mut input[..output.len() / 2];
+            for (gray_alpha, rgba) in input.chunks_exact_mut(2).zip(output.chunks_exact(4)) {
+                gray_alpha.copy_from_slice(&[rgba[0], rgba[3]]);
+            }
+            input
+        } else {
+            let input = &mut input[..output.len()];
+            input.copy_from_slice(output);
+            input
+        };
+        transform.transform(input, output).context("ICC transform apply")?;
+    }
+    Ok(())
 }
 
 fn png16_rgba(image: &image::DynamicImage) -> Box<dyn Iterator<Item = [f32; 4]> + '_> {
@@ -914,9 +949,7 @@ pub(crate) fn usd_auto_srgb(format: image::ImageFormat, bytes: &[u8]) -> anyhow:
     if format == image::ImageFormat::OpenExr {
         return Ok(false);
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    reader.limits(metadata_limits());
-    let mut decoder = reader.into_decoder()?;
+    let mut decoder = vork_std::hdr::open_decoder(format, bytes, metadata_limits())?;
     Ok(decoder.icc_profile()?.as_deref().and_then(icc_srgb).unwrap_or_else(|| {
         matches!(decoder.color_type(), image::ColorType::Rgb8 | image::ColorType::Rgba8)
     }))
@@ -1029,10 +1062,7 @@ fn bounded_decoder<'a>(
     max_side: u32,
     default_cap: bool,
 ) -> anyhow::Result<Box<dyn image::ImageDecoder + 'a>> {
-    use image::ImageDecoder;
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-    reader.limits(metadata_limits());
-    let mut decoder = reader.into_decoder()?;
+    let mut decoder = vork_std::hdr::open_decoder(format, bytes, metadata_limits())?;
     let (width, height) = decoder.dimensions();
     side(max_side, "image", width as usize, height as usize)?;
     if format == image::ImageFormat::Png && png_has_iccp_before_idat(bytes) {
@@ -1055,7 +1085,7 @@ fn bounded_decoder<'a>(
         limits
     };
     decoder.set_limits(limits)?;
-    Ok(Box::new(decoder))
+    Ok(decoder)
 }
 
 /// A bounded image: the image decoder after header and side admission, or an
@@ -1228,12 +1258,7 @@ pub(crate) fn upload(srgb: bool) -> vork_scene::v2::WorkingColorSpace {
 
 /// IEC 61966-2-1 decoding, shared by raw and compressed image installation.
 pub(crate) fn decode_srgb(value: f32) -> f32 {
-    let curve = crate::constants::SRGB_DECODE_CURVE;
-    if value <= curve[0] {
-        value / curve[1]
-    } else {
-        ((value + curve[2]) / curve[3]).powf(curve[4])
-    }
+    vork_scene::v2::srgb_to_linear(value)
 }
 
 #[cfg(test)]
@@ -1806,5 +1831,61 @@ fn png16_material_colour_packs_the_same_half_words_as_float_conversion() -> anyh
             check(tagged, None, destination)?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn gray_icc_converts_multiple_chunks_and_preserves_alpha() {
+    let profile = moxcms::ColorProfile::new_gray_with_gamma(1.).encode().unwrap();
+    let mut rgba: Vec<u8> = (0..8193)
+        .flat_map(|i| {
+            let level = i as u8;
+            [level, level, level, (i / 256) as u8]
+        })
+        .collect();
+    apply_icc_to_srgb(&mut rgba, &profile, image::ColorType::La8).unwrap();
+    for (i, pixel) in rgba.chunks_exact(4).enumerate() {
+        let linear = f64::from(i as u8) / 255.;
+        let srgb = vork_scene::v2::linear_to_srgb_f64(linear);
+        let expected = (srgb * 255.).round() as u8;
+        assert!(pixel[..3].iter().all(|&code| code.abs_diff(expected) <= 1), "{i}: {pixel:?}, expected {expected}");
+        assert_eq!(pixel[3], (i / 256) as u8);
+    }
+    let mut rgb = [64, 100, 150, 128];
+    assert!(apply_icc_to_srgb(&mut rgb, &profile, image::ColorType::Rgba8).is_err());
+    assert_eq!(rgb, [64, 100, 150, 128]);
+}
+
+#[test]
+fn rgbe_radiance_hdr_decodes_identically_across_image_paths() -> anyhow::Result<()> {
+    use vork_scene::v2::WorkingColorSpace;
+
+    let pixels = [
+        image::Rgb([0.25f32, 0.5, 4.0]),
+        image::Rgb([1.0, 2.0, 0.125]),
+        image::Rgb([0.0, 8.0, 0.5]),
+        image::Rgb([3.5, 0.25, 1.5]),
+    ];
+    let mut radiance = Vec::new();
+    image::codecs::hdr::HdrEncoder::new(&mut radiance).encode(&pixels, 2, 2)?;
+    let rest = radiance
+        .strip_prefix(b"#?RADIANCE\n")
+        .ok_or_else(|| anyhow::anyhow!("expected #?RADIANCE header"))?;
+    let mut rgbe = Vec::with_capacity(b"#?RGBE\n".len() + rest.len());
+    rgbe.extend_from_slice(b"#?RGBE\n");
+    rgbe.extend_from_slice(rest);
+
+    let path = std::path::Path::new("sky.hdr");
+    assert_eq!(header(image::ImageFormat::Hdr, &rgbe, 16)?, (2, 2, image::ColorType::Rgb32F));
+    assert!(!usd_auto_srgb(image::ImageFormat::Hdr, &rgbe)?);
+
+    let expected = decode(path, &radiance, 16)?.into_rgb32f();
+    assert_eq!(decode(path, &rgbe, 16)?.into_rgb32f(), expected);
+    assert_eq!(decode_light(path, &rgbe, 16, None, WorkingColorSpace::LinearRec709)?.into_rgb32f(), expected);
+    assert_eq!(decode_material(path, &rgbe, 16, None, WorkingColorSpace::LinearRec709)?.raster().into_rgb32f(), expected);
+    assert_eq!(
+        decode_canvas_paint(path, &rgbe, 16, None)?.into_rgba8(),
+        decode_canvas_paint(path, &radiance, 16, None)?.into_rgba8(),
+    );
     Ok(())
 }

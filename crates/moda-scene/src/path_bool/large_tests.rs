@@ -1,8 +1,8 @@
 //! Booleans and Pathfinder on hundreds of operands.
 //!
-//! The fixture is `scripts/perf/largeDoc.mjs`'s flat document (closed kinds 0 and 1: a jittered cubic blob and
-//! a jittered star polygon, 20 anchors each, in 40-unit cells with 52-unit boxes so neighbours overlap), ported
-//! here with the same PRNG so the timings line up with `scripts/perf/headless.mjs`.
+//! The fixture generates a flat synthetic document (closed kinds 0 and 1: a jittered cubic blob and
+//! a jittered star polygon, 20 anchors each, in 40-unit cells with 52-unit boxes so neighbours overlap)
+//! using a deterministic LCG PRNG.
 //!
 //! The tests check every answer against a point oracle: on a grid of sample points (each kept only where the
 //! operands' own membership is the same a little way off in every direction, so no sample sits on a boundary),
@@ -19,7 +19,7 @@ use super::*;
 const CELL: f64 = 40.0;
 const SIZE: f64 = 52.0;
 
-/// `largeDoc.mjs`'s LCG.
+/// Deterministic linear congruential generator for synthetic test fixtures.
 struct Lcg(u32);
 
 impl Lcg {
@@ -146,24 +146,6 @@ fn boolean(op: BooleanOp, operands: Vec<BooleanOperand>) -> Result<BooleanOutcom
     })
 }
 
-fn pathfinder(
-    op: PathfinderOp,
-    operands: Vec<BooleanOperand>,
-) -> Result<PathfinderOutcome, BooleanError> {
-    let paint = (0..operands.len())
-        .map(|i| OperandPaint {
-            painted: true,
-            key: Some(format!("#{}", i % 8)),
-        })
-        .collect();
-    pathfinder_paths(&PathfinderRequest {
-        op,
-        operands,
-        paint,
-        accuracy: None,
-    })
-}
-
 fn describe_boolean(r: &Result<BooleanOutcome, BooleanError>) -> String {
     match r {
         Ok(BooleanOutcome::Shape {
@@ -231,19 +213,6 @@ impl Shape {
             }
         }
         w != 0
-    }
-
-    /// Even-odd, how every result is emitted.
-    fn even_odd(&self, p: Pt) -> bool {
-        self.in_box(p)
-            && self
-                .rings
-                .iter()
-                .flat_map(|r| ring_edges(r))
-                .filter(|e| crosses(*e, p))
-                .count()
-                % 2
-                == 1
     }
 }
 
@@ -589,195 +558,4 @@ fn exact_answers_on_subsets_agree_with_the_polygon_lane() {
             );
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Pathfinder
-// ---------------------------------------------------------------------------
-
-fn pieces_of(r: Result<PathfinderOutcome, BooleanError>, what: &str) -> Vec<PathfinderPiece> {
-    match r {
-        Ok(PathfinderOutcome::Pieces(p)) => p,
-        Ok(PathfinderOutcome::Empty) => Vec::new(),
-        Err(e) => panic!("{what}: {} ({})", e.code, e.message),
-    }
-}
-
-/// Every sample `owner` gives an owner lies in exactly one piece, which wears paint `same_paint` accepts
-/// for that owner; every other sample lies in none. Pieces must come back to front (sources ascending).
-fn check_pieces(
-    what: &str,
-    operands: &Index,
-    pieces: &[PathfinderPiece],
-    window: Option<(Pt, Pt)>,
-    owner: impl Fn(&[usize]) -> Option<usize>,
-    same_paint: impl Fn(usize, usize) -> bool,
-) {
-    assert!(
-        pieces.windows(2).all(|w| w[0].source <= w[1].source),
-        "{what}: pieces are not back to front"
-    );
-    // Each piece is compound (a face and its holes), read even-odd.
-    let shapes = Index::new(pieces.iter().map(|p| Shape::new(&p.points)).collect());
-    let samples = samples(operands, 5.0, window);
-    let mut wrong = Vec::new();
-    for (p, cover) in &samples {
-        let hit: Vec<usize> = shapes
-            .near(*p)
-            .into_iter()
-            .filter(|&i| shapes.shapes[i].even_odd(*p))
-            .collect();
-        let ok = match owner(cover) {
-            None => hit.is_empty(),
-            Some(o) => hit.len() == 1 && same_paint(pieces[hit[0]].source, o),
-        };
-        if !ok {
-            let sources: Vec<usize> = hit.iter().map(|&i| pieces[i].source).collect();
-            wrong.push((*p, cover.clone(), sources));
-        }
-    }
-    assert!(
-        samples.len() > 1_000,
-        "{what}: only {} samples",
-        samples.len()
-    );
-    assert!(
-        wrong.len() * 1_000 <= samples.len(),
-        "{what}: {} of {} samples wrong, e.g. {:?}",
-        wrong.len(),
-        samples.len(),
-        &wrong[..wrong.len().min(6)]
-    );
-}
-
-#[test]
-fn pathfinder_divide_trim_and_merge_on_210_paths() {
-    let operands = grid_operands(210, 20);
-    let index = operand_index(&operands);
-    let top = |c: &[usize]| c.last().copied();
-    let divide = pieces_of(pathfinder(PathfinderOp::Divide, operands.clone()), "divide");
-    check_pieces("divide", &index, &divide, None, top, |a, b| a == b);
-    let trim = pieces_of(pathfinder(PathfinderOp::Trim, operands.clone()), "trim");
-    check_pieces("trim", &index, &trim, None, top, |a, b| a == b);
-    // `pathfinder` keys operand i as `#{i % 8}`: a merged piece wears a same-keyed operand's paint.
-    let merge = pieces_of(pathfinder(PathfinderOp::Merge, operands), "merge");
-    check_pieces("merge", &index, &merge, None, top, |a, b| a % 8 == b % 8);
-}
-
-#[test]
-fn pathfinder_crop_minus_back_and_outline_on_210_paths() {
-    let mut operands = grid_operands(210, 20);
-    // The frontmost: a rect over a few dozen of the paths.
-    operands.push(BooleanOperand {
-        points: rect(130.0, 170.0, 200.0, 150.0),
-        fill_rule: FillRule::NonZero,
-    });
-    let clip = operands.len() - 1;
-    let index = operand_index(&operands);
-    let window = Some(((120.0, 160.0), (340.0, 330.0)));
-    let crop = pieces_of(pathfinder(PathfinderOp::Crop, operands.clone()), "crop");
-    // Inside the clip: the topmost operand under it, if any.
-    let crop_owner = |c: &[usize]| {
-        if c.last() == Some(&clip) {
-            c.iter().rev().nth(1).copied()
-        } else {
-            None
-        }
-    };
-    check_pieces("crop", &index, &crop, window, crop_owner, |a, b| a == b);
-
-    let minus = pieces_of(
-        pathfinder(PathfinderOp::MinusBack, operands.clone()),
-        "minus back",
-    );
-    let minus_owner = |c: &[usize]| (c == [clip]).then_some(clip);
-    check_pieces("minus back", &index, &minus, window, minus_owner, |a, b| {
-        a == b
-    });
-    assert_eq!(minus.len(), 1);
-
-    let outline = pieces_of(pathfinder(PathfinderOp::Outline, operands), "outline");
-    assert!(outline.len() > 210, "outline: {} edge runs", outline.len());
-    assert!(outline.windows(2).all(|w| w[0].source <= w[1].source));
-}
-
-/// Writes a scene for eyeballing a large union with the real renderer: page 0 is the operands
-/// (`MODA_DUMP_N`, default 600, of `MODA_DUMP_ANCHORS`, default 8), page 1 both (the union in outline over
-/// the operands), page 2 the union filled. The engine refuses to fill a path past its sweep budget.
-///
-///   MODA_DUMP_SCENE=/tmp/union.json cargo test -p moda-scene dump_large_union_scene -- --ignored
-///   moda-render render --input /tmp/union.json --page all --out-dir /tmp/union
-#[test]
-#[ignore]
-fn dump_large_union_scene() {
-    use crate::value::{json, Value};
-    let Ok(out) = std::env::var("MODA_DUMP_SCENE") else {
-        eprintln!("MODA_DUMP_SCENE not set; skipping");
-        return;
-    };
-    let env = |k: &str, d: usize| {
-        std::env::var(k)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(d)
-    };
-    let (n, anchors) = (env("MODA_DUMP_N", 600), env("MODA_DUMP_ANCHORS", 8));
-    let operands = grid_operands(n, anchors);
-    let Ok(BooleanOutcome::Shape { points, bounds, .. }) =
-        boolean(BooleanOp::Union, operands.clone())
-    else {
-        panic!("union failed");
-    };
-    let size = (bounds.max_x + 40.0, bounds.max_y + 40.0);
-    let solid =
-        |color: &str| json!({ "id": "fill-0", "paint": { "type": "solid", "color": color } });
-    let fills = [
-        "#3a86ff", "#fb5607", "#8338ec", "#06d6a0", "#ef476f", "#118ab2",
-    ];
-    let path = |id: String, pts: &[PathPoint], extra: Value| {
-        let mut node = json!({
-            "id": id, "type": "path", "x": 0, "y": 0, "width": size.0, "height": size.1,
-            "rotation": 0, "scale": 1, "closed": true,
-            "points": pts.iter().map(PathPoint::to_json).collect::<Vec<_>>(),
-        });
-        for (k, v) in extra.as_object().expect("object") {
-            node[k] = v.clone();
-        }
-        node
-    };
-    let mut nodes = Vec::new();
-    let mut pages = Vec::new();
-    for page in 0..3 {
-        let mut ids = Vec::new();
-        if page != 2 {
-            for (i, o) in operands.iter().enumerate() {
-                let id = format!("p{page}_{i}");
-                let paint = json!({ "fills": [solid(fills[i % fills.len()])], "opacity": 0.6 });
-                nodes.push(path(id.clone(), &o.points, paint));
-                ids.push(id);
-            }
-        }
-        if page != 0 {
-            let paint = if page == 1 {
-                let mut stroke = solid("#000000");
-                stroke["width"] = json!(1.5);
-                json!({ "fills": [], "strokes": [stroke], "fillRule": "evenodd" })
-            } else {
-                json!({ "fills": [solid("#1d2733")], "fillRule": "evenodd" })
-            };
-            let id = format!("union{page}");
-            nodes.push(path(id.clone(), &points, paint));
-            ids.push(id);
-        }
-        pages.push(json!({
-            "id": format!("page-{page}"), "name": format!("page {page}"), "width": size.0,
-            "height": size.1, "fills": [solid("#ffffff")], "nodeIds": ids,
-        }));
-    }
-    let scene = json!({
-        "nodes": nodes, "pages": pages, "canvasRootNodeIds": [], "layoutMode": "vertical",
-        "variables": [], "config": { "renderPageClipping": true },
-    });
-    std::fs::write(&out, scene.to_string()).expect("write scene");
-    eprintln!("wrote {out}: union of {n} has {} points", points.len());
 }

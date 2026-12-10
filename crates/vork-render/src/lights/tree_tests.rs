@@ -191,6 +191,49 @@ fn weighted_remapping_never_enters_a_zero_power_branch() -> Result<()> {
 
 #[test]
 #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+fn branch_ratio_preserves_exact_zero_and_unit_endpoints() -> Result<()> {
+    let r = crate::test_renderer()?;
+    // #6370: Vulkan/SPIR-V OpFDiv only guarantees 2.5 ULP, so x / (x + 0) can
+    // evaluate below 1.0 on GPU and let choice = 1 - eps/2 enter a zero-power
+    // right branch (or above 1.0 and make 1 - p negative). Verify exact 0/1
+    // endpoints and [0, 1] bounds across a wide sweep of mantissas and distances.
+    let sources = [
+        source(0., 0., 1.),
+        source(0., 0., 0.),
+        source(100., 0., 0.),
+        source(100., 0., 1.),
+    ];
+    let tree = Tree::build(&sources)?;
+    let body = r#"
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    float3 point=float3((float(id.x)+.5)/16384.*400.-150.,1.,0.);
+    uint2 root=nodes[0].links.xy;
+    uint2 left_children=nodes[root.x].links.xy;
+    uint2 right_children=nodes[root.y].links.xy;
+    float p_left_only=light_tree_branch(nodes[left_children.x],nodes[left_children.y],point);
+    float p_right_only=light_tree_branch(nodes[right_children.x],nodes[right_children.y],point);
+    float w=asfloat(0x37800000u + id.x * 513u);
+    float r_left=light_tree_branch_ratio(w, 0., .5);
+    float r_right=light_tree_branch_ratio(0., w, .5);
+    float r_dom=light_tree_branch_ratio(w, w * 1e-10, .5);
+    float r_close=light_tree_branch_ratio(w, asfloat(asuint(w) - 1u) * 1e-6, .5);
+    bool ratio_ok = r_left == 1. && r_right == 0. && r_dom == 1.
+        && r_close >= 0. && r_close <= 1. && isfinite(r_close)
+        && light_tree_branch_ratio(0., 0., .25) == .25;
+    output[id.x]=float4(p_left_only, p_right_only, ratio_ok ? 1. : 0., r_left);
+}
+"#;
+    let values = dispatch(&r, &tree, body, 16384)?;
+    for (i, v) in values.iter().enumerate() {
+        assert_eq!(v[0], 1., "powered-left / dark-right branch must equal 1.0 at {i}: {v:?}");
+        assert_eq!(v[1], 0., "dark-left / powered-right branch must equal 0.0 at {i}: {v:?}");
+        assert_eq!(v[2], 1., "light_tree_branch_ratio endpoint invariant failed at {i}: {v:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
 fn compiled_sampler_matches_brute_force_and_reduces_many_light_noise() -> Result<()> {
     let r = crate::test_renderer()?;
     let mut sources = Vec::new();

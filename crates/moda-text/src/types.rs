@@ -1,9 +1,7 @@
-//! Shared rich-text types — line-for-line port of `utils/richtext/types.ts`.
+//! Shared rich-text layout types.
 //!
-//! `InlineStyle` keeps the TS field shapes deliberately: `font_weight` and
-//! `font_style` stay strings because the TS renderer passes raw CSS values
-//! through and only interprets them at consumption points
-//! (`utils/richtext/types.ts:6-7`); copying the types copies the bugs.
+//! `InlineStyle` keeps `font_weight` and `font_style` as raw CSS strings,
+//! interpreted at consumption points.
 
 /// Character provenance carried through shaping and wrapping. This is metadata, not a visual
 /// style property: comparing styles deliberately ignores it so layout coalescing stays unchanged.
@@ -42,7 +40,7 @@ impl SourceIndices {
 /// colours with the draw writes it in place of `color`, so text that differs only in its colours is one layout.
 pub const PAINT_PROPERTY: &str = "--nf-paint";
 
-/// `InlineStyle` (`utils/richtext/types.ts:3-12`).
+/// Resolved inline style carried on a run or line segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineStyle {
     /// Source run of a vector image slot. Travels with it through wrapping and visual reordering.
@@ -67,8 +65,8 @@ pub struct InlineStyle {
     /// line gap ([`crate::measure::TextMeasurer::auto_line_height_px`]), rounded per line like any other. Inherits
     /// like `line_height`; an explicit multiple or px clears it.
     pub line_height_auto: bool,
-    /// None ⇔ TS `undefined`; values: 'underline' | 'line-through' |
-    /// 'underline line-through' | 'none'
+    /// Text decoration value: `"underline"`, `"line-through"`,
+    /// `"underline line-through"`, `"none"`, or `None` when unset.
     pub text_decoration: Option<String>,
     /// CSS `text-decoration-style` / `-color` / `-thickness` and `text-underline-offset`
     /// (`crate::decorations::DecorationStyle`), inherited like `text_decoration`. The default draws what every
@@ -173,9 +171,9 @@ impl LineHeightPolicy {
     }
 }
 
-/// A box-text line's height in whole pixels, as Figma rounds each line (measured: Inter 16 at 1.2 is 19 px a line,
-/// 57 for three; 150% of 13 is 20 a line, 60 for three). `roundLineHeightPx` (`utils/richtext/types.ts`) is the twin:
-/// JS `Math.round` and `f64::round` agree on positive halves.
+/// A box-text line's height in whole pixels, matching Figma's per-line rounding
+/// (e.g. Inter 16 at 1.2 is 19 px per line, 57 for three; 150% of 13 is 20 per
+/// line, 60 for three).
 pub fn round_line_height_px(px: f64) -> f64 {
     if px > 0.0 {
         px.round().max(1.0)
@@ -184,7 +182,7 @@ pub fn round_line_height_px(px: f64) -> f64 {
     }
 }
 
-/// `DEFAULT_STYLE` (`utils/richtext/types.ts:30-39`).
+/// Default inline style for unstyled text runs.
 pub fn default_style() -> InlineStyle {
     InlineStyle {
         emoji_slot: None,
@@ -222,17 +220,17 @@ pub fn default_style() -> InlineStyle {
     }
 }
 
-/// `InlineRun` (`utils/richtext/types.ts:16-19`).
+/// A contiguous text span with uniform [`InlineStyle`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct InlineRun {
     pub text: String,
     pub style: InlineStyle,
 }
 
-/// Paragraph alignment (`utils/richtext/types.ts:22`).
+/// Paragraph alignment.
 pub type Align = &'static str; // 'left' | 'center' | 'right' | 'justify' ('start' | 'end' only mid-parse)
 
-/// `Paragraph.listMetadata` (`utils/richtext/types.ts:27`).
+/// List item metadata attached to a [`Paragraph`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ListMetadata {
     /// 'ul' | 'ol'
@@ -243,7 +241,7 @@ pub struct ListMetadata {
     pub style: crate::list_markers::ListStyle,
 }
 
-/// `Paragraph` (`utils/richtext/types.ts:21-28`).
+/// A parsed paragraph containing inline runs and paragraph-level metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Paragraph {
     pub align: Align,
@@ -260,7 +258,7 @@ pub struct Paragraph {
     pub direction: crate::paragraph_direction::ParagraphDirection,
 }
 
-/// `LineSegment` (`utils/richtext/types.ts:42-45`).
+/// A single styled text fragment within a wrapped [`Line`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineSegment {
     pub text: String,
@@ -284,7 +282,7 @@ impl LineSegment {
     }
 }
 
-/// `Line` (`utils/richtext/types.ts:47-50`).
+/// A wrapped line of styled [`LineSegment`]s and its line-box metrics.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Line {
     pub segments: Vec<LineSegment>,
@@ -322,7 +320,7 @@ impl Line {
     }
 }
 
-/// `MsdfFontKey` (`utils/msdf/types.ts`).
+/// Font face lookup key `(family, weight, style)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FontKey {
     pub family: String,
@@ -332,7 +330,7 @@ pub struct FontKey {
 }
 
 impl FontKey {
-    /// `MsdfAtlasManager.keyToId` (`MsdfAtlasManager.ts:153-155`).
+    /// Canonical string identifier `"{family}-{weight}-{style}"`.
     pub fn id(&self) -> String {
         format!("{}-{}-{}", self.family, self.weight, self.style)
     }

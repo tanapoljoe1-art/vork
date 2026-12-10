@@ -1,34 +1,37 @@
 //! Author-side solar disc declaration for std/sky's scattering atmosphere.
+//! Constants, defaults, sun direction, and optical-depth transmission execute the
+//! single-sourced Slang code from `libraries/std/sky.slang`.
 use anyhow::{Result, ensure};
 use glam::{Quat, Vec3};
-use serde::Deserialize;
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct Inputs {
-    name: String,
-    sun_elevation: f32,
-    sun_rotation: f32,
-    altitude: f32,
-    air_density: f32,
-    aerosol_density: f32,
-    ozone_density: f32,
-    sun_size: f32,
-    sun_intensity: f32,
+use vork_scene::libraries::std_helpers::SkyOptions as Inputs;
+
+unsafe extern "C" {
+    fn vork_sky_sun_host(
+        sun_elevation: f32,
+        sun_rotation: f32,
+        altitude: f32,
+        air_density: f32,
+        aerosol_density: f32,
+        ozone_density: f32,
+        out_six: *mut f32,
+    );
 }
-impl Default for Inputs {
-    fn default() -> Self {
-        Self {
-            name: "sky".into(),
-            sun_elevation: 0.261799,
-            sun_rotation: 0.,
-            altitude: 100.,
-            air_density: 1.,
-            aerosol_density: 1.,
-            ozone_density: 1.,
-            sun_size: 0.00951204,
-            sun_intensity: 1.,
-        }
+
+fn slang_sun(i: &Inputs) -> (Vec3, Vec3) {
+    let mut out = [0.0f32; 6];
+    // SAFETY: `out` is a writable 6-float buffer matching `vork_sky_sun_host`.
+    unsafe {
+        vork_sky_sun_host(
+            i.sun_elevation,
+            i.sun_rotation,
+            i.altitude,
+            i.air_density,
+            i.aerosol_density,
+            i.ozone_density,
+            out.as_mut_ptr(),
+        );
     }
+    (Vec3::new(out[0], out[1], out[2]), Vec3::new(out[3], out[4], out[5]))
 }
 pub fn evaluate(argument: &str) -> Result<String> {
     let i: Inputs = serde_json::from_str(argument)?;
@@ -61,42 +64,8 @@ pub fn evaluate(argument: &str) -> Result<String> {
             && (0. ..=std::f32::consts::FRAC_PI_2).contains(&i.sun_size),
         "sky inputs outside std/sky ranges"
     );
-    let direction = Vec3::new(
-        i.sun_elevation.cos() * i.sun_rotation.sin(),
-        i.sun_elevation.sin(),
-        -i.sun_elevation.cos() * i.sun_rotation.cos(),
-    );
-    let origin = Vec3::new(0., 6360000. + i.altitude.max(1.), 0.);
-    let b = origin.dot(direction);
-    let h = origin.length() - 6360000.;
-    let transmission = if b < 0. && b * b - h * (origin.length() + 6360000.) > 0. {
-        Vec3::ZERO
-    } else {
-        let ht = origin.length() - 6460000.;
-        let distance = (-b + (b * b - ht * (origin.length() + 6460000.)).max(0.).sqrt()).max(0.);
-        let mut optical = Vec3::ZERO;
-        for k in 0..12 {
-            let a = k as f32 / 12.;
-            let b = (k + 1) as f32 / 12.;
-            let p = origin + direction * (distance * (a * a + b * b) * 0.5);
-            let height = (p.length() - 6360000.).max(0.);
-            let rho = Vec3::new(
-                (-height / 8000.).exp() * i.air_density,
-                (-height / 1200.).exp() * i.aerosol_density,
-                (1. - (height - 25000.).abs() / 15000.).max(0.) * i.ozone_density,
-            );
-            optical += (Vec3::new(5.802e-6, 13.558e-6, 33.100e-6) * rho.x
-                + Vec3::splat(4.440e-6) * rho.y
-                + Vec3::new(0.650e-6, 1.881e-6, 0.085e-6) * rho.z)
-                * distance
-                * (b * b - a * a);
-        }
-        Vec3::new((-optical.x).exp(), (-optical.y).exp(), (-optical.z).exp())
-    };
-    let energy = Vec3::new(147.4, 185.04, 191.198)
-        * transmission
-        * i.sun_intensity
-        * (i.sun_size * 0.25).cos().powi(2);
+    let (direction, irradiance) = slang_sun(&i);
+    let energy = irradiance * i.sun_intensity * (i.sun_size * 0.25).cos().powi(2);
     let intensity = if i.sun_size > 0. {
         energy.max_element()
     } else {
@@ -137,6 +106,27 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn default_atmosphere_attenuates_blue_more_than_red_and_horizon_occludes() -> Result<()> {
+        let defaults = Inputs::default();
+        assert!((defaults.sun_elevation - 0.261799).abs() < 1e-6);
+        assert_eq!(defaults.altitude, 100.);
+        assert_eq!(defaults.air_density, 1.);
+
+        let default_sky: serde_json::Value = serde_json::from_str(&evaluate("{}")?)?;
+        let sun = &default_sky["nodes"][1];
+        let color: Vec<f64> = serde_json::from_value(sun["color"].clone())?;
+        let energy = sun["energy"].as_f64().unwrap();
+        assert!(energy > 0. && energy < 191.2, "unexpected default energy {energy}");
+        // Rayleigh scattering attenuates blue more strongly than red at low elevation.
+        assert!(color[0] > color[2], "expected warmer sun through atmosphere: {color:?}");
+
+        let night: serde_json::Value =
+            serde_json::from_str(&evaluate(&serde_json::json!({"sun_elevation": -0.5}).to_string())?)?;
+        assert_eq!(night["nodes"][1]["energy"].as_f64().unwrap(), 0.);
         Ok(())
     }
 }

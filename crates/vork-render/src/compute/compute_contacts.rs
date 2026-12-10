@@ -146,134 +146,173 @@ impl Placement {
             .iter()
             .map(|&(_, page, offset, _)| (page, offset))
             .collect();
-        let mut keys = Vec::new();
-        let mut columns = Vec::new();
-        let mut indices = BTreeMap::new();
-        let mut classes = BTreeMap::new();
-        let mut limit = u64::MAX;
-        for arena in &compute.arenas {
-            let Some(&extent) = extents.get(&arena.columns[0].0) else {
-                continue;
-            };
-            limit = limit.min(arena.limit);
-            for (kind, members) in &arena.classes {
-                let next = classes.len();
-                let class = *classes.entry(kind).or_insert(next);
-                for &member in members {
-                    let (page, offset, bytes) = arena.columns[member];
-                    let size = extent
-                        .length(bytes)
-                        .context("simulation column size overflow")?;
-                    indices.insert((page, offset), columns.len());
-                    keys.push((page, offset));
-                    columns.push(Column {
-                        class,
-                        size,
-                        alignment: 4,
-                        current: Vec::new(),
-                        previous: Vec::new(),
-                    });
-                }
-            }
-        }
-        let mut passes = Vec::new();
-        let mut names = Vec::new();
-        for dispatch in &compute.dispatches {
-            let Some(recipe) = &dispatch.rebind else {
-                continue;
-            };
-            let mut fixed_current = BTreeSet::new();
-            let mut fixed_previous = BTreeSet::new();
-            for (i, (binding, _, _)) in recipe.columns.iter().enumerate() {
-                for span in &binding.spans {
-                    let previous = recipe.reads_previous(i, span.page);
-                    if let Some(&index) =
-                        indices.get(&(span.page as usize, u64::from(span.offset) * 4))
-                    {
-                        columns[index].current.push(passes.len());
-                        if previous {
-                            columns[index].previous.push(passes.len());
-                        }
-                    } else {
-                        fixed_current.insert(span.page);
-                        if previous {
-                            fixed_previous.insert(span.page);
-                        }
+        let build_columns = |split_history: bool| -> Result<(Vec<(usize, u64)>, Vec<Column>, BTreeMap<(usize, u64), usize>, usize, u64)> {
+            let mut keys = Vec::new();
+            let mut columns = Vec::new();
+            let mut indices = BTreeMap::new();
+            let mut classes = BTreeMap::new();
+            let mut limit = u64::MAX;
+            for arena in &compute.arenas {
+                let Some(&extent) = extents.get(&arena.columns[0].0) else {
+                    continue;
+                };
+                limit = limit.min(arena.limit);
+                for (kind, members) in &arena.classes {
+                    for &member in members {
+                        let (page, offset, bytes) = arena.columns[member];
+                        let has_history = split_history && history.contains(&(page, offset));
+                        let next = classes.len();
+                        let class = *classes.entry((*kind, has_history)).or_insert(next);
+                        let size = extent
+                            .length(bytes)
+                            .context("simulation column size overflow")?;
+                        indices.insert((page, offset), columns.len());
+                        keys.push((page, offset));
+                        columns.push(Column {
+                            class,
+                            size,
+                            alignment: 4,
+                            current: Vec::new(),
+                            previous: Vec::new(),
+                        });
                     }
                 }
             }
-            let fixed = fixed_current.len()
-                + fixed_previous.len()
-                + recipe.fixed.iter().filter(|(_, ty)| ty.is_some()).count()
-                + query_storage_bindings(&recipe.program);
-            names.push(&dispatch.name);
-            passes.push(Pass {
-                fixed,
-                slots: recipe.limit,
-            });
-        }
-        let retained = if alternatives && !original.columns.is_empty() {
-            let mut prior = BTreeMap::<usize, Vec<(usize, u64)>>::new();
-            let mut changed = BTreeSet::new();
-            for (&key, &(page, offset)) in &original.columns {
-                if let Some(&i) = indices.get(&key)
-                    && original.pages.get(&key.0) == extents.get(&key.0)
-                {
-                    prior.entry(page - compute.pages.len()).or_default().push((i, offset));
-                } else {
-                    changed.insert(page - compute.pages.len());
+            Ok((keys, columns, indices, classes.len(), limit))
+        };
+        let mut split_history = !history.is_empty();
+        let (mut keys, mut columns, mut indices, mut class_count, mut limit) =
+            build_columns(split_history)?;
+        let attach_passes = |columns: &mut [Column], indices: &BTreeMap<(usize, u64), usize>| {
+            let mut passes = Vec::new();
+            let mut names = Vec::new();
+            for dispatch in &compute.dispatches {
+                let Some(recipe) = &dispatch.rebind else {
+                    continue;
+                };
+                let mut fixed_current = BTreeSet::new();
+                let mut fixed_previous = BTreeSet::new();
+                for (i, (binding, _, _)) in recipe.columns.iter().enumerate() {
+                    for span in &binding.spans {
+                        let previous = recipe.reads_previous(i, span.page);
+                        if let Some(&index) =
+                            indices.get(&(span.page as usize, u64::from(span.offset) * 4))
+                        {
+                            columns[index].current.push(passes.len());
+                            if previous {
+                                columns[index].previous.push(passes.len());
+                            }
+                        } else {
+                            fixed_current.insert(span.page);
+                            if previous {
+                                fixed_previous.insert(span.page);
+                            }
+                        }
+                    }
                 }
+                let fixed = fixed_current.len()
+                    + fixed_previous.len()
+                    + recipe.fixed.iter().filter(|(_, ty)| ty.is_some()).count()
+                    + query_storage_bindings(&recipe.program);
+                names.push(&dispatch.name);
+                passes.push(Pass {
+                    fixed,
+                    slots: recipe.limit,
+                });
             }
-            prior.retain(|page, _| !changed.contains(page));
-            Some(planner::RetainedPages::new(&columns, prior))
-        } else { None };
-        let build = |placements: &[(usize, u64)]| -> Result<Self> {
-            let matched;
-            let placements = if let Some(retained) = &retained {
-                matched = retained.bind(placements);
-                matched.as_slice()
-            } else { placements };
-            let mut layout = empty();
-            for ((key, column), (slot, offset)) in keys
-                .iter()
-                .copied()
-                .zip(&columns)
-                .zip(placements.iter().copied())
-            {
-                let physical = compute.pages.len() + slot;
-                layout.columns.insert(key, (physical, offset));
-                let (length, previous) = layout.lengths.entry(physical).or_default();
-                *length = (*length).max(offset + column.size);
-                *previous |= history.contains(&key);
-            }
-            for (index, dispatch) in compute.dispatches.iter().enumerate() {
-                if let Some(recipe) = &dispatch.rebind {
-                    let plan = recipe.addresses(compute, &layout, extents);
-                    layout.dispatches.push((index, plan));
+            (passes, names)
+        };
+        let (mut passes, mut names) = attach_passes(&mut columns, &indices);
+        let make_retained = |columns: &[Column], indices: &BTreeMap<(usize, u64), usize>| {
+            if alternatives && !original.columns.is_empty() {
+                let mut prior = BTreeMap::<usize, Vec<(usize, u64)>>::new();
+                let mut changed = BTreeSet::new();
+                for (&key, &(page, offset)) in &original.columns {
+                    if let Some(&i) = indices.get(&key)
+                        && original.pages.get(&key.0) == extents.get(&key.0)
+                    {
+                        prior.entry(page - compute.pages.len()).or_default().push((i, offset));
+                    } else {
+                        changed.insert(page - compute.pages.len());
+                    }
                 }
+                prior.retain(|page, _| !changed.contains(page));
+                Some(planner::RetainedPages::new(columns, prior))
+            } else {
+                None
             }
-            Ok(layout)
         };
         #[cfg(test)]
         if !alternatives && EXHAUST_PREFERRED_PLANNING.get() {
             return Err(PlanningExhausted { columns: columns.len() }.into());
         }
-        planner::place_with_reservation(
-            &columns,
-            &passes,
-            limit,
-            planner::MAX_STORAGE_PLAN_BACKTRACK_ATTEMPTS,
-            |placements| {
-                let result = build(placements).and_then(&mut admit);
-                if alternatives
-                    && let Err(error) = &result
-                    && let Some(verdict) = AllocationRefused::verdict(error, &compute.device)
+        let mut try_place = |keys: &[(usize, u64)], columns: &[Column], passes: &[Pass], retained: Option<planner::RetainedPages>, limit: u64| {
+            let build = |placements: &[(usize, u64)]| -> Result<Self> {
+                let matched;
+                let placements = if let Some(retained) = &retained {
+                    matched = retained.bind(placements);
+                    matched.as_slice()
+                } else { placements };
+                let mut layout = empty();
+                for ((key, column), (slot, offset)) in keys
+                    .iter()
+                    .copied()
+                    .zip(columns)
+                    .zip(placements.iter().copied())
                 {
-                    return Err(verdict);
+                    let physical = compute.pages.len() + slot;
+                    layout.columns.insert(key, (physical, offset));
+                    let (length, previous) = layout.lengths.entry(physical).or_default();
+                    *length = (*length).max(offset + column.size);
+                    *previous |= history.contains(&key);
                 }
-                Ok(result)
-            },
-        )
+                for (index, dispatch) in compute.dispatches.iter().enumerate() {
+                    if let Some(recipe) = &dispatch.rebind {
+                        let plan = recipe.addresses(compute, &layout, extents);
+                        layout.dispatches.push((index, plan));
+                    }
+                }
+                Ok(layout)
+            };
+            planner::place_with_reservation(
+                columns,
+                passes,
+                limit,
+                planner::MAX_STORAGE_PLAN_BACKTRACK_ATTEMPTS,
+                |placements| {
+                    let result = build(placements).and_then(&mut admit);
+                    if alternatives
+                        && let Err(error) = &result
+                        && let Some(verdict) = AllocationRefused::verdict(error, &compute.device)
+                    {
+                        return Err(verdict);
+                    }
+                    Ok(result)
+                },
+            )
+        };
+        let retained = make_retained(&columns, &indices);
+        let placed = match try_place(&keys, &columns, &passes, retained, limit) {
+            Err(planner::Failure::Slots { .. }) if split_history => {
+                // Tight storage-binding budgets can fall back to sharing pages
+                // between history and non-history columns.
+                split_history = false;
+                let rebuilt = build_columns(false)?;
+                keys = rebuilt.0;
+                columns = rebuilt.1;
+                indices = rebuilt.2;
+                class_count = rebuilt.3;
+                limit = rebuilt.4;
+                let rebuilt_passes = attach_passes(&mut columns, &indices);
+                passes = rebuilt_passes.0;
+                names = rebuilt_passes.1;
+                let retained = make_retained(&columns, &indices);
+                try_place(&keys, &columns, &passes, retained, limit)
+            }
+            other => other,
+        };
+        let _ = split_history;
+        placed
         .map(|(_, result)| result)
         .map_err(|failure| match failure {
             planner::Failure::Slots {
@@ -286,7 +325,7 @@ impl Placement {
                     .filter(|column| column.current.contains(&pass))
                     .map(|column| column.size)
                     .sum();
-                grow_stage_error(names[pass], requested, slots, bytes, limit, classes.len())
+                grow_stage_error(names[pass], requested, slots, bytes, limit, class_count)
             }
             planner::Failure::Reservation { role, requested } => AllocationRefused {
                 role,
@@ -358,6 +397,13 @@ impl Role {
     }
 }
 
+// Only the committed generation captures into its undo workspace. Successive
+// layouts may therefore retain complete backup pages even when every column
+// moves. The short final page is the only one growth needs to replace.
+fn undo_page_bytes(compute: &Compute) -> u64 {
+    (constants::SCENE_BUFFER_PAGE_BYTES as u64).min(compute.device.limits().max_buffer_size) & !3
+}
+
 struct BufferSlot {
     role: Role,
     bytes: u64,
@@ -369,6 +415,7 @@ struct Manifest {
     slots: Vec<BufferSlot>,
     dispatches: Vec<(usize, DispatchPlacement)>,
     retained_bytes: u64,
+    host_undo: bool,
 }
 
 impl Manifest {
@@ -404,6 +451,7 @@ impl Manifest {
             slots: Vec::new(),
             dispatches,
             retained_bytes,
+            host_undo: original.backup.values().any(|buffer| buffer.usage().contains(wgpu::BufferUsages::MAP_READ)),
         })
     }
 
@@ -425,11 +473,10 @@ impl Manifest {
             return Ok(());
         }
         self.slot(Role::Clock, 16, original.clock_backup.as_ref());
-        let mut sizes = BTreeMap::<_, u64>::new();
-        for (history, (page, offset, bytes)) in
+        let mut sizes = [0u64; 2];
+        for (history, (page, _, bytes)) in
             write_ranges(compute, self.operation.writes(compute))
         {
-            let physical = layout.columns.get(&(page, offset)).map_or(page, |p| p.0);
             let size = layout
                 .pages
                 .get(&page)
@@ -437,11 +484,15 @@ impl Manifest {
                 .unwrap_or_else(Extent::identity)
                 .length(bytes)
                 .context("undo range exceeds addressable extent")?;
-            let total = sizes.entry((physical, history)).or_default();
+            let total = &mut sizes[usize::from(history)];
             *total = total.checked_add(size).context("undo size overflow")?;
         }
-        for (key, bytes) in sizes {
-            self.slot(Role::Undo(key.0, key.1), bytes, original.backup.get(&key));
+        let page_bytes = undo_page_bytes(compute);
+        for (history, total) in sizes.into_iter().enumerate() {
+            for (index, start) in (0..total).step_by(usize::try_from(page_bytes)?).enumerate() {
+                let key = (index, history != 0);
+                self.slot(Role::Undo(key.0, key.1), page_bytes.min(total - start), original.backup.get(&key));
+            }
         }
         if !compute.arenas.is_empty() {
             self.slot(
@@ -453,7 +504,7 @@ impl Manifest {
         Ok(())
     }
 
-    fn reserve(self, compute: &Compute, destination: &mut Generation) -> Result<()> {
+    fn reserve(mut self, compute: &Compute, destination: &mut Generation) -> Result<()> {
         let table_bytes = self
             .dispatches
             .iter()
@@ -474,13 +525,39 @@ impl Manifest {
             .retained_bytes
             .checked_add(table_bytes)
             .context("simulation table size overflow")?;
-        let peak = self
+        let mut peak = self
             .slots
             .iter()
             .filter(|slot| slot.retained.is_none())
             .try_fold(retained, |total, slot| total.checked_add(slot.bytes))
             .context("simulation reservation size overflow")?;
-        admit_simulation_memory(&compute.device, peak - self.retained_bytes,
+        let new_bytes = peak - self.retained_bytes;
+        let undo = |role| matches!(role, Role::Undo(..));
+        // Preserve room for a second live layout while growing. An undo image
+        // is only a copy source/destination, so a discrete GPU can keep it in
+        // host-visible memory when both solver layouts would crowd the heap.
+        let live_bytes = self.slots.iter()
+            .filter(|slot| matches!(slot.role, Role::Current(_) | Role::History(_)))
+            .map(|slot| slot.bytes).sum::<u64>();
+        let host_undo = compute.device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS)
+            && wgpu::hal::worker_memory::limit().is_none()
+            && (self.host_undo || crate::residency::gpu_headroom(&compute.device)
+                    .is_some_and(|room| room < new_bytes.saturating_add(live_bytes)));
+        let mut device_bytes = new_bytes;
+        if host_undo {
+            for slot in self.slots.iter_mut().filter(|slot| undo(slot.role)) {
+                match &slot.retained {
+                    None => device_bytes -= slot.bytes,
+                    // The committed generation still owns its original image.
+                    Some(buffer) if !buffer.usage().contains(wgpu::BufferUsages::MAP_READ) => {
+                        peak = peak.checked_add(slot.bytes).context("simulation reservation size overflow")?;
+                        slot.retained = None;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        admit_simulation_memory(&compute.device, device_bytes,
             "simulation transaction", "reserve complete allocation manifest")?;
         for slot in self.slots {
             let handle = match slot.retained {
@@ -489,7 +566,9 @@ impl Manifest {
                     &compute.device,
                     slot.role.label(),
                     slot.bytes,
-                    slot.role.usage(),
+                    slot.role.usage() | if host_undo && undo(slot.role) {
+                        wgpu::BufferUsages::MAP_READ
+                    } else { wgpu::BufferUsages::empty() },
                 )
                 .with_context(|| format!("simulation manifest peak {peak} buffer bytes"))?,
             };
@@ -585,46 +664,36 @@ impl Generation {
         }
     }
 
-    fn undo_segments<'a>(
-        &'a self,
-        compute: &'a Compute,
-        ranges: &'a [(usize, u64, u64)],
-    ) -> impl Iterator<Item = ((usize, bool), u64, &'a wgpu::Buffer, u64, u64)> + 'a {
-        // The tick restarts from its beginning. Every state range a tick pass
-        // can mutate must be restored, including writes by other repeats.
-        // Immutable state, unrelated frame buffers and packing holes need no copy.
-        write_ranges(compute, ranges).scan(BTreeMap::new(), move |offsets, (history, range)| {
-            let physical = self
-                .columns
-                .get(&(range.0, range.1))
-                .map_or(range.0, |&(p, _)| p);
-            let page = (physical, history);
-            let packed = offsets.entry(page).or_insert(0);
-            let (buffer, offset, size) = if history {
-                self.history_range(compute, range)
-            } else {
-                self.range(&compute.pages, range)
-            };
-            let start = *packed;
-            *packed += size;
-            Some((page, start, buffer, offset, size))
-        })
-    }
-
     // Resolve immutable handles and coalesce adjacent writes once per admitted
     // workspace. Every tick and rollback then encode the same copy commands.
     fn plan_undo_copies(&self, compute: &Compute, operation: Operation) -> Vec<UndoCopy> {
         let mut copies: Vec<UndoCopy> = Vec::new();
-        for (page, packed, live, offset, size) in self.undo_segments(compute, operation.writes(compute)) {
-            let saved = &self.backup[&page];
-            if let Some(last) = copies.last_mut() {
-                if last.live == *live && last.saved == *saved &&
-                    last.offset + last.size == offset && last.packed + last.size == packed {
+        let mut cursors = [0u64; 2];
+        let page_bytes = undo_page_bytes(compute);
+        for (history, range) in write_ranges(compute, operation.writes(compute)) {
+            let (live, mut offset, mut remaining) = if history {
+                self.history_range(compute, range)
+            } else {
+                self.range(&compute.pages, range)
+            };
+            let cursor = &mut cursors[usize::from(history)];
+            while remaining > 0 {
+                let index = (*cursor / page_bytes) as usize;
+                let packed = *cursor % page_bytes;
+                let saved = &self.backup[&(index, history)];
+                let size = remaining.min(saved.size() - packed);
+                if let Some(last) = copies.last_mut()
+                    && last.live == *live && last.saved == *saved
+                    && last.offset + last.size == offset && last.packed + last.size == packed
+                {
                     last.size += size;
-                    continue;
+                } else {
+                    copies.push(UndoCopy { live: live.clone(), saved: saved.clone(), offset, packed, size });
                 }
+                remaining -= size;
+                offset += size;
+                *cursor += size;
             }
-            copies.push(UndoCopy { live: live.clone(), saved: saved.clone(), offset, packed, size });
         }
         copies
     }
@@ -911,7 +980,10 @@ impl Generation {
                 arena.max_rows
             );
             preferred[index] = if required > previous_rows[index] {
-                required.max(previous_rows[index].saturating_mul(2).min(arena.max_rows))
+                // Both generations must fit during relocation. A large reserve
+                // can repeatedly fail admission and force exact-sized replays.
+                let rows = previous_rows[index];
+                required.max(rows.saturating_add(rows.div_ceil(8)).min(arena.max_rows))
             } else {
                 previous_rows[index]
             };
@@ -1042,6 +1114,14 @@ impl<'a> Transaction<'a> {
                 encoder,
             );
         }
+    }
+
+    // A numerical retry has restored the committed generation, including its
+    // original undo workspace. That image still precedes the whole tick.
+    // The new clock can generate different growth demands on the next attempt.
+    pub fn restart_subdivided_tick(&mut self) {
+        debug_assert!(self.original.is_none() && self.revisions.is_some());
+        self.required.clear();
     }
 
     // A count pass has finished and has not written the contact payload. Keep
@@ -1350,9 +1430,10 @@ impl DispatchBindings {
                     .get(&(seed, u64::from(span.offset) * 4))
                     .map_or((seed, span.offset), |&(p, bytes)| (p, (bytes / 4) as u32));
                 let access = current.entry(page).or_insert((false, false, false));
+                let is_atomic = self.program.column_is_atomic(i, *writable, *ty);
                 access.0 |= *writable;
-                access.1 |= *writable && matches!(ty, v2::BufferType::U32 | v2::BufferType::F32);
-                access.2 |= *writable
+                access.1 |= is_atomic;
+                access.2 |= is_atomic
                     && *ty == v2::BufferType::F32
                     && compute
                         .device
@@ -1477,16 +1558,19 @@ impl DispatchBindings {
                 }
             }
         }
-        let provider = physical.wgsl(&records[..program.binding_records]);
-        let pipeline = if program.artifact.wgsl[program.wgsl_body_len..] == provider {
+        let linked = physical.link_wgsl(&program.portable_wgsl, &records[..program.binding_records]);
+        let pipeline = if program.artifact.wgsl == linked {
             dispatch.pipeline.clone()
         } else if dispatch.queries {
+            #[cfg(test)]
+            GROW_PIPELINE_REBUILDS.with(|count| count.set(count.get() + 1));
+            let trace = compute.trace.as_ref().unwrap();
             let header = program.native_template.replacen(
                 vork_slang::COMPUTE_PAGE_INTERFACE,
-                &physical.slang(),
+                &physical.slang(!trace.metal),
                 1,
             );
-            compute.trace.as_ref().unwrap().pipeline(
+            trace.pipeline(
                 &compute.device,
                 &compute.compiler,
                 &compute.checkpoint_store,
@@ -1496,8 +1580,9 @@ impl DispatchBindings {
                 None, // Rebinding physical pages preserves the installed simulation lineage.
             )?
         } else {
-            let mut shader = program.artifact.wgsl[..program.wgsl_body_len].to_owned();
-            shader.push_str(&provider);
+            #[cfg(test)]
+            GROW_PIPELINE_REBUILDS.with(|count| count.set(count.get() + 1));
+            let mut shader = linked;
             program.add_input_binding(&mut shader)?;
             dispatch_pipeline(
                 &compute.device,

@@ -114,6 +114,10 @@ pub(crate) struct InstalledImageRender {
 }
 
 impl InstalledImageRender {
+    pub(crate) fn texture(&self) -> &wgpu::Texture {
+        &self.texture
+    }
+
     pub(crate) fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
         for mip in 0..self.texture.mip_level_count() {
             let view = self.texture.create_view(&wgpu::TextureViewDescriptor {
@@ -197,11 +201,16 @@ pub(crate) fn plan(
                 || !settings.compositor.is_empty()
                ;
             let [width,height]=settings.resolution;
+            let sequence_copy = if s.render.settings.integrator.denoiser().is_some_and(|d| d.sequence) {
+                wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST
+            } else {
+                wgpu::TextureUsages::empty()
+            };
             let texture=gpu_memory::texture(&r.device,&wgpu::TextureDescriptor {
                 label:Some("render image output"),size:extent(width,height),
                 mip_level_count:32-width.max(height).leading_zeros(),sample_count:1,
                 dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba16Float,
-                usage:wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage:wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | sequence_copy,
                 view_formats:&[],
             });
             let mips=materials::MipChain::new(&r.device,&texture,None,&mip_pipelines[2],mip_sampler);
@@ -460,6 +469,7 @@ impl CaptureView {
         encoder: &mut wgpu::CommandEncoder,
         renderer: &Renderer,
         environment:&crate::environment::Environment,
+        photon_bounds: Option<&crate::photon_bounds::Frame>,
         queries: &wgpu::QuerySet,
         image: &InstalledImageRender,
         last: bool,
@@ -479,6 +489,9 @@ impl CaptureView {
                 std::mem::size_of::<Uniform>() as u64,
             );
             environment.publish_metadata(encoder,&frame.uniform);
+            if let Some(photon_bounds) = photon_bounds {
+                photon_bounds.publish_uniform(encoder, &frame.uniform);
+            }
             if let Some(values) = &self.camera_selections {
                 frame.camera_cull.copy_sample(encoder, changes, values, sample);
             }
@@ -487,16 +500,25 @@ impl CaptureView {
                 probes: false, fibre: false, images: false, pixels: false,
             };
             let view = &*frame;
+            let mut noisy_saved = false;
             for step in &view.steps {
                 if bits.runs(step.run) {
-                    if step.pass != crate::graph::Pass::Path { segments.end_path_tile(renderer, encoder); }
                     if step.pass == crate::graph::Pass::Denoise {
+                        if let Some(raw) = &view.post.noisy_accumulation {
+                            encoder.copy_buffer_to_buffer(&view.post.accumulation, 0, raw, 0, raw.size());
+                            noisy_saved = true;
+                        }
                         if let Some(stage) = &view.post.reconstruction { stage.encode(encoder,None); }
                         if let Some(stage) = &view.post.denoiser {
                             stage.run(renderer, encoder, view.sample_count, 1., denoise_timing, segments)?;
                         }
                     } else {
-                        crate::graph::encode_view(encoder, view, step, renderer, segments)?;
+                        if step.pass == crate::graph::Pass::Resolve && noisy_saved
+                            && let Some(raw) = &view.post.noisy_accumulation
+                        {
+                            encoder.copy_buffer_to_buffer(raw, 0, &view.post.accumulation, 0, raw.size());
+                        }
+                        crate::graph::encode_view(encoder, view, step, renderer, segments, None)?;
                     }
                 }
             }

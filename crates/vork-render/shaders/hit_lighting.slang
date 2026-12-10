@@ -2,9 +2,6 @@ import loop_bound;
 import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
 import curve_geometry;
-#ifdef VORK_METAL_CURVES
-import curve_query;
-#endif
 #endif
 import material;
 // Outgoing radiance at ray hits the camera cannot see (ray GI, ray reflections,
@@ -29,55 +26,88 @@ import light_connection;
 import emitter;
 import vork_prelude;
 import vork_visibility;
+__exported import vork_shadow_ray;
+import dielectric_scene;
+import subsurface_transport;
 
-RasterShadowVisibility hit_shadow_direction<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint i,float3 world,float3 normal,float3 position_error,float3 direction,float distance,uint index,uint count,bool retained=false) {
-    let ray_flags=lights[i].shadow_offsets[REG_LIGHT_RAY_WORD];
-    if ((ray_flags&REG_LIGHT_RAY_SHADOWED)==0u) {return RasterShadowVisibility(float3(1.));}
-    let origin=ray_origin(world,normal,direction,position_error);
-    let all_casters=(ray_flags&REG_LIGHT_RAY_SHADOWED_BY_ALL)!=0u;
-    let groups=lights[i].shadow_offsets[REG_LIGHT_RAY_LINK_WORD];
-    RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=max(distance-length(origin-world),0.);
-    var result=field_shadow_transmittance<P,G,V>(g,words,ray,groups,all_casters,index);
-    // Use the same installed opacity/link proof as primary connections. No
-    // candidate closure or containment evaluation is needed for opaque casters.
-    if((ray_flags&REG_LIGHT_RAY_OPAQUE)!=0u) {
-        return opaque_shadow_hit(scene,origin,direction,ray.TMax,REG_RAY_SHADOW) ? RasterShadowVisibility(float3(0.)) : result;
-    }
-#ifdef VORK_METAL_CURVES
-    MetalCurveQuery query;
-#else
-    RayQuery<RAY_FLAG_NONE> query;
-#endif
-    query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,ray);
-    float2 pending=float2(ray.TMax,0.);
-    RayIntersection candidate;
-    for(uint trips=0u;pending.x<ray.TMax || query.Proceed();trips++) {
-        if(loop_exhausted(trips,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_HIT_SHADOW)) return RasterShadowVisibility(float3(0.));
-        float candidate_distance;
-        if (!next_surface_crossing(g,scene,query,REG_RAY_SHADOW,ray,pending,candidate,candidate_distance)) continue;
-        if (!all_casters && !links_intersect(objects[candidate.instance_custom_data].metadata.x,groups)) {continue;}
-#ifdef VORK_NO_CONNECTION_TRANSMISSION
-        // Scalar coverage is sufficient once installed closure proofs exclude
-        // transmission. Keep half-open ownership for fractional shared edges.
-        let inverse=query.CandidateWorldToObject3x4();
-#ifdef VORK_NATIVE_CURVES
-        if (candidate.barycentrics.x == -2.) {
-            result.attenuate(shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,inverse,ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index));
-        } else {
-#endif
-        if(!connection_owns_hit<G>(g,candidate,inverse,ray.Direction)) {continue;}
-        result.attenuate(RasterShadowVisibility(float3(1.-candidate_coverage<P,G>(g,words,candidate,inverse,ray.Direction,select(retained,float2(0.),frame.lens.zw)))));
-#ifdef VORK_NATIVE_CURVES
-        }
-#endif
-#else
-        result.attenuate(shadow_candidate_transmittance<P,G,false,true,V>(g,scene,words,candidate,query.CandidateWorldToObject3x4(),ray,candidate_distance,select(retained,float2(0.),frame.lens.zw),index));
-#endif
-        if (!any(result.diffuse>float3(0.))) {return RasterShadowVisibility(float3(0.));}
-    }
-    result.attenuate(RasterShadowVisibility(shadow_contained_transmittance<P,G,V>(g,scene,words,ray,all_casters,groups,select(retained,float2(0.),frame.lens.zw),index)));
-    return result;
+interface IHitShadowScene {
+    static RaytracingAccelerationStructure scene();
+    static RayGeometry geometry();
+    static uint sample_count();
+    static const bool subsurface;
 }
+// Shared secondary/probe/refraction/indirect IShadows wrapper parameterized by
+// scene bindings and per-pass capabilities (glossy visibility, retained camera
+// footprint, probe rays).
+struct HitShadows<V:IVariant,P:IProgram,S:IHitShadowScene,let GlossyVisibility:bool=false,let Retained:bool=false,let ProbeVisibility:bool=true> : IShadows {
+#ifdef VORK_NATIVE_CURVES
+    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
+        return curve_strand_origin(S.scene(),S.geometry(),object,strand,world,error,outward,direction);
+    }
+#endif
+    override static float glossy_visibility(float3 world,float3 face,float3 error,float3 direction,float2 footprint) {
+        if(!GlossyVisibility) return 1.;
+        let g=S.geometry();
+        return hit_glossy_visibility<P,RayGeometry>(g,S.scene(),g.words,world,face,error,direction,footprint);
+    }
+    static const bool probe_rays=true;
+    static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {
+        if(!ProbeVisibility) return true;
+        let g=S.geometry();
+        return probe_connection_visible<P,RayGeometry>(g,S.scene(),g.words,world,normal,position_error,probe);
+    }
+    static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
+    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
+    static uint sample_count() {return S.sample_count();}
+    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
+        return visibility_by_lobe(world,normal,record,light,direction,distance,position_error,index,count,fibre).diffuse;
+    }
+    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
+        let g=S.geometry();
+        return shadow_light_transmittance<P,RayGeometry,V>(g,S.scene(),g.words,light,world,normal,position_error,direction,distance,index,count,select(Retained,float2(0.),frame.lens.zw));
+    }
+    override static bool rough_sheet_direct() {return true;}
+    static const bool subsurface=S.subsurface;
+    static float thickness(uint object,float3 world,float3 direction) {
+        if(S.subsurface) {return subsurface_exit(S.scene(),object,world,direction);}
+        return 0.;
+    }
+};
+
+// Shared diffuse closest-hit trace over triangles, native curves and implicit fields.
+DielectricHit trace_diffuse_hit<V:IVariant,P:IProgram,G:IHitGeometry>(
+    G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayDesc ray,
+    uint triangle_mask,uint field_mask,bool field_gi_occluders,float2 footprint,uint loop_site,out bool exhausted
+) {
+    exhausted=false;
+    // Explicit candidates avoid Metal's repeat drift in automatic opaque
+    // closest-hit traversal. Keep one admission/commit path on every GPU;
+    // hardware still culls single-sided back faces and selects the closest hit.
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    query.TraceRayInline(scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,triangle_mask,ray);
+    // Bounded walk (loop_bound.slang); advancing budget exhaustion retries across submissions.
+    let candidates_allowed=ray_query_candidate_allowance();
+    var progress=ray_query_progress(candidates_allowed);
+    for(uint candidates=0u;query.Proceed();candidates++) {
+        if(ray_query_exhausted(candidates,candidates_allowed,loop_site,progress)) {exhausted=true;break;}
+        ray_query_observe(progress,candidates,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
+        if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) continue;
+        let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
+        if(diffuse_candidate_accepts<P,G>(g,words,candidate,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),ray.Direction,footprint)) {query.CommitNonOpaqueTriangleHit();}
+    }
+    DielectricHit closest={};closest.t=-1.;
+    if(exhausted) return closest;
+    if(query.CommittedStatus()==COMMITTED_TRIANGLE_HIT) {
+        closest.t=query.CommittedRayT();closest.instance=query.CommittedInstanceIndex();closest.object=query.CommittedInstanceID();
+        closest.primitive=query.CommittedPrimitiveIndex();closest.barycentrics=query.CommittedTriangleBarycentrics();closest.world_to_object=query.CommittedWorldToObject3x4();
+    }
+#ifdef VORK_NATIVE_CURVES
+    closest=merge_curve_hits<V,P,G>(g,scene,closest,ray,triangle_mask,~0u,footprint);
+#endif
+    closest=merge_field_hits<P,G>(g,closest,ray_fields(words),ray.Origin,ray.Direction,ray.TMax,field_mask,~0u,field_gi_occluders);
+    return closest;
+}
+
 // World radiance along a ray that escapes the scene, before exposure (diffuse rays).
 float3 world_radiance(float3 direction) {
     if ((frame.environment_links.x&REG_RAY_DIFFUSE)==0u) {return float3(0.);}
@@ -108,6 +138,9 @@ struct BaselineHitWorld : IHitWorld {
 // three rays so Metal does not inline three separate intersection_query loops
 // into secondary hit kernels, which hangs Apple M2/M2 Pro AGX compilation.
 // Probe kernels keep their captured irradiance, which is already occluded.
+#if defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))
+[noinline]
+#endif
 float3 traced_hit_world_color<P:IProgram,G:IHitGeometry>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,HitSurface hit,Response response,float exposure,float2 sample,float2 footprint) {
     var result=response.color;
     if(hit.s.is_hair) {return result;}

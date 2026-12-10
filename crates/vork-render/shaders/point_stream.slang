@@ -38,17 +38,35 @@ CurveRasterVertex raster_strand(uint header,uint vertex,uint pose,out uint key,o
     return curve_raster_vertex(a,point_vec4(first+step),point_vec4(first+step*2u),d,
         preceding,following,left,inv,(vertex/3u)%144u,vertex%3u);
 }
-uint point_vertex_index(uint header, uint vertex, uint shape_vertices) {
+uint2 point_row_vertex(uint header, uint vertex, uint base, uint count, uint shape_vertices) {
     let indices = point_words[header + 5u];
-    if (indices == 0u) return vertex;
-    return vertex / indices * shape_vertices + point_words[point_words[header + 4u] + vertex % indices];
+    if (indices == 0u) return uint2(vertex / shape_vertices, vertex % shape_vertices);
+    if (indices == 0xffffffffu) {
+        let lod_base = base + 2u + count * 10u + shape_vertices * 5u;
+        let tri = vertex / 3u;
+        let corner = vertex % 3u;
+        uint lod = 0u;
+        uint tri_base = 0u;
+        [ForceUnroll] for (uint l = 0u; l < 5u; l++) {
+            let end = point_words[lod_base + l];
+            if (tri >= end) { lod = l + 1u; tri_base = end; }
+        }
+        let tris = max(point_words[lod_base + 12u + lod], 1u);
+        let local_tri = tri - tri_base;
+        let row = point_words[lod_base + 32u + point_words[lod_base + 6u + lod] + local_tri / tris];
+        let idx_start = point_words[lod_base + 18u + lod];
+        let vtx_start = point_words[lod_base + 24u + lod];
+        let shape_vertex = vtx_start + point_words[point_words[header + 4u] + idx_start + (local_tri % tris) * 3u + corner];
+        return uint2(row, shape_vertex);
+    }
+    return uint2(vertex / indices, point_words[point_words[header + 4u] + vertex % indices]);
 }
 float3 point_position(float3 fallback,uint object,uint vertex_index) {
     let header=point_header(object);if(header==0u) return fallback;
     if((header>>31u)!=0u) {uint key,strand;return raster_strand(header&0x7fffffffu,vertex_index,0u,key,strand).position;}
     let base=point_words[header];let count=point_words[base];let shape_count=point_words[base+1u];
-    let vertex=point_vertex_index(header,vertex_index,shape_count);
-    let row=vertex/shape_count;let shape=base+2u+count*10u+(vertex%shape_count)*5u;
+    let rv=point_row_vertex(header,vertex_index,base,count,shape_count);
+    let row=rv.x;let shape=base+2u+count*10u+rv.y*5u;
     let pose=base+2u+row*10u;let a=point_words[header+1u]+row*point_words[header+3u];
     return point_vec3(pose)+point_shape_offset(point_vec3(a+4u),point_vec3(shape))*asfloat(point_words[pose+3u])*0.5;
 }
@@ -106,8 +124,8 @@ VertexIn point_vertex(VertexIn v,uint object) {
         return v;
     }
     let base=point_words[header];let count=point_words[base];let shape_count=point_words[base+1u];
-    let vertex=point_vertex_index(header,v.vertex_index,shape_count);
-    let row=vertex/shape_count;let shape=base+2u+count*10u+(vertex%shape_count)*5u;
+    let rv=point_row_vertex(header,v.vertex_index,base,count,shape_count);
+    let row=rv.x;let shape=base+2u+count*10u+rv.y*5u;
     let pose=base+2u+row*10u;let a=point_words[header+1u]+row*point_words[header+3u];
     let history=point_words[header+2u]+row*20u;
     // Every pose of a row shares its authored orientation (a+4: zero for a sphere).

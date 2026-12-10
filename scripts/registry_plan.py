@@ -30,6 +30,7 @@ from release_platforms import MAX_NPM_BYTES, NPM_MAIN, NPM_NATIVE
 NPM_REGISTRY = 'https://registry.npmjs.org'
 PYPI_REGISTRY = 'https://upload.pypi.org/legacy/'
 NPM_VISIBILITY_TIMEOUT = 2700
+NPM_PUBLISH_TIMEOUT = 600
 REGISTRY_REQUEST_TIMEOUT = 60
 NPM_PACKAGES = (*(p + '-engine' for p in NPM_NATIVE.values()), *NPM_NATIVE.values(), NPM_MAIN, 'create-vork')
 PYPI_PROJECTS = ('vork',)
@@ -124,7 +125,7 @@ def classify(name, version):
     return None
 
 
-def plan(directory, manifest, version):
+def plan(directory, manifest, version, *, enforce_size_limit=True):
     """Verify tested bytes and embedded destinations, then return rows in publication order."""
     directory = Path(directory)
     if manifest.get('version') != version:
@@ -145,8 +146,8 @@ def plan(directory, manifest, version):
         row = dict(package=package, version=version, file=name, sha256=expected,
                    registry=NPM_REGISTRY if registry == 'npm' else PYPI_REGISTRY)
         try:
-            if registry == 'npm' and (directory / name).stat().st_size > MAX_NPM_BYTES:
-                raise Mismatch(f'{name}: exceeds 180 MB compressed')
+            if enforce_size_limit and registry == 'npm' and (directory / name).stat().st_size > MAX_NPM_BYTES:
+                raise Mismatch(f'{name}: exceeds {MAX_NPM_BYTES} bytes compressed')
             check_sha256(directory / name, expected)
             check_destination(directory / name, row)
         except Mismatch as error:
@@ -292,12 +293,24 @@ def publish_staged_npm(npm_rows, staged, visibility_timeout):
         dist = npm_dist(row)
         if dist is None:
             env = npm_oidc_environment() | {'HOME': str(file.parent)}
-            subprocess.run(['npm', 'publish', str(file), '--ignore-scripts', '--access', 'public',
-                            '--tag', 'latest', '--registry', NPM_REGISTRY,
-                            '--prefix', str(file.parent),
-                            '--userconfig', str(file.parent / 'user.npmrc'),
-                            '--globalconfig', str(file.parent / 'global.npmrc')],
-                           cwd=file.parent, env=env, check=True)
+            cmd = ['npm', 'publish', str(file), '--ignore-scripts', '--access', 'public',
+                   '--tag', 'candidate', '--registry', NPM_REGISTRY,
+                   '--prefix', str(file.parent),
+                   '--userconfig', str(file.parent / 'user.npmrc'),
+                   '--globalconfig', str(file.parent / 'global.npmrc')]
+            for attempt in (1, 2):
+                try:
+                    subprocess.run(cmd, cwd=file.parent, env=env, check=True, timeout=NPM_PUBLISH_TIMEOUT)
+                    break
+                except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                    existing = npm_dist(row)
+                    if existing is not None:
+                        verify_npm_digest(spec, existing, digests)
+                        print(f'ALREADY PUBLISHED AFTER RETRY CHECK: {spec} (matches tested tarball)', flush=True)
+                        break
+                    if attempt == 2:
+                        raise
+                    print(f'Retrying npm publish for {spec} once after {error}', flush=True)
         else:
             verify_npm_digest(spec, dist, digests)
             print(f'ALREADY PUBLISHED: {spec} (matches tested tarball)', flush=True)
@@ -373,7 +386,8 @@ def main():
                     or not env.get('GITHUB_WORKFLOW_REF', '').startswith(NPM_WORKFLOW_REF)
                     or not env.get('ACTIONS_ID_TOKEN_REQUEST_URL') or not env.get('ACTIONS_ID_TOKEN_REQUEST_TOKEN')):
                 raise Mismatch('npm publication requires OIDC from the approved registry-publish deployment')
-        rows = plan(a.dist, load_manifest(a.manifest, a.manifest_sha256), a.version)
+        rows = plan(a.dist, load_manifest(a.manifest, a.manifest_sha256), a.version,
+                    enforce_size_limit=not a.publish_npm)
         if a.publish_npm:
             publish_npm(rows, a.dist, a.npm_visibility_timeout)
             return

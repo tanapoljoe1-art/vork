@@ -9,6 +9,7 @@ thread_local! {
     static COMPRESSOR: RefCell<Compressor> =
         // Level zero emits stored blocks. Level one is the fastest compressed parser.
         RefCell::new(Compressor::new(CompressionLvl::new(1).expect("valid ZIP level")));
+    static COMPRESSED_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 // scanline decompression routine, see https://github.com/openexr/openexr/blob/master/OpenEXR/IlmImf/ImfScanLineInputFile.cpp
@@ -47,8 +48,8 @@ pub fn compress_bytes(
     let raw = convert_current_to_little_endian(uncompressed_ne, channels, rectangle)?;
     // OpenEXR stores an expanding chunk verbatim. Keep the original and give
     // libdeflate room only for a payload smaller than the raw scanlines.
-    let mut compressed = vec![0; raw.len().saturating_sub(1)];
-    let mut size = None;
+    let limit = raw.len().saturating_sub(1);
+    let mut compressed = None;
     with_reused_buffer(raw.len(), |packed| {
         let (even, odd) = packed.split_at_mut(raw.len().div_ceil(2));
         for ((even, odd), pair) in even.iter_mut().zip(odd).zip(raw.chunks_exact(2)) {
@@ -59,12 +60,16 @@ pub fn compress_bytes(
             even[even.len() - 1] = raw[raw.len() - 1];
         }
         samples_to_differences(packed);
-        size = COMPRESSOR.with_borrow_mut(|compressor| compressor.zlib_compress(packed, &mut compressed).ok());
+        COMPRESSED_SCRATCH.with_borrow_mut(|scratch| {
+            if scratch.len() < limit {
+                scratch.resize(limit, 0);
+            }
+            if let Ok(size) = COMPRESSOR.with_borrow_mut(|compressor| {
+                compressor.zlib_compress(packed, &mut scratch[..limit])
+            }) {
+                compressed = Some(scratch[..size].to_vec());
+            }
+        });
     });
-    if let Some(size) = size {
-        compressed.truncate(size);
-        Ok(compressed)
-    } else {
-        Ok(raw)
-    }
+    Ok(compressed.unwrap_or(raw))
 }

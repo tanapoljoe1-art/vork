@@ -1,15 +1,14 @@
-//! The polygon lane: the boolean and Pathfinder ops on flattened geometry,
-//! through `i_overlay` (MIT/Apache, integer arithmetic), refitted to curves.
+//! The polygon lane: boolean ops on flattened geometry, through `i_overlay`
+//! (MIT/Apache, integer arithmetic), refitted to curves.
 //!
 //! flo_curves (the exact lane, `solve.rs`) is curve-exact, but its ray casting
 //! sorts collisions with a comparator that is not a total order. The vendored
-//! sort no longer panics on that (`native/vendor/flo_curves/MODA-PATCH.md`),
-//! but on some inputs (Blob Brush outlines with cusps, a shape against a near
-//! copy of itself) the answer is still wrong: a lost or extra piece.
-//! `i_overlay` snaps to an integer grid, so it has no such failure mode. Its
-//! price is the flattening and refit: the answer is within `FLATTEN_TOLERANCE +
-//! FIT_TOLERANCE` of the exact region, not made of the operands' own curve
-//! pieces, and it has more anchors.
+//! sort no longer panics on that, but on some inputs (Blob Brush outlines with
+//! cusps, a shape against a near copy of itself) the answer is still wrong: a
+//! lost or extra piece. `i_overlay` snaps to an integer grid, so it has no such
+//! failure mode. Its price is the flattening and refit: the answer is within
+//! `FLATTEN_TOLERANCE + FIT_TOLERANCE` of the exact region, not made of the
+//! operands' own curve pieces, and it has more anchors.
 //!
 //! So both lanes run on every request. The exact answer is kept when it
 //! [`agrees`] with the polygon one (the same region within `AGREEMENT`), and
@@ -20,19 +19,15 @@
 //!
 //! 1. Every operand's cubics are flattened within `FLATTEN_TOLERANCE`.
 //! 2. Each operand is resolved under its own fill rule (`simplify_shape`).
-//! 3. The ops run on the rings (the booleans directly; Pathfinder through the
-//!    [`Polygon`] kernel, which carries the polygons between its steps).
-//! 4. Each output ring is refitted by the stroke outliner's fitter within
-//!    `FIT_TOLERANCE`. It breaks at every vertex that is not an interior
-//!    flattening sample, so the operands' own anchors and every new crossing
-//!    stay sharp, curves come back as a few cubics, and straight edges come
-//!    back as lines.
+//! 3. The boolean ops run on the rings.
+//! 4. Each output ring is refitted within `FIT_TOLERANCE`. It breaks at every
+//!    vertex that is not an interior flattening sample, so the operands' own
+//!    anchors and every new crossing stay sharp, curves come back as a few
+//!    cubics, and straight edges come back as lines.
 
 use std::collections::HashMap;
 
-use flo_curves::bezier::path::{
-    path_add, path_full_intersect, path_intersect, path_sub, SimpleBezierPath,
-};
+use flo_curves::bezier::path::SimpleBezierPath;
 use flo_curves::geo::Coord2;
 use i_overlay::core::fill_rule::FillRule as OverlayFill;
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -41,29 +36,26 @@ use i_overlay::float::single::SingleFloatOverlay;
 use i_overlay::mesh::float::outline::offset::OutlineOffset;
 use i_overlay::mesh::float::style::OutlineStyle;
 
-use super::solve::{check_intermediate, check_step, err, Region};
+use super::solve::{err, Region};
 use super::{BooleanError, BooleanOp, FillRule};
 use crate::path_geom::fit::{fit_polyline, FitSeg};
 use crate::path_geom::vec2::{v2, V2};
 
 /// Largest distance between a flattened chord and its curve (path units).
-pub(crate) const FLATTEN_TOLERANCE: f64 = 0.02;
+const FLATTEN_TOLERANCE: f64 = 0.02;
 /// Largest distance between a refitted ring and the polygon it came from.
-pub(crate) const FIT_TOLERANCE: f64 = 0.05;
+const FIT_TOLERANCE: f64 = 0.05;
 /// How wide (path units) the difference between the exact and polygon answers
 /// may be and still count as the same region (`all_slivers`). Both are
 /// flattened to `FLATTEN_TOLERANCE` for the comparison, so two correct answers
 /// differ by slivers a few hundredths wide; a lost, extra or doubled piece is
 /// wider than this unless it is too small to see.
-pub(crate) const AGREEMENT: f64 = 0.1;
+const AGREEMENT: f64 = 0.1;
 /// Chords per cubic are capped, so a huge cubic cannot allocate without bound.
 const MAX_CHORDS_PER_CUBIC: usize = 512;
 /// Budget on the flattened input: `MAX_TOTAL_CUBICS` (32_000) at ~30
 /// chords per cubic. `i_overlay` is O(n log n), so this is a fraction of a second.
 const MAX_FLAT_VERTICES: usize = 1_000_000;
-/// Budget on the vertices the `Polygon` kernel carries between Pathfinder
-/// steps (an arrangement's faces, a union): the flattened input, cut up.
-const MAX_CARRIED_VERTICES: usize = 2 * MAX_FLAT_VERTICES;
 
 type Contour = Vec<[f64; 2]>;
 pub(crate) type Contours = Vec<Contour>;
@@ -101,23 +93,6 @@ impl Flat {
     /// Rings back to cubics (see the module doc for where they break).
     pub(crate) fn refit(&self, rings: &Contours) -> Region {
         refit(rings, &self.smooth)
-    }
-
-    /// A `Polygon`-kernel region (straight cubics, see [`lines`]) refitted:
-    /// closed rings, or for an open run (outline's) one open polyline per
-    /// subpath.
-    pub(crate) fn refit_lines(&self, region: &Region, closed: bool) -> Region {
-        if closed {
-            return refit(&flatten_region(region, None), &self.smooth);
-        }
-        region
-            .iter()
-            .filter_map(|(start, segs)| {
-                let mut run = vec![[start.0, start.1]];
-                run.extend(segs.iter().map(|(_, _, p)| [p.0, p.1]));
-                fit(&run, &self.smooth, false)
-            })
-            .collect()
     }
 }
 
@@ -177,7 +152,7 @@ fn flatten_subpath(
 // Polygon ops
 // ---------------------------------------------------------------------------
 
-pub(super) fn overlay_fill(rule: FillRule) -> OverlayFill {
+fn overlay_fill(rule: FillRule) -> OverlayFill {
     match rule {
         FillRule::NonZero => OverlayFill::NonZero,
         FillRule::EvenOdd => OverlayFill::EvenOdd,
@@ -212,7 +187,7 @@ fn apply(a: &Contours, b: &Contours, rule: OverlayRule) -> Contours {
     contours(a.overlay(b, rule, OverlayFill::EvenOdd))
 }
 
-pub(crate) fn union_all<'a>(parts: impl IntoIterator<Item = &'a Contours>) -> Contours {
+fn union_all<'a>(parts: impl IntoIterator<Item = &'a Contours>) -> Contours {
     fold_balanced(parts, OverlayRule::Union)
 }
 
@@ -241,14 +216,14 @@ fn fold_balanced<'a>(parts: impl IntoIterator<Item = &'a Contours>, rule: Overla
     level.pop().unwrap_or_default()
 }
 
-pub(crate) fn intersect(a: &Contours, b: &Contours) -> Contours {
+fn intersect(a: &Contours, b: &Contours) -> Contours {
     if a.is_empty() || b.is_empty() {
         return Vec::new();
     }
     apply(a, b, OverlayRule::Intersect)
 }
 
-pub(crate) fn difference(a: &Contours, b: &Contours) -> Contours {
+fn difference(a: &Contours, b: &Contours) -> Contours {
     if a.is_empty() || b.is_empty() {
         return a.clone();
     }
@@ -384,25 +359,6 @@ fn line_cubic(a: V2, b: V2) -> (Coord2, Coord2, Coord2) {
     )
 }
 
-/// Rings as straight cubics, one per edge: a lossless `Region` for a polygon.
-/// [`flatten_region`] hands back exactly these vertices (a straight cubic
-/// flattens to one chord), so the `Polygon` kernel can carry polygons between
-/// steps without refitting each time.
-pub(crate) fn lines(rings: &Contours) -> Region {
-    rings
-        .iter()
-        .map(|ring| {
-            let at = |i: usize| v2(ring[i % ring.len()][0], ring[i % ring.len()][1]);
-            (
-                coord(at(0)),
-                (0..ring.len())
-                    .map(|i| line_cubic(at(i), at(i + 1)))
-                    .collect(),
-            )
-        })
-        .collect()
-}
-
 fn coord(p: V2) -> Coord2 {
     Coord2(p.x, p.y)
 }
@@ -449,111 +405,6 @@ impl SmoothSet {
                 })
             })
         })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Kernels: what Pathfinder's ops run on
-// ---------------------------------------------------------------------------
-
-/// The region ops Pathfinder is built from, on either lane. Regions are sets
-/// of closed rings read even-odd.
-pub(crate) trait Kernel {
-    /// The snapping accuracy the caller asked for (sliver and edge-matching
-    /// tolerances in `pathfinder.rs` scale with it).
-    fn accuracy(&self) -> f64;
-    fn add(&self, a: &Region, b: &Region) -> Region;
-    fn sub(&self, a: &Region, b: &Region) -> Region;
-    fn intersect(&self, a: &Region, b: &Region) -> Region;
-    /// `(a ∩ b, a − b, b − a)`.
-    fn split(&self, a: &Region, b: &Region) -> (Region, Region, Region);
-    /// The guard in front of every call on `a` and `b`.
-    fn step(&self, a: &Region, b: &Region) -> Result<(), BooleanError>;
-    /// The guard on what is carried between calls, in segments.
-    fn carry(&self, segments: usize) -> Result<(), BooleanError>;
-}
-
-/// flo_curves' curve-exact arithmetic.
-pub(crate) struct Exact(pub(crate) f64);
-
-impl Kernel for Exact {
-    fn accuracy(&self) -> f64 {
-        self.0
-    }
-    fn add(&self, a: &Region, b: &Region) -> Region {
-        path_add::<SimpleBezierPath>(a, b, self.0)
-    }
-    fn sub(&self, a: &Region, b: &Region) -> Region {
-        path_sub::<SimpleBezierPath>(a, b, self.0)
-    }
-    fn intersect(&self, a: &Region, b: &Region) -> Region {
-        path_intersect::<SimpleBezierPath>(a, b, self.0)
-    }
-    fn split(&self, a: &Region, b: &Region) -> (Region, Region, Region) {
-        let split = path_full_intersect::<SimpleBezierPath>(a, b, self.0);
-        let [a_out, b_out] = split.exterior_paths;
-        (split.intersecting_path, a_out, b_out)
-    }
-    /// flo_curves' pairwise-work and carried-cubic budgets (`solve.rs`).
-    fn step(&self, a: &Region, b: &Region) -> Result<(), BooleanError> {
-        check_step(a, b)
-    }
-    fn carry(&self, segments: usize) -> Result<(), BooleanError> {
-        check_intermediate(segments)
-    }
-}
-
-/// `i_overlay` on polygons carried as straight-cubic regions ([`lines`]): no
-/// flattening or refit between steps, so nothing accumulates. The caller
-/// starts from [`lines`] of the resolved operands and refits the pieces once
-/// at the end ([`Flat::refit_lines`]).
-pub(crate) struct Polygon(pub(crate) f64);
-
-impl Polygon {
-    fn run(
-        &self,
-        a: &Region,
-        b: &Region,
-        f: impl FnOnce(&Contours, &Contours) -> Contours,
-    ) -> Region {
-        lines(&f(&flatten_region(a, None), &flatten_region(b, None)))
-    }
-}
-
-impl Kernel for Polygon {
-    fn accuracy(&self) -> f64 {
-        self.0
-    }
-    fn add(&self, a: &Region, b: &Region) -> Region {
-        self.run(a, b, |a, b| union_all([a, b]))
-    }
-    fn sub(&self, a: &Region, b: &Region) -> Region {
-        self.run(a, b, difference)
-    }
-    fn intersect(&self, a: &Region, b: &Region) -> Region {
-        self.run(a, b, intersect)
-    }
-    fn split(&self, a: &Region, b: &Region) -> (Region, Region, Region) {
-        let (fa, fb) = (flatten_region(a, None), flatten_region(b, None));
-        (
-            lines(&intersect(&fa, &fb)),
-            lines(&difference(&fa, &fb)),
-            lines(&difference(&fb, &fa)),
-        )
-    }
-    /// `i_overlay` is O(n log n) in the vertices, so there is no pairwise
-    /// budget to keep; its regions are polygons, one segment per vertex.
-    fn step(&self, _a: &Region, _b: &Region) -> Result<(), BooleanError> {
-        Ok(())
-    }
-    fn carry(&self, segments: usize) -> Result<(), BooleanError> {
-        if segments > MAX_CARRIED_VERTICES {
-            return Err(err(
-                "too_complex",
-                format!("{segments} polygon vertices carried between steps (limit {MAX_CARRIED_VERTICES})"),
-            ));
-        }
-        Ok(())
     }
 }
 

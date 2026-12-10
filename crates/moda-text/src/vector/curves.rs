@@ -1,12 +1,9 @@
 //! Glyph outline → quadratic-segment extraction for the analytic vector text
-//! fill — the Rust port of `renderers/webgpu/text/vector/glyphCurves.ts`
-//! (`quadraticsFromCommands` / `getGlyphQuadratics`) over an opentype.js-exact
-//! glyf outline reader.
+//! fill over a glyf outline reader.
 //!
-//! The browser gets outlines from `glyph.getPath(0, 0, 1)` (opentype.js 1.3.4
-//! glyph.js:123-176): the glyf-table path commands scaled by
-//! `1 / (unitsPerEm || 1000)` and y-FLIPPED (em-normalized, y-down, baseline
-//! origin). Per the `otjs.rs` house rule we hand-port opentype.js's glyf
+//! Outlines are scaled by `1 / (unitsPerEm || 1000)` and y-flipped
+//! (em-normalized, y-down, baseline origin), matching opentype.js's glyf
+//! path extraction. Per the `otjs.rs` house rule we hand-port opentype.js's glyf
 //! reader (tables/glyf.js + tables/loca.js) instead of using skrifa's outline
 //! API, so command construction matches byte-for-byte:
 //!
@@ -30,30 +27,24 @@
 //!    bug only shows on a rotated or skewed component. Fraunces `plus` (two
 //!    `minus` refs, the second rotated 90°) rendered as two detached bars — the
 //!    vertical one past the advance and below the baseline. fontTools and
-//!    HarfBuzz both agree with the spec, so the TS lane corrects opentype.js at
-//!    `renderers/webgpu/text/vector/compositeGlyphOutline.ts` and the two lanes
-//!    stay bit-identical. See `transform_points` below;
-//!  - composite recursion is depth-capped at 16 (opentype.js would blow the
-//!    JS stack on a cyclic font; trusted fonts never recurse past 2);
+//!    HarfBuzz both agree with the spec, so we apply the spec-correct
+//!    transform here (`transform_points` below);
+//!  - composite recursion is depth-capped at 16 (prevents stack overflow on a
+//!    cyclic font; trusted fonts never recurse past 2);
 //!  - CFF ('C' command) outlines are not parsed (no .otf in the catalog —
 //!    `glyph_quadratics` errors → the node falls back like a vector-error).
-//!    The cubic→quadratic subdivision itself IS ported (the segment contract
-//!    pins `CUBIC_TOLERANCE_EM`/`MAX_CUBIC_SEGMENTS`), so a CFF source only
+//!    The cubic→quadratic subdivision itself is implemented here (using
+//!    `CUBIC_TOLERANCE_EM`/`MAX_CUBIC_SEGMENTS`), so a CFF source only
 //!    needs a charstring reader.
-//!
-//! Numbers gate: `crates/moda-text/tests/vector_curve_parity.rs` compares
-//! every extracted segment against the production dump
-//! (`tools/oracle/dump-glyph-curves.mjs` → fixtures/oracle-vector/
-//! glyph-curves.json) bit-exactly on the f32 values.
 
 use crate::vector::otjs::ShapeError;
 
 /// Manifest-pinned extraction constants (`moda_shaders` manifest
-/// `vector_text` section mirrors these; glyphCurves.ts:33-38).
+/// `vector_text` section mirrors these).
 pub const CUBIC_TOLERANCE_EM: f64 = 0.001;
 pub const MAX_CUBIC_SEGMENTS: i64 = 8;
 pub const DEGENERATE_EPSILON_SQ: f64 = 1e-12;
-/// 3 control points × 2 floats per quadratic segment (GlyphCurveStore.ts:21).
+/// 3 control points × 2 floats per quadratic segment.
 pub const FLOATS_PER_CURVE: usize = 6;
 
 /// Drawn quadratics and their tight bounds, both in em units.
@@ -97,10 +88,10 @@ pub enum PathCommand {
     Z,
 }
 
-/// `quadraticsFromCommands` (glyphCurves.ts:45-126): lines → degenerate
+/// Convert path commands to quadratic Bezier segments: lines become degenerate
 /// quadratics (control at midpoint), quadratics pass through, cubics
-/// subdivide within `CUBIC_TOLERANCE_EM`, `Z`/unclosed contours emit the
-/// closing edge; zero-length segments dropped.
+/// subdivide within `CUBIC_TOLERANCE_EM`, `Z` and unclosed contours emit the
+/// closing edge, and zero-length segments are dropped.
 pub fn quadratics_from_commands(commands: &[PathCommand]) -> GlyphQuadratics {
     let mut pts: Vec<f64> = Vec::new();
     let mut cx = 0.0f64;
@@ -200,9 +191,9 @@ pub fn quadratics_from_commands(commands: &[PathCommand]) -> GlyphQuadratics {
     }
 }
 
-/// `appendCubicAsQuadratics` (glyphCurves.ts:135-195): split the cubic into
-/// n = ⌈∛(err/tol)⌉ pieces (err = √3/36·‖p3−3c2+3c1−p0‖, capped at 8) and
-/// approximate each sub-cubic with control (3(c1+c2)−(p0+p3))/4.
+/// Subdivide a cubic Bezier into `n = ⌈∛(err/tol)⌉` pieces
+/// (`err = √3/36·‖p3−3c2+3c1−p0‖`, capped at 8) and approximate each sub-cubic
+/// with quadratic control point `(3(c1+c2)−(p0+p3))/4`.
 #[allow(clippy::too_many_arguments)]
 fn append_cubic_as_quadratics(
     out: &mut Vec<f64>,
@@ -348,7 +339,7 @@ impl GlyfOutlines {
         }
         let i = gid as usize;
         let (Some(&off), Some(&next)) = (self.loca.get(i), self.loca.get(i + 1)) else {
-            // glyphs.get(out-of-range) → undefined.getPath() TypeError in JS.
+            // Out-of-range glyph index has no loca entry.
             return Err(format!("glyph index {gid} out of loca range"));
         };
         if off == next {
@@ -657,9 +648,7 @@ pub(crate) fn em_normalize(commands: &[PathCommand], units_per_em: u16) -> Vec<P
         1000.0
     };
     let s = 1.0 / upm;
-    // JS computes `x + (cmd.x * xScale)` / `y + (-cmd.y * yScale)` with
-    // x = y = 0 — the additions normalize `-0` to `+0` (IEEE x + 0.0), which
-    // the f32 bit-exact parity gate observes. Mirror the adds.
+    // Normalize `-0.0` to `+0.0` via `0.0 + ...` for deterministic f32 bits.
     let sx = |v: f64| 0.0 + v * s;
     let sy = |v: f64| 0.0 + (-v * s);
     commands

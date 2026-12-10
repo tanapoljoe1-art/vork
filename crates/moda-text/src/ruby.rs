@@ -26,9 +26,6 @@
 //!   their em centred half a base em plus half a ruby em right of the column's centre line. The line's height doesn't
 //!   grow: the annotation sits in the leading (give the lines room with the line height).
 //! - The annotation is drawn in the base run's font, colour and fill.
-//!
-//! Mirrored in `utils/richtext/ruby.ts`; the parse and [`layout`] are pinned against each other by
-//! `native/fixtures/vertical-text/cases.json` (`ruby`).
 
 use std::sync::Arc;
 

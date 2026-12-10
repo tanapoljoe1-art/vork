@@ -10,8 +10,10 @@
         if(segment.varying) {
             let validate_only=segment.majorant<=0. && !segment.exponential;
             float candidate=segment.end,proposal_rate=0.;
-            if(segment.majorant>0.) candidate=next_medium_proposal(segment,origin,direction,cursor,segment.end,false,proposal_rate,rng VORK_WORK_ARGUMENT);
+            MediumTrackingWork transmission_work={};
+            if(segment.majorant>0.) candidate=next_medium_proposal(segment,origin,direction,cursor,segment.end,false,proposal_rate,rng,transmission_work VORK_WORK_ARGUMENT);
             else if(validate_only) candidate=lerp(cursor,segment.end,path_random(rng));
+            if(!segment.valid) {return float3(0.);}
             // A zero bound still requires one coefficient validation, even if
             // rounding places the sample exactly at the interval endpoint.
             let ratio_proposals_limit=medium_distance_steps(cursor,segment.end);
@@ -21,9 +23,12 @@
                 let point=medium_at(segment,origin+direction*candidate VORK_WORK_ARGUMENT);
                 if(!point.valid) {return float3(0.);}
                 if(validate_only) break;
-                attenuation*=float3(1.)-medium_finite_extinction(point)/proposal_rate;
+                let ratio=medium_finite_extinction(point)/proposal_rate;
+                medium_tracking_observe(transmission_work,ratio);
+                attenuation*=float3(1.)-ratio;
                 if(!any(attenuation>float3(0.))) {return float3(0.);}
-                candidate=next_medium_proposal(segment,origin,direction,candidate,segment.end,false,proposal_rate,rng VORK_WORK_ARGUMENT);
+                candidate=next_medium_proposal(segment,origin,direction,candidate,segment.end,false,proposal_rate,rng,transmission_work VORK_WORK_ARGUMENT);
+                if(!segment.valid) {return float3(0.);}
             }
         }else
 #endif

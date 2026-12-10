@@ -13,7 +13,7 @@ import vork_sampling;
 // shadow_links: caster mask/all, receiver-link enable; w is reserved.
 // sampling: x/y are sampling-table offsets (render samples, motion taps); z is the visibility film-offset table;
 // w is the visibility samples per exposure sample (0 outside decoupled colour).
-struct Frame { float4x4 vp; float4x4 light_vp; float4 eye; float4 background; float4 radiance; float4 params; float4 flags; float4x4 previous_vp; float4x4 next_vp; float4x4 inverse_vp; float4x4 view; float4 ao; float4 projection; float4 lens; float4 aperture; float4 temporal; float4 environment; float4x4 environment_rotation; float4 environment_color; float4 environment_mean; float4 scene; uint4 shadow_links; uint4 integrator; uint4 sampling; uint4 environment_links; uint4 medium; float4 display; float4 post; float4x4 composite_projection; float4 composite_optics; float4 composite_sensor; float4 composite_shutter; float4 composite_step; float4 camera_sample; uint4 camera_program; uint4 field_geometry; float4 clay_key; float4 clay_fill; float4 clay_surface; };
+struct Frame { float4x4 vp; float4x4 light_vp; float4 eye; float4 background; float4 radiance; float4 params; float4 flags; float4x4 previous_vp; float4x4 next_vp; float4x4 inverse_vp; float4x4 view; float4 ao; float4 projection; float4 lens; float4 aperture; float4 temporal; float4 environment; float4x4 environment_rotation; float4 environment_color; float4 environment_mean; float4 scene; uint4 shadow_links; uint4 integrator; uint4 sampling; uint4 environment_links; uint4 medium; float4 display; float4 post; float4x4 composite_projection; float4 composite_optics; float4 composite_sensor; float4 composite_shutter; float4 composite_step; float4 camera_sample; uint4 camera_program; uint4 field_geometry; float4 clay_key; float4 clay_fill; float4 clay_surface; float4 photon_aperture; };
 // Subtract the eye before projection: the z/w cancellation in a combined
 // world-to-clip matrix is amplified when device depth is converted to metres.
 bool camera_needs_relative_clip(Frame f) {
@@ -178,26 +178,64 @@ float screen_next_float(float value,bool up) {
     return asfloat(asuint(value)+(increasing ? 1u : 0xffffffffu));
 }
 
+// Overflow-free Euclidean segment (unit direction, finite distance) between
+// finite endpoints `a` and `b`. Avoids length() squaring overflow above ~1.8e19
+// and endpoint subtraction overflow above FLT_MAX/2.
+float4 finite_ray_segment(float3 a,float3 b) {
+    var delta=b-a;
+    var doubled=false;
+    if(!all(isfinite(delta))) {
+        delta=b*.5-a*.5;
+        doubled=true;
+    }
+    let scale=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
+    if(!(scale>0.) || !isfinite(scale)) {return float4(0.);}
+    let scaled=delta/scale;
+    let scaled_len=length(scaled);
+    let len=(doubled ? 2. : 1.)*scale*scaled_len;
+    return float4(scaled/scaled_len,isfinite(len) ? len : REG_FP32_MAX);
+}
+float finite_distance(float3 a,float3 b) {
+    return finite_ray_segment(a,b).w;
+}
 // Moving a smooth receiver is larger than a numerical ray-origin nudge.
 // Preserve a finite light's sampled endpoint instead of shortening the original
 // parallel ray by the offset length. Directional lights retain their axis.
 float4 surface_ray_connection(float3 origin,float3 world,float3 direction,float distance) {
     if(distance==REG_FP32_MAX || all(origin==world)) {return float4(direction,distance);}
-    let delta=direction*distance-(origin-world);let remaining=length(delta);
-    return float4(remaining>0. ? delta/remaining : direction,remaining);
+    var delta=direction*distance-(origin-world);
+    var doubled=false;
+    if(!all(isfinite(delta))) {
+        delta=direction*(distance*.5)-(origin*.5-world*.5);
+        doubled=true;
+    }
+    let scale=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
+    if(!(scale>0.) || !isfinite(scale)) {return float4(direction,0.);}
+    let scaled=delta/scale;
+    let scaled_len=length(scaled);
+    let remaining=(doubled ? 2. : 1.)*scale*scaled_len;
+    return float4(scaled/scaled_len,isfinite(remaining) ? remaining : REG_FP32_MAX);
 }
 // PBRT's interval origin construction: leave the position uncertainty box
 // along the geometric normal, then round each moved component away from it.
 // No distance in scene units is introduced. Non-unit normals are supported.
 float3 surface_ray_origin(float3 world,float3 error,float3 geometric,float3 direction) {
     let scale=max(abs(geometric.x),max(abs(geometric.y),abs(geometric.z)));
-    if (scale==0.) {return world;}
+    if (!(scale>0.) || !isfinite(scale)) {return world;}
     let n=geometric/scale;
-    let amount=screen_next_float(dot(abs(n),error)/dot(n,n),true);
+    let raw_amount=dot(abs(n)/dot(n,n),error);
+    let amount=isfinite(raw_amount) && raw_amount<REG_FP32_MAX ? screen_next_float(raw_amount,true) : REG_FP32_MAX;
     let offset=n*amount*select(dot(n,direction)>=0.,1.,-1.);
     var origin=world+offset;
     for (uint axis=0u;axis<3u;axis++) {
-        if (offset[axis]!=0.) {origin[axis]=screen_next_float(origin[axis],offset[axis]>0.);}
+        if (offset[axis]!=0.) {
+            let up=offset[axis]>0.;
+            if (!isfinite(origin[axis])) {
+                origin[axis]=up ? REG_FP32_MAX : -REG_FP32_MAX;
+            } else if ((up && origin[axis]<REG_FP32_MAX) || (!up && origin[axis]>-REG_FP32_MAX)) {
+                origin[axis]=screen_next_float(origin[axis],up);
+            }
+        }
     }
     return origin;
 }
@@ -352,6 +390,28 @@ float3 environment_radiance(Texture2DArray<uint4> image, float2 uv, uint mode=0u
     let result=top+(bottom-top)*f.y;
     return result;
 }
+float4 environment_image_at(StructuredBuffer<uint> image,StructuredBuffer<uint> words,uint address,float2 uv) {
+    return environment_image_sample(image,uv,
+        uint2(words[address],words[address+1u]),
+        uint3(words[address+2u],words[address+3u],words[address+4u]),
+        words[address+5u]);
+}
+// Power-2 MIS heuristic. Zero-guarded so an unsampled alternative (other <= 0)
+// keeps unit weight and a zero sampled density never divides by zero.
+float mis_power(float sampled,float other) {
+    if (other<=0.) {return 1.;}
+    if (sampled<=0.) {return 0.;}
+    let ratio=other/sampled;
+    return 1./(1.+ratio*ratio);
+}
+// Conservative object-space AABB containment check with the f32 affine error
+// margin. Unbounded coordinates (±inf) hold every point; a singular inverse
+// (NaN) is no evidence against holding it.
+bool local_bounds_hold(float3x4 world_to_object,float3 lo,float3 hi,float3 world) {
+    let local=mul(world_to_object,float4(world,1.));
+    let error=REG_FP32_GAMMA7*mul(abs(world_to_object),float4(abs(world),1.));
+    return !any(local+error<lo) && !any(local-error>hi);
+}
 
 // Invocation-local scene wavelength. Non-path evaluations retain RGB (zero).
 static float vork_path_wavelength=0.;
@@ -371,9 +431,11 @@ float3 surface_shadow_offset(float4 geometry,float3 face,float3 smooth,float3 di
     return smooth*(side*(side>0. ? ShadowTerminatorLayout.face_height(geometry) : ShadowTerminatorLayout.far_height(geometry))*amount);
 }
 
-// Scattering through a thin sheet uses its far smooth face. Refraction
-// into a solid starts on the facet so reconstruction cannot skip its exit.
-float3 receiver_offset(float4 geometry,float3 face,float3 smooth,float3 direction,bool thin_walled) {
-    if(dot(smooth,direction)<=0. && !thin_walled) return float3(0.);
+// Scattering through a thin sheet uses its far smooth face. Any continuation
+// inside a solid (transmitted into a solid, or internally reflected off a
+// solid's back face) starts on the facet so reconstruction cannot jump a thin
+// wall and skip its exit.
+float3 receiver_offset(float4 geometry,float3 face,float3 smooth,float3 direction,bool thin_walled,bool internal_solid=false) {
+    if(internal_solid || (dot(smooth,direction)<=0. && !thin_walled)) return float3(0.);
     return surface_shadow_offset(geometry,face,smooth,direction);
 }

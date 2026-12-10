@@ -274,35 +274,9 @@ mod bound {
 mod tests {
     use super::*;
 
-    /// Bytes the current thread has allocated and not yet freed.
-    mod held {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::cell::Cell;
-
-        thread_local! { static LIVE: Cell<isize> = const { Cell::new(0) }; }
-        fn add(bytes: isize) { let _ = LIVE.try_with(|live| live.set(live.get() + bytes)); }
-        pub fn live() -> isize { LIVE.with(Cell::get) }
-
-        struct Counting;
-        unsafe impl GlobalAlloc for Counting {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                let out = unsafe { System.alloc(layout) };
-                if !out.is_null() { add(layout.size() as isize); }
-                out
-            }
-            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-                unsafe { System.dealloc(ptr, layout) };
-                add(-(layout.size() as isize));
-            }
-            unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-                let out = unsafe { System.realloc(ptr, layout, size) };
-                if !out.is_null() { add(size as isize - layout.size() as isize); }
-                out
-            }
-        }
-        #[global_allocator]
-        static ALLOCATOR: Counting = Counting;
-    }
+    use vork_limits::test_heap as held;
+    #[global_allocator]
+    static ALLOCATOR: vork_limits::test_heap::Counting = vork_limits::test_heap::Counting;
 
     #[test]
     fn heap_bound_covers_what_short_text_parses_to() {

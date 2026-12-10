@@ -115,8 +115,20 @@ impl PublishedFiles {
     }
 
     pub(super) fn same_paths(self: &Arc<Self>, previous: &Arc<Self>) -> bool {
-        (self.assets.is_empty() && previous.assets.is_empty()) ||
-            Arc::ptr_eq(self, previous)
+        fn containers_empty(containers: &std::sync::Mutex<BTreeMap<PathBuf, Option<TempPath>>>) -> bool {
+            containers.lock().unwrap().is_empty()
+        }
+        Arc::ptr_eq(self, previous)
+            || (self.assets.is_empty() && previous.assets.is_empty())
+            || (self.assets.len() == previous.assets.len()
+                && self.assets.iter().zip(&previous.assets).all(|(
+                    (left_path, (left_version, left_copy)),
+                    (right_path, (right_version, right_copy)),
+                )| {
+                    left_path == right_path && left_version == right_version && Arc::ptr_eq(left_copy, right_copy)
+                })
+                && (Arc::ptr_eq(&self.containers, &previous.containers)
+                    || (containers_empty(&self.containers) && containers_empty(&previous.containers))))
     }
 
     pub(super) fn retain_install_containers(&mut self, previous: &Self) {
@@ -263,6 +275,35 @@ mod publication_tests {
         assert_eq!(doc["textures"][0]["source"], 1);
         assert_eq!(doc["images"][1]["uri"], crate::import::file_uri(&saved)?);
         assert_eq!(doc["images"][0]["uri"], "https://example.invalid/ignored.webp");
+        Ok(())
+    }
+
+    #[test]
+    fn same_paths_matches_reused_asset_copies_and_retained_containers() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let badge = dir.path().join("badge.png");
+        std::fs::write(&badge, b"badge-v1")?;
+        let version = FileVersion::read(&badge)?;
+        let media = crate::footage::Opened::default();
+        let files = [(badge.clone(), version.clone())];
+        let first = Arc::new(PublishedFiles::capture(&files, &Default::default(), &media, Default::default())?);
+        let second = Arc::new(PublishedFiles::capture(&files, &first, &media, Default::default())?);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(second.same_paths(&first));
+
+        // A rewritten container requires container retention to keep the same paths.
+        first.containers.lock().unwrap().insert(dir.path().join("mesh.gltf"), None);
+        assert!(!second.same_paths(&first));
+        let mut retained = PublishedFiles::capture(&files, &first, &media, Default::default())?;
+        retained.retain_install_containers(&first);
+        let retained = Arc::new(retained);
+        assert!(retained.same_paths(&first));
+
+        // A changed static asset writes a new private copy and invalidates path equality.
+        std::fs::write(&badge, b"badge-v2")?;
+        let changed = FileVersion::read(&badge)?;
+        let updated = Arc::new(PublishedFiles::capture(&[(badge, changed)], &first, &media, Default::default())?);
+        assert!(!updated.same_paths(&first));
         Ok(())
     }
 

@@ -36,14 +36,11 @@ fn visit(
     }
 }
 
-fn fixed_transforms(
+pub(super) fn fixed_transforms(
     scene: &Scene,
     names: &[String],
 ) -> Result<std::collections::BTreeMap<usize, Mat4>> {
     let mut candidates = std::collections::BTreeMap::new();
-    if names.len() < 2 {
-        return Ok(candidates);
-    }
     let tracks = scene.resolved_tracks()?;
     let mut varying = BTreeSet::new();
     for (_, target) in &tracks {
@@ -92,7 +89,7 @@ fn fixed_transforms(
         let shape = scene
             .geometry
             .get(geometry)
-            .with_context(|| format!("collider {name} uses unknown geometry {geometry}"))?;
+            .with_context(|| format!("collider {name} uses unknown geometry {geometry:?}"))?;
         if !morph_weights.is_empty()
             || !shape.morphs.is_empty()
             || scene.computed_geometry(shape)
@@ -115,8 +112,12 @@ fn fixed_transforms(
     Ok(candidates)
 }
 
-pub(super) fn build(scene: &Scene, words: BufferWords, names: &[String]) -> Result<Vec<Boundary>> {
-    let candidates = fixed_transforms(scene, names)?;
+pub(super) fn build(
+    scene: &Scene,
+    words: BufferWords,
+    names: &[String],
+    candidates: &std::collections::BTreeMap<usize, Mat4>,
+) -> Result<Vec<Boundary>> {
     let mut boundaries = Vec::new();
     for (index, name) in names.iter().enumerate() {
         let (words, triangles) = collider_mesh::triangles(scene, words, name)?;

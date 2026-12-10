@@ -5,8 +5,6 @@
 //! the face at those coordinates (`vector::measure::VectorFontStore`, over the
 //! catalog variant's own coordinates and the automatic `opsz`), so the drawn
 //! outlines, the advances and HarfBuzz shaping all use the same instance.
-//!
-//! Mirrors `utils/richtext/fontVariations.ts`; keep the two in step.
 
 use crate::vector::varfont::Variation;
 

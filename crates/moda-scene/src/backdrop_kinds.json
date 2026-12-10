@@ -1,19 +1,14 @@
 {
   "_comment": [
-    "The backdrop filter kinds (live-nodes design, stage 7b): the ONE definition of each kind's parameters, read by",
-    "moda-scene (Rust: defaults and clamps for the engine, moda_scene::backdrop_kinds) and by the editor",
-    "(packages/editor/src/core/scene/backdropKinds.ts: types, defaults, the markup shorthand, the agent docs).",
-    "MOVES TO the shared moda-code crate when it lands (live-nodes §18 point 9: each effect's parameter schema lives in",
-    "moda-code, where the generic inspector and lint read it); keep it data-only so that move is a file move.",
+    "The backdrop filter and adjustment kinds: the single definition of each kind's parameters, read by",
+    "moda-scene (defaults and clamps for moda-engine, moda_scene::backdrop_kinds).",
     "Types: number (clamped to [min, max]), integer (rounded, clamped), enum (one of `values`), color (a CSS colour),",
     "paint (a CSS colour, or a linear-gradient() / radial-gradient() stored as `gradient`), boolean, numbers (a fixed",
     "`length` list, each clamped), points (a curve's [x, y] pairs, clamped), stops (gradient stops {at, color}).",
-    "The adjustment kinds (levels … channel-mixer; docs/design/adjustment-layers.md) take moda-paint's filter params",
-    "(`paint.adjust`) and render byte-identical to it through moda-color's shared tables. `fraction: true` numbers",
-    "also read `30%` as 0.3 in markup. `positional` is the markup order of the bare numbers after the kind name; any",
-    "param is also accepted as `name=value`. `workingSpace` is where the kernel computes: `linear` converts the 8-bit",
-    "gamma sRGB layer stack to linear light at its input and back at its output (motion-model §12.7); `gamma` works on",
-    "the stored values."
+    "The adjustment kinds (levels … channel-mixer) evaluate through moda-color's shared lookup tables. `fraction: true`",
+    "numbers also read `30%` as 0.3 in markup. `positional` is the markup order of bare numbers after the kind name;",
+    "any param is also accepted as `name=value`. `workingSpace` is where the kernel computes: `linear` converts the",
+    "8-bit gamma sRGB layer stack to linear light at its input and back at its output; `gamma` works on stored values."
   ],
   "version": 1,
   "blendModes": [

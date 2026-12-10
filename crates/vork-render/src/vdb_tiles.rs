@@ -198,9 +198,27 @@ pub(crate) fn encode(
     let mut lower = BTreeMap::new();
     let mut upper = BTreeMap::new();
     let mut root_bounds = Bounds::empty();
-    for &key in keys {
+    let mut occupied = Vec::with_capacity(keys.len());
+    for (row, &key) in keys.iter().enumerate() {
         let p = tile(coarse, key);
         let lo = p.map(|x| 8 * x);
+        let extent = tile_extent(dims, lo);
+        let base = row * 512 * width;
+        let nonzero = if extent == [8; 3] {
+            payload[base..base + 512 * width]
+                .iter()
+                .any(|&word| (word & 0x7fff_ffff) != 0)
+        } else {
+            live_rows(extent).any(|(_, _, slots)| {
+                payload[base + slots.start * width..base + slots.end * width]
+                    .iter()
+                    .any(|&word| (word & 0x7fff_ffff) != 0)
+            })
+        };
+        if !nonzero {
+            continue;
+        }
+        occupied.push((row, key));
         let bounds = Bounds {
             lo,
             hi: std::array::from_fn(|a| (lo[a] + 7).min(dims[a] - 1)),
@@ -219,7 +237,7 @@ pub(crate) fn encode(
     }
     let (root_size, upper_size, lower_size, leaf_size, stride, leaf_data) = layout(width);
     let root = ROOT;
-    let [uppers, lowers, leaves, size] = node_offsets(width, upper.len(), lower.len(), keys.len());
+    let [uppers, lowers, leaves, size] = node_offsets(width, upper.len(), lower.len(), occupied.len());
     u32::try_from(size).context("NanoVDB grid exceeds 32-bit address space")?;
     let mut w = Words(vec![0; size / 4]);
     w.wide(0, u64::from_le_bytes(*b"NanoVDB0"));
@@ -253,7 +271,7 @@ pub(crate) fn encode(
     for (i, address) in [leaves, lowers, uppers, root].into_iter().enumerate() {
         w.wide(672 + 8 * i, (address - 672) as u64);
     }
-    for (i, n) in [keys.len(), lower.len(), upper.len()]
+    for (i, n) in [occupied.len(), lower.len(), upper.len()]
         .into_iter()
         .enumerate()
     {
@@ -280,10 +298,10 @@ pub(crate) fn encode(
         bounds.write(&mut w, *address);
     }
     let mut active = 0u64;
-    for (row, &key) in keys.iter().enumerate() {
+    for (leaf_index, &(row, key)) in occupied.iter().enumerate() {
         let p = tile(coarse, key);
         let base = p.map(|x| 8 * x);
-        let leaf = leaves + row * leaf_size;
+        let leaf = leaves + leaf_index * leaf_size;
         let parent = lower[&p.map(|x| x >> 4)].0;
         let child = slot(p, 4);
         w.bit(parent + 544, child);
@@ -331,10 +349,37 @@ mod tests {
             for width in [1, 3] {
                 let tiles = dims.iter().map(|n: &u32| n.div_ceil(8)).product::<u32>();
                 let keys = (0..tiles).collect::<Vec<_>>();
-                let payload = vec![0; keys.len() * 512 * width];
+                let payload = vec![1.0f32.to_bits(); keys.len() * 512 * width];
                 let words = super::encode("full", dims, width, &keys, &payload, [-1.; 3], [0.1; 3])?;
                 assert_eq!(super::full_bytes(dims, width)?, words.len() as u64 * 4, "{dims:?} width {width}");
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encode_prunes_all_zero_tiles_including_clipped_edge_padding() -> anyhow::Result<()> {
+        // 10x11x9 spans 2x2x2 tiles, every axis clipped at the high edge.
+        let dims = [10, 11, 9];
+        let keys: Vec<u32> = (0..8).collect();
+        for width in [1, 3] {
+            // All-zero (including -0.0) across every tile encodes an empty NanoVDB root.
+            let zero_payload = vec![(-0.0f32).to_bits(); keys.len() * 512 * width];
+            let empty = super::encode("empty", dims, width, &keys, &zero_payload, [-1.; 3], [0.1; 3])?;
+            let expected_empty = super::encode("empty", dims, width, &[], &[], [-1.; 3], [0.1; 3])?;
+            assert_eq!(empty, expected_empty, "all-zero tiles should encode identically to empty keys");
+            assert_eq!(crate::vdb::grid_range(&empty, width as u32)?, (0., 0.));
+
+            // Non-zero garbage ONLY in out-of-bounds padding of clipped edge tile 7 (base [8,8,8], extent [2,3,1])
+            // must still prune tile 7, while a single live non-zero voxel in tile 0 keeps only tile 0.
+            let mut mixed = vec![0u32; keys.len() * 512 * width];
+            // Tile 0 voxel (0,0,0): live non-zero.
+            mixed[0] = 2.5f32.to_bits();
+            // Tile 7 voxel local (7,7,7) is out of bounds (cell [15,15,15] >= [10,11,9]).
+            mixed[(7 * 512 + 511) * width] = 99.0f32.to_bits();
+            let pruned = super::encode("mixed", dims, width, &keys, &mixed, [-1.; 3], [0.1; 3])?;
+            assert_eq!(pruned[704 / 4], 1, "expected only 1 occupied leaf");
+            assert_eq!(crate::vdb::grid_range(&pruned, width as u32)?, (0., 2.5));
         }
         Ok(())
     }

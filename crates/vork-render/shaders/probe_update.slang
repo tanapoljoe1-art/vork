@@ -58,7 +58,13 @@ struct ProbeBatch {uint4 rays;};
 // quadrature. Each instantaneous field is normalized by its own ray count.
 // Zero policy reserves the full budget for an animated shutter. Its current
 // exposure selects the same ray count and dimensions as a fixed-width shutter.
-uint probe_strata() {let fixed=probe_grid().visibility_policy.x;return fixed==0u ? max(uint(frame.temporal.y),1u) : fixed;}
+// Nominal control passes set frame.temporal.y to 1 for single-sample camera
+// work and carry the exposure strata budget in frame.temporal.z.
+uint probe_strata() {
+    let fixed = probe_grid().visibility_policy.x;
+    let exposure = frame.integrator.x != 0u ? frame.temporal.z : frame.temporal.y;
+    return fixed == 0u ? max(uint(exposure), 1u) : fixed;
+}
 uint probe_ray_count() {let rays=probe_grid().counts.w;let strata=probe_strata();return probe_grid().visibility_policy.x==0u ? rays/strata+uint(rays%strata!=0u) : rays;}
 uint probe_sample_count() {return probe_ray_count()*probe_strata();}
 uint probe_sample_index(uint ray) {let strata=probe_strata();return ray*strata+uint(frame.temporal.x)%strata;}
@@ -71,25 +77,13 @@ export TraceHit native_geometric_trace(float3 origin,float3 direction,float mini
 #endif
 
 // Capture hits use the shared correlated source/BSDF visibility estimator.
-struct ProbeShadows<V:IVariant,P:IProgram> : IShadows {
-#ifdef VORK_NATIVE_CURVES
-    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
-        return curve_strand_origin(ray_scene,ProbeGeometry(ray_alpha,ray_hit_buffers),object,strand,world,error,outward,direction);
-    }
-#endif
-    static const bool probe_rays=true;
-    override static bool rough_sheet_direct() {return true;}
-    static bool probe_visible(float3 world,float3 normal,float3 position_error,float3 probe) {return probe_connection_visible<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,position_error,probe);}
-    static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
-    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
+struct ProbeShadowScene : IHitShadowScene {
+    static RaytracingAccelerationStructure scene() {return ray_scene;}
+    static RayGeometry geometry() {return ProbeGeometry(ray_alpha,ray_hit_buffers);}
     static uint sample_count() {return probe_sample_count();}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {
-        return visibility_by_lobe(world,normal,record,light,direction,distance,position_error,index,count,fibre).diffuse;
-    }
-    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 position_error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ProbeGeometry,V>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,position_error,direction,distance,index,count,true);}
     static const bool subsurface=true;
-    static float thickness(uint object,float3 world,float3 direction) {return subsurface_exit(ray_scene,object,world,direction);}
 };
+typealias ProbeShadows<V:IVariant,P:IProgram> = HitShadows<V,P,ProbeShadowScene,false,true,true>;
 // Retained transport has a fixed world reference, independent of the camera
 // and of unrelated brick allocation. Surface errors use actual hit geometry.
 static const uint PROBE_TEXELS=REG_PROBE_VISIBILITY_SIDE*REG_PROBE_VISIBILITY_SIDE;
@@ -117,12 +111,10 @@ float3x3 probe_rotation(uint probe) {
 }
 float3 probe_direction(uint probe,uint ray) {return probe_world_vector(mul(spherical_fibonacci(probe_sample_index(ray),probe_sample_count()),probe_rotation(probe)));}
 uint probe_trace_stride() {return probe_grid().visibility_policy.w!=0u ? 4u : 2u;}
-float probe_mis(float sampled,float other) {let ratio=other/sampled;return 1./(1.+ratio*ratio);}
-float probe_emitter_pdf<P:IProgram>(uint instance,uint primitive,uint object,float2 barycentrics,float3x4 inverse,float3 from) {
+float probe_emitter_pdf(RayIntersection hit,float3x4 inverse,float3 from) {
     let base=probe_grid().visibility_policy.w;
     if(base==0u) {return 0.;}
-    let geometry=hit_emitter<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),instance,primitive,object,inverse,barycentrics);
-    return emitter_mesh_probability<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),base,instance,primitive,probe_emitter_weights)*emitter_mesh_pdf<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),base,instance,geometry.area,from,geometry.point,geometry.face);
+    return mesh_emitter_hit_pdf<ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),base,probe_emitter_weights,hit.instance_index,hit.primitive_index,hit.instance_custom_data,hit.barycentrics,inverse,from);
 }
 // One source connection at a retained probe vertex. Only emission participates
 // in this proposal: reflected light keeps the uniform directional estimator and
@@ -141,9 +133,9 @@ float3 probe_source<P:IProgram>(uint probe,uint ray,float3 from,out float3 direc
     let delta=geometry.point-from;let distance=length(delta);
     if(distance<=0. || distance>probe_spacing(probe).w) {return float3(0.);}
     direction=delta/distance;
-    let pdf=probe_emitter_pdf<P>(selected.instance,selected.primitive,selected.object,selected.barycentrics,inverse,from);
-    if(pdf<=0.) {return float3(0.);}
     let intersection=RayIntersection(selected.instance,selected.object,selected.primitive,selected.barycentrics);
+    let pdf=probe_emitter_pdf(intersection,inverse,from);
+    if(pdf<=0.) {return float3(0.);}
     if(!candidate_accepts<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_alpha,intersection,dot(geometry.face,-direction)>0.,inverse,direction,float2(0.))) {return float3(0.);}
     let source=hit_surface<Unspecialized,P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),selected.instance,selected.primitive,selected.object,inverse,selected.barycentrics,direction,float2(0.));
     if(source.s.discarded) {return float3(0.);}
@@ -152,12 +144,12 @@ float3 probe_source<P:IProgram>(uint probe,uint ray,float3 from,out float3 direc
     // End on the receiver-facing side of the sampled triangle. The candidate
     // policy and event mask match directional capture, including cutout programs.
     let end=surface_ray_origin(geometry.point,surface_position_error(selected.object,geometry.point),source.face,-direction);
-    let connection=end-from;let extent=length(connection);if(extent==0.) {return float3(0.);}
-    RayDesc desc;desc.Origin=from;desc.Direction=connection/extent;desc.TMin=0.;desc.TMax=extent;
+    let segment=finite_ray_segment(from,end);if(segment.w<=0.) {return float3(0.);}
+    RayDesc desc;desc.Origin=from;desc.Direction=segment.xyz;desc.TMin=0.;desc.TMax=segment.w;
     if(diffuse_ray_occluded<P,ProbeGeometry>(ProbeGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,desc,REG_RAY_DIFFUSE,float2(0.))) {return float3(0.);}
     let uniform=1./(4.*REG_PI);
     var radiance=emitted;
-    return radiance*probe_mis(pdf,uniform)*uniform/pdf;
+    return radiance*mis_power(pdf,uniform)*uniform/pdf;
 }
 // Scenes with programs compile their own entry with their Programs (probes.rs).
 struct ProbeSurfaceHit { RayIntersection hit; float3x4 inverse; float distance; bool found; };
@@ -173,8 +165,11 @@ ProbeSurfaceHit probe_surface_hit<P:IProgram,let directional:bool>(RayDesc desc,
         RayQuery<RAY_FLAG_NONE> query;
         let cull=side==0u ? RAY_FLAG_CULL_BACK_FACING_TRIANGLES : RAY_FLAG_CULL_FRONT_FACING_TRIANGLES;
         query.TraceRayInline(ray_scene,RAY_FLAG_FORCE_NON_OPAQUE|cull,directional ? REG_RAY_SPECULAR : REG_RAY_GI_OCCLUDER,desc);
+        let candidates_allowed=ray_query_candidate_allowance();
+        var progress=ray_query_progress(candidates_allowed);
         for(uint candidates=0u;query.Proceed();candidates++) {
-            if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_PROBE_BOUNDARY)) return (ProbeSurfaceHit)0;
+            if(ray_query_exhausted(candidates,candidates_allowed,REG_LOOP_SITE_PROBE_BOUNDARY,progress)) return (ProbeSurfaceHit)0;
+            ray_query_observe(progress,candidates,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
             // Double-sided instance flags disable hardware culling. These two
             // searches still own disjoint geometric sides for boundary ordering.
             if(query.CandidateTriangleFrontFace()!=(side==0u)) continue;
@@ -229,8 +224,8 @@ void probe_trace<V:IVariant,P:IProgram>(uint3 group,uint thread) {
             var radiance=float3(0.);
             radiance=finalized_hit_radiance<V,ProbeShadows<V,P>,P>(h,uint2(probe_identity(probe),0u),probe_sample_index(ray),REG_RAY_DIFFUSE,emission,indirect_only,true);
             if(!indirect_only && probe_grid().visibility_policy.w!=0u) {
-                let pdf=probe_emitter_pdf<P>(hit.instance_index,hit.primitive_index,hit.instance_custom_data,hit.barycentrics,nearest.inverse,position);
-                radiance-=emission*(1.-probe_mis(1./(4.*REG_PI),pdf));
+                let pdf=probe_emitter_pdf(hit,nearest.inverse,position);
+                radiance-=emission*(1.-mis_power(1./(4.*REG_PI),pdf));
             }
             result=float4(radiance,distance);
         }

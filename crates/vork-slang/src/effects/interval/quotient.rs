@@ -149,7 +149,7 @@ pub(super) fn enclose(
         enclosure_ulps(lo * scale - error - minimum, hi * scale + error + minimum, 6)
     }).collect::<Vec<_>>();
     let value = if matches!(numerator, Value::Parts(_)) || matches!(get(right), Value::Parts(_)) {
-        Value::Parts(parts)
+        Value::parts(parts)
     } else {
         parts.into_iter().next()?
     };
@@ -234,20 +234,7 @@ impl Relation<'_> {
     /// The value a load reads when its local is stored exactly once, at the
     /// top level and before the load, and never passed by pointer.
     fn definition(&self, load: naga::Handle<E>, pointer: naga::Handle<E>) -> Option<naga::Handle<E>> {
-        let E::LocalVariable(variable) = self.expressions()[pointer] else { return None };
-        let places = self.places();
-        if !places.attributed { return None; }
-        let local = places.locals.get(&variable);
-        if local.is_some_and(|local| local.escaped) { return None; }
-        match (local.map_or(0, |local| local.stores), self.function.local_variables[variable].init) {
-            (0, Some(init)) => Some(init),
-            (1, _) => {
-                // The one store must be a whole-variable store in the top-level block.
-                let (stored, value) = local?.top?;
-                (*places.positions.get(&(load.index() as u32))? > stored).then_some(value)
-            }
-            _ => None,
-        }
+        self.places().single_store(self.function, load, pointer)
     }
 
     fn places(&self) -> &Places { self.places.get_or_init(|| (self.read)()) }
@@ -439,6 +426,26 @@ impl Places {
             });
         }
         Places { locals, positions, attributed: true }
+    }
+
+    /// The value a load reads when its local is stored exactly once, at the
+    /// top level and before the load, and never passed by pointer.
+    pub(super) fn single_store(
+        &self, function: &naga::Function, load: naga::Handle<E>, pointer: naga::Handle<E>,
+    ) -> Option<naga::Handle<E>> {
+        let E::LocalVariable(variable) = function.expressions[pointer] else { return None };
+        if !self.attributed { return None; }
+        let local = self.locals.get(&variable);
+        if local.is_some_and(|local| local.escaped) { return None; }
+        match (local.map_or(0, |local| local.stores), function.local_variables[variable].init) {
+            (0, Some(init)) => Some(init),
+            (1, _) => {
+                // The one store must be a whole-variable store in the top-level block.
+                let (stored, value) = local?.top?;
+                (*self.positions.get(&(load.index() as u32))? > stored).then_some(value)
+            }
+            _ => None,
+        }
     }
 }
 

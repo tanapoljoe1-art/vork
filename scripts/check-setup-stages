@@ -1,22 +1,90 @@
 #!/usr/bin/env python3
 """Run a render against its post-setup cache and require fixed-stage cache hits."""
 import argparse
+import json
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
-import tempfile
-from pathlib import Path
 import sys
+import tempfile
+
+SURFACE_MODE = 0
+WALK_EXIT_MODE = 19
+OPAQUE_ENDPOINT_MODE = 27
+SURFACE_CENSUS_SUM_KEYS = (
+    "accepted",
+    "prepared",
+    "cutout",
+    "lit_resume",
+    "walk_exit",
+    "opaque_endpoint",
+)
+SURFACE_CENSUS_KEYS = (*SURFACE_CENSUS_SUM_KEYS, "surface_queue_peak")
+STAGE_PROFILE_LINE = re.compile(
+    r"path stage profile sample=\d+ tile=\d+ round=\d+ mode=(\d+) items=(\d+) gpu_ms=\d+(?:\.\d+)?$"
+)
 
 
-def check(binary, scene, options, environment):
+def parse_surface_census(line):
+    payload = line.removeprefix("surface-census ").strip()
+    try:
+        record = json.loads(payload)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"malformed surface-census JSON: {error}") from error
+    if not isinstance(record, dict):
+        raise ValueError(f"surface-census record must be a JSON object, got {type(record).__name__}")
+    missing = [key for key in SURFACE_CENSUS_KEYS if key not in record]
+    if missing:
+        raise ValueError(f"surface-census record missing required fields: {', '.join(missing)}")
+    parsed = {}
+    for key in SURFACE_CENSUS_KEYS:
+        value = record[key]
+        if type(value) is not int or value < 0:
+            raise ValueError(f"surface-census field {key!r} must be a non-negative integer, got {value!r}")
+        parsed[key] = value
+    return parsed
+
+
+def parse_stage_profile(line):
+    match = STAGE_PROFILE_LINE.fullmatch(line.rstrip("\r\n"))
+    if not match:
+        raise ValueError(f"malformed path stage profile line: {line.rstrip()!r}")
+    return int(match[1]), int(match[2])
+
+
+def check(binary, scene, options, environment, surface_census=False):
     command = [binary, "render", str(scene), *options]
     hits = 0
     misses = set()
     unsupported = set()
+    queues = {}
+    counts = {key: 0 for key in SURFACE_CENSUS_KEYS}
+    census_errors = []
+    frames = 0
+    if surface_census:
+        environment = {**environment, "VORK_STAGE_PROFILE": "queues"}
     with subprocess.Popen(command, env={**environment, "VORK_CHECK_FIXED_STAGES": "1"},
                           stderr=subprocess.PIPE, text=True, errors="replace") as process:
         for line in process.stderr:
+            if surface_census and line.startswith("surface-census "):
+                try:
+                    record = parse_surface_census(line)
+                except ValueError as error:
+                    census_errors.append(str(error))
+                else:
+                    for key in SURFACE_CENSUS_SUM_KEYS:
+                        counts[key] += record[key]
+                    counts["surface_queue_peak"] = max(counts["surface_queue_peak"], record["surface_queue_peak"])
+                    frames += 1
+            elif surface_census and line.startswith("path stage profile "):
+                try:
+                    mode, items = parse_stage_profile(line)
+                except ValueError as error:
+                    census_errors.append(str(error))
+                else:
+                    queues[mode] = queues.get(mode, 0) + items
             kind, separator, stage = line.rstrip().partition(": ")
             if kind == "vork fixed stage hit" and separator:
                 hits += 1
@@ -34,6 +102,33 @@ def check(binary, scene, options, environment):
     if not (hits or misses or unsupported):
         print(f"{scene}: no driver cache feedback received", file=sys.stderr)
     print(f"{scene}: {hits} fixed pipeline hits, {len(misses)} distinct missed stages", file=sys.stderr)
+    if surface_census:
+        if not frames and not census_errors:
+            census_errors.append("no surface-census records received")
+        if SURFACE_MODE not in queues:
+            census_errors.append(f"missing required path stage profile mode {SURFACE_MODE} (Surface)")
+        if counts["walk_exit"] > 0 and WALK_EXIT_MODE not in queues:
+            census_errors.append(f"missing path stage profile mode {WALK_EXIT_MODE} (walk_exit)")
+        if counts["opaque_endpoint"] > 0 and OPAQUE_ENDPOINT_MODE not in queues:
+            census_errors.append(f"missing path stage profile mode {OPAQUE_ENDPOINT_MODE} (opaque_endpoint)")
+        for error in census_errors:
+            print(f"{scene}: {error}", file=sys.stderr)
+        reconciled = False
+        if not census_errors:
+            surface_items = queues[SURFACE_MODE]
+            walk_exit_items = queues[WALK_EXIT_MODE] if WALK_EXIT_MODE in queues else 0
+            endpoint_items = queues[OPAQUE_ENDPOINT_MODE] if OPAQUE_ENDPOINT_MODE in queues else 0
+            ordinary = counts["accepted"] + counts["cutout"] + counts["lit_resume"]
+            reconciled = (
+                ordinary == surface_items
+                and counts["walk_exit"] == walk_exit_items
+                and counts["prepared"] == surface_items + walk_exit_items
+                and counts["opaque_endpoint"] == endpoint_items
+            )
+        if not reconciled:
+            print(f"{scene}: surface census did not reconcile: frames={frames}, counts={counts}, "
+                  f"dispatched_items={queues}", file=sys.stderr)
+            return status or 1
     return status or int(bool(unsupported or misses) or not hits)
 
 
@@ -45,7 +140,7 @@ def common_cases(path_scenes=()):
              *((scene, "std/path") for scene in path_scenes)]
 
 
-def check_cases(binary, seed, cases):
+def check_cases(binary, seed, cases, surface_census=False):
     status = 0
     for scene, profile in cases:
         with tempfile.TemporaryDirectory() as scratch:
@@ -54,13 +149,16 @@ def check_cases(binary, seed, cases):
             options = ["--profile", profile, "--at", "0", "--out", str(Path(scratch) / "frame.png")]
             if profile == "std/path":
                 options.extend(["--set", "samples=1", "--set", "denoise=true"])
-            result = check(binary, scene, options, {**os.environ, "VORK_CACHE_DIR": str(cache)})
+            result = check(binary, scene, options, {**os.environ, "VORK_CACHE_DIR": str(cache)},
+                           surface_census=surface_census and profile == "std/path")
             status = status or result
     return status
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--surface-census", action="store_true",
+                        help="reconcile path queue widths and an instrumented build's surface events")
     suite = parser.add_mutually_exclusive_group()
     suite.add_argument("--all", action="store_true", help="audit each supplied scene on path, previs and final after exhaustive setup")
     suite.add_argument("--common", action="store_true", help="audit the personal install's starter and path scenes")
@@ -78,10 +176,10 @@ def main():
             (scene, profile) for scene in [args.scene, *args.options]
             for profile in ["std/path", "std/previs", "std/final"]
         )
-        return check_cases(args.binary, Path(seed), cases)
+        return check_cases(args.binary, Path(seed), cases, args.surface_census)
     if not args.scene:
         parser.error("supply a scene, or use --common before the binary")
-    return check(args.binary, args.scene, args.options, os.environ)
+    return check(args.binary, args.scene, args.options, os.environ, args.surface_census)
 
 
 if __name__ == "__main__":

@@ -1,16 +1,8 @@
-//! Per-script font fallback for the vector engine — port of
-//! `renderers/webgpu/text/vector/scriptFallback.ts` (Phase 3;
-//! the renamed + generalized `cjkFallback.ts`): coverage split against the
-//! primary font, per-script-class re-chunking of uncovered text, and the
-//! Noto-class fallback family chains (regional CJK ordering preserved).
+//! Per-script font fallback for the vector engine: coverage splitting against
+//! the primary font, per-script-class re-chunking of uncovered text, and
+//! Noto-class fallback family chains (preserving regional CJK ordering).
 //!
-//! The coverage probe here is the ORACLE's (`tools/oracle/dump-linebox.mjs`
-//! `covers = (font, …rest) => !hasUnsupportedGlyphs(font, text)` — cmap
-//! only). Production's probe additionally HarfBuzz-shapes complex-script
-//! text to catch shaping-produced `.notdef` (vectorLayoutPipeline.ts:118-126)
-//! — unreachable on the vendored catalog (no complex-script family carries a
-//! TTF), and deliberately NOT ported: the dump is the parity contract. See
-//! the Q-117/Q-118 ledger entries.
+//! Coverage probing checks `cmap` coverage (`!has_unsupported_glyphs`).
 
 use std::rc::Rc;
 
@@ -20,10 +12,10 @@ use crate::vector::measure::VectorFontStore;
 use crate::vector::otjs::OtjsFont;
 use crate::vector::unicode_scripts::{classify_codepoint, UnicodeScript};
 
-/// `DEGRADABLE_RESIDUE_RE` (scriptFallback.ts): codepoints it is acceptable to
-/// render wrong when NOTHING in the catalog covers them — standalone symbols
-/// (`Sm`/`Sk`/`So`), punctuation, separators, format/control/unassigned.
-/// Deliberately an ALLOWLIST: a category nobody thought about must default to
+/// Codepoints that are acceptable to degrade in place when nothing in the
+/// catalog covers them — standalone symbols (`Sm`/`Sk`/`So`), punctuation,
+/// separators, format/control/unassigned.
+/// Deliberately an allowlist: a category nobody thought about must default to
 /// the safe whole-node path, not to being dropped. Excluded on purpose, each
 /// because losing it changes what the text MEANS: letters, numbers (`⑩` `½`
 /// `42` are `Nl`/`No`/`Nd` — none of them Alphabetic, which is the trap this
@@ -54,9 +46,8 @@ fn is_degradable_residue_char(ch: char) -> bool {
     )
 }
 
-/// `hasUnsupportedGlyphs` (scriptFallback.ts:34-41): any non-whitespace
-/// codepoint mapping to `.notdef` fails; whitespace is exempt (substituted
-/// with the space glyph at shaping time, `normalizeTextForShaping`).
+/// True if any non-whitespace codepoint in `text` maps to `.notdef` in `font`;
+/// whitespace is exempt (substituted with the space glyph at shaping time).
 pub fn has_unsupported_glyphs(font: &OtjsFont, text: &str) -> bool {
     for ch in text.chars() {
         // Discretionary controls are consumed by wrapping and never need a glyph.
@@ -76,9 +67,8 @@ pub struct CoverageChunk {
     pub covered: bool,
 }
 
-/// `splitTextByCoverage` (scriptFallback.ts:56-65): maximal runs of uniform
-/// coverage; whitespace inherits the preceding chunk's coverage (leading
-/// whitespace counts as covered).
+/// Split `text` into maximal runs of uniform coverage in `font`; whitespace
+/// inherits the preceding chunk's coverage (leading whitespace counts as covered).
 pub fn split_text_by_coverage(font: &OtjsFont, text: &str) -> Vec<CoverageChunk> {
     let mut chunks: Vec<CoverageChunk> = Vec::new();
     for ch in text.chars() {
@@ -98,9 +88,9 @@ pub fn split_text_by_coverage(font: &OtjsFont, text: &str) -> Vec<CoverageChunk>
     chunks
 }
 
-/// What picks a CJK fallback face beyond the text itself (`FallbackContext` in scriptFallback.ts): the region of the
-/// run's language (`crate::lang`) and whether its primary face is a serif. The default is the order every document
-/// had before languages: no region, sans.
+/// Context selecting a CJK fallback face beyond the text itself: the region of
+/// the run's language (`crate::lang`) and whether its primary face is a serif.
+/// The default is no region, sans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FallbackContext {
     pub region: Option<crate::lang::CjkRegion>,
@@ -140,7 +130,7 @@ fn push_cjk(families: &[&'static str], ctx: FallbackContext, ordered: &mut Vec<&
     }
 }
 
-/// `isCjkScript` (scriptFallback.ts:71-72).
+/// Whether `script` is a CJK script class (Han, Hiragana, Katakana, Hangul).
 fn is_cjk_script(script: UnicodeScript) -> bool {
     matches!(
         script,
@@ -151,8 +141,8 @@ fn is_cjk_script(script: UnicodeScript) -> bool {
     )
 }
 
-/// `SCRIPT_FALLBACK_FAMILIES` (scriptFallback.ts:80-109) — per non-CJK
-/// script; scripts absent (→ `&[]`) leave the chunk uncovered.
+/// Fallback families per non-CJK script; absent scripts (`&[]`) leave the
+/// chunk uncovered.
 pub(crate) fn script_fallback_families(script: UnicodeScript) -> &'static [&'static str] {
     use UnicodeScript::*;
     match script {
@@ -192,10 +182,10 @@ pub(crate) fn script_fallback_families(script: UnicodeScript) -> &'static [&'sta
     }
 }
 
-/// `LAST_RESORT_FAMILIES` (scriptFallback.ts): chain families that only draw
-/// what the faces before them lack. The whole-piece probe in
-/// [`resolve_coverage_chunks`] skips them and the per-codepoint retry reaches
-/// them only after every earlier face, so adding one changes only glyphs
+/// Last-resort fallback families that only draw what earlier faces lack. The
+/// whole-piece probe in [`resolve_coverage_chunks`] skips them and the
+/// per-codepoint retry reaches them only after every earlier face, so adding
+/// one changes only glyphs
 /// nothing drew before: `→ ➜` keeps its Noto glyphs even though STIX Two Math
 /// alone covers the whole piece.
 pub const LAST_RESORT_FAMILIES: &[&str] = &["STIX Two Math"];
@@ -213,10 +203,10 @@ fn push_unique(families: &[&'static str], ordered: &mut Vec<&'static str>) {
     }
 }
 
-/// `getFallbackFamiliesForText` (scriptFallback.ts:118-153): non-CJK scripts
-/// contribute their families in first-appearance order; CJK keeps the Phase
-/// 1a regional ordering (kana → JP first, Hangul → KR first, Han → regional
-/// list) appended after; CJK punctuation/fullwidth forms ('unknown' script
+/// Ordered fallback families for `text`: non-CJK scripts contribute their
+/// families in first-appearance order; CJK keeps regional ordering (kana → JP
+/// first, Hangul → KR first, Han → regional list) appended after; CJK
+/// punctuation/fullwidth forms (`Unknown` script
 /// but CJK-breakable content) get the Han list when nothing else matched.
 pub fn get_fallback_families_for_text(text: &str) -> Vec<&'static str> {
     get_fallback_families_for_text_in(text, FallbackContext::default())
@@ -280,8 +270,7 @@ pub fn get_fallback_families_for_text_in(text: &str, ctx: FallbackContext) -> Ve
     out
 }
 
-/// `FallbackVariant` (scriptFallback.ts:155-159) — a fallback candidate
-/// snapped to its nearest TTF-backed catalog weight/style.
+/// A fallback candidate snapped to its nearest TTF-backed catalog weight/style.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FallbackVariant {
     pub family: String,
@@ -290,9 +279,8 @@ pub struct FallbackVariant {
     pub style: String,
 }
 
-/// `listFallbackVariants` (scriptFallback.ts:166-173): candidate families
-/// snapped via `resolveNearestTtfVariant` (NOT the primary path's exact
-/// match, Q-103/Q-108); families absent from the catalog are skipped.
+/// List candidate fallback variants snapped via `resolve_nearest_ttf_variant`
+/// (not exact match); families absent from the catalog are skipped.
 pub fn list_fallback_variants(
     text: &str,
     weight: i64,
@@ -323,10 +311,8 @@ pub fn list_fallback_variants_in(
     out
 }
 
-/// `loadFallbackChain` (scriptFallback.ts:208-221) over the synchronous store:
-/// the candidate variants paired with their loaded fonts, in priority order.
-/// Unlike the browser's asynchronous loader, an unavailable native face is skipped;
-/// it must not prevent a loaded shipped face from drawing the text.
+/// Load candidate fallback variants paired with their parsed fonts in priority
+/// order; unavailable faces are skipped so they do not block later shipped faces.
 fn load_fallback_chain(
     store: &VectorFontStore,
     catalog: &Catalog,
@@ -351,13 +337,11 @@ fn load_fallback_chain(
     Some(chain)
 }
 
-/// `splitTextByScriptClass` (scriptFallback.ts:233-252): maximal chunks of
-/// uniform script class. All CJK scripts collapse to one 'cjk' class;
-/// whitespace and script-unknown NON-breakable codepoints are neutral (ride
-/// along, a leading run attaches to the first classified chunk); CJK
-/// punctuation ('unknown' script but CJK-breakable) is its own 'unknown'
-/// class — a real, chunk-splitting class, matched by the TS `=== 'unknown'`
-/// neutrality test only when the codepoint is not CJK-breakable.
+/// Split `text` into maximal chunks of uniform script class. All CJK scripts
+/// collapse to one `cjk` class; whitespace and non-CJK-breakable `Unknown`
+/// codepoints are neutral (riding along, with leading neutrals attached to the
+/// first classified chunk); CJK punctuation (`Unknown` script but CJK-breakable)
+/// is its own chunk-splitting class.
 pub fn split_text_by_script_class(text: &str) -> Vec<String> {
     struct Chunk {
         text: String,
@@ -392,19 +376,13 @@ pub fn split_text_by_script_class(text: &str) -> Vec<String> {
     chunks.into_iter().map(|c| c.text).collect()
 }
 
-/// One coverage-resolved slice of a run's text (`CoverageResolvedChunk`,
-/// scriptFallback.ts:255-268): which variant renders it.
+/// One coverage-resolved slice of a run's text and the variant that renders it.
 #[derive(Debug, Clone)]
 pub struct CoverageResolvedChunk {
     pub text: String,
     pub variant: FallbackVariant,
-    /// `degraded` (scriptFallback.ts:262-268): no catalog font covers this
-    /// slice; it rides the primary variant, so it draws that face's `.notdef`
-    /// — a VISIBLE tofu box on this lane (verified by rendering
-    /// `text/symbols.json`), where the TS fallback renderer skips glyph index 0
-    /// and leaves a gap instead. Mirrored for port fidelity: the browser lane
-    /// warns on it (`vectorLayoutPipeline.reportDegradedChunk`), native has no
-    /// telemetry seam here yet, and it reaches no oracle dump either way.
+    /// True when no catalog font covers this slice; it rides the primary
+    /// variant and renders that face's `.notdef` glyph.
     pub degraded: bool,
 }
 
@@ -418,10 +396,10 @@ impl CoverageResolvedChunk {
     }
 }
 
-/// `retryPieceByCodepoint` (scriptFallback.ts:290-337): per-codepoint retry for
-/// one script-class piece no single chain family covers. Each codepoint takes
-/// the first chain variant that covers it, consecutive codepoints on the same
-/// variant merge, whitespace inherits the preceding sub-piece (the
+/// Per-codepoint retry for one script-class piece that no single chain family
+/// covers. Each codepoint takes the first chain variant that covers it,
+/// consecutive codepoints on the same variant merge, whitespace inherits the
+/// preceding sub-piece (the
 /// `split_text_by_coverage` rule) and a LEADING whitespace run rides onto the
 /// first assigned sub-piece. Codepoints nothing covers become `residue`
 /// sub-pieces on the primary variant.
@@ -481,15 +459,13 @@ fn retry_piece_by_codepoint(
     (chunks, residue, resolved_any)
 }
 
-/// `resolveCoverageChunks` (scriptFallback.ts:340-411): covered chunks keep the
-/// primary variant; uncovered chunks split by script class and each piece
-/// resolves against that class's fallback chain. A piece no single family
-/// covers is RE-SPLIT PER CODEPOINT so one uncovered codepoint can
-/// no longer decline the whole node. The four guards that keep that strictly
-/// additive — whole-piece probe first, complex-script pieces stay
-/// all-or-nothing, a retry that resolves nothing still declines, and residue
-/// containing an Alphabetic codepoint still declines — are documented in full
-/// on the TS original; keep both sides in lockstep.
+/// Resolve coverage chunks for a run: covered chunks keep the primary variant;
+/// uncovered chunks split by script class and each piece resolves against that
+/// class's fallback chain. A piece no single family covers is re-split per
+/// codepoint so one uncovered codepoint does not decline the entire node.
+/// Guards: whole-piece probe first, complex-script pieces stay all-or-nothing,
+/// a retry that resolves nothing declines, and residue containing an Alphabetic
+/// codepoint declines.
 pub fn resolve_coverage_chunks(
     store: &VectorFontStore,
     catalog: &Catalog,
@@ -559,8 +535,7 @@ pub fn resolve_coverage_chunks_in(
                 retry_piece_by_codepoint(&piece, primary_variant, &chain);
             // Guard 3: the retry saved no neighbor, so keep the safe whole-node
             // path. Guard 4: degrading in place shows the primary face's
-            // `.notdef` (a tofu box here, an omitted glyph on the TS fallback
-            // renderer) — fine for an isolated symbol, never for anything
+            // `.notdef` — fine for an isolated symbol, never for anything
             // meaning-bearing.
             if !resolved_any || !residue.chars().all(is_degradable_residue_char) {
                 return None;

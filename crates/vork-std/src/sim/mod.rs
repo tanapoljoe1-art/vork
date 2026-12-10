@@ -8,50 +8,275 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet};
 use vork_scene::v2::{BufferType, Scene, SolverRecord};
+mod bvh;
+#[path = "../../../../libraries/sim/particles/host.rs"]
+mod particles;
+#[path = "../../../../libraries/sim/rigid/host/mod.rs"]
 pub mod rigid;
+#[path = "../../../../libraries/sim/smoke/host/mod.rs"]
 mod smoke;
 mod collider_mesh;
 mod collider_boundary;
-mod smoke_colliders;
-mod smoke_collider_admission;
-pub use smoke_collider_admission::COLUMN_LIMIT as SMOKE_COLLIDER_COLUMN_LIMIT;
+#[path = "../../../../libraries/sim/sparse/host.rs"]
 mod sparse;
 pub use smoke::{OPEN_FLOOR_STATUS, sparse_source};
+#[path = "../../../../libraries/sim/soft/host/mod.rs"]
 pub mod soft;
 
-/// Build the ordinary rigid storage layout used by scenes with both sphere
-/// and polyhedron contacts. The authored solid counts do not enter the shader.
-pub fn rigid_setup_scene(prescribed_primitives: bool) -> Result<String> {
-    let scene = json!({"version":2, "geometry":{"piece":{"attributes":{
-        "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}
-    }}}, "nodes":[{"name":"floor","type":"mesh","geometry":"piece"}]});
-    let mut options = json!({"body":[
-        {"geometry":"piece","shape":{"type":"box","size":[1,1,1]}},
-        {"geometry":"piece","shape":{"type":"sphere","radius":0.5}}
-    ]});
-    if prescribed_primitives {
-        options["collider"] = json!([{"node":"floor","shape":{"type":"box","size":[4,1,4]}}]);
-    } else {
-        options["collider"] = json!([{"node":"floor","shape":{"type":"triangle_mesh"}}]);
-    }
-    let result = build("rigid", scene, &options, "setup")?;
-    Ok(serde_json::to_string(&result["scene"])?)
+/// Authored look-override contract for a simulation library's published node.
+#[derive(Clone, Copy)]
+pub struct LookOverride {
+    /// Material/program suffix that belongs to the solver's default look (e.g. `"_medium"`).
+    pub resource_suffix: &'static str,
+    /// Published node suffix whose `materials` authors override (e.g. `"_volume"`).
+    pub node_suffix: &'static str,
+    /// Human-readable material noun used in refusal hints (e.g. `"medium material"`).
+    pub material_kind: &'static str,
+    /// Node fields an author may customize on the solver's published node.
+    pub authored_node_fields: &'static [&'static str],
 }
 
-/// Warm the fixed entries needed when a scene mixes stock and custom sources.
-/// The named source here is the shipped inlet, so no user module enters setup.
-pub fn smoke_callback_setup_scene() -> Result<String> {
-    let inlet = include_str!("../../../../libraries/sim/smoke/adapters/inlet.slang");
-    let scene = json!({"version":2,"nodes":[],"programs":{"inlet":{"source":inlet}}});
-    let options = json!({"domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[2,2,2]},
-        "source":[{"rate":[1,1,1]},{"program":"inlet"}]});
-    let result = build("smoke", scene, &options, "setup")?;
-    Ok(serde_json::to_string(&result["scene"])?)
+/// Setup warmup recipe contributed by a simulation library.
+#[derive(Clone, Copy)]
+pub struct SetupRecipe {
+    pub name: &'static str,
+    pub common: bool,
+    pub warm_pipelines: bool,
+    pub scenes: fn() -> Result<Vec<String>>,
+}
+
+/// Diagnostic warning emitted by a simulation library's post-build validator.
+pub struct PostBuildWarning {
+    pub code: &'static str,
+    pub payload: Value,
+    pub message: String,
+}
+
+/// Samples node world transforms at `t0` for post-build simulation validation.
+pub type PoseSampler<'a> = &'a dyn Fn(&[&str], &vork_time::Clock) -> Result<Vec<(String, glam::Mat4)>>;
+
+/// Event stream buffer layout exposed by a simulation's published pose group.
+#[derive(Clone, Debug)]
+pub struct PublishedEventStream {
+    pub count: String,
+    pub epochs: String,
+    pub payload: String,
+    pub row_bytes: u64,
+}
+
+/// Result of inspecting one solver's tick receipt during take capture.
+#[derive(Clone, Copy, Debug)]
+pub struct TakeTickStatus {
+    pub certified: bool,
+    pub needs_diagnostics: bool,
+    pub needs_event_epochs: bool,
+    pub sweeps: u32,
+}
+
+/// Library-owned observer attached to a published pose group during take capture.
+pub trait TakeObserver: Send {
+    fn solver_name(&self) -> &str;
+    fn stage_receipt(&mut self, stage_word: &mut dyn FnMut(&str, u32) -> Result<usize>) -> Result<()>;
+    fn stage_diagnostics(
+        &mut self,
+        stage_column: &mut dyn FnMut(&str, u32) -> Result<std::ops::Range<usize>>,
+    ) -> Result<()>;
+    fn check_fast_tick(&self, receipt_bytes: &[u8]) -> Result<TakeTickStatus>;
+    fn record_fast_tick(&mut self, receipt_bytes: &[u8], tick: u32, status: TakeTickStatus);
+    fn check_sync_tick(
+        &self,
+        receipt_bytes: &[u8],
+        resolve_output: &dyn Fn(u32) -> Option<String>,
+    ) -> Result<TakeTickStatus>;
+    fn record_sync_tick(
+        &mut self,
+        receipt_bytes: &[u8],
+        tick: u32,
+        status: TakeTickStatus,
+        outputs: &[(&str, Option<&[u8]>, Option<&[u8]>)],
+    );
+    fn decode_interval(
+        &self,
+        diag_bytes: &[u8],
+        tick: u32,
+        sweeps: u32,
+        outputs: Vec<String>,
+    ) -> Option<vork_take::RigidInterval>;
+    fn update_degraded_runs(&mut self, intervals: &[vork_take::RigidInterval], frame_seconds: f64);
+    fn decode_events(
+        &mut self,
+        payload_bytes: &[u8],
+        epoch_bytes: &[u8],
+        tick: u32,
+        start_time: f64,
+    ) -> Result<Vec<Value>>;
+    fn summary_segment(&self, totals: &BTreeMap<String, vork_take::UncertifiedSummary>) -> String;
+}
+
+/// Generic instanced pose stream published by a simulation library for sub-tick
+/// shutter interpolation and take capture.
+pub struct PublishedPoseGroup {
+    pub centre: String,
+    pub rotation: String,
+    pub turn: String,
+    /// Three `(buffer_name, row_index)` words whose `[1, 0, u32::MAX]` value certifies shutter interpolation.
+    pub certification: [(String, u32); 3],
+    /// Status buffer identifying this solver group (and suppressing duplicate live receipts during take capture).
+    pub status: String,
+    /// Number of active elements owned by this solver group, if admitted.
+    pub element_count: Option<u32>,
+    /// Optional event stream metadata for take capture.
+    pub events: Option<PublishedEventStream>,
+    /// Construct a take observer for this published group (passed the scene and the group's translation buffer name).
+    pub make_observer: fn(&Scene, &str) -> Result<Box<dyn TakeObserver>>,
+}
+
+/// Self-contained contract each bundled simulation library registers with the engine.
+pub struct SimLibrary {
+    /// Short builder name (`"particles"`, `"rigid"`, `"smoke"`, `"soft"`).
+    pub name: &'static str,
+    /// Library identifier recorded in `simulation.solvers` (`"sim/particles"`, etc.).
+    pub library: &'static str,
+    /// Help document for `vork help <name>` and `vork help sim/<name>`.
+    pub help: &'static str,
+    /// Whether `vork help <name>` trims after `<!-- all -->` without `--all`.
+    pub help_has_all_marker: bool,
+    /// Whether unrecorded scenes may invoke this library's bundled compute templates.
+    pub allow_unrecorded_kernels: bool,
+    /// Whether rebuilding an old record's owned names needs the full document.
+    pub replace_needs_document: bool,
+    /// Authored look override policy for this solver's published node, if any.
+    pub look_override: Option<LookOverride>,
+    /// Dynamic setup warmup recipes owned by this library.
+    pub setup_recipes: &'static [SetupRecipe],
+    /// Validate option keys before expansion.
+    pub check_option_keys: fn(&Map<String, Value>) -> Result<()>,
+    /// Validate scene-wide invariants across all records of this library.
+    pub validate_records: fn(&[&SolverRecord]) -> Result<()>,
+    /// Nodes whose geometry this solver bakes as fixed collision triangles.
+    pub fixed_nodes: fn(&Map<String, Value>) -> Vec<String>,
+    /// Optional post-build validation hook called after `vork sim <name>`.
+    pub post_build_validate:
+        Option<fn(&Scene, &Value, PoseSampler<'_>, &mut dyn FnMut(PostBuildWarning)) -> Result<()>>,
+    /// Discover instanced pose groups published by this library in `scene`, keyed by translation buffer name.
+    pub published_pose_groups: fn(&Scene) -> BTreeMap<String, PublishedPoseGroup>,
+    /// Expand options into a scene [`Part`].
+    expand: fn(&mut Assembly<'_>, &Map<String, Value>) -> Result<()>,
+}
+
+/// Every registered simulation library. Adding a simulation registers one entry here.
+pub const LIBRARIES: &[&SimLibrary] = &[
+    &particles::LIBRARY,
+    &rigid::LIBRARY,
+    &smoke::LIBRARY,
+    &soft::LIBRARY,
+];
+
+pub fn library_by_builder(builder: &str) -> Option<&'static SimLibrary> {
+    LIBRARIES.iter().copied().find(|lib| lib.name == builder)
+}
+
+pub fn library_by_id(id: &str) -> Option<&'static SimLibrary> {
+    LIBRARIES.iter().copied().find(|lib| lib.library == id)
+}
+
+pub fn setup_recipes() -> impl Iterator<Item = &'static SetupRecipe> {
+    LIBRARIES.iter().flat_map(|lib| lib.setup_recipes.iter())
+}
+
+pub fn validate_records(records: &[SolverRecord]) -> Result<()> {
+    for lib in LIBRARIES {
+        let matching: Vec<&SolverRecord> = records
+            .iter()
+            .filter(|record| record.library == lib.library)
+            .collect();
+        if !matching.is_empty() {
+            (lib.validate_records)(&matching)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn has_post_build_validation(builder: &str) -> bool {
+    library_by_builder(builder).is_some_and(|lib| lib.post_build_validate.is_some())
+}
+
+pub fn post_build_validate(
+    builder: &str,
+    scene: &Scene,
+    response: &Value,
+    sampler: PoseSampler<'_>,
+    warn: &mut dyn FnMut(PostBuildWarning),
+) -> Result<()> {
+    if let Some(validate) = library_by_builder(builder).and_then(|lib| lib.post_build_validate) {
+        validate(scene, response, sampler, warn)?;
+    }
+    Ok(())
+}
+
+/// Discover all instanced pose groups published by registered simulation libraries in `scene`.
+pub fn published_pose_groups(scene: &Scene) -> BTreeMap<String, PublishedPoseGroup> {
+    let mut groups = BTreeMap::new();
+    for lib in LIBRARIES {
+        groups.extend((lib.published_pose_groups)(scene));
+    }
+    groups
+}
+
+fn known_builders() -> String {
+    let names: Vec<&str> = LIBRARIES.iter().map(|lib| lib.name).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [head @ .., last] => format!("{} or {last}", head.join(", ")),
+    }
+}
+
+fn require_library(builder: &str) -> Result<&'static SimLibrary> {
+    library_by_builder(builder)
+        .with_context(|| format!("unknown sim builder {builder}; use {}", known_builders()))
+}
+
+/// A simulation builder reply with typed row buffers held outside JSON so
+/// large simulations can validate and write binary sidecars directly without
+/// building a multi-gigabyte `serde_json::Value` tree.
+pub struct StagedReply {
+    pub response: Value,
+    pub buffers: BTreeMap<String, Buffer>,
+}
+
+impl StagedReply {
+    /// Materialize every staged buffer inline into `response["scene"]["buffers"]`.
+    pub fn into_inline(mut self) -> Value {
+        if !self.buffers.is_empty()
+            && let Some(table) = self
+                .response
+                .get_mut("scene")
+                .and_then(|s| s.get_mut("buffers"))
+                .and_then(Value::as_object_mut)
+        {
+            for (key, buffer) in self.buffers {
+                table.insert(key, buffer.to_json());
+            }
+        }
+        self.response
+    }
+}
+
+/// A parsed simulation request ready for evaluation against an explicit base directory.
+pub struct ParsedRequest {
+    pub scene: Value,
+    options: Value,
+    name: String,
 }
 
 pub fn evaluate(builder: &str, request: &str) -> Result<Value> {
+    evaluate_staged(builder, request).map(StagedReply::into_inline)
+}
+
+pub fn parse_request(builder: &str, request: &str) -> Result<ParsedRequest> {
     let mut call: Value = serde_json::from_str(request)?;
-    check_keys(call.as_object().context("supply a simulation request object")?, "request", "simulation option", &["scene", "options"])?;
+    check_keys(call.as_object().context("supply a simulation request object")?, "request", "simulation option", ["scene", "options"])?;
     let options = call
         .get_mut("options")
         .with_context(|| format!("sim/{builder}: supply options"))?
@@ -64,30 +289,49 @@ pub fn evaluate(builder: &str, request: &str) -> Result<Value> {
             "sim/{builder}: request.scene must be a JSON object. Put the scene JSON in this field and pass the request file as the command argument"
         ))?
         .take();
-    build(builder, scene, &options, &name).map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
+    Ok(ParsedRequest { scene, options, name })
 }
 
-fn check_keys(
+pub fn evaluate_staged(builder: &str, request: &str) -> Result<StagedReply> {
+    let parsed = parse_request(builder, request)?;
+    evaluate_parsed(builder, parsed, &vork_inputs::current_dir()?)
+}
+
+pub fn evaluate_parsed(
+    builder: &str,
+    request: ParsedRequest,
+    base: &std::path::Path,
+) -> Result<StagedReply> {
+    let ParsedRequest { scene, options, name } = request;
+    build_staged(builder, scene, options, &name, base).map_err(|error| anyhow::anyhow!("{name}: {error:#}"))
+}
+
+fn check_keys<'a>(
     object: &Map<String, Value>,
     path: &str,
     kind: &str,
-    allowed: &[&str],
+    allowed: impl IntoIterator<Item = &'a str> + Clone,
 ) -> Result<()> {
     for key in object.keys().map(String::as_str) {
-        if !allowed.contains(&key) {
-            bail!("{path}: {}", vork_scene::v2::diagnostics::unknown(kind, key, allowed.iter().copied()));
+        if !allowed.clone().into_iter().any(|candidate| candidate == key) {
+            bail!("{path}: {}", vork_scene::v2::diagnostics::unknown(kind, key, allowed));
         }
     }
     Ok(())
 }
 
+fn check_schema_keys(
+    object: &Map<String, Value>,
+    path: &str,
+    kind: &str,
+    allowed: &[String],
+) -> Result<()> {
+    check_keys(object, path, kind, allowed.iter().map(String::as_str))
+}
+
 fn solver_name<'a>(builder: &str, options: &'a Map<String, Value>) -> Result<&'a str> {
-    match builder {
-        "rigid" => rigid::check_option_keys(options)?,
-        "smoke" => smoke::check_option_keys(options)?,
-        "soft" => check_keys(options, "options", "soft option", &["name", "body", "collider"])?,
-        _ => bail!("unknown sim builder {builder}; use smoke, rigid or soft"),
-    }
+    let lib = require_library(builder)?;
+    (lib.check_option_keys)(options)?;
     let name = options
         .get("name")
         .and_then(Value::as_str)
@@ -99,33 +343,38 @@ fn solver_name<'a>(builder: &str, options: &'a Map<String, Value>) -> Result<&'a
     Ok(name)
 }
 
-/// Libraries whose builders record their options in `simulation.solvers`.
-/// Their expanded resources and passes are a read-only view of that record:
-/// admission rebuilds them with [`regenerate`] and refuses any difference.
-pub const RECORDED: [&str; 3] = ["sim/rigid", "sim/smoke", "sim/soft"];
-
-/// The builder of a recorded library, if it records.
-fn recorded(library: &str) -> Option<&'static str> {
-    RECORDED.iter().find(|recorded| **recorded == library)?.strip_prefix("sim/")
-}
-
+/// Pure render-side look metadata fields that authors may set on any
+/// solver-generated node without affecting simulation state, geometry,
+/// instances, or transforms.
+pub const NODE_LOOK_FIELDS: &[&str] = &[
+    "light_link_tags",
+    "visible",
+    "visible_camera",
+    "visible_shadow",
+    "visible_diffuse",
+    "visible_glossy",
+    "visible_transmission",
+    "pass_index",
+    "is_holdout",
+    "is_shadow_catcher",
+];
 /// Midpoints and squared rest lengths keyed by undirected source edge.
-pub type SoftEdges = BTreeMap<[usize; 2], (usize, f64)>;
+pub type VisualEdges = BTreeMap<[usize; 2], (usize, f64)>;
 
 #[derive(Clone, Debug)]
-pub struct SoftVisual {
+pub struct SimulatedVisual {
     pub geometry: String,
-    pub edges: SoftEdges,
+    pub edges: VisualEdges,
 }
 
 /// The whole contribution of one solver to a scene. Builders read the scene
 /// and return a part; inserting it is the only write.
 pub struct Part {
     /// Imported asset placement and composed body identity this solver owns.
-    pub soft_visuals: BTreeMap<String,SoftVisual>,
-    pub soft_body: Option<(String,String)>,
-    /// Optional stable limit certificate, keyed by the smoke substep buffer.
-    pub smoke_column_candidates: Option<(String, u32)>,
+    pub simulated_visuals: BTreeMap<String, SimulatedVisual>,
+    pub simulated_asset: Option<(String, String)>,
+    /// Optional stable collider column work budget, keyed by the solver's substep buffer.
+    pub collider_column_budget: Option<(String, vork_scene::v2::ColliderColumnBudget)>,
     pub name: String,
     /// Named buffers as typed rows. Admission compares them with the decoded
     /// scene without writing them as JSON.
@@ -166,6 +415,96 @@ impl Buffer {
             buffer.insert("dims".into(), Value::Array(dims.into_iter().map(Value::from).collect()));
         }
         Value::Object(buffer)
+    }
+
+    pub fn to_descriptor_json(&self) -> Value {
+        let mut buffer = Map::new();
+        buffer.insert("type".into(), serde_json::to_value(self.element_type).expect("buffer type"));
+        if let Some(dims) = self.dims {
+            buffer.insert("dims".into(), Value::Array(dims.into_iter().map(Value::from).collect()));
+        }
+        Value::Object(buffer)
+    }
+
+    /// Packed byte length of this buffer's row payload, or 0 if it has no rows.
+    pub fn row_bytes(&self) -> usize {
+        self.rows
+            .as_ref()
+            .map_or(0, |rows| rows.len().saturating_mul(self.element_type.width() * 4))
+    }
+
+    /// Pack typed row data directly into GPU-uploadable `u32` words matching
+    /// `vork_scene::v2::Buffer::inline_words`.
+    pub fn pack_words(&self) -> Result<(u32, Vec<u32>)> {
+        let rows = self.rows.as_ref().context("buffer has no row data")?;
+        let width = self.element_type.width();
+        ensure!(
+            rows.width == width,
+            "buffer row width {} differs from {:?}",
+            rows.width,
+            self.element_type
+        );
+        let count = u32::try_from(rows.len()).context("element count must fit u32")?;
+        if let Some(dims) = self.dims {
+            ensure!(
+                dims.into_iter().try_fold(1u32, u32::checked_mul) == Some(count),
+                "data length must match positive dims product"
+            );
+        }
+        let words = if self.element_type.is_float() {
+            match &rows.values {
+                Values::Float(vals) => {
+                    let mut out = Vec::with_capacity(vals.len());
+                    for &x in vals {
+                        let f = x as f32;
+                        ensure!(f.is_finite(), "attribute requires finite f32");
+                        out.push(f.to_bits());
+                    }
+                    out
+                }
+                Values::Whole(vals) => {
+                    let mut out = Vec::with_capacity(vals.len());
+                    for &x in vals {
+                        let f = x as f64 as f32;
+                        ensure!(f.is_finite(), "attribute requires finite f32");
+                        out.push(f.to_bits());
+                    }
+                    out
+                }
+            }
+        } else if matches!(
+            self.element_type,
+            BufferType::U32 | BufferType::Uvec2 | BufferType::Uvec3 | BufferType::Uvec4
+        ) {
+            match &rows.values {
+                Values::Whole(vals) => {
+                    let mut out = Vec::with_capacity(vals.len());
+                    for &x in vals {
+                        out.push(u32::try_from(x).context("attribute requires u32")?);
+                    }
+                    out
+                }
+                Values::Float(vals) => {
+                    let mut out = Vec::with_capacity(vals.len());
+                    for &x in vals {
+                        out.push(self.element_type.word(vork_scene::v2::RowNumber::Float(x))?);
+                    }
+                    out
+                }
+            }
+        } else {
+            let total = rows.count();
+            let mut out = Vec::with_capacity(total);
+            for i in 0..total {
+                let n = match rows.number(i) {
+                    Number::Whole(x) => vork_scene::v2::RowNumber::Unsigned(x),
+                    Number::Float(x) => vork_scene::v2::RowNumber::Float(x),
+                };
+                out.push(self.element_type.word(n)?);
+            }
+            out
+        };
+        Ok((count, words))
     }
 }
 
@@ -288,20 +627,20 @@ impl Part {
 /// builder `vork sim` ran. The scene may already hold the solver's expansion.
 /// `words` gives a scene buffer's words as installation uploads them.
 pub fn regenerate(record: &SolverRecord, scene: &Scene, words: BufferWords, base: &std::path::Path) -> Result<Part> {
-    let builder = recorded(&record.library).with_context(|| {
-        format!("unknown solver library {}; recorded solvers are {}", record.library, RECORDED.join(", "))
+    let lib = library_by_id(&record.library).with_context(|| {
+        let recorded: Vec<&str> = LIBRARIES.iter().map(|lib| lib.library).collect();
+        format!("unknown solver library {}; recorded solvers are {}", record.library, recorded.join(", "))
     })?;
-    let name = solver_name(builder, &record.options)?;
-    part(builder, Source::Typed(scene, words, base), &record.options, name)
+    let name = solver_name(lib.name, &record.options)?;
+    part(lib.name, Source::Typed(scene, words, base), &record.options, name)
 }
 
 /// Nodes whose geometry a recorded solver baked as fixed collision triangles.
 /// Their materials must not displace that geometry.
 pub fn fixed_nodes(record: &SolverRecord) -> Vec<String> {
-    match record.library.as_str() {
-        "sim/rigid" => rigid::fixed_nodes(&record.options),
-        _ => Vec::new(),
-    }
+    library_by_id(&record.library)
+        .map(|lib| (lib.fixed_nodes)(&record.options))
+        .unwrap_or_default()
 }
 
 /// A scene buffer's words by buffer name, as installation uploads them:
@@ -311,10 +650,10 @@ pub type BufferWords<'a> = &'a dyn Fn(&str) -> Result<std::sync::Arc<Vec<u32>>>;
 
 /// What a builder may read of the scene it extends.
 enum Source<'a> {
-    /// A scene document, as `vork sim` receives it, and what the recorded
-    /// solver this build replaces owns. Buffer files are read relative to the
-    /// working directory.
-    Document(&'a Value, Option<&'a Part>),
+    /// A scene document, as `vork sim` receives it, what the recorded solver
+    /// this build replaces owns, and the directory relative asset/buffer files
+    /// resolve against.
+    Document(&'a Value, Option<&'a Part>, &'a std::path::Path),
     /// A loaded scene, as admission holds it, and the words of its buffers:
     /// during an identified export, the export's captured words.
     Typed(&'a Scene, BufferWords<'a>, &'a std::path::Path),
@@ -326,7 +665,7 @@ enum Source<'a> {
 impl Source<'_> {
     fn has_geometry(&self, name: &str) -> bool {
         match self {
-            Self::Document(scene, _) => scene["geometry"].get(name).is_some(),
+            Self::Document(scene, _, _) => scene["geometry"].get(name).is_some(),
             Self::Typed(scene, _, _) => scene.geometry.contains_key(name),
             Self::Names(_) => true,
         }
@@ -334,7 +673,7 @@ impl Source<'_> {
 
     fn has_program(&self, name: &str) -> bool {
         match self {
-            Self::Document(scene, _) => scene["programs"].get(name).is_some(),
+            Self::Document(scene, _, _) => scene["programs"].get(name).is_some(),
             Self::Typed(scene, _, _) => scene.programs.contains_key(name),
             Self::Names(_) => true,
         }
@@ -343,7 +682,7 @@ impl Source<'_> {
     /// The scene clock's `dt` or `seed`, when it has one.
     fn clock(&self, key: &str) -> Result<Option<Value>> {
         Ok(match self {
-            Self::Document(scene, _) => scene["simulation"].get(key).cloned(),
+            Self::Document(scene, _, _) => scene["simulation"].get(key).cloned(),
             Self::Typed(scene, _, _) => match (&scene.simulation, key) {
                 (Some(sim), "dt") => Some(serde_json::to_value(&sim.dt)?),
                 (Some(sim), "seed") => Some(sim.seed.into()),
@@ -360,12 +699,32 @@ impl Source<'_> {
         nodes: impl Iterator<Item = Result<&'n str>>,
         read: impl FnOnce(&Scene, BufferWords) -> Result<R>,
     ) -> Result<Option<R>> {
+        self.mesh_scene(nodes, &["POSITION"], read)
+    }
+
+    fn mesh_scene<'n, R>(
+        &self,
+        nodes: impl Iterator<Item = Result<&'n str>>,
+        attributes: &[&str],
+        read: impl FnOnce(&Scene, BufferWords) -> Result<R>,
+    ) -> Result<Option<R>> {
+        self.mesh_scene_with_geometries(nodes, std::iter::empty(), attributes, read)
+    }
+
+    fn mesh_scene_with_geometries<'n, 'g, R>(
+        &self,
+        nodes: impl Iterator<Item = Result<&'n str>>,
+        geometries: impl Iterator<Item = &'g str>,
+        attributes: &[&str],
+        read: impl FnOnce(&Scene, BufferWords) -> Result<R>,
+    ) -> Result<Option<R>> {
         match self {
-            Self::Document(scene, replaced) => {
+            Self::Document(scene, replaced, base) => {
                 let nodes = nodes.collect::<Result<HashSet<_>>>()?;
+                let geometries: HashSet<&str> = geometries.collect();
                 let programs = replaced.and_then(|part| part.tables.get("programs"));
-                let scene = rigid::collider_scene(scene, &nodes, programs)?;
-                let words = rigid::ColliderWords::read(&scene, &nodes);
+                let scene = rigid::collider_scene_with_geometries(scene, base, &nodes, &geometries, programs)?;
+                let words = rigid::ColliderWords::read_with_geometries(&scene, base, &nodes, &geometries, attributes);
                 read(&scene, &|name| words.get(name)).map(Some)
             }
             Self::Typed(scene, words, _) => read(scene, *words).map(Some),
@@ -375,12 +734,13 @@ impl Source<'_> {
 }
 
 fn part(builder: &str, source: Source, options: &Map<String, Value>, name: &str) -> Result<Part> {
+    let lib = require_library(builder)?;
     let mut assembly = Assembly {
         source,
         part: Part {
-            soft_body: None,
-            smoke_column_candidates: None,
-            soft_visuals:BTreeMap::new(),
+            simulated_asset: None,
+            collider_column_budget: None,
+            simulated_visuals: BTreeMap::new(),
             name: name.to_owned(),
             buffers: BTreeMap::new(),
             tables: BTreeMap::new(),
@@ -394,52 +754,56 @@ fn part(builder: &str, source: Source, options: &Map<String, Value>, name: &str)
             added: json!({}),
         },
     };
-    match builder {
-        "smoke" => smoke::expand(&mut assembly, options)?,
-        "rigid" => rigid::expand(&mut assembly, options)?,
-        "soft" => soft::expand(&mut assembly, options)?,
-        _ => bail!("unknown sim builder {builder}; use smoke, rigid or soft"),
-    }
+    (lib.expand)(&mut assembly, options)?;
     ensure!(!assembly.part.dt.is_null(), "sim/{builder} scheduled no passes");
     Ok(assembly.part)
 }
 
-fn build(builder: &str, mut scene: Value, options: &Value, name: &str) -> Result<Value> {
-    let library = format!("sim/{builder}");
-    let record = recorded(&library).is_some();
-    let map = options.as_object().with_context(|| format!("supply {builder} options"))?;
-    if builder == "soft" {
-        for solver in scene["simulation"]["solvers"].as_array().into_iter().flatten() {
-            let existing = &solver["options"]["name"];
-            if solver["library"] == library && existing != name {
-                bail!("soft-to-soft contact is unsupported: solver {existing} already exists; simulate one soft body per scene");
+fn build(builder: &str, scene: Value, options: &Value, name: &str) -> Result<Value> {
+    let cwd = vork_inputs::current_dir()?;
+    build_staged(builder, scene, options.clone(), name, &cwd).map(StagedReply::into_inline)
+}
+
+fn build_staged(builder: &str, mut scene: Value, options: Value, name: &str, base: &std::path::Path) -> Result<StagedReply> {
+    let lib = require_library(builder)?;
+    let library = lib.library;
+    let Value::Object(mut next_options) = options else {
+        bail!("supply {builder} options");
+    };
+    let mut prospective = Vec::new();
+    for solver in scene["simulation"]["solvers"].as_array().into_iter().flatten() {
+        if solver["library"] == library && solver["options"]["name"] != name {
+            if let Ok(record) = serde_json::from_value::<SolverRecord>(solver.clone()) {
+                prospective.push(record);
             }
         }
     }
+    next_options.insert("name".into(), name.into());
+    prospective.push(SolverRecord { library: library.to_owned(), options: next_options });
+    let refs: Vec<&SolverRecord> = prospective.iter().collect();
+    (lib.validate_records)(&refs)?;
+    let recorded_options = prospective.pop().unwrap().options;
     // Build against the complete scene: a solver being replaced is still in
     // it, with everything that refers to it, such as tracks on its callback
     // controls. Its resources then leave and the new ones take their places.
-    let replaced = if record { replaced(&scene, name)? } else { None };
-    let mut part = part(builder, Source::Document(&scene, replaced.as_ref().map(|(_, owned)| owned)), map, name)?;
+    let replaced = replaced(&scene, name, base)?;
+    let mut part = part(builder, Source::Document(&scene, replaced.as_ref().map(|(_, owned)| owned), base), &recorded_options, name)?;
     let added = part.added.clone();
     let slot = match replaced {
-        Some((index, owned)) => remove(&mut scene, index, &owned, &mut part),
+        Some((index, owned)) => remove(&mut scene, builder, index, &owned, &mut part),
         None => Slot::default(),
     };
-    let mut recorded_options = options.clone();
-    recorded_options["name"] = name.into();
-    insert(&mut scene, part, &slot)?;
-    if record {
-        let solvers = &mut scene["simulation"]["solvers"];
-        if solvers.is_null() {
-            *solvers = json!([]);
-        }
-        let solvers = solvers.as_array_mut().context("give simulation.solvers as a list")?;
-        let record = object([("library", library.into()), ("options", recorded_options)]);
-        solvers.insert(slot.record.unwrap_or(solvers.len()), record);
+    let staged_buffers = insert_staged(&mut scene, part, &slot)?;
+    let solvers = &mut scene["simulation"]["solvers"];
+    if solvers.is_null() {
+        *solvers = json!([]);
     }
+    let solvers = solvers.as_array_mut().context("give simulation.solvers as a list")?;
+    let record = object([("library", library.into()), ("options", Value::Object(recorded_options))]);
+    solvers.insert(slot.record.unwrap_or(solvers.len()), record);
     // Move the values: json! would serialize the whole scene again.
-    Ok(object([("scene", scene), ("result", object([("added", added)]))]))
+    let response = object([("scene", scene), ("result", object([("added", added)]))]);
+    Ok(StagedReply { response, buffers: staged_buffers })
 }
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
@@ -458,7 +822,7 @@ struct Slot {
 /// Running a recorded builder again under a recorded name rebuilds that
 /// solver: its record's index and what the old expansion owned, even if
 /// the current inputs would generate a different set of resources.
-fn replaced(scene: &Value, name: &str) -> Result<Option<(usize, Part)>> {
+fn replaced(scene: &Value, name: &str, base: &std::path::Path) -> Result<Option<(usize, Part)>> {
     let Some(records) = scene["simulation"]["solvers"].as_array() else {
         return Ok(None);
     };
@@ -470,10 +834,10 @@ fn replaced(scene: &Value, name: &str) -> Result<Option<(usize, Part)>> {
     };
     let old: SolverRecord = serde_json::from_value(records[index].clone())
         .with_context(|| format!("simulation.solvers: malformed record for {name}"))?;
-    let builder = recorded(&old.library)
+    let lib = library_by_id(&old.library)
         .with_context(|| format!("simulation.solvers: unknown solver library {}", old.library))?;
-    let source = if builder == "soft" { Source::Document(scene, None) } else { Source::Names(scene) };
-    let owned = part(builder, source, &old.options, name)
+    let source = if lib.replace_needs_document { Source::Document(scene, None, base) } else { Source::Names(scene) };
+    let owned = part(lib.name, source, &old.options, name)
         .with_context(|| format!("the recorded options of solver {name} no longer build; remove the solver from the scene or choose another name"))?;
     Ok(Some((index, owned)))
 }
@@ -482,30 +846,31 @@ fn replaced(scene: &Value, name: &str) -> Result<Option<(usize, Part)>> {
 /// returned. The old solver's callback controls are the author's: a control
 /// the new options leave as the old ones had it keeps its authored value
 /// (and its tracks, which name the same material).
-fn remove(scene: &mut Value, index: usize, owned: &Part, new: &mut Part) -> Slot {
+fn remove(scene: &mut Value, builder: &str, index: usize, owned: &Part, new: &mut Part) -> Slot {
     keep_controls(scene, owned, new);
+    keep_node_look(scene, builder, owned, new);
     let mut slot = Slot { record: Some(index), ..Slot::default() };
     let tables = owned.tables.iter().map(|(kind, entries)| (kind.as_str(), entries.keys().collect::<Vec<_>>()))
         .chain([("buffers", owned.buffers.keys().collect())]);
     for (kind, keys) in tables {
-        if let Some(table) = scene[kind].as_object_mut() {
+        if let Some(table) = scene.get_mut(kind).and_then(Value::as_object_mut) {
             for key in keys {
                 table.remove(key);
             }
         }
     }
     let nodes: HashSet<&str> = owned.nodes.iter().filter_map(|n| n["name"].as_str()).collect();
-    if let Some(list) = scene["nodes"].as_array_mut() {
+    if let Some(list) = scene.get_mut("nodes").and_then(Value::as_array_mut) {
         slot.nodes = list.iter().position(|node| node["name"].as_str().is_some_and(|n| nodes.contains(n)));
         list.retain(|node| !node["name"].as_str().is_some_and(|n| nodes.contains(n)));
     }
     let sim = &mut scene["simulation"];
     let passes: HashSet<&str> = owned.init.iter().chain(&owned.steps).map(String::as_str).collect();
-    let state: HashSet<&str> = owned.state.iter().map(String::as_str).collect();
+    let state: HashSet<&str> = owned.state.iter().chain(owned.buffers.keys()).map(String::as_str).collect();
     for key in ["state", "init", "steps"] {
         let owned = if key == "state" { &state } else { &passes };
         let ours = |entry: &Value| entry.as_str().is_some_and(|s| owned.contains(s));
-        let Some(list) = sim[key].as_array() else { continue };
+        let Some(list) = sim.get(key).and_then(Value::as_array) else { continue };
         let Some(first) = list.iter().position(ours) else { continue };
         slot.lists.insert(key, first);
         if key == "steps" {
@@ -514,7 +879,7 @@ fn remove(scene: &mut Value, index: usize, owned: &Part, new: &mut Part) -> Slot
             let kept: Vec<usize> = list.iter().enumerate().filter(|(_, step)| !ours(step)).map(|(i, _)| i).collect();
             let index = |i: u64| kept.partition_point(|&k| (k as u64) < i) as u64;
             let steps = list.clone();
-            if let Some(repeats) = sim["repeats"].as_array_mut() {
+            if let Some(repeats) = sim.get_mut("repeats").and_then(Value::as_array_mut) {
                 repeats.retain(|repeat| {
                     let range = repeat["start"].as_u64().unwrap_or(0)..repeat["end"].as_u64().unwrap_or(0);
                     !range.into_iter().any(|i| steps.get(i as usize).is_some_and(ours))
@@ -569,9 +934,40 @@ fn keep_controls(scene: &Value, old: &Part, new: &mut Part) {
     }
 }
 
+/// Carry authored render-look fields on a replaced solver's generated nodes
+/// into its rebuild, matching the overrides admission permits.
+fn keep_node_look(scene: &Value, builder: &str, old: &Part, new: &mut Part) {
+    let Some(nodes) = scene["nodes"].as_array() else { return };
+    let extra = library_by_builder(builder)
+        .and_then(|lib| lib.look_override)
+        .map_or(&[][..], |look| look.authored_node_fields);
+    for target in &mut new.nodes {
+        let Some(name) = target["name"].as_str() else { continue };
+        let Some(authored) = nodes.iter()
+            .find(|node| node["name"].as_str() == Some(name))
+            .and_then(Value::as_object)
+        else { continue };
+        let old_node = old.nodes.iter().find(|node| node["name"].as_str() == Some(name));
+        let Some(out) = target.as_object_mut() else { continue };
+        for &field in NODE_LOOK_FIELDS.iter().chain(extra) {
+            let Some(value) = authored.get(field) else { continue };
+            if field == "materials" {
+                if old_node.and_then(|node| node.get(field)) != Some(value) {
+                    out.insert(field.to_owned(), value.clone());
+                }
+            } else {
+                out.insert(field.to_owned(), value.clone());
+            }
+        }
+    }
+}
+
 /// Add a part to the scene on the scene clock: its resources, and its nodes
 /// and passes at the slot a replaced solver held, else after the scene's own.
-fn insert(scene: &mut Value, part: Part, slot: &Slot) -> Result<()> {
+/// Buffers with row payloads are returned in `staged` and inserted as metadata
+/// descriptors only so callers can validate and externalize them without a
+/// multi-gigabyte `serde_json::Value` tree.
+fn insert_staged(scene: &mut Value, part: Part, slot: &Slot) -> Result<BTreeMap<String, Buffer>> {
     fn contains_node(nodes: &[Value], name: &str) -> bool {
         nodes.iter().any(|node| {
             node["name"].as_str() == Some(name)
@@ -580,7 +976,16 @@ fn insert(scene: &mut Value, part: Part, slot: &Slot) -> Result<()> {
                     .is_some_and(|children| contains_node(children, name))
         })
     }
-    let buffers = part.buffers.into_iter().map(|(key, buffer)| (key, buffer.to_json())).collect();
+    let mut staged = BTreeMap::new();
+    let mut buffers = Map::new();
+    for (key, buffer) in part.buffers {
+        if buffer.rows.is_some() {
+            buffers.insert(key.clone(), buffer.to_descriptor_json());
+            staged.insert(key, buffer);
+        } else {
+            buffers.insert(key, buffer.to_json());
+        }
+    }
     for (kind, entries) in part.tables.into_iter().chain([("buffers".to_owned(), buffers)]) {
         if entries.is_empty() {
             continue;
@@ -687,7 +1092,7 @@ fn insert(scene: &mut Value, part: Part, slot: &Slot) -> Result<()> {
             clock.as_object_mut().unwrap().remove("repeats");
         }
     }
-    Ok(())
+    Ok(staged)
 }
 
 struct Assembly<'a> {
@@ -755,7 +1160,7 @@ impl Assembly<'_> {
     fn simulation_dt(&self, options: &Map<String, Value>) -> Result<(Value, vork_time::Clock)> {
         let dt = match options.get("dt") {
             Some(dt) => dt.clone(),
-            None => self.source.clock("dt")?.unwrap_or(json!("1/240")),
+            None => self.source.clock("dt")?.unwrap_or(json!(1.0 / 240.0)),
         };
         let parsed: vork_time::Clock =
             serde_json::from_value(dt.clone()).context("give dt positive finite seconds")?;
@@ -797,18 +1202,24 @@ mod tests {
         for (kind, pointer, key, suggestion, path) in [
             ("rigid", "", "optinos", "options", "request"),
             ("soft", "/options", "bdy", "body", "options"),
-            ("smoke", "/options", "extintion", "extinction", "options"),
-            ("smoke", "/options/domain", "resoluton", "resolution", "options.domain"),
-            ("smoke", "/options/source/0", "rtae", "rate", "options.source[0]"),
-            ("smoke", "/options/source/1", "progam", "program", "options.source[1]"),
+            ("smoke", "/options", "buoyncy", "buoyancy", "options"),
+            ("smoke", "/options/domain", "voxel_sze", "voxel_size", "options.domain"),
+            ("smoke", "/options/look", "extintion", "extinction", "options.look"),
+            ("smoke", "/options/shaping", "turbulnce", "turbulence", "options.shaping"),
+            ("smoke", "/options/sources/1", "progam", "program", "options.sources[1]"),
             ("smoke", "/options/modifier", "progam", "program", "options.modifier"),
             ("smoke", "/options/force", "progam", "program", "options.force"),
         ] {
             let mut request = json!({"scene":scene,"options":{"name":"test"}});
             if kind == "smoke" {
                 request["options"] = json!({"name":"test",
-                    "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[2,2,2]},
-                    "source":[{"rate":[1,0,0]},{"program":"wind"}],
+                    "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.5},
+                    "look":{"extinction":2.0},
+                    "shaping":{},
+                    "sources":[
+                        {"shape":"sphere","center":[0.5,0.5,0.5],"radius":0.25,"field":"density","operation":"add","value":1.0},
+                        {"program":"wind"}
+                    ],
                     "modifier":{"program":"wind"},"force":{"program":"wind"}});
             }
             request.pointer_mut(pointer).unwrap()[key] = json!(0);
@@ -816,10 +1227,6 @@ mod tests {
             assert!(error.contains(&format!("{path}: unknown")) &&
                 error.contains(&format!("option {key:?}; did you mean {suggestion:?}?")), "{error}");
         }
-        let error = evaluate("smoke", &json!({"scene":scene, "options":{
-            "name":"test","source":{"progam":"wind"}
-        }}).to_string()).unwrap_err().to_string();
-        assert!(error.contains("options.source: unknown smoke option \"progam\"; did you mean \"program\"?"), "{error}");
     }
 
     #[test]
@@ -873,9 +1280,9 @@ mod tests {
         });
         for (pointer, path, valid) in [
             ("/options/body/0/shape", "options.body[0].shape.type",
-                "box, sphere, convex_hull"),
+                "box, sphere, cylinder, capsule, convex_hull, compound, convex_decomposition"),
             ("/options/collider/0/shape", "options.collider[0].shape.type",
-                "box, sphere, convex_hull, triangle_mesh"),
+                "box, sphere, cylinder, capsule, convex_hull, compound, convex_decomposition, triangle_mesh"),
         ] {
             let mut input = request.clone();
             *input.pointer_mut(pointer).unwrap() = json!({"type":"spherr","radius":1});
@@ -886,7 +1293,7 @@ mod tests {
         let mut input = request;
         input["options"]["body"][0]["shape"] = json!({"type":"triangle_mesh"});
         let error = evaluate("rigid", &input.to_string()).unwrap_err().to_string();
-        assert!(error.contains("options.body[0].shape.type: unknown collision shape type \"triangle_mesh\"; expected box, sphere, convex_hull"), "{error}");
+        assert!(error.contains("options.body[0].shape.type: unknown collision shape type \"triangle_mesh\"; expected box, sphere, cylinder, capsule, convex_hull, compound, convex_decomposition"), "{error}");
     }
 
     #[test]
@@ -909,7 +1316,7 @@ mod tests {
             request["scene"]["simulation"] = json!({"t0":3});
             let response = evaluate("rigid", &request.to_string()).unwrap();
             assert_eq!(response["scene"]["simulation"]["t0"], 3);
-            assert_eq!(response["scene"]["simulation"]["dt"], "1/240");
+            assert_eq!(response["scene"]["simulation"]["dt"], json!(1.0 / 240.0));
 
             request["scene"]["simulation"]["unexpected"] = json!(1);
             let error = evaluate("rigid", &request.to_string()).unwrap_err().to_string();
@@ -937,6 +1344,76 @@ mod tests {
     }
 
     #[test]
+    fn rigid_colliders_reject_pose_and_motion_fields_with_node_guidance() {
+        let base_scene = json!({
+            "version": 2,
+            "geometry": {
+                "box": {"std": "box"},
+                "wall_mesh": {"attributes": {
+                    "POSITION": {"type": "vec3", "data": [[0, 0, 0], [1, 0, 0], [0, 0, 1]]}
+                }}
+            },
+            "nodes": [{"type": "mesh", "name": "wall_back", "geometry": "wall_mesh"}]
+        });
+        let forbidden: [(&str, Value); 4] = [
+            ("translation", json!([-0.2, 0.825, 0.395])),
+            ("rotation", json!({"euler": [0.1, 0.0, 0.0]})),
+            ("velocity", json!([1.0, 0.0, 0.0])),
+            ("angular_velocity", json!([0.0, 1.0, 0.0])),
+        ];
+        for (shape, expected_hint) in [
+            (json!({"type": "box", "size": [1, 1, 1]}), "transform or animate the node instead"),
+            (json!({"type": "compound", "children": [{"shape": {"type": "box", "size": [1, 1, 1]}, "translation": [0.1, 0.0, 0.0]}]}), "transform or animate the node instead"),
+            (json!({"type": "convex_decomposition"}), "transform or animate the node instead"),
+            (json!({"type": "triangle_mesh"}), "set the transform on the node instead"),
+        ] {
+            for (key, value) in &forbidden {
+                let mut collider = json!({"node": "wall_back", "shape": shape});
+                collider[key] = value.clone();
+                let request = json!({
+                    "scene": base_scene,
+                    "options": {
+                        "name": "jenga_sim",
+                        "body": [{"geometry": "box", "shape": {"type": "box", "size": [1, 1, 1]}}],
+                        "collider": [collider]
+                    }
+                });
+                let error = evaluate("rigid", &request.to_string()).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!("options.collider[0].{key}"))
+                        && error.contains("\"wall_back\"")
+                        && error.contains(expected_hint),
+                    "shape={shape} key={key}: {error}"
+                );
+            }
+        }
+        // Compound children may still specify local offsets relative to the bound node.
+        let compound_ok = json!({
+            "scene": base_scene,
+            "options": {
+                "name": "jenga_sim",
+                "body": [{"geometry": "box", "shape": {"type": "box", "size": [1, 1, 1]}}],
+                "collider": [{
+                    "node": "wall_back",
+                    "shape": {
+                        "type": "compound",
+                        "children": [{"shape": {"type": "box", "size": [1, 1, 1]}, "translation": [-0.2, 0.825, 0.395]}]
+                    }
+                }]
+            }
+        });
+        evaluate("rigid", &compound_ok.to_string()).unwrap();
+
+        // Source::Names derivation for solver replacement tolerates legacy records with ignored collider pose fields.
+        let legacy_options = json!({
+            "name": "jenga_sim",
+            "body": [{"geometry": "box", "shape": {"type": "box", "size": [1, 1, 1]}}],
+            "collider": [{"node": "wall_back", "shape": {"type": "box", "size": [1, 1, 1]}, "translation": [-0.2, 0.825, 0.395]}]
+        });
+        part("rigid", Source::Names(&Value::Null), legacy_options.as_object().unwrap(), "jenga_sim").unwrap();
+    }
+
+    #[test]
     fn rigid_degenerate_triangle_names_its_node_and_geometry() {
         let request = json!({
             "scene":{"version":2,"geometry":{"box":{"std":"box"},"ramp_mesh":{"attributes":{
@@ -949,13 +1426,75 @@ mod tests {
         assert!(error.contains("triangle_mesh collider \"ramp\" (geometry \"ramp_mesh\"): degenerate fixed mesh triangle 0"), "{error}");
     }
 
+    #[test]
+    fn simulation_builders_agree_on_rational_and_numeric_dt() {
+        let base = json!({"version":2,"geometry":{"box":{"std":"box"}},"nodes":[]});
+        // sim/smoke accepts rational string dt ("1/96"), and sim/particles shares the same clock
+        // whether dt is omitted, rational, or an equivalent binary64 float.
+        let smoke = evaluate("smoke", &json!({
+            "scene": base,
+            "options": {"name": "fire", "dt": "1/96"}
+        }).to_string()).unwrap()["scene"].take();
+        assert_eq!(smoke["simulation"]["dt"], json!("1/96"));
+        let particles = evaluate("particles", &json!({
+            "scene": smoke,
+            "options": {"name": "sparks", "rate": 96, "lifetime": 1.0, "dt": 1.0 / 96.0}
+        }).to_string()).unwrap()["scene"].take();
+        assert_eq!(particles["simulation"]["solvers"].as_array().unwrap().len(), 2);
+
+        // sim/rigid accepts rational string dt ("1/120") and matches the single-precision interval
+        // of the equivalent numeric dt (1/120).
+        let rigid_str = evaluate("rigid", &json!({
+            "scene": base,
+            "options": {"name": "rig", "dt": "1/120", "body": [{"geometry": "box", "shape": {"type": "box", "size": [1, 1, 1]}}]}
+        }).to_string()).unwrap()["scene"].take();
+        let rigid_num = evaluate("rigid", &json!({
+            "scene": base,
+            "options": {"name": "rig", "dt": 1.0 / 120.0, "body": [{"geometry": "box", "shape": {"type": "box", "size": [1, 1, 1]}}]}
+        }).to_string()).unwrap()["scene"].take();
+        assert_eq!(rigid_str["simulation"]["dt"], json!("1/120"));
+        assert_eq!(rigid_str["buffers"]["rig_advance"], rigid_num["buffers"]["rig_advance"]);
+        assert_eq!(
+            rigid_str["materials"]["rig_free_velocity"]["inputs"]["interval"],
+            rigid_num["materials"]["rig_free_velocity"]["inputs"]["interval"]
+        );
+
+        // Smoke appended onto a rational-dt rigid scene shares the exact clock with either spelling.
+        let both = evaluate("smoke", &json!({
+            "scene": rigid_str,
+            "options": {"name": "plume", "dt": "1/120"}
+        }).to_string()).unwrap()["scene"].take();
+        assert_eq!(both["simulation"]["dt"], json!("1/120"));
+
+        // Mismatched rational dt is refused on the shared clock.
+        let mismatch = evaluate("smoke", &json!({
+            "scene": rigid_num,
+            "options": {"name": "plume", "dt": "1/96"}
+        }).to_string()).unwrap_err().to_string();
+        assert!(mismatch.contains("use the scene dt"), "{mismatch}");
+
+        // Invalid dt values are refused uniformly on rigid and smoke.
+        for bad in [json!("not-a-clock"), json!("0/1"), json!("-1/120"), json!(0), json!(-0.01), json!(true)] {
+            let rigid_err = evaluate("rigid", &json!({
+                "scene": base,
+                "options": {"name": "rig", "dt": bad, "body": [{"geometry": "box", "shape": {"type": "box", "size": [1, 1, 1]}}]}
+            }).to_string()).unwrap_err().to_string();
+            assert!(rigid_err.contains("dt"), "rigid {bad}: {rigid_err}");
+            let smoke_err = evaluate("smoke", &json!({
+                "scene": base,
+                "options": {"name": "fire", "dt": bad}
+            }).to_string()).unwrap_err().to_string();
+            assert!(smoke_err.contains("dt"), "smoke {bad}: {smoke_err}");
+        }
+    }
+
     /// The builder writes the scenes #4107's builder wrote, number for number:
     /// admission compares numbers by value, so a respelled interval would
     /// refuse every solver built before typed rows.
     #[test]
     fn the_interval_row_keeps_its_single_precision_spelling() {
         let scene = json!({"version":2,"geometry":{"box":{"attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}},"nodes":[]});
-        let options = json!({"name":"rig","dt":"1/240","body":[{"geometry":"box","shape":{"type":"box","size":[1,1,1]}}]});
+        let options = json!({"name":"rig","dt":(1.0 / 240.0),"body":[{"geometry":"box","shape":{"type":"box","size":[1,1,1]}}]});
         let built = build("rigid", scene, &options, "rig").unwrap();
         assert_eq!(built["scene"]["buffers"]["rig_advance"]["data"].to_string(), "[0.004166667]");
         assert_eq!(built["scene"]["materials"]["rig_free_velocity"]["inputs"]["interval"].to_string(), "0.004166667");
@@ -989,15 +1528,33 @@ mod tests {
         for (body, colliders) in [
             (json!({"type":"box","size":[1,1,1]}), json!([{"node":"a","shape":{"type":"triangle_mesh"}}])),
             (json!({"type":"box","size":[1,1,1]}), json!([{"node":"b","shape":{"type":"triangle_mesh"}},{"node":"a","shape":{"type":"triangle_mesh"}}])),
-            (json!({"type":"sphere","radius":0.5}), json!([{"node":"b","shape":{"type":"triangle_mesh"}},{"node":"a","shape":{"type":"sphere","radius":1},"translation":[3,0,0]}])),
+            (json!({"type":"sphere","radius":0.5}), json!([{"node":"b","shape":{"type":"triangle_mesh"}},{"node":"a","shape":{"type":"sphere","radius":1}}])),
         ] {
             let options = json!({"name":"rig","body":[{"geometry":"box","shape":body}],"collider":colliders,
                 "force":{"program":"wind","inputs":{"strength":1}}});
             let options = options.as_object().unwrap();
-            let built = part("rigid", Source::Document(&scene, None), options, "rig").unwrap();
+            let built = part("rigid", Source::Document(&scene, None, std::path::Path::new(".")), options, "rig").unwrap();
             let owned = part("rigid", Source::Names(&Value::Null), options, "rig").unwrap();
             assert_eq!(names(&owned), names(&built), "{options:?}");
         }
+    }
+
+    #[test]
+    fn sparse_stock_smoke_admits_a_large_logical_domain() {
+        let mut options = json!({"boundary":"open","sources":[
+            {"shape":"sphere","center":[64,8,64],"radius":4,"field":"density","operation":"add","value":1},
+            {"shape":"sphere","center":[64,8,64],"radius":4,"field":"temperature","operation":"add","value":500}
+        ],"domain":{
+            "center":[64,128,64], "size":[128,256,128], "voxel_size":0.125
+        }});
+        let result = build("smoke", json!({"version":2,"nodes":[]}), &options, "plume").unwrap();
+        let buffers = &result["scene"]["buffers"];
+        assert_eq!(buffers["plume_page"]["dims"], json!([128,256,128]));
+        assert_eq!(buffers["plume_density"]["dims"], json!([512,1,1]));
+        options["force"] = json!({"program":"custom"});
+        let scene = json!({"version":2,"nodes":[],"programs":{"custom":{"source":"import sim;"}}});
+        let error = build("smoke",scene,&options,"plume").unwrap_err();
+        assert!(error.to_string().contains("custom force face indices"));
     }
 
     #[test]
@@ -1012,16 +1569,17 @@ mod tests {
     #[test]
     fn two_domains_append_to_one_clock_and_keep_separate_bindings() {
         let scene = json!({"version":2, "nodes":[], "programs":{"gust":{"file":"gust.slang"}}});
-        let a = build("smoke", scene, &json!({"dt":"1/120"}), "first").unwrap();
+        let a = build("smoke", scene, &json!({"dt": 1.0 / 120.0}), "first").unwrap();
         let b = build("smoke", a["scene"].clone(), &json!({}), "second").unwrap();
         let scene = &b["scene"];
-        assert_eq!(scene["simulation"]["dt"], "1/120");
+        assert_eq!(scene["simulation"]["dt"], 1.0 / 120.0);
         assert_eq!(scene["nodes"].as_array().unwrap().len(), 2);
-        let stages=["prepare_support","mark_support","tile_count","tile_offsets","tile_scatter",
-            "tile_neighbours","advect","centre_velocity"];
-        let expected:Vec<_>=["first","second"].into_iter().flat_map(|prefix|
-            stages.iter().map(move |stage|format!("{prefix}_{stage}"))).collect();
-        assert_eq!(scene["simulation"]["init"],json!(expected));
+        let init = scene["simulation"]["init"].as_array().unwrap();
+        let first = &a["scene"]["simulation"]["init"];
+        assert_eq!(&init[..first.as_array().unwrap().len()], first.as_array().unwrap());
+        let second: Vec<_> = first.as_array().unwrap().iter().map(|stage|
+            json!(stage.as_str().unwrap().replacen("first_", "second_", 1))).collect();
+        assert_eq!(&init[first.as_array().unwrap().len()..], second);
         for prefix in ["first","second"] {
             let source=scene["programs"][format!("{prefix}_forces")]["source"].as_str().unwrap();
             assert!(source.contains("sim/smoke/forces.slang") && source.contains("sparse_cell_pass"));
@@ -1046,10 +1604,13 @@ mod tests {
     }
     #[test]
     fn staged_setup_scene_validates_its_buffer_shapes_and_bindings() {
-        let recipe = smoke_callback_setup_scene().unwrap();
+        let recipe = setup_recipes()
+            .find(|recipe| recipe.name == "smoke-callback")
+            .unwrap();
+        let recipe = (recipe.scenes)().unwrap().pop().unwrap();
         let scene = vork_scene::v2::Scene::from_json_for_export(recipe.as_bytes(), recipe.as_bytes(), None).unwrap();
         let domain = scene.buffers["setup_domain"].data.as_ref().unwrap();
-        assert_eq!(domain.len(), 2);
+        assert_eq!(domain.len(), 3);
         assert!(domain.iter().all(|v| v.as_array().unwrap().len() == 3));
 
         let velocity = &scene.buffers["setup_velocity_centred"];
@@ -1192,7 +1753,7 @@ mod tests {
             legacy["scene"]["simulation"]["state"].as_array_mut().unwrap().retain(|v|
                 v != authored && v != "gas_collider_0_end_crossings");
             legacy["scene"]["buffers"][authored] = json!({"type":"u32","data":[42]});
-            let (_, owned) = replaced(&legacy["scene"], "gas")?.unwrap();
+            let (_, owned) = replaced(&legacy["scene"], "gas", std::path::Path::new("."))?.unwrap();
             assert!(!owned.buffers.contains_key(authored));
             let error = evaluate("smoke", &legacy.to_string()).unwrap_err();
             assert!(format!("{error:#}").contains(authored), "{error:#}");
@@ -1226,6 +1787,60 @@ mod tests {
         let mut fresh = request;
         fresh["scene"]["animation"] = animation;
         assert_eq!(evaluate("smoke",&rebuild.to_string())?["scene"], evaluate("smoke",&fresh.to_string())?["scene"]);
+        Ok(())
+    }
+
+    #[test]
+    fn smoke_duplicate_collider_references_expand_once() -> Result<()> {
+        let mut request = json!({"scene":{"version":2,"geometry":{"box":{"std":"box"}},
+            "nodes":[{"type":"mesh","geometry":"box","name":"moving"},
+                     {"type":"mesh","geometry":"box","name":"fixed"}],
+            "animation":[{"tracks":[{"path":["nodes","moving","translation"],
+                "keys":[[0,[0,0,0]],[1,[0.5,0,0]]]}]}]},
+            "options":{"name":"gas","collider":["moving","fixed"]}});
+        let expected = evaluate("smoke", &request.to_string())?;
+        request["options"]["collider"] = json!(["moving","fixed","moving","fixed"]);
+        let repeated = evaluate("smoke", &request.to_string())?;
+        assert_eq!(repeated["result"]["added"], expected["result"]["added"]);
+        for schedule in ["init", "steps"] {
+            assert_eq!(repeated["scene"]["simulation"][schedule], expected["scene"]["simulation"][schedule]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn smoke_replaces_single_fixed_wall_when_animated_and_back() -> Result<()> {
+        let fire_sources = json!([
+            {"shape":"sphere","center":[0,0.2,0],"radius":0.15,"field":"density","operation":"add","value":0.9},
+            {"shape":"sphere","center":[0,0.2,0],"radius":0.15,"field":"temperature","operation":"add","value":2880},
+            {"shape":"sphere","center":[0,0.2,0],"radius":0.15,"field":"fuel","operation":"add","value":1}
+        ]);
+        let smoke_sources = json!([
+            {"shape":"sphere","center":[0,0.2,0],"radius":0.15,"field":"density","operation":"add","value":1},
+            {"shape":"sphere","center":[0,0.2,0],"radius":0.15,"field":"temperature","operation":"add","value":200}
+        ]);
+        for (boundary, sources) in [("closed", fire_sources), ("open", smoke_sources)] {
+            let request = json!({"scene":{"version":2,"geometry":{"box":{"std":"box"}},
+                "nodes":[{"type":"mesh","geometry":"box","name":"a"}]},
+                "options":{"name":"gas","boundary":boundary,"sources":sources,"collider":["a"]}});
+            let fixed_scene = evaluate("smoke", &request.to_string())?["scene"].take();
+            assert!(fixed_scene["buffers"].get("gas_collider_0_fixed_positions").is_some());
+            assert!(fixed_scene["buffers"].get("gas_fixed_page").is_some());
+            assert!(fixed_scene["buffers"].get("gas_collider_0_start").is_none());
+            let animation = json!([{"tracks":[{"path":["nodes","a","translation"],"keys":[[0,[0,0,0]],[1,[0.5,0,0]]]}]}]);
+            let mut to_animated = json!({"scene":fixed_scene.clone(),"options":request["options"]});
+            to_animated["scene"]["animation"] = animation.clone();
+            let mut fresh_animated = request.clone();
+            fresh_animated["scene"]["animation"] = animation;
+            let animated_scene = evaluate("smoke", &to_animated.to_string())?["scene"].take();
+            assert_eq!(animated_scene, evaluate("smoke", &fresh_animated.to_string())?["scene"]);
+            assert!(animated_scene["buffers"].get("gas_collider_0_fixed_positions").is_none());
+            assert!(animated_scene["buffers"].get("gas_fixed_page").is_none());
+            assert!(animated_scene["buffers"].get("gas_collider_0_start").is_some());
+            let mut back_to_fixed = json!({"scene":animated_scene,"options":request["options"]});
+            back_to_fixed["scene"].as_object_mut().unwrap().remove("animation");
+            assert_eq!(evaluate("smoke", &back_to_fixed.to_string())?["scene"], fixed_scene);
+        }
         Ok(())
     }
 

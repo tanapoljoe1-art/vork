@@ -109,6 +109,10 @@ pub(crate) fn top_level_ms(spans: &[(&str, f64)]) -> Option<f64> {
         .then(|| top.map(|(_, ms)| ms).sum())
 }
 
+pub(crate) fn spans_complete(spans: &[(&str, f64)]) -> bool {
+    spans.len() == constants::GPU_SPANS.len()
+}
+
 pub(crate) fn spans(mask: u128) -> impl Iterator<Item = &'static str> {
     constants::GPU_SPANS
         .iter()
@@ -155,9 +159,36 @@ mod tests {
                 assert_eq!(history[index], None);
                 assert!(report.iter().all(|(span, ms)| *span != name && ms.is_finite()));
                 assert_eq!(top_level_ms(&report), enclosing.then_some(4.));
+                assert_eq!(spans_complete(&report), false);
                 assert_eq!(report.iter().find(|(span, _)| *span == "path").map(|s| s.1), enclosing.then_some(4.));
             }
         }
+    }
+
+    #[test]
+    fn spans_complete_keeps_partial_stage_instrumentation_and_rejects_any_missing_span() {
+        let mut complete = ExposureSpans::default();
+        let mask = mask("forward") | mask("resolve");
+        complete.record("forward", mask, Some(1.5));
+        complete.record("resolve", mask, Some(0.5));
+        let (_, report) = complete.finish();
+        assert!(spans_complete(&report));
+        assert_eq!(top_level_ms(&report), Some(2.0));
+
+        let mut missing_top = ExposureSpans::default();
+        missing_top.record("forward", mask, None);
+        missing_top.record("resolve", mask, Some(0.5));
+        let (_, report) = missing_top.finish();
+        assert!(!spans_complete(&report));
+        assert_eq!(top_level_ms(&report), None);
+
+        let mut missing_detail = ExposureSpans::default();
+        let path_mask = super::mask("path") | super::mask("queue tail");
+        missing_detail.record("path", path_mask, Some(5.0));
+        missing_detail.record("queue tail", path_mask, None);
+        let (_, report) = missing_detail.finish();
+        assert!(!spans_complete(&report));
+        assert_eq!(top_level_ms(&report), Some(5.0));
     }
 
     #[test]
@@ -427,6 +458,7 @@ pub(crate) struct StageTotals {
     pub(crate) first_frame_ms: f64,
     pub(crate) frames_ms: f64,
     pub(crate) gpu_spans_ms: Vec<(&'static str, f64)>,
+    pub(crate) gpu_pass_complete: bool,
     pub(crate) denoise_busy_ms: f64,
     pub(crate) denoise_wait_ms: f64,
 }
@@ -469,6 +501,7 @@ pub(crate) fn stages(device: &wgpu::Device, start: std::time::Instant, end: std:
     };
     let gpu_pass_ms: serde_json::Map<_, _> = totals.gpu_spans_ms.iter()
         .filter(|(_, ms)| *ms > 0.).map(|(name, ms)| ((*name).to_owned(), (*ms).into())).collect();
+    let gpu_pass_complete = totals.gpu_pass_complete && spans_complete(&totals.gpu_spans_ms);
     (serde_json::json!({
         "version": 1,
         "wall_ms": (end - start).as_secs_f64() * 1000.,
@@ -482,6 +515,7 @@ pub(crate) fn stages(device: &wgpu::Device, start: std::time::Instant, end: std:
         "pipeline_cache_publish": coverage(publish, start, end),
         "gpu_ms": top_level_ms(&totals.gpu_spans_ms),
         "gpu_pass_ms": gpu_pass_ms,
+        "gpu_pass_complete": gpu_pass_complete,
         "denoise": {"busy_ms": totals.denoise_busy_ms, "wait_ms": totals.denoise_wait_ms},
         "encode": coverage(encode, start, end),
         "image_encode": coverage(image_encode, start, end),
@@ -506,6 +540,64 @@ mod stage_tests {
         let empty = super::coverage(Vec::new(), ms(0), ms(1));
         assert_eq!(empty["wall_ms"], 0.);
         assert!(empty["busy_ms"].as_f64().unwrap().is_sign_positive(), "empty busy time is 0, not -0: {empty}");
+    }
+
+    #[test]
+    fn stages_records_gpu_pass_completeness_from_span_coverage() -> anyhow::Result<()> {
+        let renderer = pollster::block_on(crate::Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+        ))?;
+        let t = Instant::now();
+
+        let mut partial_complete = super::ExposureSpans::default();
+        let mask = super::mask("forward") | super::mask("resolve");
+        partial_complete.record("forward", mask, Some(1.5));
+        partial_complete.record("resolve", mask, Some(0.5));
+        let (_, complete_spans) = partial_complete.finish();
+
+        let (stages, _) = super::stages(&renderer.device, t, t + Duration::from_millis(2000), super::StageTotals {
+            setup_ms: 0.,
+            first_frame_ms: 0.,
+            frames_ms: 2000.,
+            gpu_spans_ms: complete_spans.clone(),
+            gpu_pass_complete: true,
+            denoise_busy_ms: 0.,
+            denoise_wait_ms: 0.,
+        });
+        assert_eq!(stages["gpu_pass_complete"], true);
+        assert_eq!(stages["gpu_ms"], 2.0);
+        assert_eq!(stages["gpu_pass_ms"]["forward"], 1.5);
+        assert_eq!(stages["gpu_pass_ms"]["resolve"], 0.5);
+
+        let (unobserved, _) = super::stages(&renderer.device, t, t + Duration::from_millis(10), super::StageTotals {
+            setup_ms: 0.,
+            first_frame_ms: 0.,
+            frames_ms: 10.,
+            gpu_spans_ms: complete_spans,
+            gpu_pass_complete: false,
+            denoise_busy_ms: 0.,
+            denoise_wait_ms: 0.,
+        });
+        assert_eq!(unobserved["gpu_pass_complete"], false);
+
+        let mut missing_span = super::ExposureSpans::default();
+        missing_span.record("forward", mask, None);
+        missing_span.record("resolve", mask, Some(0.5));
+        let (_, incomplete_spans) = missing_span.finish();
+        let (incomplete, _) = super::stages(&renderer.device, t, t + Duration::from_millis(10), super::StageTotals {
+            setup_ms: 0.,
+            first_frame_ms: 0.,
+            frames_ms: 10.,
+            gpu_spans_ms: incomplete_spans,
+            gpu_pass_complete: true,
+            denoise_busy_ms: 0.,
+            denoise_wait_ms: 0.,
+        });
+        assert_eq!(incomplete["gpu_pass_complete"], false);
+        assert!(incomplete["gpu_ms"].is_null());
+        assert_eq!(incomplete["gpu_pass_ms"]["resolve"], 0.5);
+        Ok(())
     }
 }
 

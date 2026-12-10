@@ -12,8 +12,8 @@ export interface RenderOptions {
   gpuMemoryMiB?: number;
   /** MP4, MOV, one still .png, PNG/control directory or %06d.exr frames; several render together. */
   out: string | OutputDestination | (string | OutputDestination)[];
-  /** Still time in seconds. */
-  at?: number;
+  /** Still time in seconds, or an exact rational such as "1/24". */
+  at?: number | string;
   /** First frame index to render (inclusive, absolute; `--frame-start`). */
   frameStart?: number;
   /** Last frame index to render (inclusive, absolute; `--frame-end`). */
@@ -22,7 +22,7 @@ export interface RenderOptions {
   profile?: string;
   /** Render-call fields; scene content and animation are authored in the scene. */
   set?: { resolution?: [number, number];
-    fps?: number | string; seed?: number; samples?: number; denoise?: boolean; camera?: string };
+    fps?: number | string; seed?: number; samples?: number; denoise?: boolean | 'sequence'; camera?: string };
   /** Default color; ["all"] includes controls and declared AOVs. */
   channels?: string[];
 }

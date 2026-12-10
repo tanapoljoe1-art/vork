@@ -218,3 +218,4 @@ Upstream ignored diagnostic/performance and gallery tests retain their ignored s
   every identity participates; texture reuse still requires exact content keys.
 
 - Parallel canvas shader-image caches also share immutable RGBA8 uploads. Their namespace is separate from colour-managed paint mipmaps; cache eviction drops shared ownership without destroying another engine's image.
+- `src/external_texture.rs`, `src/paint/image_source.rs`, `src/paint/draw.rs`: removed the unused browser-`ImageBitmap` `ExternalImageUploader` / `ExternalUploadOutcome` / `external_copy_source_fits` / `pending_retry` path; `ExternalTextureRef` now distinguishes live `DeviceFrame` and `Capture` publications directly.

@@ -585,23 +585,6 @@ pub fn stroke_uv(
 /// vertices anyway.
 pub const CENTERLINE_TOLERANCE: f64 = 0.1;
 
-/// Annotate `geometry` against the centreline built by `line` when the
-/// stroke paint needs coordinates and the stream is not there yet.
-pub fn with_stroke_uv(
-    geometry: std::sync::Arc<TessellatedGeometry>,
-    node: &moda_scene::types::RawNode,
-    uniform: bool,
-    line: impl FnOnce() -> Centerline,
-) -> std::sync::Arc<TessellatedGeometry> {
-    if !needs_stroke_uv(node) || !geometry.stroke_uv.is_empty() {
-        return geometry;
-    }
-    match stroke_uv(&geometry, &line(), uniform) {
-        Some(g) => std::sync::Arc::new(g),
-        None => geometry,
-    }
-}
-
 /// Whether `node`'s top stroke reads along/across coordinates.
 pub fn needs_stroke_uv(node: &moda_scene::types::RawNode) -> bool {
     if moda_scene::paint::with_top_stroke(node, |s| s.is_some_and(|s|

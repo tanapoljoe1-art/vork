@@ -1,7 +1,5 @@
-//! Tab stops with leaders (Illustrator / InDesign Tabs panel): a paragraph's `\t` advances to its next stop, and a
-//! stop's leader fills the gap with a repeated string (`Soup ......... 6.50`). Mirrored by
-//! `utils/richtext/tabStops.ts` (same parse, same resolve, same constants), so the editor measures what the engine
-//! draws.
+//! Tab stops with leaders: a paragraph's `\t` advances to its next stop, and a
+//! stop's leader fills the gap with a repeated string (`Soup ......... 6.50`).
 //!
 //! - `\t` goes to the first stop right of the pen; past the last stop, default stops every `interval` px (36 unless
 //!   set), left-aligned without a leader.
@@ -149,8 +147,8 @@ pub struct TabFill {
     pub leader: Option<Leader>,
 }
 
-/// 4 decimals, the precision every markup length keeps (`round4` in `tabStops.ts`): a right stop at a text's width
-/// lands on the width, not a rounding past it.
+/// Round to 4 decimal places so a right stop at a text's width lands on the
+/// width rather than rounding past it.
 fn round4(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
 }
@@ -276,7 +274,7 @@ fn tokenize(value: &str) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
-/// px per absolute length unit at 72 px per inch (`LENGTH_UNIT_PX` in `markup/units.ts`).
+/// Pixels per absolute CSS length unit at 72 px per inch.
 fn unit_px(unit: &str) -> Option<f64> {
     Some(match unit {
         "" | "px" | "pt" => 1.0,

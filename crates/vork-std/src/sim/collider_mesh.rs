@@ -100,41 +100,25 @@ pub(super) fn hierarchy(triangles: &[[u32; 3]], position: impl Fn(u32) -> [f32; 
         std::array::from_fn(|axis| corners.iter().map(|p| p[axis] / 3.).sum())
     }).collect();
     let mut order: Vec<_> = (0..u32::try_from(centres.len())?).collect();
-    let mut nodes = Vec::new();
-    partition(&centres, &mut order, 0, &mut nodes);
+    let nodes = partition(&centres, &mut order);
     Ok((order, nodes))
 }
 
 // Preorder nodes store their triangle range and the first node after the subtree.
 pub(super) const LEAF_CAPACITY: usize = 8;
 
-fn partition(centres: &[[f32; 3]], order: &mut [u32], first: u32, nodes: &mut Vec<[u32; 3]>) {
-    let index = nodes.len();
-    nodes.push([first, order.len() as u32, 0]);
-    if order.len() > LEAF_CAPACITY {
-        let extent = |axis: usize| {
-            let (lo, hi) = order
-                .iter()
-                .map(|&t| centres[t as usize][axis])
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
-                    (lo.min(v), hi.max(v))
-                });
-            hi - lo
-        };
-        let axis = (0..3)
-            .max_by(|&a, &b| extent(a).total_cmp(&extent(b)))
-            .unwrap();
-        let mid = order.len() / 2;
-        order.select_nth_unstable_by(mid, |a, b| {
-            centres[*a as usize][axis]
-                .total_cmp(&centres[*b as usize][axis])
-                .then(a.cmp(b))
-        });
-        let (left, right) = order.split_at_mut(mid);
-        partition(centres, left, first, nodes);
-        partition(centres, right, first + mid as u32, nodes);
-    }
-    nodes[index][2] = nodes.len() as u32;
+fn partition(centres: &[[f32; 3]], order: &mut [u32]) -> Vec<[u32; 3]> {
+    let centre = |&t: &u32| glam::DVec3::from(centres[t as usize].map(f64::from));
+    super::bvh::preorder_bvh(
+        order,
+        LEAF_CAPACITY,
+        |slice| super::bvh::max_centre_extent_axis(slice, centre),
+        centre,
+        |&t| t as usize,
+    )
+    .into_iter()
+    .map(|n| [n.first as u32, n.count as u32, n.escape as u32])
+    .collect()
 }
 
 /// Internal nodes grouped from the leaves up. Within each dispatch every
@@ -169,7 +153,7 @@ mod tests {
         let request = serde_json::json!({
             "scene": {"version": 2, "nodes": [{"type": "mesh", "name": "wall", "geometry": "missing"}]},
             "options": {"name": "smoke", "collider": ["wall"],
-                "domain": {"origin": [0, 0, 0], "size": [1, 1, 1], "resolution": [4, 4, 4]}},
+                "domain": {"center": [0.5, 0.5, 0.5], "size": [1, 1, 1], "voxel_size": 0.25}},
         });
         let error = format!("{:#}", super::super::evaluate("smoke", &request.to_string()).unwrap_err());
         assert!(error.contains("collider wall uses unknown geometry \"missing\""), "{error}");
@@ -179,8 +163,7 @@ mod tests {
     fn refit_visits_each_triangle_once_then_unions_ready_children() {
         let centres: Vec<_> = (0..3072).map(|i| [(i % 256) as f32, 0., 0.]).collect();
         let mut order: Vec<_> = (0..centres.len() as u32).collect();
-        let mut nodes = Vec::new();
-        partition(&centres, &mut order, 0, &mut nodes);
+        let nodes = partition(&centres, &mut order);
         let mut sizes = vec![0; nodes.len()];
         let mut seen = vec![false; centres.len()];
         for (id, &[first, count, escape]) in nodes.iter().enumerate() {

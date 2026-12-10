@@ -193,9 +193,11 @@ Tap material_filter_tap(Tap t,uint index) {
     return t;
 }
 float4 material_sample(Tap t) {
-    if (!material_filtered(t)) {return material_sample_one(t);}
-    return ((material_sample_one(material_filter_tap(t,0u))+material_sample_one(material_filter_tap(t,1u)))
-           +(material_sample_one(material_filter_tap(t,2u))+material_sample_one(material_filter_tap(t,3u))))*.25;
+    let filtered=material_filtered(t);
+    let count=filtered ? 4u : 1u;
+    var sum=float4(0.);
+    [loop] for(uint i=0u;i<count;i++) sum+=material_sample_one(filtered ? material_filter_tap(t,i) : t);
+    return sum/float(count);
 }
 Tap material_tap(uint r,uint tap,MaterialUv m) {
     let w=material_records[r].tag.y+(tap-1u)*REG_MATERIAL_TAP_WORDS;
@@ -216,12 +218,18 @@ Tap material_tap(uint r,uint tap,MaterialUv m) {
 float material_value(uint r, uint word) {return material_records[r].values[word/4u][word%4u];}
 float3 material_constant_color(uint r, uint word) {return float3(material_value(r,word),material_value(r,word+1u),material_value(r,word+2u));}
 // A scalar input: its constant times the bound channel.
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
 float material_float<V:IVariant>(uint r, uint input, uint word, MaterialUv m) {
     let b=material_byte<V>(r,input);let value=material_value(r,word);
     if ((b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {return value;}
     return value*material_sample(material_tap(r,b&REG_MATERIAL_TAP_INDEX_MASK,m))[min(b>>28u,3u)];
 }
 // A colour input: its constant times the bound RGB, or one channel repeated.
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
 float3 material_color<V:IVariant>(uint r, uint input, uint word, MaterialUv m) {
     let b=material_byte<V>(r,input);let value=material_constant_color(r,word);
     if ((b&REG_MATERIAL_TAP_INDEX_MASK)==0u) {return value;}

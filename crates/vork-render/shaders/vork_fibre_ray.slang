@@ -1,10 +1,7 @@
 import loop_bound;
 import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
-import curve_geometry;
-#ifdef VORK_METAL_CURVES
-import curve_query;
-#endif
+import dielectric_scene;
 #endif
 import vork_visibility;
 import hit_geometry;
@@ -13,11 +10,36 @@ import light_connection;
 // evaluating its closure, then resume after a transmitting boundary. Material
 // evaluation runs after candidate traversal.
 import vork_constants;
+import frame;
 import vork_prelude;
 import vork_ray_alpha;
-internal extern uint shadow_ray_groups(uint index);
-internal extern RasterShadowVisibility shadow_ray_fibre_candidate(RaytracingAccelerationStructure scene,RayGeometry geometry,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,uint sample_index,uint sample_count);
-public RasterShadowVisibility fibre_ray_visibility(RaytracingAccelerationStructure scene,RayGeometry geometry,RayDesc ray,bool all_casters,uint groups,uint sample_index,uint sample_count) {
+import surface;
+import variant;
+import hit;
+import hair_lighting;
+import shadow_coverage;
+
+RasterShadowVisibility shadow_fibre_candidate<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,float2 footprint,uint sample_index) {
+    let direction=ray.Direction;
+    HitSurface surface;
+#ifdef VORK_NATIVE_CURVES
+    if (hit.barycentrics.x==-2.) {
+        DielectricHit boundary={};
+        boundary.object=hit.instance_custom_data;boundary.instance=hit.instance_index;boundary.primitive=hit.primitive_index;
+        boundary.barycentrics=hit.barycentrics;boundary.gaussian_point=ray.Origin+distance*direction;boundary.world_to_object=inverse;
+        surface=dielectric_surface<V,P,G>(geometry,boundary,direction,footprint,Lobe(0u,0.));
+        if(surface.s.discarded) return RasterShadowVisibility(float3(1.));
+    } else
+#endif
+    surface=hit_surface<Unspecialized,P,G>(geometry,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,direction,footprint);
+    if (surface.s.is_hair) {
+        if (distance>ray.TMax) {return RasterShadowVisibility(float3(1.));}
+        return RasterShadowVisibility(surface.entering ? strand_forward_at(surface.s.hair0,surface.s.hair1,surface.s.strand,surface.s.geometric,-direction) : float3(1.));
+    }
+    return shadow_candidate_transmittance<P,G,false,V>(geometry,scene,words,hit,inverse,ray,distance,footprint,sample_index);
+}
+
+public RasterShadowVisibility fibre_ray_visibility<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G geometry,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayDesc ray,bool all_casters,uint groups,float2 footprint,uint sample_index,uint sample_count) {
     var transmission=RasterShadowVisibility(float3(1.));
     // Every transmitting hit consumes at least one nonnegative float t.
     // Include a hit at the upper endpoint; the final miss consumes no trip.
@@ -28,18 +50,15 @@ public RasterShadowVisibility fibre_ray_visibility(RaytracingAccelerationStructu
         float3x4 inverse;
         float distance;
         {
-#ifdef VORK_METAL_CURVES
-            MetalCurveQuery query;
-#else
-            RayQuery<RAY_FLAG_NONE> query;
-#endif
+            SurfaceQuery query;
             query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,ray);
             let g=geometry;
             var best=ray.TMax;
             var curve_hit=RayIntersection(0u,0u,0u,float2(0.));
+            var curves=curve_crossing_state();
             for(uint trips=0u;query.Proceed();trips++) {
                 if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_FIBRE_CANDIDATE)) return RasterShadowVisibility(float3(0.));
-                if (!all_casters && !links_intersect(shadow_ray_groups(query.CandidateInstanceID()),groups)) continue;
+                if (!all_casters && !links_intersect(objects[query.CandidateInstanceID()].metadata.x,groups)) continue;
                 if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE) {
                     query.CommitNonOpaqueTriangleHit();
                     continue;
@@ -47,15 +66,11 @@ public RasterShadowVisibility fibre_ray_visibility(RaytracingAccelerationStructu
 #ifdef VORK_NATIVE_CURVES
                 RayIntersection candidate;
                 float candidate_distance;
-        if (!decode_surface_candidate(g,scene,query,REG_RAY_SHADOW,ray,candidate,candidate_distance)) continue;
+                if (!decode_surface_candidate(g,query,ray,candidate,candidate_distance)) continue;
                 if (candidate_distance < best) {
                     curve_hit=candidate;
                     best=candidate_distance;
-#ifdef VORK_METAL_CURVES
-                    query.commit_curve();
-#else
-                    query.CommitProceduralPrimitiveHit(candidate_distance);
-#endif
+                    commit_procedural_candidate(query,candidate.primitive_index,candidate.barycentrics.y,candidate_distance,curves);
                 }
 #endif
             }
@@ -67,7 +82,7 @@ public RasterShadowVisibility fibre_ray_visibility(RaytracingAccelerationStructu
             inverse=query.CommittedWorldToObject3x4();
             distance=query.CommittedRayT();
         }
-        transmission.attenuate(shadow_ray_fibre_candidate(scene,geometry,hit,inverse,ray,distance,sample_index,sample_count));
+        transmission.attenuate(shadow_fibre_candidate<P,G,V>(geometry,scene,words,hit,inverse,ray,distance,footprint,sample_index));
         if (all(transmission.diffuse==float3(0.))) {return transmission;}
         // Ray t is nonnegative. The next representable value makes strict
         // progress without a world-space epsilon or skipping another boundary.

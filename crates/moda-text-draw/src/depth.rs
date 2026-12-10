@@ -51,9 +51,6 @@ pub const SHAPE_DEPTH_MAX: f64 = 0.9_f32 as f64;
 /// this slot (335,544).
 pub const MAX_RENDER_Z: u64 = ((SHAPE_DEPTH_MAX - SHAPE_DEPTH_MIN) / DEPTH_PER_Z) as u64;
 
-/// Depth the page-stroke quad writes (exports pass strokeWidth 0, unused).
-pub const PAGE_STROKE_DEPTH: f64 = 0.99998;
-
 /// The depth of render-z `z`: [`DEPTH_PER_Z`] nearer per slot from
 /// [`SHAPE_DEPTH_MAX`]; a negative z sits at z 0. z may be fractional (text
 /// +0.5, arrowheads +0.25, inner shadows +0.5, a layer's or a copy's share of

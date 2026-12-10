@@ -849,6 +849,12 @@ impl Plan {
             track.material_targets.iter().flatten().any(|&t|self.material_bindings[t].offset==offset)
         })
     }
+    /// Sample all tracks at `request` shifted by `offset` seconds.
+    pub(crate) fn sample_all_at_offset(&self, request: &vork_time::Request, offset: f32, samples: &mut Samples) -> Result<()> {
+        let time = request.numeric()?;
+        let shifted = self.offset_request(request, offset)?;
+        self.sample_where_request(time + offset, Some(shifted.as_ref().unwrap_or(request)), samples, |_| true)
+    }
     pub(crate) fn sample_selected_nodes_request(&self, request: &vork_time::Request, time: f32, offset: f32,
         samples: &mut Samples, tracks: &NodeTracks) -> Result<()> {
         let shifted = self.offset_request(request, offset)?;

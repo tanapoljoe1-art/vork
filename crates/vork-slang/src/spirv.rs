@@ -1,3 +1,58 @@
+/// Value for a SPIR-V `SpecId`-decorated specialization constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpecConstant {
+    Bool(bool),
+    Uint(u32),
+}
+
+/// Patch `SpecId`-decorated specialization constant defaults in place, without
+/// copying the SPIR-V module. Validates every instruction before mutating.
+pub fn specialize_constants(code: &mut [u8], values: &[SpecConstant]) -> anyhow::Result<()> {
+    use ::spirv::{Decoration, Op};
+    use std::collections::HashMap;
+
+    let mut constants: HashMap<u32, SpecConstant> = HashMap::new();
+    let mut specs: Vec<(u32, usize, Op, usize)> = Vec::new();
+    for instruction in instructions(code)? {
+        let instruction = instruction?;
+        let words = instruction.bytes.len() / 4;
+        match Op::from_u32(instruction.opcode) {
+            Some(Op::Decorate) if words >= 3 && instruction.word(2) == Decoration::SpecId as u32 => {
+                anyhow::ensure!(words == 4, "malformed surface specialization decoration");
+                let id = instruction.word(3) as usize;
+                anyhow::ensure!(id < values.len(), "unknown surface capability SpecId {id}");
+                constants.insert(instruction.word(1), values[id]);
+            }
+            Some(op @ (Op::SpecConstantTrue | Op::SpecConstantFalse | Op::SpecConstant)) => {
+                anyhow::ensure!(words >= 3, "malformed surface specialization constant");
+                specs.push((instruction.word(2), instruction.offset, op, words));
+            }
+            _ => {}
+        }
+    }
+    let mut patches: Vec<(usize, u32)> = Vec::new();
+    for (result_id, offset, op, words) in specs {
+        if let Some(&value) = constants.get(&result_id) {
+            match (op, value) {
+                (Op::SpecConstantTrue | Op::SpecConstantFalse, SpecConstant::Bool(value)) => {
+                    anyhow::ensure!(words == 3, "malformed boolean surface capability");
+                    let patched = if value { Op::SpecConstantTrue } else { Op::SpecConstantFalse } as u32;
+                    patches.push((offset, (3 << 16) | patched));
+                }
+                (Op::SpecConstant, SpecConstant::Uint(value)) => {
+                    anyhow::ensure!(words == 4, "surface capability must be a 32-bit scalar");
+                    patches.push((offset + 12, value));
+                }
+                _ => anyhow::bail!("surface capability type differs from its shipped declaration"),
+            }
+        }
+    }
+    for (offset, value) in patches {
+        code[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(())
+}
+
 /// Outlining bounds Slang's optimization graph; the device compiler still needs
 /// freedom to inline large closure returns rather than spill them at each hit.
 /// SPIR-V Function Control's DontInline bit is a performance hint, not semantics.
@@ -332,6 +387,18 @@ mod tests {
         assert_eq!(check(false, false).unwrap(), 1);
         assert!(check(true, false).is_err());
         assert!(check(false, true).is_err());
+        // UGreaterThanEqual(counter, limit) branching to merge on true and latch on false
+        // is the exact negation of ULessThan(counter, limit).
+        let ge_guard = check_query_loop_bounds(&encode(&[
+            (TypeInt, &[1, 32, 0]), (Constant, &[1, 3, 0]), (Constant, &[1, 4, 1]),
+            (Function, &[80, 5, 0, 81]), (Label, &[10]), (Branch, &[11]),
+            (Label, &[11]), (Phi, &[1, 20, 3, 10, 24, 14]), (LoopMerge, &[15, 14, 0]), (Branch, &[16]),
+            (Label, &[16]), (RayQueryProceedKHR, &[2, 21, 40]), (BranchConditional, &[21, 12, 15]),
+            (Label, &[12]), (UGreaterThanEqual, &[2, 22, 20, 41]), (BranchConditional, &[22, 15, 14]),
+            (Label, &[14]), (IAdd, &[1, 24, 20, 4]), (Branch, &[11]),
+            (Label, &[15]), (Return, &[]), (FunctionEnd, &[]),
+        ]));
+        assert_eq!(ge_guard.unwrap(), 1);
     }
 
     #[test]
@@ -357,6 +424,25 @@ mod tests {
         assert_eq!(check(32,0,1,INotEqual,ShiftRightLogical).unwrap(),1);
         assert_eq!(check(32,0,2,UGreaterThan,UDiv).unwrap(),1);
         assert!(check(32,0,1,UGreaterThan,UDiv).is_err());
+    }
+
+    #[test]
+    fn selected_guard_requires_the_counter_bound_on_the_back_edge() {
+        use ::spirv::Op::*;
+        let check = |fallback| {
+            check_engine_loop_bounds(&encode(&[
+                (EntryPoint,&[5,5,0x6e69616d,0]), (TypeInt,&[1,32,0]), (TypeBool,&[2]),
+                (Constant,&[1,3,0]), (Constant,&[1,4,1]), (Constant,&[1,6,8]),
+                (fallback,&[2,7]), (Function,&[80,5,0,81]), (Label,&[10]), (Branch,&[11]),
+                (Label,&[11]), (Phi,&[1,20,3,10,24,14]), (LoopMerge,&[15,14,0]),
+                (Branch,&[12]), (Label,&[12]), (ULessThan,&[2,22,20,6]),
+                (INotEqual,&[2,25,20,4]), (Select,&[2,23,22,25,7]),
+                (BranchConditional,&[23,14,15]), (Label,&[14]), (IAdd,&[1,24,20,4]),
+                (Branch,&[11]), (Label,&[15]), (Return,&[]), (FunctionEnd,&[]),
+            ]))
+        };
+        assert_eq!(check(ConstantFalse).unwrap(), 1);
+        assert!(check(ConstantTrue).is_err());
     }
 
     #[test]
@@ -552,5 +638,56 @@ mod tests {
             assert!(allow_driver_inlining(&mut code).is_err());
             assert_eq!(code, original);
         }
+        for tail in [
+            &[0][..],
+            &[(4 << 16) | 61, 1],
+            &[(3 << 16) | 71, 2, 1],
+            &[(1 << 16) | 48],
+        ] {
+            let original = module(tail);
+            let mut code = original.clone();
+            assert!(specialize_constants(&mut code, &[SpecConstant::Bool(true)]).is_err());
+            assert_eq!(code, original);
+        }
+    }
+
+    #[test]
+    fn specialize_constants_patches_in_place_and_rejects_mismatches() {
+        use ::spirv::{Decoration, Op::*};
+
+        let original = encode(&[
+            (Decorate, &[2, Decoration::SpecId as u32, 0]),
+            (Decorate, &[3, Decoration::SpecId as u32, 1]),
+            (SpecConstantFalse, &[1, 2]),
+            (SpecConstant, &[4, 3, 7]),
+        ]);
+        let mut code = original.clone();
+        specialize_constants(
+            &mut code,
+            &[super::SpecConstant::Bool(true), super::SpecConstant::Uint(0x12345678)],
+        )
+        .unwrap();
+        let expected = encode(&[
+            (Decorate, &[2, Decoration::SpecId as u32, 0]),
+            (Decorate, &[3, Decoration::SpecId as u32, 1]),
+            (SpecConstantTrue, &[1, 2]),
+            (SpecConstant, &[4, 3, 0x12345678]),
+        ]);
+        assert_eq!(code, expected);
+
+        // Type mismatch and unknown SpecId fail without mutating the module.
+        let mut mismatch = original.clone();
+        assert!(
+            specialize_constants(
+                &mut mismatch,
+                &[super::SpecConstant::Uint(1), super::SpecConstant::Uint(2)],
+            )
+            .is_err()
+        );
+        assert_eq!(mismatch, original);
+
+        let mut missing = original.clone();
+        assert!(specialize_constants(&mut missing, &[super::SpecConstant::Bool(true)]).is_err());
+        assert_eq!(missing, original);
     }
 }

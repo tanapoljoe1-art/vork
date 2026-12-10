@@ -788,34 +788,6 @@ fn a_blend_with_fewer_than_two_objects_draws_nothing() {
 }
 
 #[test]
-fn blend_steps_json_round_trips() {
-    let sq = |x: f64| {
-        json!([{"type": "move", "x": x, "y": 0}, {"type": "line", "x": x + 10.0, "y": 0},
-               {"type": "line", "x": x + 10.0, "y": 10}, {"type": "line", "x": x, "y": 10}])
-    };
-    let req = json!({
-        "sources": [
-            {"points": sq(0.0), "closed": true, "fills": [{"id": "f", "paint": {"type": "solid", "color": "#000000"}}], "opacity": 0.5},
-            {"points": sq(100.0), "closed": true, "fills": [{"id": "f", "paint": {"type": "solid", "color": "#ffffff"}}]},
-        ],
-        "options": {"spacing": "steps", "steps": 1},
-    });
-    let reply: Value = crate::value::from_str(&blend_steps_json(&req.to_string())).unwrap();
-    assert_eq!(reply["status"], "ok");
-    let step = &reply["steps"][0];
-    assert_eq!(step["pair"], 0);
-    assert_eq!(step["t"], 0.5);
-    assert_eq!(step["opacity"], 0.75);
-    assert_eq!(
-        step["points"][0],
-        json!({"type": "move", "x": 50.0, "y": 0.0})
-    );
-    assert_eq!(step["fills"][0]["paint"]["color"], "rgba(128, 128, 128, 1)");
-    let bad: Value = crate::value::from_str(&blend_steps_json(r#"{"sources": []}"#)).unwrap();
-    assert_eq!(bad["code"], "too_few_sources");
-}
-
-#[test]
 fn unrounded_path_absolute_points_match_the_rounder() {
     let scene = scene_with(
         json!([
@@ -849,23 +821,32 @@ fn unrounded_path_absolute_points_match_the_rounder() {
 fn a_blend_of_a_many_anchor_outline_is_linear_in_its_anchors() {
     // Matching anchors scanned every taken fraction per cut: 16k anchors took 2.8 s in release (a minute in a debug
     // build), 100k about two minutes (docs/qa/robustness.md). Now it is about linear.
-    let ring = |n: usize, cx: f64| -> Value {
-        let pts: Vec<Value> = (0..n)
+    let ring = |n: usize, cx: f64| -> Shape {
+        let pts: Vec<BlendPathPoint> = (0..n)
             .map(|i| {
                 let a = i as f64 / n as f64 * std::f64::consts::TAU;
-                json!({"type": if i == 0 { "move" } else { "line" }, "x": cx + 10.0 * a.cos(), "y": 10.0 * a.sin()})
+                let (x, y) = (cx + 10.0 * a.cos(), 10.0 * a.sin());
+                if i == 0 {
+                    BlendPathPoint::Move { x, y }
+                } else {
+                    BlendPathPoint::Line { x, y }
+                }
             })
             .collect();
-        Value::Array(pts)
+        Shape::from_points(&pts, true)
     };
-    let req = json!({
-        "sources": [{"points": ring(16_000, 0.0), "closed": true}, {"points": ring(4, 100.0), "closed": true}],
-        "options": {"spacing": "steps", "steps": 2},
-    });
+    let empty = crate::types::JsonMap::new();
+    let sources = vec![
+        BlendSource::new(ring(16_000, 0.0), &empty),
+        BlendSource::new(ring(4, 100.0), &empty),
+    ];
+    let opts = BlendOptions {
+        spacing: Spacing::Steps(2),
+        ..BlendOptions::default()
+    };
     let started = std::time::Instant::now();
-    let reply: Value = crate::value::from_str(&blend_steps_json(&req.to_string())).unwrap();
-    assert_eq!(reply["status"], "ok");
-    assert_eq!(reply["steps"].as_array().unwrap().len(), 2);
+    let steps = blend_steps(&sources, None, &opts);
+    assert_eq!(steps.len(), 2);
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
 

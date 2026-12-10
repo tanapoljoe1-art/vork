@@ -1,13 +1,4 @@
-// layer-blur-composite — (native-only; hand-authored, NOT extracted
-// from the TS renderer, which has no layer-blur implementation).
-//
-// THIS FILE IS THE CANONICAL SOURCE. The extractor
-// (tools/extract-wgsl/extractor.ts §8c) copies it verbatim into
-// crates/moda-shaders/wgsl/ and writes its manifest entry, so the drift CI
-// gate covers it like every extracted module — edit HERE, then re-run
-// `npx tsx native-renderer/tools/extract-wgsl/extract.ts`. (Precedent:
-// distortPatch.ts — the extractor is the drift-gated seam where native
-// shader source deliberately diverges from the TS renderer.)
+// layer-blur-composite — hand-authored layer-blur composite pass.
 //
 // Draws one blurred-capture quad in the main scene pass at the diverted
 // node's z. The quad is positioned in CANVAS space (rect = the padded capture
@@ -18,6 +9,8 @@
 // shape-solid). The capture is premultiplied; the pipeline blend is
 // (one, one-minus-src-alpha). Depth is the precomputed linear depth for the
 // node's z (depth::linear_depth), depth-write OFF (transparent phase).
+
+// #include "quad-position.wgsl"
 
 struct LayerBlurCompositeUniforms {
   // Canvas-space capture rect [x, y, w, h].
@@ -75,15 +68,7 @@ struct VSOut {
 
 fn compositeVertex(vid: u32, item: LayerBlurCompositeUniforms, record: u32) -> VSOut {
   // Two triangles forming a unit quad in [0,1] (same winding as shape-solid).
-  var corner: vec2<f32>;
-  switch (vid) {
-    case 0u: { corner = vec2<f32>(0.0, 0.0); }
-    case 1u: { corner = vec2<f32>(1.0, 0.0); }
-    case 2u: { corner = vec2<f32>(0.0, 1.0); }
-    case 3u: { corner = vec2<f32>(0.0, 1.0); }
-    case 4u: { corner = vec2<f32>(1.0, 0.0); }
-    default: { corner = vec2<f32>(1.0, 1.0); }
-  }
+  let corner = getUnitQuadPosition(vid);
   var world = item.rect.xy + corner * item.rect.zw;
   var uv = corner;
   // Adjacent cores share a rasterized edge. Samples on that edge belong

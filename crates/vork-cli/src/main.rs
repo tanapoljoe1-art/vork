@@ -48,7 +48,14 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Take {
+    /// Read committed simulation events as JSON Lines.
+    Events { file: PathBuf, #[arg(long)] generation: String, #[arg(long)] solver: String },
     /// Export a take as Alembic geometry and OpenVDB fields.
+    ///
+    /// Supports triangle, point, implicit-field and sparse-volume outputs.
+    /// Refuses archives containing instance outputs (rigid bodies or
+    /// counted-particle instances) or curve outputs; play those from the
+    /// native .vtake archive.
     Export { file: PathBuf, #[arg(long)] output: PathBuf },
     /// Publish evaluated simulation outputs over the scene clock.
     Publish {
@@ -133,6 +140,12 @@ enum Command {
         fetch: bool,
         #[arg(long)]
         require_pair: bool,
+        #[arg(long, hide = true, conflicts_with_all = ["require_pair", "fetch", "print_key", "donor"])]
+        prefer_archive: bool,
+        #[arg(long, hide = true, conflicts_with_all = ["require_pair", "fetch", "prefer_archive", "donor"])]
+        print_key: bool,
+        #[arg(long, hide = true, conflicts_with_all = ["require_pair", "fetch", "prefer_archive", "print_key"])]
+        donor: bool,
         #[arg(long, hide = true)]
         gpu_memory_mib: Option<std::num::NonZeroU32>,
         #[arg(long)]
@@ -148,17 +161,19 @@ enum Command {
         receipt: Option<PathBuf>,
         #[arg(long, requires = "receipt")]
         target: Option<String>,
-        #[arg(long, conflicts_with_all = ["receipt", "target"])]
+        #[arg(long, conflicts_with_all = ["receipt", "target", "portable"])]
         capture: bool,
+        #[arg(long, conflicts_with_all = ["receipt", "target", "capture"])]
+        portable: bool,
     },
     /// Standard-library JSON fragments.
     Std(std_command::Args),
     /// Add a fixed-tick simulation to a scene.
     Sim {
         builder: String,
-        /// The whole request as inline JSON, a file path, or - for stdin. Its scene field is a JSON object.
+        /// The whole request as inline JSON, a file path (relative resource paths resolve against its folder), or - for stdin (relative resource paths resolve against the current folder). Its scene field is a JSON object.
         argument: String,
-        /// Write the {result, scene} reply and any buffer sidecars beside it. Save scene as its own JSON file in the same directory to render.
+        /// Write the {result, scene} reply with paths rebased once relative to FILE's folder and any buffer sidecars beside it. Save scene as its own JSON file in the same directory to render.
         #[arg(long)]
         output: Option<PathBuf>,
         #[arg(long, hide = true, conflicts_with = "output")]
@@ -308,6 +323,11 @@ fn render_channels(outputs: Vec<String>, out: &[vork_scene::v2::OutputDestinatio
         .map_err(|e| anyhow::anyhow!(e).context(vork_render::failure::FailureKind::Usage))
 }
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if let Err(error) = protect_standard_handles() {
+        let _ = writeln!(std::io::stderr(), "Could not configure standard handle inheritance: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
     #[cfg(target_os = "linux")]
     raise_file_descriptor_limit();
     if update_notice::worker_entry() { return std::process::ExitCode::SUCCESS; }
@@ -329,7 +349,7 @@ fn main() -> std::process::ExitCode {
         Err(error) => {
             let _ = writeln!(std::io::stderr(), "Error: {}", output::diagnostic(&error));
             if error.is::<vork_render::failure::GpuLost>() { vork_render::shot::exit_gpu_lost(); }
-            if vork_render::failure::suggests_setup(&error) { let _ = writeln!(std::io::stderr(), "Run `vork setup` for this machine’s GPU and tools report."); }
+            if !error.is::<ask::AskDiagnostic>() && vork_render::failure::suggests_setup(&error) { let _ = writeln!(std::io::stderr(), "Run `vork setup` for this machine’s GPU and tools report."); }
             std::process::ExitCode::from(vork_render::failure::exit_code(&error))
         }
     }
@@ -402,7 +422,9 @@ fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>, gpu_me
         return;
     }
     let Ok(binary) = env::current_exe().and_then(|path| path.canonicalize()) else { return; };
-    if vork_render::disk_cache::cloud_seed_base().is_none() && !binary.parent().is_some_and(|root| root.join("shaders/pipeline-seeds").is_dir() || root.join("shaders/pipeline-seed-index.json").is_file()) {
+    if !(fetch && vork_render::disk_cache::cloud_seed_base().is_some())
+        && !vork_render::disk_cache::has_local_pipeline_seed(&binary)
+    {
         return;
     }
     // Probe with the same adapter selection and writable-cache view as the
@@ -412,7 +434,12 @@ fn prefer_packaged_pipeline_cache(gpu: Option<vork_render::GpuSelection>, gpu_me
     probe.arg("probe-pipeline-seeds").stdin(Stdio::null()).stdout(Stdio::null());
     if let Some(gpu) = gpu { probe.args(["--gpu", &gpu.to_string()]); }
     if let Some(mib) = gpu_memory_mib { probe.arg("--gpu-memory-mib").arg(mib.to_string()); }
-    if fetch { probe.arg("--fetch"); }
+    if fetch {
+        // Setup can warm missing stages from a partial donor.
+        probe.arg("--fetch");
+    } else {
+        probe.arg("--prefer-archive");
+    }
     let mut run = || match probe.output() {
         Ok(result) if result.status.success() => {
             let _ = write!(std::io::stderr(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -468,6 +495,200 @@ fn raise_file_descriptor_limit() {
     }
 }
 
+#[cfg(windows)]
+fn protect_standard_handles() -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        GetHandleInformation, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+
+    // std::process::Command duplicates the streams it explicitly passes to a
+    // child (including Stdio::inherit) as temporary inheritable handles, then
+    // calls CreateProcessW with bInheritHandles = TRUE. Clear HANDLE_FLAG_INHERIT
+    // on our own standard handles so redirected or detached children (such as
+    // continue-shader-setup and the background update worker) never inherit
+    // caller pipes or redirected files.
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        if handle.is_null() {
+            continue;
+        }
+        let mut flags = 0;
+        if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
+            continue;
+        }
+        if (flags & HANDLE_FLAG_INHERIT) != 0
+            && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod windows_handle_tests {
+    use std::{
+        fs::{File, OpenOptions},
+        io::{Read, Write},
+        os::windows::fs::OpenOptionsExt,
+        path::Path,
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+
+    const ROLE: &str = "VORK_TEST_WINDOWS_STDIO_ROLE";
+    const LOG: &str = "VORK_TEST_WINDOWS_STDIO_LOG";
+    const DONE: &str = "VORK_TEST_WINDOWS_STDIO_DONE";
+
+    fn run_role(test_name: &str) -> std::io::Result<bool> {
+        match std::env::var(ROLE).as_deref() {
+            Ok("inherited") => {
+                println!("inherited-stdout");
+                eprintln!("inherited-stderr");
+                Ok(true)
+            }
+            Ok("descendant") => {
+                // Stay alive until the parent closes or writes to stdin.
+                let mut byte = [0u8; 1];
+                let _ = std::io::stdin().read(&mut byte);
+                if let Some(done) = std::env::var_os(DONE) {
+                    let _ = std::fs::write(done, b"done");
+                }
+                Ok(true)
+            }
+            Ok("intermediate") => {
+                super::protect_standard_handles()?;
+                // Explicit and default Stdio::inherit children must still reach caller stdio.
+                let status = Command::new(std::env::current_exe()?)
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(ROLE, "inherited")
+                    .status()?;
+                assert!(status.success(), "inherited child failed: {status}");
+
+                let log_path = std::env::var_os(LOG).expect("missing descendant log path");
+                let log = OpenOptions::new().create(true).append(true).open(log_path)?;
+                // Redirected detached descendant like continue-shader-setup.
+                Command::new(std::env::current_exe()?)
+                    .args(["--exact", test_name, "--nocapture"])
+                    .env(ROLE, "descendant")
+                    .stdin(Stdio::inherit())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    .spawn()?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn wait_for_file(path: &Path, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    #[test]
+    fn redirected_descendant_releases_caller_pipes() -> std::io::Result<()> {
+        const TEST: &str = "windows_handle_tests::redirected_descendant_releases_caller_pipes";
+        if run_role(TEST)? {
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("child.log");
+        let done_path = dir.path().join("descendant.done");
+        let mut intermediate = Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ROLE, "intermediate")
+            .env(LOG, &log_path)
+            .env(DONE, &done_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut input = intermediate.stdin.take().unwrap();
+        assert!(intermediate.wait()?.success());
+
+        let (send, receive) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = send.send(intermediate.wait_with_output());
+        });
+        let output = receive.recv_timeout(Duration::from_secs(5));
+        let descendant_alive = !done_path.exists();
+        let release = input.write_all(b"x");
+        drop(input);
+        reader.join().unwrap();
+        let _ = wait_for_file(&done_path, Duration::from_secs(5));
+
+        let output = output.expect("redirected descendant held a caller output pipe open")?;
+        assert!(descendant_alive, "descendant exited before pipe EOF check");
+        release?;
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("inherited-stdout"),
+            "inherited child stdout was lost: {:?}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("inherited-stderr"),
+            "inherited child stderr was lost: {:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn redirected_descendant_releases_caller_output_files() -> std::io::Result<()> {
+        const TEST: &str = "windows_handle_tests::redirected_descendant_releases_caller_output_files";
+        if run_role(TEST)? {
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        let stdout_path = dir.path().join("caller-stdout.log");
+        let stderr_path = dir.path().join("caller-stderr.log");
+        let log_path = dir.path().join("child.log");
+        let done_path = dir.path().join("descendant.done");
+
+        let stdout_file = File::create(&stdout_path)?;
+        let stderr_file = File::create(&stderr_path)?;
+        let mut intermediate = Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST, "--nocapture"])
+            .env(ROLE, "intermediate")
+            .env(LOG, &log_path)
+            .env(DONE, &done_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .spawn()?;
+        let mut input = intermediate.stdin.take().unwrap();
+        assert!(intermediate.wait()?.success());
+
+        // Exclusive open fails with ERROR_SHARING_VIOLATION if the live descendant
+        // inherited either caller output file handle.
+        let descendant_alive = !done_path.exists();
+        let stdout_exclusive = OpenOptions::new().write(true).share_mode(0).open(&stdout_path);
+        let stderr_exclusive = OpenOptions::new().write(true).share_mode(0).open(&stderr_path);
+        let release = input.write_all(b"x");
+        drop(input);
+        let _ = wait_for_file(&done_path, Duration::from_secs(5));
+
+        assert!(descendant_alive, "descendant exited before file handle check");
+        stdout_exclusive.expect("redirected descendant held caller stdout file handle open");
+        stderr_exclusive.expect("redirected descendant held caller stderr file handle open");
+        release?;
+        assert!(std::fs::read_to_string(&stdout_path)?.contains("inherited-stdout"));
+        assert!(std::fs::read_to_string(&stderr_path)?.contains("inherited-stderr"));
+        Ok(())
+    }
+}
+
 impl Command {
     fn checks_tools_only(&self) -> bool {
         matches!(self, Self::Setup { skip_warmup: true, .. })
@@ -480,6 +701,20 @@ fn setup_worker_checks_tools_only_when_warmup_is_skipped() {
         let args = Args::try_parse_from(["vork", "setup", "--warmup-worker"].into_iter().chain(extra)).unwrap();
         assert_eq!(args.command.checks_tools_only(), checks_only);
     }
+}
+
+#[test]
+fn release_cache_inputs_portable_flag_and_payload() {
+    let args = Args::try_parse_from(["vork", "release-cache-inputs", "--portable"]).unwrap();
+    assert!(matches!(args.command, Command::ReleaseCacheInputs { portable: true, capture: false, receipt: None, target: None }));
+    assert!(Args::try_parse_from(["vork", "release-cache-inputs", "--portable", "--capture"]).is_err());
+    let payload = vork_render::disk_cache::portable_cache_inputs();
+    let portable = payload["portable"].as_str().expect("portable string");
+    assert!(portable.starts_with("vork-portable-catalogue-v1/") && portable.ends_with('/'));
+    let hex = &portable["vork-portable-catalogue-v1/".len()..portable.len() - 1];
+    assert_eq!(hex.len(), 64);
+    assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(payload["native_protocol"].as_str(), Some("v2"));
 }
 
 fn run() -> Result<()> {
@@ -525,13 +760,37 @@ fn run() -> Result<()> {
     };
     if let Some(mib) = gpu_memory_mib { vork_render::set_gpu_memory_budget(mib); }
     #[cfg(target_os = "linux")]
-    if let Command::ProbePipelineSeeds { gpu, require_pair, fetch, .. } = command {
+    if let Command::ProbePipelineSeeds { gpu, require_pair, prefer_archive, print_key, donor, fetch, .. } = command {
         if let Some(gpu) = gpu { vork_render::select_gpu(gpu); }
+        if print_key {
+            return match vork_render::Renderer::pipeline_cache_key()? {
+                Some(key) => {
+                    output!("{key}");
+                    Ok(())
+                }
+                None => std::process::exit(NO_PACKAGED_PIPELINE_CACHE),
+            };
+        }
+        if donor {
+            if gpu.or_else(|| vork_render::selected_gpu().ok().flatten()) != Some(vork_render::GpuSelection::Cpu) {
+                gpu_diagnostics::retry_with_egl()?;
+                prefer_packaged_pipeline_cache(gpu, gpu_memory_mib, false, setup_restarted);
+            }
+            return if vork_render::Renderer::probe_donor_pipeline_cache()? {
+                Ok(())
+            } else {
+                std::process::exit(NO_PACKAGED_PIPELINE_CACHE);
+            };
+        }
         let mut downloaded = None;
         let prepare = |key: &str, dir: &std::path::Path| {
             downloaded = setup_seed::prepare(key, dir);
         };
-        return match vork_render::Renderer::probe_packaged_pipeline_seeds(require_pair, fetch.then_some(prepare))? {
+        use vork_render::PipelineSeedProbe;
+        let probe = if require_pair { PipelineSeedProbe::ReleasePair }
+            else if prefer_archive { PipelineSeedProbe::DriverCacheMode }
+            else { PipelineSeedProbe::Available };
+        return match vork_render::Renderer::probe_packaged_pipeline_seeds(probe, fetch.then_some(prepare))? {
             Some(admission) => {
                 use vork_render::PipelineSeedAdmission::*;
                 let reason = match admission {
@@ -562,7 +821,7 @@ fn run() -> Result<()> {
             && gpu.or_else(|| vork_render::selected_gpu().ok().flatten()) != Some(vork_render::GpuSelection::Cpu)
         {
             let setup = matches!(command, Command::Setup { .. });
-            gpu_diagnostics::retry_with_egl(setup)?;
+            gpu_diagnostics::retry_with_egl()?;
             if !command.checks_tools_only() {
                 prefer_packaged_pipeline_cache(gpu, gpu_memory_mib, setup, setup_restarted);
             }
@@ -574,6 +833,13 @@ fn run() -> Result<()> {
     result
 }
 fn run_command(command: Command, entry: std::time::SystemTime, start: std::time::Instant) -> Result<()> {
+    if let Command::Take { command: Take::Events { file, generation, solver } } = &command {
+        let archive = vork_take::Reader::open(file, generation)?;
+        for row in archive.events(solver)? {
+            output!("{}", serde_json::to_string(&row?)?);
+        }
+        return Ok(());
+    }
     if let Command::ContinueShaderSetup { cache, gpu } = &command {
         if let Some(index) = gpu { vork_render::select_gpu(*index); }
         return setup::continue_catalogue(cache);
@@ -586,7 +852,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         prefer_packaged_pipeline_cache(None, None, false, false);
         vork_take::Writer::check_destination(output)?;
         let result = vork_render::Renderer::new()?.publish_take_with_ticks(scene, output, *ticks)?;
-        output!("{}", serde_json::to_value(result)?);
+        crate::output::json(&result)?;
         return Ok(());
     }
     if let Command::Skills(args) = &command {
@@ -610,9 +876,13 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         let [raster, path] = settings;
         return vork_render::Renderer::prepare_release_shaders(scenes, &[raster?, path?]);
     }
-    if let Command::ReleaseCacheInputs { capture, receipt, target } = &command {
+    if let Command::ReleaseCacheInputs { capture, portable, receipt, target } = &command {
         if *capture {
             output!("{}", vork_render::disk_cache::capture_release_capabilities()?);
+            return Ok(());
+        }
+        if *portable {
+            output!("{}", vork_render::disk_cache::portable_cache_inputs());
             return Ok(());
         }
         let (path, target) = receipt.as_deref().zip(target.as_deref())
@@ -661,7 +931,7 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         }
         let progress = progress::Monitor::start(vork_slang::progress::Phase::Setup("opening GPU and checking tools"));
         setup::stage("opening GPU")?;
-        let _creation_events = supervise::events(false)?;
+        let _creation_events = supervise::events(std::env::var_os("VORK_SETUP_CREATION_EVENTS").is_some())?;
         #[cfg(any(target_os = "macos", windows))]
         let prepare_seed: Option<fn(&str, &std::path::Path)> = Some(|key, dir| { setup_seed::prepare(key, dir); });
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -728,22 +998,102 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         return args.run();
     }
     if let Command::Sim { builder, argument, output, inline } = &command {
-        let response = std_command::evaluate_argument("sim", builder, argument, |input| {
-            vork_std::sim::evaluate(builder, input)
-        }).map_err(vork_render::failure::scene)?;
-        if builder == "rigid" {
-            vork_render::validate_rigid_builder(&response, &std::env::current_dir()?)
-                .map_err(vork_render::failure::scene)?;
+        let cwd = std::env::current_dir()?;
+        let (mut request, argument_file) =
+            std_command::evaluate_argument_with_path("sim", builder, argument, |input| {
+                vork_std::sim::parse_request(builder, input)
+            })
+            .map_err(vork_render::failure::scene)?;
+        let source_base = scene_writer::source_base(&cwd, argument_file.as_deref())
+            .map_err(vork_render::failure::scene)?;
+        if argument_file.is_none()
+            && let Some(path) = output.as_deref()
+        {
+            scene_writer::check_piped_base_ambiguity(
+                &mut request.scene,
+                &cwd,
+                path,
+                "Stdin (-) and inline JSON resolve relative paths against the current directory. If this scene came from an earlier --output reply, pass a request file inside its folder, run from that folder, or chain stdout replies without --output until the final step; otherwise fix the missing path relative to the current directory.",
+            )
+            .map_err(vork_render::failure::scene)?;
         }
-        std_command::write_builder(response, output.as_deref(), *inline, true)?;
+        let mut staged = vork_std::sim::evaluate_parsed(builder, request, &source_base)
+            .map_err(vork_render::failure::scene)?;
+        if *inline {
+            let mut response = staged.into_inline();
+            vork_render::validate_sim_builder(builder, &response, &source_base)
+                .map_err(vork_render::failure::scene)?;
+            scene_writer::relocate_to_cwd(
+                response.get_mut("scene").expect("simulation builder reply"),
+                &source_base,
+                &cwd,
+            )
+            .map_err(vork_render::failure::scene)?;
+            std_command::write_builder(response, output.as_deref(), true, true)?;
+        } else {
+            let mut packed_counts = std::collections::BTreeMap::new();
+            let mut staged_words = std::collections::BTreeMap::new();
+            for (name, buffer) in &mut staged.buffers {
+                let row_bytes = buffer.row_bytes();
+                let (count, words) = buffer
+                    .pack_words()
+                    .with_context(|| format!("buffer scene.buffers.{name}"))
+                    .context(vork_render::failure::FailureKind::BufferValue)
+                    .map_err(vork_render::failure::scene)?;
+                let words = std::sync::Arc::new(words);
+                // Free the wider f64/u64 builder rows immediately for buffers that
+                // will be written to binary sidecars, keeping peak RAM minimal at 1M+.
+                if row_bytes >= vork_limits::MIN_SCENE_BUFFER_SIDECAR_BYTES {
+                    buffer.rows = None;
+                }
+                packed_counts.insert(name.clone(), (count, row_bytes, words.clone()));
+                staged_words.insert(name.clone(), words);
+            }
+            vork_render::validate_sim_builder_staged(
+                builder,
+                &staged.response,
+                &staged_words,
+                &source_base,
+            )
+            .map_err(vork_render::failure::scene)?;
+            drop(staged_words);
+            let bytes = scene_writer::write_sim(
+                staged,
+                packed_counts,
+                output.as_deref(),
+                &source_base,
+            )
+            .map_err(vork_render::failure::scene)?;
+            if let Some(bytes) = bytes {
+                output!("{}", std::str::from_utf8(&bytes)?);
+            }
+        }
         return Ok(());
     }
     if let Command::WriteScene { argument, output, base_dir } = &command {
-        let scene = std_command::evaluate_argument("write-scene", "", argument, |input| {
-            Ok(serde_json::from_str(input)?)
-        }).map_err(vork_render::failure::scene)?;
-        let base = base_dir.as_deref().unwrap_or(std::path::Path::new("."));
-        scene_writer::write(scene, Some(output), &std::path::absolute(base)?, false)
+        let (mut scene, argument_file) =
+            std_command::evaluate_argument_with_path("write-scene", "", argument, |input| {
+                Ok(serde_json::from_str(input)?)
+            })
+            .map_err(vork_render::failure::scene)?;
+        let base = if let Some(base_dir) = base_dir.as_deref() {
+            std::path::absolute(base_dir)?
+        } else {
+            let cwd = std::env::current_dir()?;
+            let source_base = scene_writer::source_base(&cwd, argument_file.as_deref())
+                .map_err(vork_render::failure::scene)?;
+            if argument_file.is_none() {
+                scene_writer::check_piped_base_ambiguity(
+                    &mut scene,
+                    &cwd,
+                    output,
+                    "Stdin (-) and inline JSON resolve relative paths against the current directory unless --base-dir is set. Pass --base-dir <DIR> or a scene file path in that directory, or fix the missing path relative to the current directory.",
+                )
+                .map_err(vork_render::failure::scene)?;
+            }
+            source_base
+        };
+        scene_writer::write(scene, Some(output), &base, false)
             .map_err(vork_render::failure::scene)?;
         return Ok(());
     }
@@ -843,12 +1193,10 @@ fn run_command(command: Command, entry: std::time::SystemTime, start: std::time:
         }
     }
     // These warnings already carry their complete guidance in one visible line.
-    let warnings: Vec<_> = report["warnings"].as_array().into_iter().flatten()
-        .filter(|warning| warning["code"].as_str().is_none_or(vork_render::warning_in_summary))
-        .collect();
-    if !warnings.is_empty() {
-        let _ = writeln!(std::io::stderr(), "\nWARNING: {} RENDER WARNING(S): {}. Review the detailed warnings above and in render metadata before accepting this render.",
-            warnings.len(), warnings.iter().filter_map(|warning| warning["code"].as_str()).collect::<Vec<_>>().join(", "));
+    if let Some(summary) = vork_render::warning_summary_line(
+        report["warnings"].as_array().map_or(&[][..], Vec::as_slice),
+    ) {
+        let _ = writeln!(std::io::stderr(), "\n{summary}");
     }
     if let Some(line) = interruption_line(report, &out.iter().map(|d|d.file.clone()).collect::<Vec<_>>()) { let _ = writeln!(std::io::stderr(), "{line}"); }
     // Shot::render has joined file writers, finished muxing and written reports.
@@ -1098,6 +1446,17 @@ mod help_tests {
         let Command::Setup { gpu, .. } = Args::try_parse_from(["vork", "setup", "--gpu", "3"]).unwrap().command else { panic!() };
         assert_eq!(gpu, Some(vork_render::GpuSelection::Hardware(3)));
         assert!(Args::try_parse_from(["vork", "setup", "--gpu", "-1"]).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let Command::ProbePipelineSeeds { print_key, .. } = Args::try_parse_from(["vork", "probe-pipeline-seeds", "--print-key"]).unwrap().command else { panic!() };
+            assert!(print_key);
+            assert!(Args::try_parse_from(["vork", "probe-pipeline-seeds", "--print-key", "--prefer-archive"]).is_err());
+            let Command::ProbePipelineSeeds { donor, .. } = Args::try_parse_from(["vork", "probe-pipeline-seeds", "--donor"]).unwrap().command else { panic!() };
+            assert!(donor);
+            for conflicting in ["--print-key", "--prefer-archive", "--fetch", "--require-pair"] {
+                assert!(Args::try_parse_from(["vork", "probe-pipeline-seeds", "--donor", conflicting]).is_err());
+            }
+        }
     }
 
     #[test]
@@ -1123,6 +1482,8 @@ mod help_tests {
         else { panic!() };
         assert_eq!(profile.as_deref(), Some("std/draft"));
         assert_eq!(set, [("seed".to_string(), serde_json::json!(7)), ("samples".to_string(), serde_json::json!(8)), ("denoise".to_string(), serde_json::json!(true))]);
+        let Command::Render { set: seq_set, .. } = parse(&["--set", "denoise=sequence"]).unwrap().command else { panic!() };
+        assert_eq!(seq_set, [("denoise".to_string(), serde_json::json!("sequence"))]);
         assert!(parse(&["--set", "samples"]).err().unwrap().to_string().contains("expected KEY=VALUE"));
         for value in ["0", "-1", "4097", "1.5", "null", "true"] {
             let error = parse(&["--set", &format!("samples={value}")]).err().unwrap().to_string();

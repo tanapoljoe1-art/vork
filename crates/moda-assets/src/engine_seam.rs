@@ -31,8 +31,7 @@ pub struct ResolvedAsset {
     /// Uploaded texel dimensions.
     pub width: u32,
     pub height: u32,
-    /// uploaded / natural per axis — divide `fillPatternScale` by this
-    /// (`WebGPUPathRenderer.ts:1338-1345`).
+    /// Uploaded / natural per axis — divide `fill_pattern_scale` by this.
     pub scale_factor: (f64, f64),
     /// Where the resolved pixels live (heap bytes vs an external GPU upload).
     pub pixels: ResolvedPixels,
@@ -43,13 +42,12 @@ pub struct ResolvedAsset {
 /// Where a resolved pattern texture's pixels live.
 #[derive(Debug, Clone)]
 pub enum ResolvedPixels {
-    /// Decoded, premultiplied sRGB RGBA8 on the heap (native CLI lane, the
-    /// wasm SVG/shader paths, and every placeholder).
+    /// Decoded, premultiplied (or straight) sRGB RGBA8 on the heap (and every placeholder).
     Heap(Arc<Vec<u8>>),
-    /// A GPU image publication. Native footage supplies its immutable texture directly.
-    /// Browser rasters use the uploader registered for `key`. A fresh `upload_id`
-    /// identifies new pixels in either case.
-    External { key: String, upload_id: u64, texture: Option<Arc<wgpu::Texture>> },
+    /// An immutable device-local footage frame (`AssetEntry::DeviceFrame`).
+    DeviceFrame { key: String, upload_id: u64, texture: Arc<wgpu::Texture> },
+    /// A thread-local `CaptureTexture` publication resolved by `key` at bind time.
+    Capture { key: String, upload_id: u64 },
 }
 
 fn slot() -> &'static RwLock<Option<Arc<AssetStore>>> {
@@ -100,31 +98,6 @@ pub fn installed() -> Option<Arc<AssetStore>> {
     slot().read().expect("asset store lock").clone()
 }
 
-/// Atomically replace the live video frames, retaining the settled asset store.
-/// Outstanding snapshots remain immutable; only those snapshots require a copy.
-/// Every replacement invalidates plans even when the store allocation is reused.
-pub fn replace_video_frames(frames: Vec<(String, Arc<crate::PreparedImage>)>) -> bool {
-    let mut guard = slot().write().expect("asset store lock");
-    if frames.is_empty() && guard.as_ref().is_none_or(|store| !store.entries.keys().any(|key| key.starts_with("video:"))) {
-        return false;
-    }
-    let store = Arc::make_mut(guard.get_or_insert_with(|| Arc::new(AssetStore::default())));
-    let frames: std::collections::HashMap<_, _> = frames.into_iter()
-        .map(|(id, image)| (format!("video:{id}"), image)).collect();
-    let same_layout = frames.iter().all(|(key, image)| store.image(key).is_some_and(|old| old.same_layout(image)));
-    let removed = store.clear_prefixed("video:");
-    let same_layout = same_layout && frames.len() == removed;
-    let changed = removed != 0 || !frames.is_empty();
-    for (key, image) in frames {
-        store.insert(key, crate::AssetEntry::Loaded(image));
-    }
-    if !same_layout { LAYOUT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
-    if changed {
-        STORE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    changed
-}
-
 /// Remove the installed store.
 pub fn clear_store() {
     let mut guard = slot().write().expect("asset store lock");
@@ -134,15 +107,14 @@ pub fn clear_store() {
     }
 }
 
-/// Map a `Loaded` store entry (heap OR GPU-resident external) to a
-/// `ResolvedAsset`. `None` when `key` is not present as a `Loaded` entry —
-/// `fill_state == Loaded` guarantees exactly one of `image`/`external` is set,
-/// so a `None` here means the key is Failed/absent. Shared by
-/// [`resolve`] (whose placeholder/telemetry handling wraps it) and
-/// [`resolve_streaming`].
+/// Map a `Loaded` store entry (heap OR GPU-resident `DeviceFrame`) to a
+/// `ResolvedAsset`. `None` when `key` is not present as a settled entry —
+/// `fill_state == Loaded` guarantees the entry is either `Loaded` or `DeviceFrame`,
+/// so a `None` here means the key is Failed/absent. Shared by [`resolve`] and
+/// [`resolve_loaded`].
 pub fn loaded_asset(store: &AssetStore, key: &str) -> Option<ResolvedAsset> {
-    if let Some(img) = store.image(key) {
-        Some(ResolvedAsset {
+    match store.entries.get(key) {
+        Some(crate::AssetEntry::Loaded(img)) => Some(ResolvedAsset {
             state: ImageFillState::Loaded,
             width: img.width,
             height: img.height,
@@ -151,45 +123,29 @@ pub fn loaded_asset(store: &AssetStore, key: &str) -> Option<ResolvedAsset> {
             // (buffer-churn fix, main e85f7c1f).
             pixels: ResolvedPixels::Heap(Arc::clone(&img.rgba_premul)),
             straight: img.straight,
-        })
-    } else if let Some(meta) = store.external(key) {
-        Some(ResolvedAsset {
+        }),
+        Some(crate::AssetEntry::DeviceFrame(meta, texture)) => Some(ResolvedAsset {
             state: ImageFillState::Loaded,
             width: meta.width,
             height: meta.height,
             scale_factor: meta.scale_factor,
             straight: false,
-            pixels: ResolvedPixels::External {
+            pixels: ResolvedPixels::DeviceFrame {
                 key: key.to_string(),
                 upload_id: meta.upload_id,
-                texture: match store.entries.get(key) {
-                    Some(crate::AssetEntry::DeviceFrame(_, texture)) => Some(texture.clone()),
-                    _ => None,
-                },
+                texture: texture.clone(),
             },
-        })
-    } else {
-        None
+        }),
+        _ => None,
     }
 }
 
-/// Resolve a per-node streaming texture key (`video:<nodeId>`) against the
-/// installed store, returning `Some` ONLY when a live frame is settled there.
-///
-/// The video-fill poster-vs-streaming rule (see
-/// `docs/roadmap/canvas/video-nodes.md`): a `'video'` fill prefers the live
-/// frame installed under `video:<nodeId>` by the VideoPlaybackController, and
-/// falls back to its poster URL when none has arrived (idle / pre-playback /
-/// static export of a never-played video). A miss is therefore the EXPECTED
-/// state, not a missing-asset bug — so, unlike [`resolve`], this stays SILENT
-/// (records no `PlaceholderBaked` scream-channel event) and returns `None` for
-/// any non-`Loaded` state so the caller can resolve the poster instead.
-pub fn resolve_streaming(key: &str) -> Option<ResolvedAsset> {
-    resolve_streaming_with(key, reads::Read::Pixels)
-}
-
-fn resolve_streaming_with(key: &str, usage: reads::Read) -> Option<ResolvedAsset> {
-    reads::observe(key, usage);
+/// Resolve a loaded entry from the installed store, returning `Some` only
+/// when `key` is settled (`Loaded` or `DeviceFrame`) and
+/// `None` otherwise (absent, `Failed`, or no store installed). Records a
+/// pixel read so deferred capture caches invalidate when `key` changes.
+pub fn resolve_loaded(key: &str) -> Option<ResolvedAsset> {
+    reads::observe(key, reads::Read::Pixels);
     let guard = slot().read().expect("asset store lock");
     let store = guard.as_ref()?;
     loaded_asset(store, key)
@@ -203,11 +159,6 @@ pub fn resolve(src: &str) -> Option<ResolvedAsset> {
 /// resource layout. The publication index can replace same-layout pixels.
 pub fn resolve_pattern_binding(src: &str) -> Option<ResolvedAsset> {
     resolve_with(src, reads::Read::Binding)
-}
-
-/// The live-frame arm of a pattern draw, with the ordinary poster fallback on a miss.
-pub fn resolve_streaming_binding(key: &str) -> Option<ResolvedAsset> {
-    resolve_streaming_with(key, reads::Read::Binding)
 }
 
 fn resolve_with(src: &str, usage: reads::Read) -> Option<ResolvedAsset> {
@@ -231,31 +182,23 @@ fn resolve_with(src: &str, usage: reads::Read) -> Option<ResolvedAsset> {
                 }
             }))
         }
-        state => {
-            // WF5 r3 scream channel: every placeholder bake at draw time is
-            // recorded (deduped). `Loading` without a store entry means the
-            // scene scan never requested this source — a collection bug, and
-            // still a missing resource in the pixels.
-            crate::report::record(crate::report::RuntimeEvent::PlaceholderBaked {
-                src: src.to_string(),
-                state: match (state, store.entries.contains_key(src)) {
-                    (ImageFillState::Failed, _) => "failed".into(),
-                    (_, true) => "timed-out".into(),
-                    (_, false) => "never-prefetched".into(),
-                },
-            });
-            Some(ResolvedAsset {
-                state,
-                width: 1,
-                height: 1,
-                scale_factor: (1.0, 1.0),
-                // Shared static transparent Arc — no per-resolve allocation
-                // for the placeholder (buffer-churn fix, main e85f7c1f).
-                straight: false,
-                pixels: ResolvedPixels::Heap(transparent_rgba()),
-            })
-        }
+        state => Some(ResolvedAsset {
+            state,
+            width: 1,
+            height: 1,
+            scale_factor: (1.0, 1.0),
+            // Shared static transparent Arc — no per-resolve allocation
+            // for the placeholder (buffer-churn fix, main e85f7c1f).
+            straight: false,
+            pixels: ResolvedPixels::Heap(transparent_rgba()),
+        }),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn serial_store() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -265,14 +208,26 @@ mod retained_native_regressions {
 
     #[test]
     fn resource_generations_follow_inputs_not_store_allocations() {
-        let _report = crate::report::tests::serial_globals();
+        let _store_lock = serial_store();
         clear_store();
+        let make_image = |width: u32, height: u32, scale_factor: (f64, f64)| {
+            AssetEntry::Loaded(Arc::new(PreparedImage {
+                width,
+                height,
+                natural_width: width,
+                natural_height: height,
+                scale_factor,
+                rgba_premul: Arc::new(vec![255; (width * height * 4) as usize]),
+                is_svg: false,
+                icc_applied: false,
+                coverage_permille: 1000,
+                straight: false,
+                blank_cause: "",
+            }))
+        };
         let mut store = AssetStore::default();
-        store.insert("still".into(), AssetEntry::Loaded(Arc::new(
-            PreparedImage::from_premultiplied(vec![255; 4], 1, 1))));
+        store.insert("still".into(), make_image(1, 1, (1., 1.)));
         store.insert("failed".into(), AssetEntry::Failed);
-        let external = crate::ExternalImageMeta { width: 10, height: 20, scale_factor: (1., 1.), upload_id: 7 };
-        store.insert_external("capture".into(), external.clone());
         install_store(Arc::new(store.clone()));
         let held = installed().unwrap();
         let at = store_generation();
@@ -281,23 +236,21 @@ mod retained_native_regressions {
         assert!(Arc::ptr_eq(&held, &installed().unwrap()));
 
         let mut changes = Vec::new();
-        for meta in [
-            crate::ExternalImageMeta { upload_id: 8, ..external.clone() },
-            crate::ExternalImageMeta { width: 11, ..external.clone() },
-            crate::ExternalImageMeta { height: 21, ..external.clone() },
-            crate::ExternalImageMeta { scale_factor: (2., 1.), ..external.clone() },
+        for (width, height, scale) in [
+            (2, 1, (1., 1.)),
+            (1, 2, (1., 1.)),
+            (1, 1, (2., 1.)),
         ] {
             let mut next = store.clone();
-            next.insert_external("capture".into(), meta);
+            next.insert("still".into(), make_image(width, height, scale));
             changes.push(next);
         }
         let mut next = store.clone();
         next.remove("failed");
         changes.push(next);
         let mut next = store.clone();
-        next.insert("still".into(), AssetEntry::Loaded(Arc::new(
-            PreparedImage::from_premultiplied(vec![255; 4], 1, 1))));
-        changes.push(next); // A new payload identity writes even when its pixels happen to match.
+        next.insert("still".into(), make_image(1, 1, (1., 1.)));
+        changes.push(next); // A new payload identity writes even when its layout and pixels match.
         let last = changes.len() - 1;
         for (i, next) in changes.into_iter().enumerate() {
             install_store(Arc::new(store.clone()));
@@ -314,7 +267,7 @@ mod retained_native_regressions {
 
     #[test]
     fn resolve_maps_store_states_and_none_without_store() {
-        let _report = crate::report::tests::serial_globals();
+        let _store_lock = serial_store();
         clear_store();
         assert!(resolve("data:x").is_none());
 
@@ -365,72 +318,13 @@ mod retained_native_regressions {
 
         clear_store();
 
-        // External (browser-decoded, GPU-resident) raster: Loaded state, no heap
-        // bytes, carries the upload key + id for the engine's external uploader.
-        let mut store = AssetStore::default();
-        store.insert_external(
-            "ext".into(),
-            crate::ExternalImageMeta {
-                width: 512,
-                height: 342,
-                scale_factor: (5.0, 5.0),
-                upload_id: 7,
-            },
-        );
-        install_store(Arc::new(store));
-        let ext = resolve("ext").unwrap();
-        assert_eq!(ext.state, ImageFillState::Loaded);
-        assert_eq!((ext.width, ext.height), (512, 342));
-        assert_eq!(ext.scale_factor, (5.0, 5.0));
-        match ext.pixels {
-            ResolvedPixels::External { key, upload_id, .. } => {
-                assert_eq!(key, "ext");
-                assert_eq!(upload_id, 7);
-            }
-            ResolvedPixels::Heap(_) => panic!("external raster must resolve to External pixels"),
-        }
-
-        // clear_external_images parity at the seam: clearing the external entry
-        // and republishing the store must make resolve stop reporting External
-        // (otherwise a render on a reused instance samples a closed bitmap).
-        // Mirrors the wasm free fn, which clears pending.store then re-installs.
-        let mut cleared = AssetStore::default();
-        cleared.insert_external(
-            "ext".into(),
-            crate::ExternalImageMeta {
-                width: 512,
-                height: 342,
-                scale_factor: (5.0, 5.0),
-                upload_id: 7,
-            },
-        );
-        cleared.clear_external();
-        install_store(Arc::new(cleared));
-        assert_eq!(resolve("ext").unwrap().state, ImageFillState::Loading);
-        assert!(matches!(
-            resolve("ext").unwrap().pixels,
-            ResolvedPixels::Heap(_)
-        ));
-        clear_store();
-
-        // resolve_streaming (video poster-vs-streaming rule): returns a
-        // resolved asset ONLY for a settled (Loaded) key, and None for every
-        // other state WITHOUT touching the scream channel (a miss is the
-        // expected idle/pre-playback state, not a missing-asset bug).
-        assert!(resolve_streaming("video:n1").is_none()); // no store installed
+        // resolve_loaded: returns a resolved asset ONLY for a settled (Loaded)
+        // key, and None for no store, Failed, or absent keys.
+        assert!(resolve_loaded("media:heap").is_none()); // no store installed
 
         let mut store = AssetStore::default();
-        store.insert_external(
-            "video:n1".into(),
-            crate::ExternalImageMeta {
-                width: 640,
-                height: 360,
-                scale_factor: (1.0, 1.0),
-                upload_id: 42,
-            },
-        );
         store.insert(
-            "video:heap".into(),
+            "media:heap".into(),
             AssetEntry::Loaded(Arc::new(PreparedImage {
                 width: 4,
                 height: 4,
@@ -445,65 +339,15 @@ mod retained_native_regressions {
                 blank_cause: "",
             })),
         );
-        store.insert("video:dead".into(), AssetEntry::Failed);
+        store.insert("media:dead".into(), AssetEntry::Failed);
         install_store(Arc::new(store));
 
-        // Live external frame → External pixels carrying the streaming key + id.
-        let streamed = resolve_streaming("video:n1").expect("settled streaming key resolves");
-        assert_eq!(streamed.state, ImageFillState::Loaded);
-        assert_eq!((streamed.width, streamed.height), (640, 360));
-        match streamed.pixels {
-            ResolvedPixels::External { key, upload_id, .. } => {
-                assert_eq!(key, "video:n1");
-                assert_eq!(upload_id, 42);
-            }
-            ResolvedPixels::Heap(_) => panic!("a live video frame must resolve to External pixels"),
-        }
-        // A heap-fed live frame (the unsafe-GPU fallback lane) resolves to Heap.
         assert!(matches!(
-            resolve_streaming("video:heap").unwrap().pixels,
+            resolve_loaded("media:heap").unwrap().pixels,
             ResolvedPixels::Heap(_)
         ));
-        // Failed / never-installed streaming keys fall through to None (→ poster).
-        assert!(resolve_streaming("video:dead").is_none());
-        assert!(resolve_streaming("video:never").is_none());
-        clear_store();
-
-        let image = Arc::new(PreparedImage {
-            width: 1,
-            height: 1,
-            natural_width: 1,
-            natural_height: 1,
-            scale_factor: (1.0, 1.0),
-            rgba_premul: Arc::new(vec![1, 2, 3, 255]),
-            is_svg: false,
-            icc_applied: false,
-            coverage_permille: 1000,
-            straight: false,
-            blank_cause: "",
-        });
-        assert!(!replace_video_frames(Vec::new()));
-        assert!(installed().is_none());
-        let mut store = AssetStore::default();
-        store.insert("still".into(), AssetEntry::Loaded(image.clone()));
-        install_store(Arc::new(store));
-        let address = Arc::as_ptr(&installed().unwrap());
-        let generation = store_generation();
-        assert!(replace_video_frames(vec![("first".into(), image.clone())]));
-        assert_eq!(address, Arc::as_ptr(&installed().unwrap()));
-        assert_eq!(store_generation(), generation + 1);
-        let snapshot = installed().unwrap();
-        assert!(replace_video_frames(vec![("second".into(), image)]));
-        assert!(snapshot.image("video:first").is_some());
-        assert!(snapshot.image("video:second").is_none());
-        assert!(resolve_streaming("video:first").is_none());
-        assert!(resolve_streaming("video:second").is_some());
-        assert!(installed().unwrap().image("still").is_some());
-        assert!(replace_video_frames(Vec::new()));
-        assert!(resolve_streaming("video:second").is_none());
-        let generation = store_generation();
-        assert!(!replace_video_frames(Vec::new()));
-        assert_eq!(store_generation(), generation);
+        assert!(resolve_loaded("media:dead").is_none());
+        assert!(resolve_loaded("media:never").is_none());
         clear_store();
     }
 }

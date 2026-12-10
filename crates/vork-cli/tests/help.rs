@@ -61,6 +61,62 @@ fn public_topics_are_marker_free_and_suggestions_resolve() {
 }
 
 #[test]
+fn root_help_lists_every_geo_sim_and_doc_topic() {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    let root = help_args(&[]);
+    let topics_block = root.split_once("\nTOPICS\n").unwrap().1.split("\nUse vork help").next().unwrap();
+    let listed: BTreeSet<&str> = topics_block
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .flat_map(|(_, row)| row.split(", "))
+        .map(str::trim)
+        .collect();
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+
+    // Every libraries/geo/*/HELP.txt topic must be listed in root help and resolve.
+    assert!(listed.contains("geo"), "root help omitted geo");
+    let mut geo_topics = BTreeSet::new();
+    for entry in std::fs::read_dir(repo_root.join("libraries/geo")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() && path.join("HELP.txt").is_file() {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let topic = format!("geo/{name}");
+            if vork_scene::v2::experimental::visible(&topic) {
+                assert!(listed.contains(topic.as_str()), "root help omitted {topic}");
+                let page = help(&topic);
+                assert!(!page.trim().is_empty(), "empty help for {topic}");
+                assert_eq!(help_args(&["geo", &name]), page, "geo {name} disagrees with {topic}");
+                geo_topics.insert(topic);
+            }
+        }
+    }
+    assert!(geo_topics.contains("geo/fracture") && geo_topics.contains("geo/ocean"),
+        "expected geo/fracture and geo/ocean in {geo_topics:?}");
+
+    // Every registered simulation library topic must be listed in root help.
+    assert!(listed.contains("sim"), "root help omitted sim");
+    for lib in vork_std::sim::LIBRARIES {
+        if vork_scene::v2::experimental::visible(lib.library) {
+            assert!(listed.contains(lib.library), "root help omitted {}", lib.library);
+        }
+    }
+
+    // Every docs/help/*.md topic (except index.md) must be listed in root help.
+    for entry in std::fs::read_dir(repo_root.join("docs/help")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            let stem = path.file_stem().unwrap().to_str().unwrap();
+            if stem != "index" && vork_scene::v2::experimental::visible(stem) {
+                assert!(listed.contains(stem), "root help omitted docs/help/{stem}.md");
+            }
+        }
+    }
+}
+
+#[test]
 fn parallel_mp4_points_to_the_join_example_once() {
     assert!(help("parallel-mp4").contains("vork help parallel-mp4 --all"));
     let full = help_args(&["parallel-mp4", "--all"]);
@@ -101,21 +157,74 @@ fn final_level_one_upgrade_example_keeps_eight_undenoised_samples() {
 }
 
 #[test]
-fn fracture_is_absent_from_public_help() {
+fn fracture_and_volume_scatter_are_documented_in_geo_help() {
     assert_eq!(help_args(&["std", "camera"]), help("std/camera"));
     assert_eq!(help_args(&["std", "hair"]), help("std/hair"));
-    assert!(!help("geo").contains("fracture"));
-    for (args, topic) in [
-        (&["geo", "fracture"][..], "geo/fracture"),
-        (&["geo/fracture"][..], "geo/fracture"),
-        (&["fracture"][..], "fracture"),
+    let geo_overview = help("geo");
+    assert!(geo_overview.contains("fracture(scene, name, input, sites,"), "{geo_overview}");
+    assert!(!geo_overview.contains("pieces="), "{geo_overview}");
+    assert!(geo_overview.contains("volume_count=None"), "{geo_overview}");
+    let fracture_doc = help("geo/fracture");
+    assert_eq!(help_args(&["geo", "fracture"]), fracture_doc);
+    assert!(fracture_doc.contains("sites"), "{fracture_doc}");
+    assert!(!fracture_doc.contains("pieces="), "{fracture_doc}");
+    assert!(help("geo/scatter").contains("volume_count"));
+}
+
+#[test]
+fn geo_mesh_builders_document_the_generated_mesh_key() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let geo_overview = help("geo");
+    assert!(geo_overview.contains("<name>_mesh"), "{geo_overview}");
+
+    for (builder, example) in [
+        ("bevel", include_str!("../../../libraries/geo/bevel/example.json")),
+        ("boolean", include_str!("../../../libraries/geo/boolean/example.json")),
+        ("terrain", include_str!("../../../libraries/geo/terrain/example.json")),
+        ("ocean", include_str!("../../../libraries/geo/ocean/example.json")),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_vork"))
-            .arg("help").args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(&format!("unknown help topic {topic:?}")), "{stderr}");
+        let input: serde_json::Value = serde_json::from_str(example).unwrap();
+        let name = input["name"].as_str().unwrap();
+        let mut child = Command::new(support::binary())
+            .args(["geo", builder, "--inline", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(example.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{builder}: {}", String::from_utf8_lossy(&output.stderr));
+        let fragment: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected_key = format!("{name}_mesh");
+        assert!(
+            fragment["geometry"].get(&expected_key).is_some(),
+            "{builder} did not emit geometry {expected_key}: {:?}",
+            fragment["geometry"].as_object().map(|m| m.keys().collect::<Vec<_>>())
+        );
+
+        let topic = format!("geo/{builder}");
+        let doc = help(&topic);
+        assert!(doc.contains("<name>_mesh"), "{topic} should document <name>_mesh:\n{doc}");
+        let cli_help = Command::new(support::binary())
+            .args(["geo", builder, "--help"])
+            .output()
+            .unwrap();
+        assert!(cli_help.status.success(), "vork geo {builder} --help: {cli_help:?}");
+        let cli_help_text = String::from_utf8(cli_help.stdout).unwrap();
+        assert!(
+            cli_help_text.contains("<name>_mesh"),
+            "vork geo {builder} --help should document <name>_mesh:\n{cli_help_text}"
+        );
     }
+
+    let terrain_name_field = help_args(&["field", "geo/terrain.name"]);
+    assert!(
+        terrain_name_field.contains("<name>_mesh"),
+        "geo/terrain.name field help should document <name>_mesh:\n{terrain_name_field}"
+    );
 }
 
 #[test]
@@ -207,6 +316,31 @@ fn motion_graphics_help_routes_to_a_complete_example() {
     for term in ["animation target only", "whitespace-separated", "attached punctuation", "glyphs"] {
         assert!(words.contains(term), "{words}");
     }
+}
+
+#[test]
+fn profiles_help_documents_and_parses_per_lobe_bounce_objects() {
+    let page = help_args(&["profiles", "--all"]);
+    for field in [
+        "secondary.diffuse.bounces",
+        "secondary.glossy.bounces",
+        "secondary.transmission.bounces",
+    ] {
+        assert!(page.contains(field), "profiles --all lost {field}:\n{page}");
+    }
+    let (_, after) = page
+        .split_once("for example\n")
+        .expect("profiles --all missing per-lobe bounce example");
+    let example = after
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .trim_end_matches('.');
+    let profile = vork_scene::Profile::parse("per-lobe.json", example.as_bytes()).unwrap();
+    let settings = profile.resolve(&Default::default()).unwrap();
+    let bounces = settings.integrator.path().unwrap().quality.bounces;
+    assert_eq!((bounces.total, bounces.diffuse, bounces.glossy, bounces.transmission), (6, 3, 4, 6));
 }
 
 #[test]
@@ -619,15 +753,128 @@ fn std_arguments_accept_inline_json_files_and_stdin() {
 }
 
 #[test]
-fn smoke_help_resolves_from_either_name_and_describes_the_solver() {
+fn smoke_help_resolves_aliases_and_exposes_commands() {
     let smoke = help("smoke");
     assert_eq!(smoke, help("sim/smoke"));
+    assert_eq!(smoke, help_args(&["sim", "smoke"]));
     assert!(!smoke.contains("simulation.repeats"), "smoke pressure repeats are solver-owned");
-    assert!(smoke.contains("experimental in 0.9.0 and requires VORK_EXPERIMENTAL=1"));
-    for needle in ["SCENE is the scene object itself", "semi-Lagrangian", "red-black SOR",
-        "For stock fire use boundary:\"closed\" and expansion:0.",
-        "No vorticity confinement", "nearest checkpoint on disk", "no fixed bound", "publish a take"] {
-        assert!(smoke.contains(needle), "{needle}");
+    for command in [
+        "vork sim smoke",
+        "--output",
+        "vork help take",
+        "vork help programs",
+        "vork ask",
+    ] {
+        assert!(smoke.contains(command), "smoke help missing {command}");
+    }
+}
+
+#[test]
+fn sim_callback_help_documents_every_sim_slang_struct_member() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Parse every `public struct Name { public <type> <field>[ = ...]; ... }` in libraries/sim/sim.slang.
+    let sim_slang = include_str!("../../../libraries/sim/sim.slang");
+    let mut structs: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut current: Option<(String, Vec<(String, String)>)> = None;
+    for raw_line in sim_slang.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("public struct ") {
+            let name = rest.split([' ', '{']).next().unwrap().to_owned();
+            current = Some((name, Vec::new()));
+            continue;
+        }
+        if let Some((_, fields)) = current.as_mut() {
+            if line.starts_with('}') {
+                let (name, fields) = current.take().unwrap();
+                structs.insert(name, fields);
+                continue;
+            }
+            if let Some(member) = line.strip_prefix("public ")
+                && let Some(decl) = member.strip_suffix(';')
+            {
+                let decl = decl.split('=').next().unwrap().trim();
+                if decl.contains('(') {
+                    continue;
+                }
+                let mut parts = decl.split_whitespace();
+                if let (Some(ty), Some(field), None) = (parts.next(), parts.next(), parts.next()) {
+                    fields.push((ty.to_owned(), field.to_owned()));
+                }
+            }
+        }
+    }
+    assert!(structs.contains_key("Point") && structs.contains_key("Cell"), "{structs:?}");
+
+    // Discover every sim library that registers callbacks in libraries/sim/hooks.rs.
+    let sim_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../libraries/sim");
+    let hooks_index = std::fs::read_to_string(sim_dir.join("hooks.rs")).unwrap();
+    let mut libs = Vec::new();
+    let mut cursor = hooks_index.as_str();
+    while let Some(pos) = cursor.find("include!(\"") {
+        let after = &cursor[pos + "include!(\"".len()..];
+        let end = after.find("\")").unwrap();
+        let rel = &after[..end];
+        let lib = rel.strip_suffix("/hooks.rs").expect("expected <lib>/hooks.rs");
+        libs.push(lib.to_owned());
+        cursor = &after[end + 2..];
+    }
+    assert!(!libs.is_empty(), "libraries/sim/hooks.rs must list callback libraries");
+
+    let parse_documented_struct = |text: &str, name: &str| -> Option<Vec<(String, String)>> {
+        let needle = format!("{name} {{");
+        let start = text.find(&needle)?;
+        let after = &text[start + needle.len()..];
+        let end = after.find('}')?;
+        let body = &after[..end];
+        let mut members = Vec::new();
+        for item in body.split(';') {
+            let decl = item.split('=').next().unwrap().trim();
+            if decl.is_empty() {
+                continue;
+            }
+            let mut parts = decl.split_whitespace();
+            if let (Some(ty), Some(field), None) = (parts.next(), parts.next(), parts.next()) {
+                members.push((ty.to_owned(), field.to_owned()));
+            }
+        }
+        Some(members)
+    };
+
+    for lib in &libs {
+        let hooks_src = std::fs::read_to_string(sim_dir.join(lib).join("hooks.rs")).unwrap();
+        let mut used_structs = BTreeSet::new();
+        for line in hooks_src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("signature:") {
+                let sig = rest.trim().trim_end_matches(',').trim_matches('"');
+                for token in sig.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                    if structs.contains_key(token) {
+                        used_structs.insert(token.to_owned());
+                    }
+                }
+            }
+        }
+        assert!(!used_structs.is_empty(), "sim/{lib} hooks should reference sim.slang structs");
+
+        let topic = format!("sim/{lib}");
+        let short = help(lib);
+        let full_topic = help(&topic);
+        let all = help_args(&[&topic, "--all"]);
+        assert_eq!(short, full_topic, "vork help {lib} and vork help {topic} should agree");
+
+        for page in [&full_topic, &all] {
+            for struct_name in &used_structs {
+                let expected = &structs[struct_name];
+                let documented = parse_documented_struct(page, struct_name).unwrap_or_else(|| {
+                    panic!("{topic} help must document `{struct_name} {{ ... }}`")
+                });
+                assert_eq!(
+                    &documented, expected,
+                    "{topic} help `{struct_name}` members drifted from libraries/sim/sim.slang"
+                );
+            }
+        }
     }
 }
 
@@ -968,4 +1215,108 @@ fn terrain_help_documents_every_accepted_option() {
         .output().unwrap();
     assert!(command.status.success(), "{command:?}");
     check_fields(&options, "geo/terrain", &String::from_utf8(command.stdout).unwrap());
+}
+
+#[test]
+fn node_kind_help_surfaces_type_specific_fields_before_common_node_fields() {
+    for (topic, specific) in [
+        ("asset", "node.file (asset):"),
+        ("path", "node.stroke-dasharray (path):"),
+        ("text", "node.font (text):"),
+        ("mesh", "node.geometry (mesh):"),
+    ] {
+        let page = help(topic);
+        let specific_pos = page.find(specific).unwrap_or_else(|| panic!("{specific} missing from {topic}"));
+        let common_pos = page.find("node.active:").unwrap_or_else(|| panic!("node.active missing from {topic}"));
+        assert!(specific_pos < common_pos, "{topic}: expected {specific} before common node.active");
+    }
+}
+
+#[test]
+fn fresh_agent_help_discovery_and_recipes() {
+    let root = help_args(&[]);
+    assert!(root.contains("sim/particles"), "root help should list sim/particles");
+    assert!(help("sim").contains("sim particles"), "sim help should list sim particles");
+
+    let help_3d = Command::new(support::binary()).args(["help", "3d"]).output().unwrap();
+    assert!(!help_3d.status.success());
+    let stderr = String::from_utf8_lossy(&help_3d.stderr);
+    assert!(stderr.contains("vork help nodes"), "vork help 3d should point to nodes: {stderr}");
+
+    let help_cloth = Command::new(support::binary()).args(["help", "cloth"]).output().unwrap();
+    assert!(!help_cloth.status.success());
+    let cloth_stderr = String::from_utf8_lossy(&help_cloth.stderr);
+    assert!(cloth_stderr.contains("vork help sim/soft"), "vork help cloth should point to sim/soft: {cloth_stderr}");
+
+    let particles = help("sim/particles");
+    assert!(particles.contains("public struct Inputs") && particles.contains("ParticleBirth"), "sim/particles help should document callback types");
+    assert!(particles.contains("size is constant particle radius") && particles.contains("<name>_points.materials") && particles.contains("embers_points"), "sim/particles help should document constant size, _points material override, and orange ember example");
+    assert!(help_args(&["std", "--all"]).contains("sun_elevation"), "std --all should list vork std sky options");
+}
+
+#[test]
+fn take_help_discovers_subcommands_and_export_flags() {
+    let take_help = help("take");
+    for command in ["vork take publish", "vork take export", "vork take events"] {
+        assert!(take_help.contains(command), "vork help take missing {command}:\n{take_help}");
+    }
+
+    let take_cmd_help = Command::new(support::binary()).args(["take", "--help"]).output().unwrap();
+    assert!(take_cmd_help.status.success(), "{take_cmd_help:?}");
+    let take_cmd_help = String::from_utf8(take_cmd_help.stdout).unwrap();
+    for subcommand in ["events", "export", "publish"] {
+        assert!(
+            take_cmd_help.lines().any(|line| line.trim_start().starts_with(subcommand)),
+            "vork take --help missing subcommand {subcommand}:\n{take_cmd_help}"
+        );
+    }
+
+    let export_cmd_help = Command::new(support::binary()).args(["take", "export", "--help"]).output().unwrap();
+    assert!(export_cmd_help.status.success(), "{export_cmd_help:?}");
+    let export_cmd_help = String::from_utf8(export_cmd_help.stdout).unwrap();
+    for token in ["vork take export", "--output", "<FILE>"] {
+        assert!(export_cmd_help.contains(token), "vork take export --help missing {token}:\n{export_cmd_help}");
+    }
+}
+
+#[test]
+fn photon_caustics_help_exposes_identifiers_and_routes() {
+    let lights = help_args(&["lights", "--all"]);
+    for identifier in ["secondary.indirect_clamp", "photon_caustics_unavailable", "mask_caustic"] {
+        assert!(lights.contains(identifier), "lights --all missing {identifier}");
+    }
+
+    for (label, page) in [
+        ("profiles", help("profiles")),
+        ("profiles --all", help_args(&["profiles", "--all"])),
+        ("limits --all", help_args(&["limits", "--all"])),
+    ] {
+        assert!(page.contains("vork help lights --all"), "{label} missing route to vork help lights --all");
+    }
+    assert!(help_args(&["profiles", "--all"]).contains("secondary.indirect_clamp"));
+}
+
+#[test]
+fn help_exposes_texcoord_0_identifier() {
+    for (label, page) in [
+        ("materials", help("materials")),
+        ("geometry --all", help_args(&["geometry", "--all"])),
+        ("programs --all", help_args(&["programs", "--all"])),
+    ] {
+        assert!(page.contains("TEXCOORD_0"), "{label} help should name TEXCOORD_0");
+    }
+}
+
+#[test]
+fn lightgroup_help_exposes_partition_and_clamp_identifiers() {
+    for topic in ["outputs", "compositor", "lights"] {
+        let text = help_args(&[topic, "--all"]);
+        for identifier in ["lightgroup", "noisy_image.rgb", "secondary.indirect_clamp"] {
+            assert!(
+                text.contains(identifier),
+                "{topic} --all missing {identifier:?}:\n{text}"
+            );
+        }
+    }
+    assert!(help_args(&["outputs", "--all"]).contains("vork help profiles --all"));
 }

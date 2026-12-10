@@ -12,9 +12,6 @@ warm frames and leaves out simulation.
 - [One million birds](birds/README.md): a 192-frame 1080p skim in 92 s on one L4,
   simulation and encoding included, against 774–1,059 s projected for EEVEE to
   draw the same flock.
-- [Earlier 2D exports vs Remotion](vs-remotion/README.md): three exports with
-  hand-tuned Remotion settings, from older vork builds. vork was 6–13× faster on
-  the logo and chart; Remotion was faster on 500 moving shadow cards.
 
 Each comparison gives its build, settings and timing method. The shared vork
 scene inputs are beside [the runner](run.py). [Asset credits](assets/README.md)

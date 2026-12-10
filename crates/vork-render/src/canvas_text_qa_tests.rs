@@ -263,6 +263,7 @@
 
     const WIDE: &str = "../moda-text/tests/fonts/colour/Wide.ttf";
     const NARROW: &str = "../moda-text/tests/fonts/colour/Narrow.ttf";
+    const EMOJI: &str = "../moda-text/tests/fonts/colour/Emoji.ttf";
 
     fn emoji_doc(nodes: serde_json::Value, animation: serde_json::Value) -> Result<Document> {
         let scene = Scene::from_json(&serde_json::to_vec(&serde_json::json!({
@@ -513,7 +514,7 @@
     }
 
     #[test]
-    #[ignore = "requires real GPU and a colour emoji font"]
+    #[ignore = "requires real GPU"]
     fn canvas_renders_colour_emoji_in_the_measured_text() -> Result<()> {
         let renderer = Renderer::new()?;
         let engine = crate::canvas_draw::Engine::new_picture(&renderer, false, v2::WorkingColorSpace::Srgb)?;
@@ -525,7 +526,10 @@
             ("1️⃣", serde_json::json!([{"content":"A1","fill":"black"},{"content":"️⃣B","fill":"white"}])),
             ("©️", serde_json::json!([{"content":"A©","fill":"black"},{"content":"\u{2060}️B","fill":"white"}])),
         ] {
-            let doc = document("", serde_json::json!({"content":content}))?;
+            let doc = document("", serde_json::json!({
+                "content": content,
+                "font": ["../vork-std/tests/fonts/LiberationSans-Regular.ttf", EMOJI],
+            }))?;
             let text = doc.text_item(&doc.items[0]).unwrap();
             let boxes = text.layout.vector.as_ref().unwrap().code_point_boxes(text.code_points);
             let [left, top, right, bottom] = boxes[1].expect("the emoji has a measured box");

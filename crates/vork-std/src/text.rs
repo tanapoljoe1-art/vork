@@ -14,50 +14,10 @@ use lyon_path::{
     math::{Point, point},
 };
 use lyon_tessellation::{BuffersBuilder, FillOptions, FillTessellator, FillVertex, VertexBuffers};
-use serde::Deserialize;
 use serde_json::{Value, json};
-
-fn default_name() -> String {
-    "text".into()
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Options {
-    #[serde(default = "default_name")]
-    name: String,
-    body: String,
-    font: String,
-    #[serde(default = "default_size")]
-    size: f32,
-    #[serde(default = "default_extrude")]
-    extrude: f32,
-    #[serde(default = "default_bevel_depth")]
-    bevel_depth: f32,
-    #[serde(default = "default_bevel_resolution")]
-    bevel_resolution: u32,
-    #[serde(default = "default_align_x")]
-    align_x: String,
-    #[serde(default = "default_align_y")]
-    align_y: String,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            name: "text".into(),
-            body: String::new(),
-            font: String::new(),
-            size: 1.,
-            extrude: 0.,
-            bevel_depth: 0.,
-            bevel_resolution: 4,
-            align_x: "left".into(),
-            align_y: "top_baseline".into(),
-        }
-    }
-}
-const ALIGN_X: &[&str] = &["left", "center", "right"];
-const ALIGN_Y: &[&str] = &["top_baseline", "top", "center", "bottom_baseline", "bottom"];
+pub(crate) use vork_scene::libraries::std_helpers::{
+    TEXT_ALIGN_X as ALIGN_X, TEXT_ALIGN_Y as ALIGN_Y, TextOptions as Options,
+};
 
 /// Builder facts generated from the same defaults used by serde.
 pub fn input_help() -> String {
@@ -84,24 +44,6 @@ std/text.align_y: enum {y_tokens}; default {y}.\n",
     )
 }
 
-fn default_size() -> f32 {
-    Options::default().size
-}
-fn default_extrude() -> f32 {
-    Options::default().extrude
-}
-fn default_bevel_depth() -> f32 {
-    Options::default().bevel_depth
-}
-fn default_bevel_resolution() -> u32 {
-    Options::default().bevel_resolution
-}
-fn default_align_x() -> String {
-    Options::default().align_x
-}
-fn default_align_y() -> String {
-    Options::default().align_y
-}
 #[derive(Default)]
 pub(crate) struct Mesh {
     pub(crate) p: Vec<[f32; 3]>,

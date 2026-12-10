@@ -15,24 +15,8 @@ pub(crate) struct CurveAcceleration {
     boxes: Option<(wgpu::Buffer, wgpu::BlasAabbGeometrySizeDescriptor)>,
 }
 
-/// Packed endpoints and the exact parameter interval within the parent span.
-#[repr(C)]
-#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
-struct Cone {
-    start: [f32; 4],
-    end: [f32; 4],
-    span: u32,
-    flags: u32,
-    parameter: [f32; 2],
-}
-
-impl CurveAcceleration {
-    /// Most ray primitives this curve's BLAS holds: one native curve or at
-    /// most MAX_CONES_PER_SEGMENT round cones per span (span indices are u32).
-    pub(crate) fn ray_primitive_bound(&self) -> u64 {
-        self.segments.size() / 4 * u64::from(super::span::MAX_CONES_PER_SEGMENT)
-    }
-}
+const INACTIVE_BOX: [f32; 6] = [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0];
+const POSED_SLOTS_PER_SPAN: u32 = super::span::MAX_CONES_PER_SEGMENT + 1;
 
 fn evaluate(p: &[[f32; 4]; 4], t: f32) -> [f32; 4] {
     let lerp = |a: f32, b: f32| (b - a).mul_add(t, a);
@@ -45,16 +29,42 @@ fn evaluate(p: &[[f32; 4]; 4], t: f32) -> [f32; 4] {
     })
 }
 
-fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<Cone>, Vec<[f32; 6]>)> {
-    let mut cones = Vec::new();
-    let mut boxes = Vec::new();
+fn pack_cone_vertex(point: [f32; 4], capped: bool) -> [u32; 4] {
+    [
+        point[0].to_bits(),
+        point[1].to_bits(),
+        point[2].to_bits(),
+        point[3].to_bits() | if capped { 0x8000_0000 } else { 0 },
+    ]
+}
+
+/// Shared-vertex cone buffer layout (words):
+///   `[0..4]`: header (`[meta_word_offset, 0, 0, 0]`)
+///   `[4..meta_word_offset]`: `float4` shared vertices `(x, y, z, radius | cap_sign_bit)`
+///   `[meta_word_offset..]`: per-primitive cold metadata `[span_id, (step << 4) | count]`
+/// Each active primitive `p` spans `(verts[p], verts[p + 1])`; strand breaks emit
+/// one inactive `NaN` AABB so adjacent strands share no endpoints.
+fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<u32>, Vec<[f32; 6]>)> {
+    let mut verts: Vec<[u32; 4]> = Vec::new();
+    let mut meta: Vec<[u32; 2]> = Vec::new();
+    let mut boxes: Vec<[f32; 6]> = Vec::new();
+    let mut last_end: Option<[f32; 4]> = None;
     for (id, &first) in geometry.segments.iter().enumerate() {
         let p: &[[f32; 4]; 4] = geometry.controls[first as usize..first as usize + 4].try_into()?;
         let strand = geometry.source[id][1];
         let root = id == 0 || geometry.source[id - 1][1] != strand;
         let tip = geometry.source.get(id + 1).is_none_or(|s| s[1] != strand);
         let count = cone_count(p);
+        let continuous = !root && last_end == Some(p[0]);
+        if !continuous {
+            if !verts.is_empty() {
+                boxes.push(INACTIVE_BOX);
+                meta.push([0, 0]);
+            }
+            verts.push(pack_cone_vertex(p[0], root));
+        }
         let mut start = p[0];
+        let span_id = u32::try_from(id)?;
         for step in 0..count {
             let t = (step + 1) as f32 / count as f32;
             let end = if step + 1 == count {
@@ -70,17 +80,22 @@ fn lower_cones(geometry: &BezierGeometry) -> Result<(Vec<Cone>, Vec<[f32; 6]>)> 
                     (start[k] + start[3]).max(end[k] + end[3])
                 }
             }));
-            cones.push(Cone {
-                start,
-                end,
-                span: u32::try_from(id)?,
-                flags: u32::from(root && step == 0) | (u32::from(tip && step + 1 == count) << 1),
-                parameter: [step as f32 / count as f32, t],
-            });
+            meta.push([span_id, (step << 4) | count]);
+            verts.push(pack_cone_vertex(end, tip && step + 1 == count));
             start = end;
         }
+        last_end = if tip { None } else { Some(start) };
     }
-    Ok((cones, boxes))
+    let meta_word_offset = u32::try_from(4 + verts.len() * 4).context("curve cone buffer overflow")?;
+    let mut words = Vec::with_capacity(4 + verts.len() * 4 + meta.len() * 2);
+    words.extend_from_slice(&[meta_word_offset, 0, 0, 0]);
+    for v in &verts {
+        words.extend_from_slice(v);
+    }
+    for m in &meta {
+        words.extend_from_slice(m);
+    }
+    Ok((words, boxes))
 }
 
 impl CurveAcceleration {
@@ -187,7 +202,7 @@ impl CurveAcceleration {
                 "split the strands across geometries",
             )?;
             let size = wgpu::BlasAabbGeometrySizeDescriptor {
-                count: u32::try_from(cones.len()).context("curve cone count exceeds u32")?,
+                count: u32::try_from(bounds.len()).context("curve cone count exceeds u32")?,
                 flags: wgpu::AccelerationStructureGeometryFlags::NO_DUPLICATE_ANY_HIT_INVOCATION,
             };
             let boxes = init(
@@ -282,12 +297,17 @@ impl PosedCurves {
             )
         } else {
             let count = count
-                .checked_mul(12)
+                .checked_mul(POSED_SLOTS_PER_SPAN)
                 .context("posed curve cone count overflow")?;
+            let meta_offset = 4u64
+                .checked_add(u64::from(count) * 4)
+                .and_then(|w| u32::try_from(w).ok())
+                .context("posed curve cone buffer overflow")?;
+            let cones_bytes = (u64::from(meta_offset) + u64::from(count) * 2) * 4;
             crate::gpu_memory::storage_binding(
                 &d.limits(),
                 "posed curve cones",
-                u64::from(count) * 48,
+                cones_bytes,
                 "split the moving strands across geometries",
             )?;
             let buffer = |label, size, usage| {
@@ -303,7 +323,7 @@ impl PosedCurves {
             };
             let cones = buffer(
                 "posed curve cones",
-                u64::from(count) * 48,
+                cones_bytes,
                 BufferUsages::STORAGE,
             );
             let boxes = buffer(
@@ -397,5 +417,44 @@ impl PosedCurves {
             }],
             std::iter::empty(),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_vertex_cones_pack_caps_spacers_and_meta() -> Result<()> {
+        // Strand 0: 2 linear spans (3 keys, tapering to 0.0 tip radius).
+        // Strand 1: 1 linear span (2 keys, both root and tip caps on one cone).
+        let points = [
+            [0., 0., 0., 0.2],
+            [3., 0., 0., 0.1],
+            [6., 0., 0., 0.0],
+            [0., 3., 0., 0.3],
+            [3., 3., 0., 0.3],
+        ];
+        let geometry = BezierGeometry::new(&points, &[3, 2], true).map_err(anyhow::Error::msg)?;
+        let (words, boxes) = lower_cones(&geometry)?;
+        let meta_offset = words[0] as usize;
+        // Strand 0: 3 shared vertices (2 cones) + 1 NaN spacer; Strand 1: 2 vertices (1 cone).
+        assert_eq!(boxes.len(), 4);
+        assert!(boxes[2][0].is_nan(), "strand break must emit an inactive NaN AABB");
+        assert!(boxes[0][0].is_finite() && boxes[1][0].is_finite() && boxes[3][0].is_finite());
+        assert_eq!(meta_offset, 4 + 5 * 4);
+        let vert_w = |v: usize| words[4 + v * 4 + 3];
+        // Strand 0: root (v0) capped, shared middle (v1) uncapped, zero-radius tip (v2) capped (-0.0).
+        assert_ne!(vert_w(0) & 0x8000_0000, 0);
+        assert_eq!(vert_w(1) & 0x8000_0000, 0);
+        assert_eq!(vert_w(2), 0x8000_0000, "zero-radius tip keeps sign bit with 0.0 magnitude");
+        // Strand 1 (primitive 3 -> vertices 3 and 4): both root and tip capped.
+        assert_ne!(vert_w(3) & 0x8000_0000, 0);
+        assert_ne!(vert_w(4) & 0x8000_0000, 0);
+        // Metadata matches (span_id, (step << 4) | count).
+        assert_eq!(&words[meta_offset..meta_offset + 2], &[0, 1]);
+        assert_eq!(&words[meta_offset + 2..meta_offset + 4], &[1, 1]);
+        assert_eq!(&words[meta_offset + 6..meta_offset + 8], &[2, 1]);
+        Ok(())
     }
 }

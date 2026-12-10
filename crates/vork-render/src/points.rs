@@ -95,7 +95,7 @@ pub(crate) fn template(mesh: &crate::geometry::Geometry, vertices: usize) -> Res
     Ok(shape.vertices.iter().map(|v| (v.POSITION, v.TEXCOORD_0)).collect())
 }
 
-fn vertices_per_point(sides: usize, shape: PointShape) -> Result<usize> {
+pub(crate) fn vertices_per_point(sides: usize, shape: PointShape) -> Result<usize> {
     if shape == PointShape::Disc {
         return Ok(sides);
     }
@@ -169,11 +169,11 @@ impl ExpandedUpload {
 
 pub(crate) struct ExpandedMemory {
     pub(crate) layout: crate::geometry::VertexLayout,
-    decoded: u64,
-    decode_peak: u64,
-    upload_peak: u64,
-    upload_resident: u64,
-    device: u64,
+    pub(crate) decoded: u64,
+    pub(crate) decode_peak: u64,
+    pub(crate) upload_peak: u64,
+    pub(crate) upload_resident: u64,
+    pub(crate) device: u64,
 }
 
 /// Host peaks and immediate device allocations for expanded points.
@@ -182,9 +182,40 @@ pub(crate) struct ExpandedMemory {
 pub(crate) struct ExpandedBudget {
     host: u64,
     device: u64,
+    #[cfg(test)]
+    host_cap: Option<u64>,
 }
 
 impl ExpandedBudget {
+    #[cfg(test)]
+    pub(crate) fn with_host_cap(host_cap: Option<u64>) -> Self {
+        Self { host: 0, device: 0, host_cap }
+    }
+    pub(crate) fn check_remaining(
+        &self,
+        node: &str,
+        memory: &ExpandedMemory,
+        needs_decode: bool,
+        needs_upload: bool,
+        host: Option<u64>,
+        device: impl FnOnce() -> Option<u64>,
+        capacity: u64,
+    ) -> Result<()> {
+        if !needs_decode && !needs_upload {
+            return Ok(());
+        }
+        self.admit_device(node, memory, device, capacity)?;
+        let mut available = self.host_room(host);
+        if needs_decode {
+            Self::admit_host(node, memory.decode_peak, available)?;
+            available = available.saturating_sub(memory.decoded);
+        }
+        if needs_upload {
+            Self::admit_host(node, memory.upload_peak, available)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn admit_decode(
         &mut self, node: &str, memory: &ExpandedMemory, host: Option<u64>,
     ) -> Result<()> {
@@ -231,6 +262,10 @@ impl ExpandedBudget {
     }
 
     fn host_room(&self, host: Option<u64>) -> u64 {
+        #[cfg(test)]
+        if let Some(cap) = self.host_cap {
+            return cap.saturating_sub(self.host);
+        }
         host.unwrap_or_else(|| crate::subdivision::UNMEASURED_HOST_BUDGET.saturating_sub(self.host))
     }
 
@@ -404,11 +439,116 @@ pub(crate) fn discs(positions: &[[f32; 3]], widths: &[f32], normals: &[[f32; 3]]
     Ok(crate::geometry::Geometry::new(vertices, indices, 1))
 }
 
+/// Six-level unit-sphere ladder for GPU per-point projected LOD.
+/// Level 0 (4 sides, 8 triangles) covers sub-pixel and offscreen particles;
+/// higher levels keep sphere chord error within 1/8 pixel up to screen-filling spheres.
+pub(crate) const ADAPTIVE_LOD_COUNT: usize = 6;
+pub(crate) const ADAPTIVE_LOD_SIDES: [usize; ADAPTIVE_LOD_COUNT] = [4, 8, 16, 32, 64, 128];
+/// Shared RT BLAS level (8 radial sides, 48 triangles) for adaptive pulled spheres.
+pub(crate) const ADAPTIVE_RT_LOD: usize = 1;
+pub(crate) const ADAPTIVE_RT_TRIANGLES: u32 = 48;
+pub(crate) const ADAPTIVE_LOD_HEADER_WORDS: usize = 32;
+
+pub(crate) struct AdaptiveTemplate {
+    pub(crate) vertices: Vec<Vertex>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) lod_tris: [u32; ADAPTIVE_LOD_COUNT],
+    pub(crate) lod_idx_start: [u32; ADAPTIVE_LOD_COUNT],
+    pub(crate) lod_vtx_start: [u32; ADAPTIVE_LOD_COUNT],
+    pub(crate) rt_vtx_start: usize,
+    pub(crate) rt_vtx_count: usize,
+    pub(crate) rt_idx_start: usize,
+    pub(crate) rt_idx_count: usize,
+}
+
+pub(crate) fn adaptive_template() -> &'static AdaptiveTemplate {
+    static TEMPLATE: std::sync::OnceLock<AdaptiveTemplate> = std::sync::OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        let mut lod_tris = [0u32; ADAPTIVE_LOD_COUNT];
+        let mut lod_idx_start = [0u32; ADAPTIVE_LOD_COUNT];
+        let mut lod_vtx_start = [0u32; ADAPTIVE_LOD_COUNT];
+        let mut rt_vtx_start = 0;
+        let mut rt_vtx_count = 0;
+        let mut rt_idx_start = 0;
+        let mut rt_idx_count = 0;
+        for (lod, &sides) in ADAPTIVE_LOD_SIDES.iter().enumerate() {
+            let mesh = sphere_shape(sides).expect("fixed adaptive sphere LOD");
+            lod_vtx_start[lod] = vertices.len() as u32;
+            lod_idx_start[lod] = indices.len() as u32;
+            lod_tris[lod] = (mesh.indices.len() / 3) as u32;
+            if lod == ADAPTIVE_RT_LOD {
+                rt_vtx_start = vertices.len();
+                rt_vtx_count = mesh.vertices.len();
+                rt_idx_start = indices.len();
+                rt_idx_count = mesh.indices.len();
+            }
+            vertices.extend_from_slice(&mesh.vertices);
+            indices.extend_from_slice(&mesh.indices);
+        }
+        debug_assert_eq!(lod_tris[ADAPTIVE_RT_LOD], ADAPTIVE_RT_TRIANGLES);
+        AdaptiveTemplate {
+            vertices,
+            indices,
+            lod_tris,
+            lod_idx_start,
+            lod_vtx_start,
+            rt_vtx_start,
+            rt_vtx_count,
+            rt_idx_start,
+            rt_idx_count,
+        }
+    })
+}
+
+/// Adaptive multi-LOD shared sphere geometry for computed and take-played point clouds.
+pub(crate) fn adaptive_point_shape(
+    source: &vork_scene::v2::Geometry,
+    buffers: &crate::buffers::SceneBuffers,
+) -> Result<crate::geometry::Geometry> {
+    let centers = buffers.data[&source.attributes["POSITION"]].floats::<3>()?;
+    let widths = buffers.data[source.widths.as_ref().context("points require widths")?]
+        .floats::<1>()?
+        .into_iter()
+        .map(|[width]| width)
+        .collect::<Vec<_>>();
+    ensure!(!centers.is_empty() && centers.len() == widths.len(), "point widths must match POSITION");
+    ensure!(
+        centers.iter().flatten().all(|value| value.is_finite())
+            && widths.iter().all(|width| width.is_finite() && *width >= 0.),
+        "point positions must be finite and widths finite and nonnegative"
+    );
+    let template = adaptive_template();
+    let mut shape = crate::geometry::Geometry::new(
+        template.vertices.clone(),
+        template.indices.clone(),
+        1,
+    );
+    shape.bounds = centers.iter().zip(&widths).fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), (&center, &width)| {
+            let center = Vec3::from_array(center);
+            (lo.min(center - width * 0.5), hi.max(center + width * 0.5))
+        },
+    );
+    shape.point_centers = centers;
+    shape.point_widths = widths;
+    shape.shared_point_shape = true;
+    shape.adaptive_point_lod = true;
+    Ok(shape)
+}
+
 /// One immutable unit-radius sphere. Point placement never changes this topology,
 /// including seam vertices, pole handling and primitive order.
 pub(crate) fn shape(sides: usize) -> Result<crate::geometry::Geometry> {
     ensure!(sides >= MIN_RADIAL_SIDES,
         "point sphere requires at least {MIN_RADIAL_SIDES} radial sides (got {sides})");
+    sphere_shape(sides)
+}
+
+fn sphere_shape(sides: usize) -> Result<crate::geometry::Geometry> {
+    ensure!(sides >= 4, "point sphere requires at least 4 radial sides (got {sides})");
     let count = vertices_per_point(sides, PointShape::Sphere)?;
     ensure!(count <= u32::MAX as usize, "point shape exceeds u32 vertex indices");
     let mut vertices = Vec::with_capacity(count);
@@ -689,6 +829,43 @@ mod tests {
             let error = budget.admit_upload("second", &memory, Some(memory.upload_peak - 1), || None, u64::MAX).unwrap_err();
             assert!(error.to_string().contains("bytes of host memory"));
             budget.admit_upload("second", &memory, Some(memory.upload_peak), || None, u64::MAX)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remaining_budget_check_skips_cached_decode_and_upload_work() -> Result<()> {
+        for evaluated in [false, true] {
+            let memory = ExpandedUpload::new(4, 9, PointShape::Disc, evaluated, &[], std::iter::empty())
+                .memory("first", &wgpu::Limits::default())?;
+            let first_peak = memory.decode_peak.max(memory.decoded + memory.upload_peak);
+            let mut budget = ExpandedBudget::default();
+            // Full miss requires both decode and upload headroom (and device room when deformable).
+            budget.check_remaining("first", &memory, true, true, Some(first_peak - 1), || Some(memory.device), memory.device)
+                .unwrap_err();
+            if evaluated {
+                budget.check_remaining("first", &memory, true, true, Some(first_peak), || Some(memory.device - 1), memory.device)
+                    .unwrap_err();
+            }
+            budget.check_remaining("first", &memory, true, true, Some(first_peak), || Some(memory.device), memory.device)?;
+            budget.admit_decode("first", &memory, Some(first_peak))?;
+            budget.admit_upload("first", &memory, Some(first_peak - memory.decoded), || Some(memory.device), memory.device)?;
+
+            // Both decoded and uploaded caches hit: no remaining decode or upload work.
+            budget.check_remaining("cached_both", &memory, false, false, Some(0), || Some(0), 0)?;
+
+            // Decoded cache hit, upload miss: only upload peak (and device room when deformable) is required.
+            budget.check_remaining("cached_decode", &memory, false, true, Some(memory.upload_peak - 1), || Some(memory.device), memory.device * 2)
+                .unwrap_err();
+            if evaluated {
+                budget.check_remaining("cached_decode", &memory, false, true, Some(memory.upload_peak), || Some(memory.device - 1), memory.device * 2)
+                    .unwrap_err();
+            }
+            budget.check_remaining("cached_decode", &memory, false, true, Some(memory.upload_peak), || Some(memory.device), memory.device * 2)?;
+
+            // An actual second decode miss under upload-only headroom still fails.
+            budget.check_remaining("actual_miss", &memory, true, true, Some(memory.upload_peak), || Some(memory.device), memory.device * 2)
+                .unwrap_err();
         }
         Ok(())
     }

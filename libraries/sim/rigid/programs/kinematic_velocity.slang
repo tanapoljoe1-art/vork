@@ -15,6 +15,14 @@ void compute(ComputeContext ctx, Inputs inputs) {
     // Equal track keys can differ by a few ulps after interpolation. Compare
     // with the last wake pose so genuine slow motion accumulates across ticks.
     bool moved = length(finish - support_position_load(body)) + 2 * radius * chord > inputs.wake_distance;
+    if (ctx.dt>0. && body<motion_range_count) {
+        uint2 span=motion_range_load(body);
+        for (uint i=span.x;!moved && i<span.x+span.y;++i) {
+            float3 p=motion_keys_load(4*i).xyz;
+            float4 r=motion_keys_load(4*i+2);
+            moved=length(p-support_position_load(body))+2.*radius*min(length(r-reference),length(r+reference))>inputs.wake_distance;
+        }
+    }
     changed_store(body, ctx.dt > 0. && moved ? 1 : 0);
     if (ctx.dt == 0. || moved) {
         support_position_store(body, finish);

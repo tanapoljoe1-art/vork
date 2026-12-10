@@ -22,7 +22,7 @@ float3 standard_rec2100(float3 c, ViewContext ctx) {
 }
 public ViewResult view(ViewContext ctx, Inputs inputs) {
     float3 c = view_linear_rec709(ctx) * exp2(inputs.exposure);
-    float3 mapped = select(c > float3(.0031308), 1.055 * pow(max(c, float3(0.)), float3(1. / 2.4)) - .055, 12.92 * c);
+    float3 mapped = view_encode_srgb(c);
     if (uint(ctx.display) == uint(DisplayTarget::Srgb)) return finish_view(mapped, ctx, inputs.gamma);
     // Standard encodes for a wider display itself. Its creative gamma acts on the sRGB code values, as it
     // does for an sRGB destination, so the grade does not depend on the display.

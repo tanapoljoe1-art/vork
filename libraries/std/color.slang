@@ -19,7 +19,8 @@ public float3 blackbody(float temperature=1500.) {
     float3 xyz=0.; float t=max(temperature,1.);
     for(int i=0;i<81;i++) {
         float nm=380.+5.*i, micrometers=nm*0.001;
-        float power=1./(pow(micrometers,5.)*(exp(min(14387.76877/(micrometers*t),80.))-1.));
+        float m2=micrometers*micrometers;
+        float power=1./(m2*m2*micrometers*(exp(min(14387.76877/(micrometers*t),80.))-1.));
         xyz+=color_xyz(nm)*power*((i==0 || i==80)?0.5:1.);
     }
     return xyz.y>0.?max(color_xyz_rgb(xyz/xyz.y),0.):float3(0.);
@@ -63,8 +64,8 @@ float ramp_hue(float a,float b,HueInterpolation mode) {
     float d=b-a;
     if(int(mode) == int(HueInterpolation.Near)) { if(d>0.5) b-=1.; if(d< -0.5) b+=1.; }
     if(int(mode) == int(HueInterpolation.Far)) { if(d>0. && d<0.5) b-=1.; if(d<=0. && d> -0.5) b+=1.; }
-    if(int(mode) == int(HueInterpolation.CW) && d>0.) b-=1.;
-    if(int(mode) == int(HueInterpolation.CCW) && d<0.) b+=1.;
+    if(int(mode) == int(HueInterpolation.CW) && d<0.) b+=1.;
+    if(int(mode) == int(HueInterpolation.CCW) && d>0.) b-=1.;
     return b;
 }
 // Stops are ordered by position. Empty ramps return transparent black.
@@ -75,7 +76,36 @@ public float4 color_ramp<let N:int>(float factor,RampStop stops[N],
     RampInterpolation interpolation=RampInterpolation.Linear,RampColorMode mode=RampColorMode.RGB,
     HueInterpolation hue=HueInterpolation.Near) {
     if(N==0) return float4(0.);
-    if(N==1 || factor<stops[0].position) return stops[0].color;
+    if(N==1) return stops[0].color;
+    if(int(mode) == int(RampColorMode.RGB) &&
+       (int(interpolation) == int(RampInterpolation.Cardinal) || int(interpolation) == int(RampInterpolation.B_Spline))) {
+        // Cubic spline ramps extend smoothly to implicit boundary stops at 0 and 1
+        // (or the authored range if wider) carrying the outer stop colors.
+        float left_pos=min(0.,stops[0].position),right_pos=max(1.,stops[N-1].position);
+        float x=clamp(factor,left_pos,right_pos);
+        int i=-1;
+        for(int j=0;j<N;j++) if(x>=stops[j].position) i=j;
+        float p0=i<0?left_pos:stops[max(i,0)].position;
+        float p1=i+1<N?stops[min(i+1,N-1)].position:right_pos;
+        float width=p1-p0;
+        float t=width>0.?(x-p0)/width:0.;
+        float4 p=stops[max(i-1,0)].color,a=stops[max(i,0)].color;
+        float4 b=stops[min(i+1,N-1)].color,q=stops[min(i+2,N-1)].color;
+        float t2=t*t,t3=t2*t;
+        if(int(interpolation) == int(RampInterpolation.B_Spline)) {
+            float u=1.-t;
+            return (u*u*u*p+(4.-6.*t2+3.*t3)*a+(1.+3.*t+3.*t2-3.*t3)*b+t3*q)/6.;
+        }
+        // Cardinal tension 0.71, as specified by the Blender ramp.
+        // Bound cubic overshoot to the unit range extended to the local control
+        // stops so nominal [0, 1] ramps stay clamped while authored HDR or
+        // negative stop colors are preserved.
+        float4 m0=0.71*(b-p),m1=0.71*(q-a);
+        float4 lo=min(float4(0.),min(min(p,a),min(b,q)));
+        float4 hi=max(float4(1.),max(max(p,a),max(b,q)));
+        return clamp((2.*t3-3.*t2+1.)*a+(t3-2.*t2+t)*m0+(-2.*t3+3.*t2)*b+(t3-t2)*m1,lo,hi);
+    }
+    if(factor<stops[0].position) return stops[0].color;
     int i=0;
     for(int j=1;j<N;j++) if(factor>=stops[j].position) i=j;
     if(i==N-1 || int(interpolation) == int(RampInterpolation.Constant)) return stops[i].color;
@@ -90,15 +120,6 @@ public float4 color_ramp<let N:int>(float factor,RampStop stops[N],
         float4 result=lerp(a,b,t);
         result.xyz=int(mode) == int(RampColorMode.HSV)?color_from_hsv(result.xyz):color_from_hsl(result.xyz);
         return result;
-    }
-    if(int(interpolation) == int(RampInterpolation.Cardinal) || int(interpolation) == int(RampInterpolation.B_Spline)) {
-        float4 p=stops[max(i-1,0)].color,q=stops[min(i+2,N-1)].color;
-        float t2=t*t,t3=t2*t;
-        if(int(interpolation) == int(RampInterpolation.B_Spline))
-            return ((1.-3.*t+3.*t2-t3)*p+(4.-6.*t2+3.*t3)*a+(1.+3.*t+3.*t2-3.*t3)*b+t3*q)/6.;
-        // Cardinal tension 0.71, as specified by the Blender ramp.
-        float4 m0=0.71*(b-p),m1=0.71*(q-a);
-        return (2.*t3-3.*t2+1.)*a+(t3-2.*t2+t)*m0+(-2.*t3+3.*t2)*b+(t3-t2)*m1;
     }
     return lerp(a,b,t);
 }

@@ -1,3 +1,5 @@
+#ifndef CLOTH_SELF_GEOMETRY_INCLUDED
+#define CLOTH_SELF_GEOMETRY_INCLUDED
 float3 cloth_self_normal(float3 delta,float3 old_delta,float3 face_normal,bool interior,float margin,out float distance) {
  distance=length(delta);float nl=length(face_normal);
  float3 n=distance>1e-6*(margin/6)?delta/distance:cloth_unit(old_delta);
@@ -17,3 +19,4 @@ void cloth_segments(float3 p,float3 q,float3 a,float3 b,float margin,out float s
  float den=x*y-uv*uv;s=den>1e-6*x*y?saturate((uv*vr-ur*y)/den):0;t=(uv*s+vr)/y;
  if(t<0){t=0;s=saturate(-ur/x);}else if(t>1){t=1;s=saturate((uv-ur)/x);}
 }
+#endif

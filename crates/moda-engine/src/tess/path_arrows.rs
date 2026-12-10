@@ -11,8 +11,6 @@
 //! Size: a path has no `pointerLength` / `pointerWidth` of its own; its arrowheads grow with the stroke, as
 //! Figma's and Illustrator's do: `max(10, 4 × weight) × arrowScale` long and wide (10 px, a line's default,
 //! up to a 2.5 px weight). A stroke with a brush (art, scatter, pattern or calligraphic) draws no arrowheads.
-//!
-//! The TypeScript mirror (exports, bounds, hit testing) is `packages/editor/src/core/scene/pathArrowheads.ts`.
 
 use super::line_to_path::{
     arrow_trim_distance, filled_arrow_shape_points, open_arrow_stroke_points, ArrowShape,
@@ -105,20 +103,6 @@ pub fn path_arrows<'a>(
     )
 }
 
-/// Arrowheads `start` / `end` of `size` on the open run `cmds` stroked `width` wide with `cap` (the set-back under
-/// a filled head grows with a round or square cap), or `None` when there is none or the run has no length. The
-/// shared step of a path's stroke arrows and a vector network's arrow caps (`tess::network`).
-pub fn run_arrows(
-    cmds: &[PathCmd],
-    start: Option<ArrowShape>,
-    end: Option<ArrowShape>,
-    size: f64,
-    cap: Option<&str>,
-    width: f64,
-) -> Option<PathArrows> {
-    run_contour_arrows(PathContours::new(cmds, false), start, end, size, cap, width)
-}
-
 fn run_contour_arrows(
     path: PathContours<'_>,
     start: Option<ArrowShape>,
@@ -161,18 +145,6 @@ fn run_contour_arrows(
         open,
         size,
     })
-}
-
-/// How far a stroke's arrowheads reach past the path's anchors (0 without any): half their width across the
-/// path, or the full size for a centred diamond or circle (they straddle the end). Bounds pad by it.
-pub fn path_arrow_reach(stroke: &Stroke) -> f64 {
-    let (s, e) = stroke_arrows(stroke);
-    if s.is_none() && e.is_none() {
-        return 0.0;
-    }
-    let size = path_arrow_size(stroke.width, stroke.arrow_scale);
-    // An open caret is stroked: its outer corner reaches half a weight further.
-    size / 2.0 + stroke.width / 2.0
 }
 
 #[cfg(test)]

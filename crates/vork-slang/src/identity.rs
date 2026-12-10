@@ -11,8 +11,10 @@ pub struct PreparedModules {
     main: PathBuf,
     args: Vec<String>,
     entries: Vec<(String, String)>,
+    stage: crate::compile_memory::SlangStage,
     snapshot: Snapshot,
     identity: Vec<u8>,
+    reflection: Option<(InputLayout, BTreeSet<String>)>,
 }
 
 /// A cheap exact-input validation receipt, stored by the renderer in its
@@ -327,11 +329,21 @@ fn part(out: &mut Vec<u8>, bytes: &[u8]) {
 /// state. Only code produced from our retained files may be published.
 impl Snapshot {
     fn has_supplied_files(&self, supplied: &BTreeSet<PathBuf>) -> bool {
-        self.files.keys().all(|p|supplied.contains(p))
-            && self.observations.iter().filter(|(q,value)|q.op==0 && value.is_some()).all(|(q,_)|supplied.contains(&q.path))
+        self.files.keys().all(|p| supplied.contains(p))
+            && self.observations.iter()
+                .filter(|(q, value)| q.op == 0 && value.is_some())
+                .all(|(q, _)| {
+                    supplied.contains(&q.path)
+                        || (q.path.extension().is_some_and(|e| e == "slang-module")
+                            && supplied.contains(&q.path.with_extension("slang")))
+                })
     }
-    pub(super) fn compile(&self, command: &Command) -> Result<std::process::Output> {
-        Ok(filesystem::compile(command, Some(&self.observations))?.0)
+    pub(super) fn compile(
+        &self,
+        command: &Command,
+        work: crate::compile_memory::SlangWork,
+    ) -> Result<std::process::Output> {
+        Ok(filesystem::compile(command, Some(&self.observations), work)?.0)
     }
 
     pub(super) fn receipt(&self, work: &Workspace, identity: Vec<u8>) -> InputIdentity {
@@ -415,8 +427,66 @@ pub(super) fn capture_command(
     work: &Workspace,
     command: &mut Command,
     depfile: &Path,
+    slang_work: crate::compile_memory::SlangWork,
 ) -> Result<(std::process::Output, Snapshot)> {
-    capture_unit_command(work, command, depfile, None)
+    capture_unit_command(work, command, depfile, None, slang_work)
+}
+
+pub(super) fn build_snapshot(
+    work: &Workspace,
+    observations: filesystem::Observations,
+    dep_paths: Vec<PathBuf>,
+) -> Result<Snapshot> {
+    let mut snapshot = Snapshot {
+        files: BTreeMap::new(),
+        resolved: BTreeMap::new(),
+        observations,
+        supplied_only: false,
+    };
+    for (query, value) in &snapshot.observations {
+        if query.op == 1 && !query.path.starts_with(&work.0) {
+            if let Some(bytes) = value {
+                let target = PathBuf::from(std::str::from_utf8(bytes)?);
+                snapshot.resolved.insert(query.path.clone(), target);
+            }
+        }
+    }
+    for path in dep_paths {
+        let bytes = snapshot
+            .observations
+            .get(&filesystem::Query {
+                op: 0,
+                path: path.clone(),
+            })
+            .and_then(Option::as_ref)
+            .or_else(|| {
+                snapshot.observations.iter().find_map(|(requested, bytes)| {
+                    if requested.op != 0 {
+                        return None;
+                    }
+                    let query = filesystem::Query {
+                        op: 1,
+                        path: requested.path.clone(),
+                    };
+                    let target = snapshot.observations.get(&query)?.as_ref()?;
+                    (Path::new(std::str::from_utf8(target).ok()?) == path)
+                        .then_some(bytes.as_ref())
+                        .flatten()
+                })
+            })
+            .with_context(|| {
+                format!(
+                    "Slang dependency {} was not read through its filesystem",
+                    path.display()
+                )
+            })?;
+        snapshot.files.insert(path, bytes.clone());
+    }
+    ensure!(
+        snapshot.receipt(work, Vec::new()).current(),
+        "Slang inputs changed during compilation; retry the command"
+    );
+    Ok(snapshot)
 }
 
 pub(super) fn capture_unit_command(
@@ -424,8 +494,9 @@ pub(super) fn capture_unit_command(
     command: &mut Command,
     depfile: &Path,
     checked_import: Option<filesystem::CheckedImport<'_>>,
+    slang_work: crate::compile_memory::SlangWork,
 ) -> Result<(std::process::Output, Snapshot)> {
-    let (output, observations) = filesystem::compile_unit(command, None, checked_import)?;
+    let (output, observations) = filesystem::compile_unit(command, None, checked_import, slang_work)?;
     if !output.status.success() {
         let diagnostics = String::from_utf8_lossy(&output.stderr);
         // Slang owns import resolution, including nested imports and preprocessing.
@@ -445,7 +516,7 @@ pub(super) fn capture_unit_command(
         if diagnostics.contains("error[E30027]")
             && !command.get_args().any(|arg| arg == "-dump-ast") {
             command.arg("-dump-ast");
-            filesystem::compile(command, None)?;
+            filesystem::compile(command, None, crate::compile_memory::SlangWork::Frontend)?;
         }
         if let Some(message) = enums::missing_members(&work.0, &diagnostics)? {
             bail!("Slang identity: {message}");
@@ -453,30 +524,7 @@ pub(super) fn capture_unit_command(
         let hint = compute::extent_hint(&diagnostics, &work.0, &observations);
         bail!("Slang identity: {diagnostics}{hint}");
     }
-    let mut snapshot = Snapshot {
-        files: BTreeMap::new(),
-        resolved: BTreeMap::new(), observations, supplied_only: false,
-    };
-    for (query, value) in &snapshot.observations {
-        if query.op == 1 && !query.path.starts_with(&work.0) {
-            if let Some(bytes) = value {
-                let target = PathBuf::from(std::str::from_utf8(bytes)?);
-                snapshot.resolved.insert(query.path.clone(), target);
-            }
-        }
-    }
-    for path in depfile_paths(&read_compiler_text(depfile)?) {
-        let bytes = snapshot.observations.get(&filesystem::Query {op:0,path:path.clone()}).and_then(Option::as_ref).or_else(|| {
-            snapshot.observations.iter().find_map(|(requested, bytes)| {
-                if requested.op != 0 {return None;}
-                let query = filesystem::Query {op:1,path:requested.path.clone()};
-                let target = snapshot.observations.get(&query)?.as_ref()?;
-                (Path::new(std::str::from_utf8(target).ok()?) == path).then_some(bytes.as_ref()).flatten()
-            })
-        }).with_context(|| format!("Slang dependency {} was not read through its filesystem", path.display()))?;
-        snapshot.files.insert(path,bytes.clone());
-    }
-    ensure!(snapshot.receipt(work, Vec::new()).current(), "Slang inputs changed during compilation; retry the command");
+    let snapshot = build_snapshot(work, observations, depfile_paths(&read_compiler_text(depfile)?))?;
     Ok((output, snapshot))
 }
 
@@ -493,10 +541,10 @@ impl Admitted<'_> {
         policy
     }
     pub fn portable_input_policy(&self) -> String {
-        self.stage_policy(format!("closed-filesystem-inputs-v1:{}:{INITIALIZATION}:{}",self.version(),std::env::consts::OS))
+        self.stage_policy(format!("closed-filesystem-inputs-v2:{}:{INITIALIZATION}:{}",self.version(),std::env::consts::OS))
     }
     pub fn input_policy(&self) -> String {
-        self.stage_policy(format!("filesystem-callbacks-v2:{}:{}", self.version(), self.compiler.executable.display()))
+        self.stage_policy(format!("filesystem-callbacks-v3:{}:{}", self.version(), self.compiler.executable.display()))
     }
 }
 
@@ -545,7 +593,16 @@ impl Compiler {
         entries: &[(&str, &str)],
         args: &[&str],
     ) -> Result<PreparedModules> {
-        self.prepare_identity(modules, main, entries, args, None, None, &BTreeMap::new())
+        self.prepare_identity(
+            modules,
+            main,
+            entries,
+            args,
+            None,
+            None,
+            &BTreeMap::new(),
+            crate::compile_memory::SlangStage::Default,
+        )
     }
 
     /// Generated material modules have compiler-proven input identities. Use
@@ -561,9 +618,29 @@ impl Compiler {
         args: &[&str],
         identities: &BTreeMap<String, Vec<u8>>,
     ) -> Result<PreparedModules> {
-        self.prepare_identity(modules, main, entries, args, None, None, identities)
+        self.prepare_identified_modules_with_work(
+            modules,
+            main,
+            entries,
+            args,
+            identities,
+            crate::compile_memory::SlangStage::Default,
+        )
     }
 
+    pub fn prepare_identified_modules_with_work(
+        &self,
+        modules: &[(&str, &str)],
+        main: &str,
+        entries: &[(&str, &str)],
+        args: &[&str],
+        identities: &BTreeMap<String, Vec<u8>>,
+        stage: crate::compile_memory::SlangStage,
+    ) -> Result<PreparedModules> {
+        self.prepare_identity(modules, main, entries, args, None, None, identities, stage)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn prepare_identity(
         &self,
         modules: &[(&str, &str)],
@@ -573,11 +650,14 @@ impl Compiler {
         normalize_root: Option<bool>,
         compute_root: Option<&Path>,
         identities: &BTreeMap<String, Vec<u8>>,
+        stage: crate::compile_memory::SlangStage,
     ) -> Result<PreparedModules> {
         let metal = args.windows(2).any(|pair| pair == ["-target", "metal"]);
-        let capture_code = (metal && entries == [("path_material", "compute")])
+        let capture_code = (metal && matches!(entries, [("path_material", "compute")] | [("path_coverage", "compute")]))
             || (entries == [("path_material", "callable")]
-                && args.windows(2).any(|pair| pair == ["-target", "spirv"]));
+                && args.windows(2).any(|pair| pair == ["-target", "spirv"]))
+            || entries == [("camera_program_eval", "compute")]
+            || entries == [("hit_program_eval", "compute")];
         let job = if capture_code {
             crate::progress::Job::start(false)
         } else {
@@ -594,12 +674,27 @@ impl Compiler {
         }).collect();
         let args: Vec<&str> = absolute_args.iter().map(String::as_str).collect();
         let args = args.as_slice();
-        let work = Workspace::new()?;
-        for (name, source) in modules {
-            let path = work.0.join(format!("{name}.slang"));
-            fs::create_dir_all(path.parent().unwrap())?;
-            fs::write(path, source)?;
-        }
+        let checked_native = capture_code && entries != [("path_coverage", "compute")];
+        let mode = filesystem::CheckedImport::for_identity_request(
+            checked_native,
+            identities,
+            normalize_root,
+            modules,
+        );
+        let try_virtual = matches!(mode, Some(filesystem::CheckedImport::Identity))
+            && !capture_code
+            && main == "program";
+        let work = if try_virtual {
+            Workspace::virtual_only()?
+        } else {
+            let w = Workspace::new()?;
+            for (name, source) in modules {
+                let path = w.0.join(format!("{name}.slang"));
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, source)?;
+            }
+            w
+        };
         let main = work.0.join(format!("{main}.slang"));
         let depfile = work.0.join("capture.d");
         let mut command = Command::new(&self.executable);
@@ -630,13 +725,97 @@ impl Compiler {
                 .args(["-notes-disable", "88"])
                 .arg("-depfile")
                 .arg(&depfile);
-        let mode = filesystem::CheckedImport::for_identity_request(
-            capture_code,
-            identities,
-            normalize_root,
-            modules,
-        );
-        let (output, mut snapshot) = capture_unit_command(&work, &mut command, &depfile, mode)?;
+        let slang_work = if capture_code {
+            crate::compile_memory::SlangWork::Codegen(stage)
+        } else {
+            crate::compile_memory::SlangWork::Frontend
+        };
+        let virtual_mode = if try_virtual && compute_root.is_none() {
+            Some(filesystem::CheckedImport::IdProbe)
+        } else {
+            mode
+        };
+        let virtual_hit = if try_virtual && let Some(mode) = virtual_mode {
+            let mut file_map = BTreeMap::new();
+            let mut vork_src: Option<&str> = None;
+            let mut const_src: Option<&str> = None;
+            for &(name, src) in modules {
+                if name == "vork" {
+                    vork_src = Some(src);
+                } else if name == "vork_openpbr_constants" {
+                    const_src = Some(src);
+                }
+                file_map.insert(format!("{name}.slang"), src.as_bytes().to_vec());
+            }
+            let stdlib = vork_src.zip(const_src).and_then(|(v, c)| {
+                crate::stdlib_cache::get_cached(self, v, c)
+            });
+            let vfs = filesystem::VirtualFiles::new(file_map, stdlib);
+            let cmd_args: Option<Vec<String>> = command
+                .get_args()
+                .map(|a| a.to_str().map(str::to_owned))
+                .collect();
+            if let Some(cmd_args) = cmd_args {
+                filesystem::compile_unit_virtual(&self.executable, &work.0, &cmd_args, mode, vfs)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut probed_reflection: Option<(InputLayout, BTreeSet<String>)> = None;
+        let mut probed_surface_return: Option<crate::SurfaceReturn> = None;
+        let (output, mut snapshot) = if let Some(res) = virtual_hit {
+            if !res.reflection_json.is_empty() && !res.reflection_decls.is_empty() {
+                if let (Ok(val), Ok(decls_text)) = (
+                    serde_json::from_slice::<Value>(&res.reflection_json),
+                    std::str::from_utf8(&res.reflection_decls),
+                ) && let Ok(inputs) = InputLayout::reflect(&val)
+                {
+                    let decls: BTreeSet<String> = decls_text
+                        .lines()
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if decls.contains("vork_entry") {
+                        probed_reflection = Some((inputs, decls));
+                    }
+                }
+            }
+            if !res.surface_return.is_empty()
+                && let Ok(name) = std::str::from_utf8(&res.surface_return)
+            {
+                probed_surface_return = crate::SurfaceReturn::from_slang_name(name);
+            }
+            let deps = res
+                .dependencies
+                .get(&depfile)
+                .cloned()
+                .unwrap_or_default();
+            let snapshot = build_snapshot(&work, res.observations, deps)?;
+            (
+                std::process::Output {
+                    status: filesystem::exit_status_ok(),
+                    stdout: res.stdout,
+                    stderr: res.stderr,
+                },
+                snapshot,
+            )
+        } else {
+            if try_virtual {
+                work.ensure_on_disk()?;
+                for (name, source) in modules {
+                    let path = work.0.join(format!("{name}.slang"));
+                    fs::create_dir_all(path.parent().unwrap())?;
+                    fs::write(path, source)?;
+                }
+            }
+            let fallback_mode = if try_virtual { None } else { mode };
+            if try_virtual {
+                filesystem::mark_checked_route_ordinary();
+            }
+            capture_unit_command(&work, &mut command, &depfile, fallback_mode, slang_work)?
+        };
         // Exact supplied filenames also exclude case-folded or parent-path
         // aliases whose resolution could differ on the installed filesystem.
         let supplied:BTreeSet<_>=modules.iter().map(|(name,_)|work.0.join(format!("{name}.slang"))).collect();
@@ -732,7 +911,7 @@ impl Compiler {
                     .arg(&work.0)
                     .args(args)
                     .args(["-E", "-line-directive-mode", "none"]);
-                let tokens = snapshot.compile(&command)?;
+                let tokens = snapshot.compile(&command, crate::compile_memory::SlangWork::Frontend)?;
                 ensure!(
                     tokens.status.success(),
                     "preprocess Slang identity: {}",
@@ -763,6 +942,10 @@ impl Compiler {
             part(&mut identity, path.to_string_lossy().as_bytes());
             part(&mut identity, target.to_string_lossy().as_bytes());
         }
+        let final_identity = blake3::hash(&identity).as_bytes().to_vec();
+        if let Some(ret) = probed_surface_return {
+            crate::record_surface_return(&final_identity, ret);
+        }
         Ok(PreparedModules {
             root_tokens_used,
             captured_code: if capture_code {
@@ -778,8 +961,10 @@ impl Compiler {
                 .iter()
                 .map(|(e, s)| (e.to_string(), s.to_string()))
                 .collect(),
+            stage,
             snapshot,
-            identity: blake3::hash(&identity).as_bytes().to_vec(),
+            identity: final_identity,
+            reflection: probed_reflection,
         })
     }
 
@@ -828,6 +1013,7 @@ impl Compiler {
             Some(!source.contains('#') && !bindings.contains('#')),
             include_strings.first().filter(|_| !bindings.is_empty()).map(Path::new),
             &BTreeMap::new(),
+            crate::compile_memory::SlangStage::Default,
         ).map_err(|error| if bindings.is_empty() {error} else {
             anyhow::anyhow!(compute::compute_diagnostic(&format!("{error:#}"), origin))
         })?;
@@ -867,6 +1053,11 @@ impl PreparedProgram {
     pub fn receipt(&self) -> InputIdentity {
         self.prepared.receipt()
     }
+    /// Reflected inputs and stage declarations captured during `@idprobe`, when
+    /// available, allowing callers to skip a separate `reflect_program` pass.
+    pub fn reflection(&self) -> Option<&(InputLayout, BTreeSet<String>)> {
+        self.prepared.reflection.as_ref()
+    }
 }
 
 impl PreparedModules {
@@ -878,6 +1069,7 @@ impl PreparedModules {
     }
     pub fn compile(&self) -> Result<Vec<u8>> {
         if let Some(code) = &self.captured_code { return Ok(code.clone()); }
+        self.work.ensure_on_disk()?;
         let _progress = crate::progress::Job::start(false).named(&self.main.file_stem().unwrap_or_default().to_string_lossy());
         let output = self.work.0.join("out");
         let mut command = Command::new(&self.executable);
@@ -900,7 +1092,9 @@ impl PreparedModules {
         }
         let depfile = self.work.0.join("native.d");
         command.arg("-depfile").arg(&depfile).arg("-o").arg(&output);
-        let result = self.snapshot.compile(&command)?;
+        let result = self
+            .snapshot
+            .compile(&command, crate::compile_memory::SlangWork::Codegen(self.stage))?;
         ensure!(
             result.status.success(),
             "slangc {}: {}",
@@ -1465,7 +1659,10 @@ mod tests {
     fn relative_program_origins_and_native_search_paths_use_callers_directory() -> Result<()> {
         let compiler = Compiler::discover();
         let unique = Workspace::new()?;
-        let local = Workspace(std::env::current_dir()?.join(unique.0.file_name().unwrap()));
+        let local = Workspace(
+            std::env::current_dir()?.join(unique.0.file_name().unwrap()),
+            std::sync::atomic::AtomicBool::new(true),
+        );
         fs::create_dir(&local.0)?;
         fs::write(local.0.join("helper.slang"), "public float value(){return 0.25;}")?;
         let relative = local.0.file_name().unwrap().to_str().unwrap();

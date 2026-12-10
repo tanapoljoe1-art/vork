@@ -10,6 +10,9 @@ __exported import bsdf_film;
 __exported import bsdf_energy;
 // Device lighting prepares view-dependent energy once. Resource-free reflection
 // consumers receive the same prepared factor in their retained closure record.
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
 float3 transport_metal_compensation(Closure c,float3 view) {
     if(c.base_metalness<=0. || c.specular_roughness==0.) return float3(0.);
     let alpha=microfacet_alpha(c);
@@ -50,7 +53,7 @@ bool reflection_quadrature<V:IVariant>(Closure c) {
 uint reflection_quadrature_samples<V:IVariant>(Closure c) {
     return authored_reflection_quadrature<V>(c) ? REG_SURFACE_QUADRATURE_SAMPLES : 1u;
 }
-SpecularResponse specular_response<V:IVariant>(Closure c, float3 view) {
+SpecularResponse specular_response<V:IVariant>(Closure c, float3 view, float3 precomputed_albedo=float3(-1.), bool has_metal_compensation=false, float3 precomputed_metal=float3(0.)) {
     let ior=dielectric_ior(c);
     let f0=float3(fresnel(1.,ior));
     let gltf=dielectric_specular_only(c);
@@ -65,12 +68,12 @@ SpecularResponse specular_response<V:IVariant>(Closure c, float3 view) {
     }
     if (V.metal && c.base_metalness>0.) {
         response.metalness=c.base_metalness;
-        response.metal_compensation=transport_metal_compensation(c,view);
+        response.metal_compensation=has_metal_compensation ? precomputed_metal : transport_metal_compensation(c,view);
         response.metal=c.base_weight*c.base_color;
         if (V.has_tint) {response.correction=metal_edge_correction(response.metal,metal_specular_color(c));}
     }
     if (directional_dielectric_response<V>(c) || (c.base_metalness<1. && c.transmission_weight<1. && c.base_weight>0. && reflection_quadrature<V>(c))) {
-        response.directional_albedo=surface_directional_albedo(c,view);
+        response.directional_albedo=all(precomputed_albedo>=float3(0.)) ? precomputed_albedo : surface_directional_albedo(c,view);
     }
     return response;
 }
@@ -86,14 +89,19 @@ float3 specular_reflectance(SpecularResponse r,float3 m,bool directional_dielect
 bool diffuse_quadrature(Closure c) {
     return c.specular_roughness_anisotropy>0. || c.thin_film_weight>0. || (c.geometry_thin_walled && c.transmission_weight>0.);
 }
-float3 direct_diffuse(Closure c, float3 view, float3 directional_albedo=float3(-1.),float reflection_scale=1.) {
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
+float3 direct_diffuse<let allow_quadrature:bool=true>(Closure c, float3 view, float3 directional_albedo=float3(-1.),float reflection_scale=1.) {
     var diffuse=float3(0.);
     if (c.base_weight>0. && c.base_metalness<1. && c.transmission_weight<1.) {
         var albedo=directional_albedo;
         if (any(albedo<float3(0.))) {
-            albedo=diffuse_quadrature(c)
-                ? surface_directional_albedo(c,view)
-                : c.specular_color*dielectric_albedo(max(dot(c.geometry_normal,view),.0001),c.specular_roughness,dielectric_ior(c));
+            if (allow_quadrature && diffuse_quadrature(c)) {
+                albedo=surface_directional_albedo(c,view);
+            } else {
+                albedo=c.specular_color*dielectric_albedo(max(dot(c.geometry_normal,view),.0001),c.specular_roughness,dielectric_ior(c));
+            }
         }
         if (dielectric_specular_only(c)) {
             if (any(directional_albedo<float3(0.)) && !diffuse_quadrature(c)) {
@@ -107,12 +115,15 @@ float3 direct_diffuse(Closure c, float3 view, float3 directional_albedo=float3(-
     }
     return diffuse;
 }
-float3 thin_diffuse(Closure c,float3 view,float3 directional_albedo=float3(-1.),float reflection_scale=1.) {
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
+float3 thin_diffuse<let allow_quadrature:bool=true>(Closure c,float3 view,float3 directional_albedo=float3(-1.),float reflection_scale=1.) {
     if (!c.geometry_thin_walled || c.subsurface_weight<=0.) {return float3(0.);}
     var sheet=c;
     sheet.base_color=substrate_albedo(c.base_color,c.subsurface_color,c.subsurface_weight,c.subsurface_scatter_anisotropy,true,true);
     sheet.subsurface_weight=0.;
-    return direct_diffuse(sheet,view,directional_albedo,reflection_scale);
+    return direct_diffuse<allow_quadrature>(sheet,view,directional_albedo,reflection_scale);
 }
 float thin_diffuse_probability(Closure c) {
     let substrate=(1.-c.base_metalness)*(1.-c.transmission_weight);
@@ -120,6 +131,9 @@ float thin_diffuse_probability(Closure c) {
     let transmitted=c.geometry_thin_walled ? c.base_weight*dot(c.subsurface_color,REG_LUMINANCE)*c.subsurface_weight*.5*(1.+c.subsurface_scatter_anisotropy)*substrate : 0.;
     return transmitted/max(reflected+transmitted,1e-20);
 }
+#if (defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))) || defined(VORK_PATH_SURFACE_SLANG_OUTLINE)
+[noinline]
+#endif
 float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, float3 diffuse, float3 metal_compensation,float reflection_scale=1.) {
     let n=c.geometry_normal;
     let nl=max(dot(n,light),0.);
@@ -131,7 +145,7 @@ float3 direct_brdf_prepared(Closure c, float3 view, float3 light, uint mask, flo
     if((mask&REG_RAY_SPECULAR)!=0u) {
         let h=normalize(view+light);
         let vh=max(dot(view,h),0.);
-        let f=compensated_surface_reflection(c,view,vh,metal_compensation);
+        let f=surface_reflection(c,vh,metal_compensation);
         specular=f*microfacet_distribution(c,h)*microfacet_visibility(c,view,light);
     }
     return (select((mask&REG_RAY_DIFFUSE)!=0u,diffuse,float3(0.))+select((mask&REG_RAY_SPECULAR)!=0u,reflection_scale*specular,float3(0.)))*nl;

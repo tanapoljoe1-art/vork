@@ -104,31 +104,3 @@ pub(crate) fn store_and_catalog() -> (VectorFontStore, Catalog) {
         catalog,
     )
 }
-
-/// E6.3: a store and catalog over one variable face, Inter (OFL; axes `opsz`
-/// 14–32 and `wght` 100–900), vendored in `fixtures/fonts-variable`. The
-/// catalog has "Inter Variable" at 400 (the default instance) and 700 (a named
-/// instance pinned at `wght` 700), the shape the desktop's system-font catalog
-/// gives a variable font.
-pub(crate) fn variable_store_and_catalog() -> (VectorFontStore, Catalog) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(2)
-        .unwrap()
-        .join("fixtures/fonts-variable");
-    let url = "test://fonts-variable/InterVariable.ttf";
-    let catalog = Catalog::from_catalog_json(&serde_json::json!({
-        "platform_fonts": [{
-            "family_name": "Inter Variable",
-            "variants": [
-                { "weight": 400, "style": "normal", "ttf_url": url, "variations": { "wght": 400 } },
-                { "weight": 700, "style": "normal", "ttf_url": url, "variations": { "wght": 700 } }
-            ]
-        }]
-    }));
-    let manifest = serde_json::json!({ "files": { url: { "path": "InterVariable.ttf" } } });
-    (
-        VectorFontStore::load_from_manifest_for_tests(&root, &manifest),
-        catalog,
-    )
-}

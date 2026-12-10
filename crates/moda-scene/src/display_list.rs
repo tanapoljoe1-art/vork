@@ -1,9 +1,8 @@
-//! Display-list builder — port of `buildDisplayList`
-//! (`core/rendering/displayList.ts:99-209`) with the page scope and renderer
-//! defaults (visibleOnly=true, expandTransientNodes=true).
+//! Display-list builder for page and freeform-canvas scopes.
 //!
-//! The (nodeId, kind, zIndex) tuple stream over `items` is the M0c↔M0d
-//! oracle contract (PLAN M0c Verify).
+//! Walks nodes in flattened paint order (defaulting to visible-only with
+//! transient node expansion) and builds [`PaintItem`] entries with world
+//! transforms, canvas bounds, clip chains, effects, and fallback reasons.
 
 use crate::paint::Paint;
 use crate::scene::{is_parent_node, HashMap, Scene, SeenIds};
@@ -106,14 +105,9 @@ impl BuildMemo<'_> {
     }
 }
 
-/// Build the display list for one page (displayList.ts:99-122).
+/// Build the display list for one page (visible nodes only, expanding transients).
 pub fn build_display_list(scene: &Scene, page_id: &str) -> DisplayList {
     build_page_list(scene, page_id, true, |_| {})
-}
-
-/// Structural source membership for retained offscreen emission. Visibility remains a row value.
-pub fn build_retained_display_list(scene: &Scene, page_id: &str) -> DisplayList {
-    build_page_list(scene, page_id, false, |_| {})
 }
 
 /// Build the page list and collect planner inputs from each visible effective node.
@@ -183,11 +177,9 @@ fn finish_group_bounds(scene: &Scene, items: &mut [PaintItem]) {
 }
 
 /// Build the display list for the freeform canvas root — the floating
-/// (off-page) nodes that sit on no page. Mirrors `build_display_list` over the
-/// canvas z-order (`flattened_z_order_for_canvas`) but emits NO page-background
-/// item, since the pasteboard has no page fill. Lets the WASM camera
-/// frame render off-page nodes, matching the WebGPU orchestrator's freeform
-/// pass (`WebGPURenderOrchestrator.ts:959-977`).
+/// (off-page) nodes that sit on no page. Mirrors [`build_display_list`] over the
+/// canvas z-order ([`Scene::flattened_z_order_for_canvas`]) without a
+/// page-background item, since the pasteboard has no page fill.
 pub fn build_display_list_for_canvas(scene: &Scene) -> DisplayList {
     build_display_list_for_canvas_with(scene, &mut BuildMemo::default())
 }
@@ -282,18 +274,14 @@ fn clip_mask_source(node: &RawNode) -> Option<String> {
 /// engine's render frame share ONE definition.
 pub const CANVAS_ROOT_FRAME_MARGIN: f64 = 40.0;
 
-/// Union canvas-absolute AABB of the freeform canvas-root (floating) nodes —
-/// the bounds source the browser's page-less Freeform fit uses
-/// (`fitAllFloatingContent` → `getSelectionCanvasBounds(scene,
-/// scene.canvasRootNodeIds)`, viewSlice.ts:63-73). Groups union their children
-/// (see `bounds_for`). Additionally unions the canvas-scope DISPLAY-LIST
-/// items' bounds, which can exceed the raw node AABBs (routed connectors,
-/// blend sources, expansion children) — never smaller, so the framing can only
-/// widen. An item inside a clipping container counts only where that container
+/// Union canvas-absolute AABB of the freeform canvas-root (floating) nodes.
+/// Groups union their children (see [`bounds_for`]). Additionally unions the
+/// canvas-scope display-list items' bounds, which can exceed raw node AABBs
+/// (routed connectors, blend sources, expansion children), so framing only
+/// widens. An item inside a clipping container counts only where that container
 /// shows it: a layer parked far outside its frame would otherwise widen the
-/// frame past the GPU limit and shrink the whole render. `None` when nothing
-/// yields bounds — the caller's "nothing to frame" signal (mirrors
-/// `fitAllFloatingContent` returning false).
+/// frame past the GPU limit and shrink the whole render. Returns `None` when
+/// nothing yields bounds.
 pub fn canvas_root_content_bounds(scene: &Scene) -> Option<Rect> {
     fn fold(acc: &mut Option<(f64, f64, f64, f64)>, r: &Rect) {
         if !(r.x.is_finite() && r.y.is_finite() && r.width.is_finite() && r.height.is_finite()) {
@@ -362,7 +350,8 @@ pub fn canvas_root_frame_size(scene: &Scene) -> Option<(f64, f64)> {
     ))
 }
 
-/// displayList.ts:142-176.
+/// Emit the primary paint item for `node` plus any secondary shape-text or
+/// connector-text items at the same `z_index`.
 fn append_paint_items_for_node(
     scene: &Scene,
     node: &RawNode,
@@ -404,7 +393,7 @@ fn append_paint_items_for_node(
     }
 }
 
-/// displayList.ts:178-209.
+/// Build the primary [`PaintItem`] for a node at `z_index`.
 fn build_base_paint_item(
     scene: &Scene,
     node: &RawNode,
@@ -418,8 +407,7 @@ fn build_base_paint_item(
     let mut effects = collect_effects(node);
     effects.extend_from_slice(&memo.parent.effects);
     let mut fallback_reasons = collect_fallback_reasons(node, &effects, clip_mask_source_ids, &memo.parent);
-    // collectTransientTextFallbackReasons (displayList.ts:220-223): transient
-    // richtext (table cell contents) report 'unsupported-node-kind'.
+    // Transient richtext nodes (e.g. table cell contents) report `unsupported-node-kind`.
     if kind == PaintKind::Richtext && scene.transient_by_id.contains_key(node.id()) {
         push_unique(&mut fallback_reasons, "unsupported-node-kind");
     }
@@ -457,7 +445,7 @@ fn build_base_paint_item(
     }
 }
 
-/// displayList.ts:211-218.
+/// Primary paint kind for a node.
 fn primary_paint_kind(node: &RawNode) -> PaintKind {
     if is_page_bg_id(node.id()) {
         return PaintKind::PageBackground;
@@ -470,7 +458,7 @@ fn primary_paint_kind(node: &RawNode) -> PaintKind {
     }
 }
 
-/// displayList.ts:225-232.
+/// Coarse paint phase for a node and its paint kind.
 fn paint_phase(node: &RawNode, kind: PaintKind) -> PaintPhase {
     match kind {
         PaintKind::PageBackground => return PaintPhase::Background,
@@ -489,7 +477,7 @@ fn paint_phase(node: &RawNode, kind: PaintKind) -> PaintPhase {
     PaintPhase::Opaque
 }
 
-/// displayList.ts:234-242 — clip-mask source rectangles across the document.
+/// Collect all clip-mask source node ids referenced by groups across the document.
 pub fn clip_mask_source_ids(scene: &Scene) -> HashSet<String> {
     let mut ids = HashSet::default();
     scene.visit_effective_nodes(|_, node| {
@@ -502,7 +490,7 @@ fn collect_clip_mask_source_ids(scene: &Scene) -> HashSet<String> {
     clip_mask_source_ids(scene)
 }
 
-/// displayList.ts:244-268.
+/// Collect fallback reason tokens for a node given its effects and ancestor state.
 fn collect_fallback_reasons(
     node: &RawNode,
     effects: &[PaintEffect],
@@ -553,7 +541,7 @@ fn collect_fallback_reasons(
     reasons
 }
 
-/// displayList.ts:270-287. `parent_group_ids` is [`collect_parent_group_ids`] of the node.
+/// Collect paint effects originating directly on `node`.
 fn collect_effects(node: &RawNode) -> Vec<PaintEffect> {
     let mut effects = Vec::new();
     let id = node.id();
@@ -597,8 +585,7 @@ fn collect_effects(node: &RawNode) -> Vec<PaintEffect> {
 fn group_effects(scene: &Scene, parent_group_ids: &[String]) -> Vec<PaintEffect> {
     let mut effects = Vec::new();
     for group_id in parent_group_ids {
-        // NOTE: TS reads the CANONICAL node here (scene.getNodeById,
-        // displayList.ts:280-285).
+        // Reads the canonical node for ancestor group effects.
         let Some(group) = scene.node(group_id) else {
             continue;
         };
@@ -624,7 +611,7 @@ fn group_effects(scene: &Scene, parent_group_ids: &[String]) -> Vec<PaintEffect>
     effects
 }
 
-/// displayList.ts:289-301, over [`collect_parent_group_ids`] of the node.
+/// Build the clip chain over [`collect_parent_group_ids`] of a node.
 fn collect_clip_chain(scene: &Scene, parent_group_ids: &[String]) -> Vec<ClipDescriptor> {
     let mut descriptors = Vec::new();
     for parent_id in parent_group_ids {
@@ -648,9 +635,8 @@ fn collect_clip_chain(scene: &Scene, parent_group_ids: &[String]) -> Vec<ClipDes
     descriptors
 }
 
-/// displayList.ts `collectParentGroupIds`. Walks
-/// `getNodeGroupId ?? getParentIdForTransientNode`, pushing only ParentNodes
-/// and stepping THROUGH non-parent transient hosts (table / generated).
+/// Walk parent and transient-parent links upward, collecting parent nodes
+/// (groups/containers/sections) and stepping through non-parent transient hosts.
 fn collect_parent_group_ids<'a>(scene: &'a Scene, mut parent_id: Option<&'a str>) -> Vec<String> {
     let mut ids = Vec::new();
     // Ancestor chains are usually a few links long, but a rig of groups inside groups can be a thousand: a list
@@ -663,10 +649,9 @@ fn collect_parent_group_ids<'a>(scene: &'a Scene, mut parent_id: Option<&'a str>
         let Some(parent) = scene.canonical_or_transient(pid) else {
             break;
         };
-        // Non-parent transient hosts (table / generated) are stepped THROUGH
-        // so their expanded children still see clip/opacity/blend ancestors
-        // above the host — parity with transform_parent_chain and the TS twin
-        // (displayList.ts collectParentGroupIds).
+        // Non-parent transient hosts (table / generated) are stepped through
+        // so their expanded children still inherit clip/opacity/blend ancestors
+        // above the host (matching `transform_parent_chain`).
         if is_parent_node(parent) {
             ids.push(pid.to_string());
         }
@@ -697,34 +682,31 @@ fn has_blend_mode_ancestor(scene: &Scene, parent_group_ids: &[String]) -> bool {
     })
 }
 
-/// displayList.ts:331-335: textContent present, non-line, non-empty string.
+/// True when a non-line node has non-empty `textContent`.
 fn has_shape_text(node: &RawNode) -> bool {
     node.node_type() != "line"
         && matches!(node.json_field("textContent"), Some(Value::String(s)) if !s.is_empty())
 }
 
-/// displayList.ts:337-339.
+/// True when a line node has non-empty `textContent`.
 fn has_connector_text(node: &RawNode) -> bool {
     node.node_type() == "line"
         && matches!(node.json_field("textContent"), Some(Value::String(s)) if !s.is_empty())
 }
 
-/// displayList.ts `hasShadow`: the node has a drop shadow that draws
-/// (`readDropShadow`, `effect::drop_shadow`).
+/// True when the node has a visible drop shadow that draws ([`crate::effect::drop_shadow`]).
 fn has_shadow(node: &RawNode) -> bool {
     crate::effect::drop_shadow(node).is_some()
 }
 
-/// displayList.ts `hasStroke`: a visible stroke with a positive width,
-/// whatever its paint.
+/// True when the node has a visible stroke with a positive width.
 fn has_stroke(node: &RawNode) -> bool {
     crate::paint::with_top_stroke(node, |s| s.is_some_and(|s| s.width > 0.0))
 }
 
-/// displayList.ts `hasBackgroundBlur`: backdrop-capable type AND a visible
-/// backdrop effect (`readBackdrop`, `effect::backdrop`) — NOT the
-/// `backdropIsActive` test (copy the bug: an inert stored backdrop still
-/// flips the phase to transparent).
+/// True when a backdrop-capable node has a visible backdrop effect
+/// ([`crate::effect::backdrop`]); even an inert stored backdrop flips the phase
+/// to transparent.
 fn has_background_blur(node: &RawNode) -> bool {
     matches!(
         node.node_type(),
@@ -732,7 +714,7 @@ fn has_background_blur(node: &RawNode) -> bool {
     ) && crate::effect::backdrop(node).is_some()
 }
 
-/// displayList.ts:361-365: a rich-text linear or radial glyph fill.
+/// True when a rich-text node's top glyph fill is a linear or radial gradient.
 fn has_gradient_text_fill(node: &RawNode) -> bool {
     matches!(
         crate::paint::node_text_fills(node).last(),
@@ -740,7 +722,7 @@ fn has_gradient_text_fill(node: &RawNode) -> bool {
     )
 }
 
-/// displayList.ts:367-369: Some only when present and != 'normal'.
+/// Return `Some(mode)` only when `blendMode` is present, non-empty, and not `"normal"`.
 fn blend_mode_of(node: &RawNode) -> Option<String> {
     match node.str("blendMode") {
         Some(m) if !m.is_empty() && m != "normal" => Some(m.to_string()),
@@ -754,25 +736,22 @@ fn push_unique(reasons: &mut Vec<&'static str>, r: &'static str) {
     }
 }
 
-/// Canvas bounds approximation for PaintItem.boundsCanvas
-/// (Scene.getNodeBoundsCanvas / nodeTransformUtils.ts:351-543). Implemented
-/// for AABB shapes, lines (endpoints + waypoints), paths (control-point
-/// hull) and groups (child union). DEVIATIONS (documented in the M0c
-/// report): curved-line bezier extents, warp bounds (legacy corner-pin AND
-/// the `distort` 3×3 matrix) and blend-source bounds fall back to
-/// simpler hulls — boundsCanvas is advisory metadata for M1+, not part of
-/// the (nodeId, kind, z) oracle contract. (The render-plan side computes
-/// true warped bounds where it matters: effects/mask.rs + backdrop/plan.rs.)
+/// Canvas bounds approximation for `PaintItem::bounds_canvas`.
+///
+/// Implemented for AABB shapes (including distorted corner quads), lines
+/// (endpoints + waypoints), paths (curve-exact or instanced bounds), and groups
+/// (child union). Curved-line bezier extents and blend-source bounds fall back
+/// to simpler hulls; the render-plan side computes exact warped bounds where
+/// needed (`effects/mask.rs`, `backdrop/plan.rs`).
 fn node_bounds_canvas(scene: &Scene, node: &RawNode, memo: &mut BuildMemo) -> Option<Rect> {
     bounds_for(scene, node, 0, memo).0
 }
 
-/// The warped corner quad (node-LOCAL px) of a distorted node, or `None` for
+/// The warped corner quad (node-local px) of a distorted node, or `None` for
 /// undistorted/invalid/identity cases (callers fall back to the plain box).
-/// Mirrors `getNodeDistortLocalQuad` (core/scene/distortGeometry.ts): validate
-/// the STORED matrix, h33-normalize, treat approximate identity as no warp,
-/// then map the unit corners through the homography and scale to local px.
-/// Box-based distort-capable types only (`DISTORT_CAPABLE_NODE_TYPES`).
+/// Validates the stored 3x3 homography, h33-normalizes it, treats approximate
+/// identity (`< 1e-9`) as no warp, and maps the unit corners to local px.
+/// Applies to box-based distort-capable types only.
 fn distorted_local_corners(node: &RawNode, w: f64, h: f64) -> Option<[(f64, f64); 4]> {
     const CAPABLE: [&str; 5] = ["rectangle", "ellipse", "star", "polygon", "richtext"];
     if !CAPABLE.contains(&node.node_type()) || !(w > 0.0 && h > 0.0) {
@@ -793,7 +772,7 @@ fn distorted_local_corners(node: &RawNode, w: f64, h: f64) -> Option<[(f64, f64)
         return None;
     }
     let m = crate::distort::normalize_distort_matrix(&stored)?;
-    // Approximate identity is "no warp" (persisted no-op) — TS epsilon 1e-9.
+    // Approximate identity is treated as no warp (epsilon 1e-9).
     if m.iter()
         .zip(crate::distort::IDENTITY_DISTORT.iter())
         .all(|(a, b)| (a - b).abs() < 1e-9)
@@ -983,10 +962,9 @@ fn leaf_bounds(
             let h = node.f64("height");
             match (w, h) {
                 (Some(w), Some(h)) => {
-                    // Warped-node parity (scene.bounds.ts getNodeDistortCanvasBounds):
-                    // a distorted node's canvas bounds are the AABB of its
-                    // WARPED corner quad, not the unwarped box — without this,
-                    // warp overhang would be cropped from canvas-root framing.
+                    // A distorted node's canvas bounds are the AABB of its warped
+                    // corner quad, not the unwarped box, so warp overhang is not
+                    // cropped from canvas-root framing.
                     if let Some(corners) = distorted_local_corners(node, w, h) {
                         let mut min = (f64::INFINITY, f64::INFINITY);
                         let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -1115,8 +1093,7 @@ mod tests {
 
     #[test]
     fn canvas_root_bounds_include_distort_warp_overhang() {
-        // Warped-node framing parity (scene.bounds.ts getNodeDistortCanvasBounds):
-        // a distorted root's warp overhang must widen the frame. The matrix
+        // A distorted root's warp overhang must widen the frame. The matrix
         // scales unit-x by 2, so a 100×50 node at (10,20) warps to local
         // corners spanning 0..200 → canvas bounds 10..210 (not 10..110).
         let s = Scene::load(&json!({
@@ -1186,7 +1163,6 @@ mod tests {
 
     #[test]
     fn shape_text_emits_secondary_item_with_same_z() {
-        // displayList.ts:151-161
         let s = Scene::load(&json!({
             "nodes": [
                 {"id":"r1","type":"rectangle","x":0.0,"y":0.0,"width":10.0,"height":10.0,
@@ -1219,7 +1195,7 @@ mod tests {
         })).unwrap();
         let dl = build_display_list(&s, "p1");
         assert_eq!(dl.items[2].kind, PaintKind::ConnectorText);
-        // stroke effect present (displayList.ts:273) → visual-effect reason
+        // Stroke effect present -> visual-effect fallback reason.
         assert!(dl.items[1].fallback_reasons.contains(&"visual-effect"));
     }
 
@@ -1266,7 +1242,6 @@ mod tests {
 
     #[test]
     fn opacity_blend_shadow_force_transparent_phase() {
-        // displayList.ts:225-232
         let s = Scene::load(&json!({
             "nodes": [
                 {"id":"o","type":"rectangle","x":0.0,"y":0.0,"width":1.0,"height":1.0,

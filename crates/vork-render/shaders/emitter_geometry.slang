@@ -175,15 +175,20 @@ EmitterEvaluation spread_eval_li<V:IVariant>(LightValues l,float3 world,float3 d
 // Chords along v are integrated in closed form; Gauss-Legendre sums them over
 // the angle atan(x) in two panels split at the beam axis, where the chord
 // integral has its x^2 log|x| term.
+// Avoid GPU SFU atan/tan absolute error (~1e-7) at narrow spread angles where
+// spread_footprint_weight divides the O(tan^2 h) integral by tan^2 h.
+float spread_atan(float t) {return abs(t)<1e-2 ? t*(1.-t*t*(1./3.)) : atan(t);}
+float spread_tan(float t) {return abs(t)<1e-2 ? t*(1.+t*t*(1./3.)) : tan(t);}
+
 float spread_chord(float x,float y,float tangent) {
     // Antiderivative along y of (1 - sqrt(x^2+y^2)/tan h)/(1+x^2+y^2)^2.
     let a=1.+x*x;
     let b=sqrt(a);
     let q=length(float2(x,y));
     let w=q>0. ? abs(y)/q : 0.;
-    let flat=y/(2.*a*(a+y*y))+atan(y/b)/(2.*a*b);
+    let flat=y/(2.*a*(a+y*y))+spread_atan(y/b)/(2.*a*b);
     // x^2 log((b+w)/(b-w)), without the cancellation in b-w = x^2(1+q^2)/(q^2(b+w)).
-    let logarithm=x!=0. ? x*x*(2.*log(b+w)+2.*log(q)-log(1.+q*q)-2.*log(abs(x))) : 0.;
+    let logarithm=x!=0. ? x*x*(2.*log(b+w)+2.*log(q/abs(x))-log(1.+q*q)) : 0.;
     let cone=y*q/(2.*a*(1.+q*q))+sign(y)*logarithm/(4.*a*b);
     return flat-cone/tangent;
 }
@@ -204,8 +209,8 @@ float spread_footprint_weight(SpreadFrame f,float tangent) {
     let lo=max(-reach,-extent.x-beam.x);
     let hi=min(reach,extent.x-beam.x);
     if(hi<=lo || abs(beam.y)>=extent.y+tangent) return 0.;
-    let a=atan(lo);
-    let c=atan(hi);
+    let a=spread_atan(lo);
+    let c=spread_atan(hi);
     let b=lo<0. && hi>0. ? 0. : .5*(a+c);
     var sum=0.;
     [unroll] for(uint k=0u;k<8u;k++) {
@@ -214,7 +219,7 @@ float spread_footprint_weight(SpreadFrame f,float tangent) {
         let to=first ? b : c;
         let node=(k&3u)<2u ? -spread_nodes[k&1u] : spread_nodes[k&1u];
         let theta=.5*(from+to)+.5*(to-from)*node;
-        let x=tan(theta);
+        let x=spread_tan(theta);
         let s=sqrt(max(0.,tangent*tangent-x*x));
         var half_height=extent.y;
         if(f.ellipse) {let u=(beam.x+x)/extent.x;half_height*=sqrt(max(0.,1.-u*u));}

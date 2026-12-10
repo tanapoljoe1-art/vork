@@ -327,3 +327,94 @@ fn world_box(matrix: Mat4, points: &[[f32; 3]]) -> Result<Option<(DVec3, DVec3)>
     }
     Ok(bounds.map(|(lo, hi)| (lo.as_dvec3(), hi.as_dvec3())))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ask::Reader;
+
+    #[test]
+    fn different_rays_reuse_material_declarations_until_reopen() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let path = base.join("paint.slang");
+        std::fs::write(
+            &path,
+            "import vork;\n\
+             struct Inputs {};\n\
+             Closure surface(ShadingContext c, Inputs i) { Closure x = {}; return x; }\n",
+        )?;
+        let scene = std::sync::Arc::new(crate::test_scene(
+            json!({
+                "version": 2,
+                "render": {"duration": 2},
+                "nodes": [
+                    {"type": "camera", "name": "camera", "translation": [0, 0, 3]},
+                    {"name": "box_a", "type": "mesh", "geometry": {"std": "box", "size": [2, 2, 2]}, "materials": ["paint_a"]},
+                    {"name": "box_b", "type": "mesh", "translation": [4, 0, 0], "geometry": {"std": "box", "size": [2, 2, 2]}, "materials": ["paint_b"]}
+                ],
+                "materials": {
+                    "paint_a": {"program": "paint", "inputs": {}},
+                    "paint_b": {"program": "paint", "inputs": {}}
+                },
+                "programs": {"paint": {"file": "paint.slang"}},
+                "animation": [{"tracks": [
+                    {"path": ["nodes", "box_b", "active"], "keys": [[0, false], [1, true]]}
+                ]}]
+            }),
+            base,
+        )?);
+        let open = || Reader::new(scene.clone(), base, Default::default(), None);
+        let ray = |x, at| json!([{"ray": {"origin": [x, 0, 3], "direction": [0, 0, -1]}, "at": at}]);
+        let reader = open();
+        assert_eq!(reader.ask(&ray(0, 0), None)?[0]["node"], "box_a");
+        // Subsequent rays and other materials sharing the same program reuse this revision's declarations.
+        std::fs::write(&path, "invalid Slang")?;
+        assert!(reader.ask(&ray(8, 0), None)?[0].is_null());
+        assert_eq!(reader.ask(&ray(4, 1), None)?[0]["node"], "box_b");
+        assert!(open().ask(&ray(0, 0), None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn displaced_material_refusal_is_cached_until_reopen() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let path = base.join("bump.slang");
+        std::fs::write(
+            &path,
+            "import vork;\n\
+             struct Inputs {};\n\
+             float3 displace(DisplacementContext c, Inputs i) { return c.NORMAL * 0.1; }\n\
+             Closure surface(ShadingContext c, Inputs i) { Closure x = {}; return x; }\n",
+        )?;
+        let scene = std::sync::Arc::new(crate::test_scene(
+            json!({
+                "version": 2,
+                "nodes": [
+                    {"type": "camera", "name": "camera", "translation": [0, 0, 3]},
+                    {"name": "box", "type": "mesh", "geometry": {"std": "box", "size": [2, 2, 2]}, "materials": ["bump"]}
+                ],
+                "materials": {"bump": {"program": "bump", "inputs": {}}},
+                "programs": {"bump": {"file": "bump.slang"}}
+            }),
+            base,
+        )?);
+        let open = || Reader::new(scene.clone(), base, Default::default(), None);
+        let ray = |x| json!([{"ray": {"origin": [x, 0, 3], "direction": [0, 0, -1]}}]);
+        let reader = open();
+        let first = reader.ask(&ray(0), None).unwrap_err();
+        assert!(format!("{first:#}").contains("not built yet: this answer needs the GPU program"), "{first:#}");
+        // Overwrite with non-displacing code; same reader keeps the cached refusal until reopen.
+        std::fs::write(
+            &path,
+            "import vork;\n\
+             struct Inputs {};\n\
+             Closure surface(ShadingContext c, Inputs i) { Closure x = {}; return x; }\n",
+        )?;
+        let second = reader.ask(&ray(3), None).unwrap_err();
+        assert!(format!("{second:#}").contains("not built yet: this answer needs the GPU program"), "{second:#}");
+        assert_eq!(open().ask(&ray(0), None)?[0]["node"], "box");
+        Ok(())
+    }
+}

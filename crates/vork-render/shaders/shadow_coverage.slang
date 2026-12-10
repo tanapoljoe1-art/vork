@@ -46,21 +46,15 @@ float3 shadow_initial_attenuation(Closure c,RayDesc ray,float exit) {
     return transmission_attenuation(c.transmission_color,c.transmission_depth,max(min(exit,ray.TMax)-ray.TMin,0.));
 }
 
-bool shadow_local_bounds_hold(float3x4 inverse,float3 lo,float3 hi,float3 origin) {
-    let local=mul(inverse,float4(origin,1.));
-    let error=REG_FP32_GAMMA7*mul(abs(inverse),float4(abs(origin),1.));
-    return !any(local+error<lo) && !any(local-error>hi);
-}
-
 // Final's transparent-shadow approximation: preserve the source connection,
 // reserve interface reflection, and absorb over the actual straight chord.
-// Committed closest-boundary walks already own their hit; only unordered
-// candidate walks need half-open triangle edge ownership.
-// Path NEE deliberately continues to use connection_candidate_transmittance.
-public RasterShadowVisibility shadow_candidate_transmittance<P:IProgram,G:IHitGeometry,let Initial:bool=false,let CandidateWalk:bool=true,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,float2 pixel,uint sample_index) {
+// Candidate-walk edge deduplication runs in the caller's ray-query loop.
+public RasterShadowVisibility shadow_candidate_transmittance<P:IProgram,G:IHitGeometry,let Initial:bool=false,V:IVariant=Unspecialized>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayIntersection hit,float3x4 inverse,RayDesc ray,float distance,float2 pixel,uint sample_index) {
     let beyond=distance>ray.TMax;
     let curve = hit.barycentrics.x == -2.;
-    if (!curve && CandidateWalk && !Initial && !beyond && !connection_owns_hit<G>(g,hit,inverse,ray.Direction)) {return RasterShadowVisibility(float3(1.));}
+    if (!curve && !Initial && !beyond && (material_records[objects[hit.instance_custom_data].material_index].tag.z & REG_FLAG_RASTER_OPAQUE_BLOCKER)!=0u) {
+        return RasterShadowVisibility(float3(0.));
+    }
     var opacity=curve ? 1. : candidate_coverage<P,G>(g,words,hit,inverse,ray.Direction,pixel);
     if (opacity<=0.) {return RasterShadowVisibility(float3(1.));}
     let world=ray.Origin+ray.Direction*distance;
@@ -114,14 +108,17 @@ public RasterShadowVisibility shadow_candidate_transmittance<P:IProgram,G:IHitGe
         if(curve && h.entering) chord.TMin=asfloat(asuint(distance)+1u);
         query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW,chord);
         var exit_distance=REG_FP32_MAX;
-        float2 pending=float2(chord.TMax,0.);
+        var pending=curve_crossing_state();
         RayIntersection other;
-        for(uint trips=0u;pending.x<chord.TMax || query.Proceed();trips++) {
-            if(loop_exhausted(trips,REG_RAY_QUERY_CROSSING_ALLOWANCE,REG_LOOP_SITE_SHADOW_CHORD)) return RasterShadowVisibility(float3(0.));
+        let crossing_limit=ray_query_crossing_allowance();
+        var progress=ray_query_progress(crossing_limit);
+        for(uint trips=0u;pending.pending>=0. || query.Proceed();trips++) {
+            if(ray_query_exhausted(trips,crossing_limit,REG_LOOP_SITE_SHADOW_CHORD,progress)) return RasterShadowVisibility(float3(0.));
+            ray_query_observe(progress,trips,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
             let instance=query.CandidateInstanceIndex();
             if(solid==0xffffffffu ? instance!=hit.instance_index : g.word(identities+instance)!=solid) continue;
             float t;
-            if(!next_surface_crossing(g,scene,query,REG_RAY_SHADOW,chord,pending,other,t) || t<=(h.entering ? distance : 0.)) continue;
+            if(!next_surface_crossing(g,query,chord,pending,other,t) || t<=(h.entering ? distance : 0.)) continue;
             bool front;
 #ifdef VORK_NATIVE_CURVES
             if(other.barycentrics.x==-2.) {
@@ -169,7 +166,7 @@ public RasterShadowVisibility field_shadow_transmittance<P:IProgram,G:IHitGeomet
         if((objects[object].metadata.y&REG_RAY_SHADOW)==0u || collapsed_endpoint(objects[object].model)
             || (!all_casters && !links_intersect(objects[object].metadata.x,groups))) continue;
         let inverse=(float3x4)object_normal(object);
-        let maximum=shadow_local_bounds_hold(inverse,float3(-1.),float3(1.),origin) ? REG_FP32_MAX : ray.TMax;
+        let maximum=local_bounds_hold(inverse,float3(-1.),float3(1.),origin) ? REG_FP32_MAX : ray.TMax;
         var root=field_intersection<G>(g,descriptor,object,ray.Origin,ray.Direction,ray.TMin,maximum);
         var previous=ray.TMin;
         let limit=field_root_limit(g,descriptor);
@@ -223,7 +220,7 @@ bool shadow_bounds_hold<G:IHitGeometry>(G g,uint solid,uint bounds,float3 origin
     let inverse=(float3x4)object_normal(g.word(at+6u));
     let lo=asfloat(uint3(g.word(at),g.word(at+1u),g.word(at+2u)));
     let hi=asfloat(uint3(g.word(at+3u),g.word(at+4u),g.word(at+5u)));
-    return shadow_local_bounds_hold(inverse,lo,hi,origin);
+    return local_bounds_hold(inverse,lo,hi,origin);
 }
 
 // Discover domains through placement-refitted bounds, then resolve all their
@@ -293,21 +290,24 @@ public float3 shadow_contained_transmittance<P:IProgram,G:IHitGeometry,V:IVarian
     RayDesc occupancy=ray;occupancy.TMin=0.;occupancy.TMax=maximum;
     SurfaceQuery query;
     query.TraceRayInline(scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_SHADOW_SOLID,occupancy);
+    let candidate_limit=ray_query_candidate_allowance();
+    var progress=ray_query_progress(candidate_limit);
     for(uint trips=0u;query.Proceed();trips++) {
-        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_SHADOW_CONTAINMENT)) return float3(0.);
+        if(ray_query_exhausted(trips,candidate_limit,REG_LOOP_SITE_SHADOW_CONTAINMENT,progress)) return float3(0.);
+        ray_query_observe(progress,trips,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
         let identity=g.word(identities+query.CandidateInstanceIndex());
         var slot=0u;while(slot<count && selected[slot]!=identity) {slot++;}
         if(slot==count || (!all_casters && !links_intersect(objects[query.CandidateInstanceID()].metadata.x,groups))) continue;
         RayIntersection candidate;
         float t;
-        if(!decode_surface_candidate(g,scene,query,REG_RAY_SHADOW_SOLID,occupancy,candidate,t) || t>=nearest[slot]) continue;
+        if(!decode_surface_candidate(g,query,occupancy,candidate,t) || t>=nearest[slot]) continue;
         nearest[slot]=t;
         hits[slot]=candidate;
         inverses[slot]=query.CandidateWorldToObject3x4();
     }
     for(uint slot=0u;slot<count;slot++) {
         if(nearest[slot]==REG_FP32_MAX) {continue;}
-        result*=shadow_candidate_transmittance<P,G,true,true,V>(g,scene,words,hits[slot],inverses[slot],ray,nearest[slot],pixel,sample_index).diffuse;
+        result*=shadow_candidate_transmittance<P,G,true,V>(g,scene,words,hits[slot],inverses[slot],ray,nearest[slot],pixel,sample_index).diffuse;
         if(!any(result>float3(0.))) {return float3(0.);}
     }
 #ifdef VORK_BATCH_SHADOW_DOMAINS

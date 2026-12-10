@@ -37,7 +37,11 @@ impl Evaluation {
         let size=if proposal_needed {[source.width().div_ceil(scale),source.height().div_ceil(scale)]} else {[1,1]};
         let proposal=proposal_needed.then(||crate::gpu_memory::texture(d,&wgpu::TextureDescriptor {label:Some("GPU environment proposal"),size:wgpu::Extent3d {width:size[0],height:size[1],depth_or_array_layers:1},mip_level_count:1,sample_count:1,dimension:wgpu::TextureDimension::D2,format:wgpu::TextureFormat::Rgba32Float,usage:wgpu::TextureUsages::STORAGE_BINDING|wgpu::TextureUsages::TEXTURE_BINDING,view_formats:&[]}));
         let buffer=|label,size,usage|crate::gpu_memory::buffer(d,&wgpu::BufferDescriptor {label:Some(label),size,usage,mapped_at_creation:false});
-        let distribution=proposal_needed.then(||buffer("GPU environment CDF",size[0] as u64*size[1] as u64*8,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC));
+        let distribution=proposal_needed.then(||{
+            debug_assert!(size[0]<=u16::MAX as u32 && size[1]<=u16::MAX as u32);
+            let words=distribution_words(size[0],size[1]);
+            buffer("GPU environment CDF",words*4,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC)
+        });
         let rows=buffer("GPU environment row reductions",source.height().max(size[1]) as u64*80,wgpu::BufferUsages::STORAGE);
         let metadata_size=std::mem::size_of::<Statistics>() as u64;
         let statistics=buffer("GPU environment moments",metadata_size,wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC);

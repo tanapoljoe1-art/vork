@@ -1,6 +1,7 @@
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use vork_scene::libraries::rigid_receipt as layout;
 
     fn scene(programs: Value, options: Value) -> Result<Value> {
         let request = json!({"scene":{"version":2,"programs":programs,"nodes":[{"type":"camera","name":"camera"}]},
@@ -9,11 +10,155 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires Vulkan and pinned Slang"]
+    fn plume_sources_sample_scalar_centres_and_mac_faces() -> Result<()> {
+        let r = Renderer::new()?;
+        let center = json!([11.5, 3.5, 3.5]);
+        let sphere = |field: &str, op: &str, value: Value| json!({
+            "shape":"sphere","center":center,"radius":1.0,
+            "field":field,"operation":op,"value":value
+        });
+        let mut velocity = sphere("velocity","blend_to_target",json!([-2,0,0]));
+        velocity["blend_rate"] = json!(4);
+        let mut value = scene(json!({}),json!({
+            "name":"gas","dt":0.125,"domain":{"center":[12,4,4],"size":[8,8,8],"voxel_size":1},
+            "sources":[sphere("density","maximum",json!(2)),sphere("density","add",json!(4)),
+                sphere("temperature","add",json!(80)),velocity],
+            "buoyancy":0.02,"cooling_rate":2,
+            "shaping":{"turbulence":{"amplitude":0.8,"swirl_size":4,"threshold_field":"density","threshold":1}}
+        }))?;
+        // Observe the provisional MAC velocity before projection reuses its column.
+        // Leave the committed velocity at zero to isolate the two successive source steps.
+        value["simulation"].as_object_mut().unwrap().remove("solvers");
+        let steps=value["simulation"]["steps"].as_array_mut().unwrap();
+        let end=steps.iter().position(|p|p=="gas_forces").unwrap()+1;
+        let omitted=steps.split_off(end);
+        value["simulation"]["repeats"][0]["end"]=json!(end);
+        for pass in omitted {
+            if !value["simulation"]["init"].as_array().unwrap().contains(&pass) {
+                for table in ["programs","materials"] {
+                    value[table].as_object_mut().unwrap().remove(pass.as_str().unwrap());
+                }
+            }
+        }
+        let frames=sample_columns(&r,&value,&[1,2],constants::SCENE_BUFFER_PAGE_BYTES,
+            &["gas_density","gas_temperature","gas_velocity_centred"])?;
+        let id=3+8*(3+8*3);
+        let word=|tick:usize,field:usize,index:usize| f32::from_bits(frames[tick][field][index]);
+        let close=|a:f32,b:f32| assert!((a-b).abs()<2e-5,"{a} vs {b}");
+        close(word(0,0,id),2.5);
+        close(word(0,0,id+1),0.);
+        close(word(1,0,id),3.);
+        close(word(1,1,id),10.*(-0.25f32).exp()+10.);
+        // At the two X faces (x=11 and x=12, both distance 0.5 from the sphere
+        // centre), the blend_to_target velocity source applies identically, plus
+        // divergence-free curl turbulence (|dt * f_turb.x| <= 0.125 * 0.8 * sqrt(3)).
+        let left=word(0,2,3*id);
+        let right=word(0,2,3*(id+1));
+        let target=-2.*(1.-(-0.25f32).exp());
+        for face_vx in [left, right] {
+            assert!((face_vx - target).abs() <= 0.18, "{face_vx} vs {target}");
+        }
+        close(word(0,2,3*(id+2)),0.);
+        // The Y face sees 1.25 density (-0.5*d) and 5 excess K (0.02*T), plus
+        // curl turbulence: dt*(0.02*5 - 0.5*1.25) = -0.065625 +/- curl.
+        let lift=word(0,2,3*id+1);
+        assert!((-0.25..0.12).contains(&lift),"{lift}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and pinned Slang"]
+    fn plume_surface_region_emits_hollow_shell_and_dt_consistent_directional_jet() -> Result<()> {
+        let r = Renderer::new()?;
+        let run_dt = |dt: f32| -> Result<(f32, f32, f32, f32, f32, f32)> {
+            let mut value = scene(json!({}), json!({
+                "name": "gas", "dt": dt,
+                "domain": {"center": [4, 4, 4], "size": [8, 8, 8], "voxel_size": 1},
+                "buoyancy": 0, "cooling_rate": 0,
+                "sources": [
+                    {"shape": "sphere", "center": [4.5, 4.5, 4.5], "radius": 2.0, "region": "surface",
+                     "field": "density", "operation": "maximum", "value": 2.0},
+                    {"shape": "sphere", "center": [4.0, 4.5, 4.5], "radius": 6.0, "region": "volume",
+                     "field": "velocity", "operation": "add", "value": [0, 0, 16]},
+                    {"shape": "sphere", "center": [4.0, 4.5, 4.5], "radius": 2.0, "region": "surface",
+                     "field": "velocity", "operation": "maximum", "value": [4, 0, 0]}
+                ]
+            }))?;
+            value["simulation"].as_object_mut().unwrap().remove("solvers");
+            let steps = value["simulation"]["steps"].as_array_mut().unwrap();
+            let end = steps.iter().position(|p| p == "gas_forces").unwrap() + 1;
+            let omitted = steps.split_off(end);
+            value["simulation"]["repeats"][0]["end"] = json!(end);
+            for pass in omitted {
+                if !value["simulation"]["init"].as_array().unwrap().contains(&pass) {
+                    for table in ["programs", "materials"] {
+                        value[table].as_object_mut().unwrap().remove(pass.as_str().unwrap());
+                    }
+                }
+            }
+            let frames = sample_columns(&r, &value, &[1], constants::SCENE_BUFFER_PAGE_BYTES,
+                &["gas_density", "gas_velocity_centred"])?;
+            let cell = |x: usize, y: usize, z: usize| x + 8 * (y + 8 * z);
+            let d = |x: usize, y: usize, z: usize| f32::from_bits(frames[0][0][cell(x, y, z)]);
+            let v = |x: usize, y: usize, z: usize, a: usize| f32::from_bits(frames[0][1][3 * cell(x, y, z) + a]);
+            Ok((d(4, 4, 4), d(6, 4, 4), d(7, 4, 4), v(4, 4, 4, 0), v(6, 4, 4, 0), v(4, 4, 6, 2)))
+        };
+        let (d_in, d_shell, d_out, vx_in, vx_shell, vz_shell) = run_dt(0.125)?;
+        let close = |a: f32, b: f32| assert!((a - b).abs() < 2e-5, "{a} vs {b}");
+        close(d_in, 0.0);
+        close(d_shell, 2.0);
+        close(d_out, 0.0);
+        close(vx_in, 0.0);
+        // On shell face (6.0, 4.5, 4.5): w=1, weight = min(1, 0.125 * 4 / 2) = 0.25 -> vx = 1.0.
+        close(vx_shell, 1.0);
+        // Transverse z-face (4.5, 4.5, 6.0) is untouched by the x-jet; only the volume add acts.
+        let r_z = ((0.5_f32).hypot(1.5)) / 6.0;
+        let w_vol = 1.0 - r_z * r_z * (3.0 - 2.0 * r_z);
+        close(vz_shell, 0.125 * w_vol * 16.0);
+        // Halving dt halves per-substep jet impulse so momentum per second stays constant.
+        let (_, _, _, _, vx_half, _) = run_dt(0.0625)?;
+        close(vx_half, 0.5);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and pinned Slang"]
+    fn plume_projection_respects_each_physical_wall() -> Result<()> {
+        let r = Renderer::new()?;
+        for reverse in [false,true] {
+            let mut boundary=json!({});
+            for (axis, name) in ["x","y","z"].iter().enumerate() {
+                let closed_low=(axis==1)^reverse;
+                boundary[format!("{name}_min")]=json!(if closed_low {"closed"} else {"open"});
+                boundary[format!("{name}_max")]=json!(if closed_low {"open"} else {"closed"});
+            }
+            let value=scene(json!({}),json!({"name":"gas","dt":0.125,"boundary":boundary,
+                "domain":{"center":[4,4,4],"size":[8,8,8],"voxel_size":1},
+                "sources":[{"shape":"sphere","center":[4,4,4],"radius":12,"field":"velocity",
+                            "operation":"add","value":[1,1,1]}]}))?;
+            let frames=sample_columns(&r,&value,&[1],constants::SCENE_BUFFER_PAGE_BYTES,
+                &["gas_velocity","gas_high"])?;
+            for axis in 0..3 {
+                let mut coord=[4usize;3];
+                coord[axis]=0;
+                let id=coord[0]+8*(coord[1]+8*coord[2]);
+                let low=f32::from_bits(frames[0][0][3*id+axis]);
+                let high=f32::from_bits(frames[0][1][64*axis+36]);
+                let (wall,outlet)=if (axis==1)^reverse {(low,high)} else {(high,low)};
+                assert_eq!(wall,0.);
+                assert!(outlet.abs()>1e-4,"axis {axis}, reverse {reverse}: {outlet}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn failed_status_map_reports_the_callback() {
         let notices = crate::warnings::Collector::quiet();
         let _guard = notices.enter();
         report_map_error(
-            wgpu::BufferAsyncError, "gas_modifier", "law", Some(v2::SimCallback::SmokeModifier),
+            wgpu::BufferAsyncError, "gas_modifier", "law", Kind::Callback(v2::SimCallback::named("smoke_modifier").unwrap()),
         );
         let warnings = notices.snapshot();
         assert_eq!(warnings.len(), 1);
@@ -30,7 +175,9 @@ mod tests {
     fn failed_ccd_status_map_reports_the_occurrence() {
         let notices = crate::warnings::Collector::quiet();
         let _guard = notices.enter();
-        report_map_error(wgpu::BufferAsyncError, "boxes_finish", "rigid_clock", None);
+        report_map_error(
+            wgpu::BufferAsyncError, "boxes_finish", "rigid_clock", Kind::Receipt(v2::SimReceipt::named("rigid").unwrap()),
+        );
         let warnings = notices.snapshot();
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "rigid_diagnostic_readback_failed");
@@ -84,15 +231,21 @@ mod tests {
         let r = Renderer::new()?;
         let programs = json!({"zero":{"source":"import sim; public struct Inputs {}; public SmokeRate source(Cell c, Inputs i){return {0.,0.,0.};}"}});
         let mut reference: Option<Vec<Vec<u32>>> = None;
-        for origin in [[-0.5, 0., -0.5], [9.5, 2., -4.5]] {
-            for source in [
-                json!({"rate":[1,600,1]}),
-                json!([{"rate":[1,600,1]},{"program":"zero"}]),
-            ] {
+        for origin in [[-0.5_f64, 0., -0.5], [9.5, 2., -4.5]] {
+            let center = [origin[0] + 0.5, origin[1] + 0.5, origin[2] + 0.5];
+            let inlet = [origin[0] + 0.375, origin[1] + 0.375, origin[2] + 0.375];
+            let spheres = vec![
+                json!({"shape":"sphere","center":inlet,"radius":0.4,"field":"density","operation":"add","value":1}),
+                json!({"shape":"sphere","center":inlet,"radius":0.4,"field":"temperature","operation":"add","value":600}),
+                json!({"shape":"sphere","center":inlet,"radius":0.4,"field":"fuel","operation":"add","value":1}),
+            ];
+            let mut with_cb = spheres.clone();
+            with_cb.push(json!({"program":"zero"}));
+            for sources in [json!(spheres), json!(with_cb)] {
                 let value = scene(
                     programs.clone(),
-                    json!({"name":"gas","domain":{"origin":origin,"resolution":[4,4,4],"size":[1,1,1]},
-                    "source":source,"radius":0.25,"turbulence":0,"buoyancy":0}),
+                    json!({"name":"gas","boundary":"closed","domain":{"center":center,"voxel_size":0.25,"size":[1,1,1]},
+                    "sources":sources,"buoyancy":0}),
                 )?;
                 let replay = samples(&r, &value, &[1, 2, 1], 4096)?;
                 let fields = &replay[0];
@@ -163,6 +316,7 @@ mod tests {
             vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.unwrap();
         let mut cursor = compute.cursor.lock().unwrap();
         let sim = scene.simulation.as_ref().unwrap();
+        let scratch = scene.attempt_scratch()?;
         if submit {
             let mut executor = SubmissionExecutor::new(None);
             executor.pacing.first = 1;
@@ -185,7 +339,7 @@ mod tests {
                 r.queue.submit([encoder.finish()]);
                 columns.iter()
                     .map(|field| {
-                        if sim.state.iter().any(|name| name == field) {
+                        if sim.state.iter().any(|name| name == field) && !scratch.contains(*field) {
                             let mut values = Vec::new();
                             for (page, offset, bytes) in compute.committed_column(&cursor, field)? {
                                 values.extend(read_words(r, page, offset, (bytes / 4) as usize)?);
@@ -210,68 +364,63 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a prepared smoke scene and real GPU"]
-    fn measure_smoke_ticks() -> Result<()> {
-        let path = std::path::PathBuf::from(std::env::var("VORK_SMOKE_SCENE")?);
-        let base = path.parent().context("missing scene directory")?;
-        let scene = v2::Scene::from_json(&std::fs::read(&path)?)?;
-        let r = Renderer::new()?;
-        let decoded = crate::buffers::SceneBuffers::decode(&scene, base)?;
-        let mut seed = ProgramBuffers::prepare_seed(&r, &scene, &decoded,
-            constants::SCENE_BUFFER_PAGE_BYTES, r.device.features())?;
-        let (prepared, pages) = admit_seed(&r, &scene, base, &mut seed, &[], &Default::default(), |seed| seed.reserve(&r))?;
-        let attrs = seed.install(pages);
-        let compute = Compute::install(&r, &scene, base, Some(&attrs), &prepared, None, &[], &[], &[],
-            vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.context("missing smoke simulation")?;
-        let sim = scene.simulation.as_ref().unwrap();
-        let mut cursor = compute.cursor.lock().unwrap();
-        let last = std::env::var("VORK_SMOKE_TICK").ok().map(|n| n.parse::<u32>()).transpose()?.unwrap_or(36);
-        for tick in 0..=last {
-            let mut encoder = r.device.create_command_encoder(&Default::default());
-            let start = std::time::Instant::now();
-            compute.advance_submitting(&mut encoder, &mut cursor,
-                vork_time::Request::Tick(tick, sim.t0.clone(), sim.dt.clone()), true)?;
-            r.wait(Some(r.queue.submit([encoder.finish()])))?;
-            if tick > 6 {
-                println!("smoke_tick_ms {tick} {}", start.elapsed().as_secs_f64() * 1000.);
-            }
-        }
-        for name in ["gas_density", "gas_temperature", "gas_fuel", "gas_flame"] {
-            if !scene.buffers.contains_key(name) { continue; }
-            let mut sum = 0.;
-            let mut peak = 0f32;
-            for (page, offset, bytes) in compute.committed_column(&cursor, name)? {
-                for word in read_words(&r, page, offset, (bytes / 4) as usize)? {
-                    let value = f32::from_bits(word);
-                    anyhow::ensure!(value.is_finite() && value >= 0., "invalid smoke value in {name}");
-                    sum += f64::from(value);
-                    peak = peak.max(value);
-                }
-            }
-            if name == "gas_density" {
-                anyhow::ensure!(sum > 0., "timed smoke never emitted density");
-                println!("smoke_density_sum {sum}");
-            }
-            println!("smoke_field {name} peak {peak} sum {sum}");
-        }
-        Ok(())
-    }
-
-    #[test]
     #[ignore = "requires a real GPU and pinned Slang"]
-    fn rejected_smoke_advection_leaves_trial_output_untouched() -> Result<()> {
+    fn rejected_smoke_advection_overwrites_trial_outputs_with_committed_state() -> Result<()> {
         let r = Renderer::new()?;
         let zero = "import sim; public struct Inputs {}; public float3 force(Cell c, Inputs i){return float3(0.);}";
         let mut value = scene(json!({"zero":{"source":zero}}),json!({"name":"gas","boundary":"open",
-            "dt":1,"domain":{"origin":[0,0,0],"size":[8,8,8],"resolution":[8,8,8]},
-            "source":[],"force":{"program":"zero"}}))?;
+            "dt":1,"domain":{"center":[4,4,4],"size":[8,8,8],"voxel_size":1},
+            "sources":[],"force":{"program":"zero"}}))?;
         value["simulation"].as_object_mut().unwrap().remove("solvers");
+        // Seed spatially varying committed state (so any displaced transport shifts
+        // the centre values) and sentinel stale values in every trial scratch column.
         value["programs"]["seed"] = json!({"schedule":"simulation","dispatch":512,
-            "source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){v_store(c.id.x,float3(2.,0.,0.));}"});
-        value["materials"]["seed"] = json!({"program":"seed","inputs":{"v":{"buffer":"gas_velocity"}}});
-        // Isolate one trial without invoking the scheduler's automatic retry.
+            "source": r#"struct Inputs {};
+void compute(ComputeContext c, Inputs i) {
+    uint id = c.id.x;
+    float x = float(id & 7u);
+    v_store(id, float3(2. + 0.1 * x, 0., 0.));
+    d_store(id, 1. + x);
+    t_store(id, 10. + x);
+    fuel_store(id, 0.5 + 0.25 * x);
+    rest0_store(id, float3(0.25 + 0.1 * x, 0.5, 0.75));
+    rest1_store(id, float3(0.125 + 0.1 * x, 0.375, 0.625));
+    q_hat_store(id, float3(-77., -76., -75.));
+    v_hat_store(id, float3(-99., -98., -97.));
+    rest0_1_store(id, float3(-11., -12., -13.));
+    rest1_1_store(id, float3(-21., -22., -23.));
+    d1_store(id, -55.);
+    t1_store(id, -44.);
+    fuel1_store(id, -33.);
+    v1_store(id, float3(-88., -87., -86.));
+    if (id < 192u) {
+        high_store(id, 3.5);
+        high1_store(id, -66.);
+    }
+}"#});
+        value["materials"]["seed"] = json!({"program":"seed","inputs":{
+            "v":{"buffer":"gas_velocity"},
+            "d":{"buffer":"gas_density"},
+            "t":{"buffer":"gas_temperature"},
+            "fuel":{"buffer":"gas_fuel"},
+            "rest0":{"buffer":"gas_rest0"},
+            "rest1":{"buffer":"gas_rest1"},
+            "q_hat":{"buffer":"gas_v2"},
+            "v_hat":{"buffer":"gas_v_hat"},
+            "rest0_1":{"buffer":"gas_rest0_1"},
+            "rest1_1":{"buffer":"gas_rest1_1"},
+            "d1":{"buffer":"gas_d1"},
+            "t1":{"buffer":"gas_t1"},
+            "fuel1":{"buffer":"gas_fuel1"},
+            "v1":{"buffer":"gas_v1"},
+            "high":{"buffer":"gas_high"},
+            "high1":{"buffer":"gas_high1"}
+        }});
+        // Isolate one rejected advection + correction trial without automatic retry.
+        // Rejected cells must skip displaced transport AND overwrite every trial
+        // output with unmoved committed state so aliased scratch never leaks.
         value["simulation"]["init"].as_array_mut().unwrap().push(json!("seed"));
-        value["simulation"]["steps"] = json!(["gas_advect"]);
+        value["simulation"]["steps"] = json!(["gas_advect", "gas_advect_correct"]);
         let init = value["simulation"]["init"].as_array().unwrap().clone();
         let unused: Vec<_> = value["programs"].as_object().unwrap().iter()
             .filter(|(name, program)| program["schedule"] == "simulation"
@@ -282,19 +431,50 @@ mod tests {
             value["materials"].as_object_mut().unwrap().remove(&name);
         }
         let repeat = &mut value["simulation"]["repeats"][0];
-        repeat["end"]=json!(1);
+        repeat["end"] = json!(2);
         repeat.as_object_mut().unwrap().remove("substeps");
-        let fields = sample_columns(&r,&value,&[1],65536,&["gas_substeps","gas_v1"])?;
-        assert!(fields[0][0][0]>=2);
-        let centre = 4+8*(4+8*4);
-        assert!(f32::from_bits(fields[0][1][3*centre]).abs()<1e-6);
+        let fields = sample_columns(&r, &value, &[1], 65536, &[
+            "gas_substeps", "gas_v_hat", "gas_v2", "gas_v1",
+            "gas_d1", "gas_t1", "gas_fuel1",
+            "gas_rest0_1", "gas_rest1_1", "gas_rest0", "gas_rest1", "gas_high1",
+        ])?;
+        assert!(fields[0][0][0] >= 4, "expected CFL subdivision request >= 4, got {}", fields[0][0][0]);
+        let centre = 4 + 8 * (4 + 8 * 4);
+        let vec3_at = |col: usize| [
+            f32::from_bits(fields[0][col][3 * centre]),
+            f32::from_bits(fields[0][col][3 * centre + 1]),
+            f32::from_bits(fields[0][col][3 * centre + 2]),
+        ];
+        let assert_vec3 = |label: &str, actual: [f32; 3], expected: [f32; 3]| {
+            for a in 0..3 {
+                assert!(
+                    (actual[a] - expected[a]).abs() < 1e-6,
+                    "{label}[{a}] = {}, expected {}",
+                    actual[a], expected[a]
+                );
+            }
+        };
+        assert_vec3("gas_v_hat", vec3_at(1), [2.4, 0.0, 0.0]);
+        assert_vec3("gas_v2(q_hat)", vec3_at(2), [5.0, 14.0, 1.5]);
+        assert_vec3("gas_v1", vec3_at(3), [2.4, 0.0, 0.0]);
+        for (col, label, expected) in [(4, "gas_d1", 5.0_f32), (5, "gas_t1", 14.0), (6, "gas_fuel1", 1.5)] {
+            let actual = f32::from_bits(fields[0][col][centre]);
+            assert!((actual - expected).abs() < 1e-6, "{label} = {actual}, expected {expected}");
+        }
+        assert_vec3("gas_rest0_1", vec3_at(7), [0.65, 0.5, 0.75]);
+        assert_vec3("gas_rest1_1", vec3_at(8), [0.525, 0.375, 0.625]);
+        assert_vec3("gas_rest0", vec3_at(9), [0.65, 0.5, 0.75]);
+        assert_vec3("gas_rest1", vec3_at(10), [0.525, 0.375, 0.625]);
+        let x_high_slot = 4 + 8 * 4;
+        let high1 = f32::from_bits(fields[0][11][x_high_slot]);
+        assert!((high1 - 3.5).abs() < 1e-6, "gas_high1[{x_high_slot}] = {high1}, expected 3.5");
         Ok(())
     }
 
     fn moving_wall_request() -> Value {
         json!({"options":{"name":"gas","dt":1,"boundary":"open",
-            "domain":{"origin":[-0.5,-0.5,-0.5],"size":[1,1,1],"resolution":[8,8,8]},
-            "source":[],"turbulence":0,"buoyancy":0,"collider":["wall"]},
+            "domain":{"center":[0,0,0],"size":[1,1,1],"voxel_size":0.125},
+            "sources":[],"buoyancy":0,"collider":["wall"]},
             "scene":{"version":2,"nodes":[{"type":"camera","name":"cam"},{"type":"mesh","name":"wall","geometry":"wall"}],
                 "geometry":{"wall":{"attributes":{"POSITION":{"type":"vec3","data":[
                     [-0.2,-0.3,-0.2],[0.2,-0.3,-0.2],[0,-0.3,0.3],[0,0.3,0]]},
@@ -309,24 +489,34 @@ mod tests {
     }
 
     fn wall_scene_field(r: &Renderer, scene: &Value, tick: u32, field: &str) -> Result<Vec<u32>> {
+        Ok(wall_scene_fields(r, scene, &[tick], &[field])?.remove(0).remove(0))
+    }
+
+    fn wall_scene_fields(r: &Renderer, scene: &Value, ticks: &[u32], fields: &[&str]) -> Result<Vec<Vec<Vec<u32>>>> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("wall.json");
         std::fs::write(&path, serde_json::to_vec(scene)?)?;
         let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
         let scene = crate::load_with_settings_in(&path, settings, None, &Default::default())?;
         let sim = scene.simulation.as_ref().unwrap();
-        let time = vork_time::Request::Tick(tick,sim.t0.clone(),sim.dt.clone());
-        let installed = r.install(scene,std::path::Path::new("."))?;
+        let start = sim.t0.clone();
+        let step = sim.dt.clone();
+        let installed = r.install(scene, std::path::Path::new("."))?;
         let compute = installed.compute.as_ref().unwrap();
         let mut cursor = compute.cursor.lock().unwrap();
-        let mut encoder = r.device.create_command_encoder(&Default::default());
-        compute.advance_submitting(&mut encoder,&mut cursor,time, true)?;
-        r.wait(Some(r.queue.submit([encoder.finish()])))?;
-        let mut fields=Vec::new();
-        for (page,offset,bytes) in compute.committed_column(&cursor,field)? {
-            fields.extend(read_words(r,page,offset,(bytes/4) as usize)?);
-        }
-        Ok(fields)
+        ticks.iter().map(|&tick| {
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            let time = vork_time::Request::Tick(tick, start.clone(), step.clone());
+            compute.advance_submitting(&mut encoder, &mut cursor, time, true)?;
+            r.wait(Some(r.queue.submit([encoder.finish()])))?;
+            fields.iter().map(|field| {
+                let mut words = Vec::new();
+                for (page, offset, bytes) in compute.committed_column(&cursor, field)? {
+                    words.extend(read_words(r, page, offset, (bytes / 4) as usize)?);
+                }
+                Ok(words)
+            }).collect()
+        }).collect()
     }
 
     #[test]
@@ -353,6 +543,7 @@ mod tests {
     #[test]
     #[ignore = "requires a real GPU and pinned Slang"]
     fn held_wall_union_uses_the_pose_during_the_tick() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let renderer = Renderer::new()?;
         let mut request = moving_wall_request();
         request["scene"]["geometry"] = json!({
@@ -412,6 +603,7 @@ mod tests {
     #[test]
     #[ignore = "requires a real GPU and pinned Slang"]
     fn fixed_wall_union_reports_dense_slice() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let renderer = Renderer::new()?;
         let mut request = moving_wall_request();
         request["scene"]["animation"] = json!([]);
@@ -476,19 +668,20 @@ mod tests {
     #[ignore = "requires a real GPU and pinned Slang"]
     fn unsupported_collider_motion_names_the_procedural_wall() -> Result<()> {
         let r = Renderer::new()?;
-        for (clock, animate_color) in [("ctx.time", false), ("i.phase", false), ("i.phase", true)] {
+        for (clock, track, allowed) in [
+            ("ctx.time", None, false),
+            ("i.phase", Some(json!({"path":["materials","warp","inputs","phase"],"keys":[[0,0],[1,1]]})), false),
+            ("i.phase", Some(json!({"path":["materials","warp","inputs","phase"],"interpolation":"STEP","keys":[[0,0],[0.5,0.09]]})), false),
+            ("i.phase", Some(json!({"path":["materials","warp","inputs","color"],"keys":[[0,[1,0,0]],[1,[0,0,1]]]})), true),
+        ] {
             let mut request = moving_wall_request();
             let scene = &mut request["scene"];
             scene["programs"]["warp"] = json!({"source":format!(
                 "import vork; struct Inputs {{float phase; float3 color;}}; float3 displace(DisplacementContext ctx, Inputs i) {{float t={clock};return float3(t*(t-.5)*(t-1.),0.,0.);}} Closure surface(ShadingContext ctx,Inputs i) {{return unlit(i.color);}}")});
             scene["materials"]["warp"] = json!({"program":"warp","inputs":{"phase":0.25,"color":[1,0,0]}});
             scene["nodes"][1]["materials"] = json!(["warp"]);
-            scene["animation"] = if animate_color {
-                json!([{"tracks":[{"path":["materials","warp","inputs","color"],"keys":[[0,[1,0,0]],[1,[0,0,1]]]}]}])
-            } else if clock == "i.phase" {
-                json!([{"tracks":[{"path":["materials","warp","inputs","phase"],"keys":[[0,0],[1,1]]}]}])
-            } else { json!([]) };
-            if animate_color {
+            scene["animation"] = track.map_or_else(|| json!([]), |t| json!([{"tracks":[t]}]));
+            if allowed {
                 wall_field(&r, &request, 1, "gas_solid")?;
                 continue;
             }
@@ -531,12 +724,11 @@ mod tests {
         for id in 0..512 {
             let xyz = [id%8,(id/8)%8,id/64];
             let inside = |p: [usize;3]| p.iter().all(|v| (2..6).contains(v));
-            let mut expected = if inside(xyz) { 8 } else { 0 };
-            for a in 0..3 {
-                let mut lo=xyz;
-                lo[a]=lo[a].saturating_sub(1);
-                if inside(xyz) || inside(lo) { expected |= 1<<a; }
-            }
+            // Cell interior (bit 3) comes from +x diagonal-owning crossings; MAC
+            // face bits (0..3) come from sparse_cut_face's positive-axis slice
+            // (half-open [min, max), so -0.25 faces are covered and coplanar +0.25
+            // faces are open).
+            let expected = if inside(xyz) { 8 | 1 | 2 | 4 } else { 0 };
             assert_eq!(solid[id],expected,"classification at {xyz:?}");
         }
         Ok(())
@@ -548,8 +740,7 @@ mod tests {
         let r = Renderer::new()?;
         let mut request = moving_wall_request();
         request["scene"]["animation"] = json!([]);
-        request["options"]["domain"]["origin"] = json!([-1.75,-1.75,-1.75]);
-        request["options"]["domain"]["size"] = json!([4,4,4]);
+        request["options"]["domain"] = json!({"center":[0.25,0.25,0.25],"size":[4,4,4],"voxel_size":0.5});
         let s = 1_f32 + 1./4096.;
         let positions: Vec<_> = (0..8).map(|i| std::array::from_fn::<_,3,_>(|axis|
             if i & (1<<axis) == 0 { -s } else { s })).collect();
@@ -577,6 +768,7 @@ mod tests {
     #[test]
     #[ignore = "requires a real GPU and pinned Slang"]
     fn boundary_query_distinguishes_shells_along_and_across_the_ray() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let r = Renderer::new()?;
         let probe = r#"#define SPARSE_BOUNDARY_BVH
 #include "sim/sparse/collider_queries.slang"
@@ -705,27 +897,6 @@ void compute(ComputeContext tick, Inputs i) {
         }));
         let actual = wall_field(&r, &request, 1, "gas_collider_0_motion")?;
         assert_eq!(actual, reference, "shading should not change collider motion");
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires a real GPU and pinned Slang"]
-    fn displacement_step_relocates_smoke_wall_without_momentum() -> Result<()> {
-        let r = Renderer::new()?;
-        let mut request = moving_wall_request();
-        let scene = &mut request["scene"];
-        scene["nodes"][1]["materials"] = json!(["wall_material"]);
-        scene["programs"]["shift"] = json!({"source":
-            "import vork; struct Inputs { float dx; }; float3 displace(DisplacementContext c, Inputs i) { return float3(i.dx,0.,0.); } Closure surface(ShadingContext c, Inputs i) { Closure result={}; return result; }"});
-        scene["materials"]["wall_material"] = json!({"program":"shift","inputs":{"dx":0}});
-        scene["animation"][0]["tracks"] = json!([{"path":["materials","wall_material","inputs","dx"],
-            "interpolation":"STEP","keys":[[0,0],[0.5,0.09]]}]);
-        let velocity = wall_velocity(&r, &request, 1)?;
-        assert!(!velocity.is_empty() && velocity.iter().all(|v| v.abs() < 1e-5));
-        let moved = wall_field(&r, &request, 1, "gas_solid")?;
-        request["scene"]["animation"] = json!([]);
-        let initial = wall_field(&r, &request, 1, "gas_solid")?;
-        assert!(initial.iter().zip(moved).any(|(a,b)| a & 8 != b & 8));
         Ok(())
     }
 
@@ -1043,12 +1214,232 @@ void compute(ComputeContext tick, Inputs i) {
     }
 
     #[test]
-    #[ignore = "requires a real GPU, pinned Slang and VORK_EXPERIMENTAL=1"]
+    #[ignore = "requires a real GPU and pinned Slang"]
+    fn fixed_smoke_collider_cache_survives_cfl_retry_and_mixed_union() -> Result<()> {
+        let r = Renderer::new()?;
+        let world_cells = |page: &[u32], data: &[u32], width: usize| -> std::collections::BTreeMap<(usize, usize), Vec<u32>> {
+            let mut out = std::collections::BTreeMap::new();
+            for (key, &row) in page.iter().enumerate() {
+                if row == u32::MAX { continue; }
+                let row = row as usize;
+                for offset in 0..512 {
+                    let base = (row * 512 + offset) * width;
+                    if base + width <= data.len() {
+                        let slice = &data[base..base + width];
+                        if slice.iter().any(|&w| w != 0) {
+                            out.insert((key, offset), slice.to_vec());
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        // 1) A closed 512-triangle fixed sphere inside one 1/32 m cell certifies
+        // at 512 (>256) projected candidates. Hot source + dt=1/24 forces CFL
+        // subdivision in display frame 2; cached fixed coverage must complete
+        // without hitting the recurring column-work limit and match the
+        // equivalent uncached 1-key stationary collider cell-for-cell.
+        let fixed_req = json!({
+            "scene": {
+                "version": 2,
+                "nodes": [{"type":"camera"}, {
+                    "type": "mesh",
+                    "name": "tiny_ball",
+                    "translation": [0.015625, 0.515625, 0.015625],
+                    "geometry": {"std": "sphere", "radius": 0.005, "segments": 16, "rings": 17}
+                }]
+            },
+            "options": {
+                "name": "gas",
+                "dt": 1.0 / 24.0,
+                "buoyancy": 0.02,
+                "collider": ["tiny_ball"],
+                "sources": [
+                    {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "density", "operation": "add", "value": 2.0},
+                    {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "temperature", "operation": "add", "value": 200000.0},
+                    {"shape": "sphere", "center": [0, 0.2, 0], "radius": 0.15, "field": "fuel", "operation": "add", "value": 4.0}
+                ]
+            }
+        });
+        let expanded = vork_std::sim::evaluate("smoke", &fixed_req.to_string())?["scene"].clone();
+        let frames = wall_scene_fields(
+            &r, &expanded, &[0, 3],
+            &["gas_substeps", "gas_page", "gas_solid", "gas_covered", "gas_density"],
+        )?;
+        assert!(frames[1][0][2] > 1, "expected CFL subdivision at tick 3, got {:?}", frames[1][0]);
+        let solid_t0 = world_cells(&frames[0][1], &frames[0][2], 1);
+        let solid_t3 = world_cells(&frames[1][1], &frames[1][2], 1);
+        let cov_t0 = world_cells(&frames[0][1], &frames[0][3], 3);
+        let cov_t3 = world_cells(&frames[1][1], &frames[1][3], 3);
+        assert!(!solid_t0.is_empty(), "expected fixed sphere solid/covered bits at init");
+        assert_eq!(solid_t0, solid_t3, "cached fixed solid flags drifted by world cell across CFL retry");
+        assert_eq!(cov_t0, cov_t3, "cached fixed face coverage drifted by world cell across CFL retry");
+
+        // 2) Mixed fixed + moving colliders on an open boundary: cached fixed
+        // floor slab + moving wall must match the uncached 1-key-floor reference
+        // cell-for-cell on solid flags, covered fractions, and exterior coverage.
+        let mut mixed = moving_wall_request();
+        mixed["scene"]["nodes"].as_array_mut().unwrap().push(json!({
+            "type": "mesh",
+            "name": "fixed_slab",
+            "translation": [0.0, -0.1, 0.0],
+            "geometry": {"std": "box", "size": [1.6, 0.2, 1.6]}
+        }));
+        mixed["options"]["collider"] = json!(["fixed_slab", "wall"]);
+        mixed["options"]["boundary"] = json!("open");
+        mixed["options"]["sources"] = json!([
+            {"shape": "sphere", "center": [0, 0.0, 0], "radius": 0.2, "field": "density", "operation": "add", "value": 1.0},
+            {"shape": "sphere", "center": [0, 0.0, 0], "radius": 0.2, "field": "temperature", "operation": "add", "value": 200.0}
+        ]);
+        let mut uncached_mixed = mixed.clone();
+        uncached_mixed["scene"]["animation"][0]["tracks"].as_array_mut().unwrap().push(json!({
+            "path": ["nodes", "fixed_slab", "translation"],
+            "keys": [[0, [0.0, -0.1, 0.0]]]
+        }));
+        let mixed_expanded = vork_std::sim::evaluate("smoke", &mixed.to_string())?["scene"].clone();
+        let uncached_expanded = vork_std::sim::evaluate("smoke", &uncached_mixed.to_string())?["scene"].clone();
+        let fields = ["gas_page", "gas_solid", "gas_covered", "gas_covered_high", "gas_density"];
+        let mixed_frames = wall_scene_fields(&r, &mixed_expanded, &[1], &fields)?;
+        let uncached_frames = wall_scene_fields(&r, &uncached_expanded, &[1], &fields)?;
+        let m_solid = world_cells(&mixed_frames[0][0], &mixed_frames[0][1], 1);
+        let u_solid = world_cells(&uncached_frames[0][0], &uncached_frames[0][1], 1);
+        assert!(!m_solid.is_empty());
+        assert_eq!(m_solid, u_solid, "mixed cached solid flags diverged by world cell");
+        assert_eq!(
+            world_cells(&mixed_frames[0][0], &mixed_frames[0][2], 3),
+            world_cells(&uncached_frames[0][0], &uncached_frames[0][2], 3),
+            "mixed cached covered fractions diverged by world cell"
+        );
+        assert_eq!(
+            world_cells(&mixed_frames[0][0], &mixed_frames[0][3], 3),
+            world_cells(&uncached_frames[0][0], &uncached_frames[0][3], 3),
+            "mixed cached covered_high diverged by world cell"
+        );
+        assert_eq!(
+            world_cells(&mixed_frames[0][0], &mixed_frames[0][4], 1),
+            world_cells(&uncached_frames[0][0], &uncached_frames[0][4], 1),
+            "mixed cached density diverged by world cell"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and pinned Slang"]
+    fn free_air_transport_halo_follows_the_material_wake() -> Result<()> {
+        let r = Renderer::new()?;
+        let mut value = scene(json!({}), json!({
+            "name":"gas","boundary":"open",
+            "sources":[{"shape":"sphere","center":[10.5,0.2,0.5],"radius":0.2,"field":"density","operation":"add","value":1}],
+            "domain":{"center":[10.5,4.5,0.5],"size":[21,9,1],"voxel_size":0.125}
+        }))?;
+        value["simulation"].as_object_mut().unwrap().remove("solvers");
+        // Seed one moving tile well away from the inlet. Discovery on the first
+        // tick sees the same velocities with and without a prior material signal.
+        let init = value["simulation"]["init"].as_array_mut().unwrap();
+        init.retain(|pass| pass != "gas_mark_inlet");
+        init.push(json!("seed_flow"));
+        value["programs"]["gas_prepare_support"]["source"] = json!(
+            "struct Inputs { uint full_domain; }; void compute(ComputeContext c,Inputs i) {
+                old_page_store(c.id.x,c.dt>0. ? page_load(c.id.x) : 0xffffffffu);
+                support_store(c.id.x,uint(c.dt<=0. && c.id.x==107u));
+            }"
+        );
+        value["programs"]["seed_flow"] = json!({"schedule":"simulation","dispatch":512,
+            "source":"struct Inputs { uint activity; }; void compute(ComputeContext c,Inputs i) {
+                v_store(c.id.x,float3(.2,.001,0.));
+                if (c.id.x==0u) occupied_store(107u,i.activity);
+            }"});
+        value["materials"]["seed_flow"] = json!({"program":"seed_flow","inputs":{
+            "v":{"buffer":"gas_velocity"},"occupied":{"buffer":"gas_occupied"},"activity":0
+        }});
+        for (activity, transport) in [(1,false),(2,true)] {
+            value["materials"]["seed_flow"]["inputs"]["activity"] = json!(activity);
+            let samples = sample_columns(&r,&value,&[1],constants::SCENE_BUFFER_PAGE_BYTES,&["gas_page"])?;
+            let page = &samples[0][0];
+            assert_ne!(page[107],u32::MAX,"moving air was retired");
+            assert_eq!(page[128],u32::MAX,"weak normal flow regenerated a pressure halo");
+            assert_eq!(page[108]!=u32::MAX,transport,"outward momentum with activity {activity}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan and pinned Slang"]
+    fn open_sparse_projection_owns_both_normal_faces() -> Result<()> {
+        let r = Renderer::new()?;
+        let mut value = scene(json!({}), json!({"name":"gas", "boundary":"open",
+            "sources":[], "buoyancy":0,
+            "domain":{"center":[2.5,0.5,0.5],"size":[5,1,1],"voxel_size":0.125}}))?;
+        // A single interior tile along X, with both Y and Z physical faces open.
+        // Its unit RHS and zero provisional velocity require div(v) = -1.
+        value["simulation"].as_object_mut().unwrap().remove("solvers");
+        value["programs"]["gas_prepare_support"]["source"] = json!(
+            "struct Inputs { uint full_domain; }; void compute(ComputeContext c,Inputs i) {
+                old_page_store(c.id.x,c.dt>0. ? page_load(c.id.x) : 0xffffffffu);
+                support_store(c.id.x,uint(c.id.x==2u));
+            }"
+        );
+        value["programs"]["unit_rhs"] = json!({"schedule":"simulation","dispatch":512,
+            "source":"struct Inputs {}; void compute(ComputeContext c,Inputs i){rhs_store(c.id.x,1.);}"});
+        value["materials"]["unit_rhs"] = json!({"program":"unit_rhs","inputs":{"rhs":{"buffer":"gas_rhs"}}});
+        let steps = value["simulation"]["steps"].as_array_mut().unwrap();
+        let start = steps.iter().position(|s|s=="gas_divergence").unwrap()+1;
+        steps.insert(start,json!("unit_rhs"));
+        let end = steps.len();
+        value["simulation"]["repeats"][0]["end"] = json!(end);
+        let frames = sample_columns(&r,&value,&[1],constants::SCENE_BUFFER_PAGE_BYTES,
+            &["gas_velocity","gas_edge","gas_high","gas_pressure","gas_required"])?;
+        let fields = &frames[0];
+        assert_eq!(fields[4][0],1);
+        let velocity = |id:usize, axis:usize| f32::from_bits(fields[0][3*id+axis]);
+        let pressure = |id:usize| {
+            let colour = (id ^ (id >> 3) ^ (id >> 6)) & 1;
+            f32::from_bits(fields[3][colour * 256 + id / 2])
+        };
+        let mut max_residual = 0.0_f32;
+        for z in 0..8 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    let id = x+8*(y+8*z);
+                    let mut divergence = 0.;
+                    for (axis,(coordinate,stride)) in [(x,1),(y,8),(z,64)].into_iter().enumerate() {
+                        let positive = if coordinate<7 {
+                            velocity(id+stride,axis)
+                        } else if axis==0 {
+                            let high = f32::from_bits(fields[1][y+8*z]);
+                            assert!((high-8.*pressure(id)).abs()<1e-5);
+                            high
+                        } else {
+                            // The physical high planes are ordered X, Y, Z.
+                            // Logical X starts at 16 in the resident tile.
+                            let slot = if axis==1 {8*8 + 16+x+40*z} else {8*8+40*8 + 16+x+40*y};
+                            f32::from_bits(fields[2][slot])
+                        };
+                        divergence += 8.*(positive-velocity(id,axis));
+                    }
+                    if x==0 { assert!((velocity(id,0)+8.*pressure(id)).abs()<1e-5); }
+                    assert!(divergence.is_finite());
+                    max_residual = max_residual.max((divergence+1.).abs());
+                }
+            }
+        }
+        assert!(max_residual<0.02,"unit RHS projection residual {max_residual}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU and pinned Slang"]
     fn expanding_campfire_starts_with_a_local_pressure_band() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let r = Renderer::new()?;
         let scene = scene(json!({}), json!({"name":"gas","boundary":"open","expansion":1,
-            "domain":{"origin":[-0.6,0.09,-0.6],"size":[1.2,1.8,1.2],"resolution":[48,72,48]},
-            "radius":0.17,"source":{"rate":[0.5,7200,8]}}))?;
+            "domain":{"center":[0,0.99,0],"size":[1.2,1.8,1.2],"voxel_size":0.025},
+            "sources":[
+                {"shape":"sphere","center":[0,0.26,0],"radius":0.17,"field":"density","operation":"add","value":0.5},
+                {"shape":"sphere","center":[0,0.26,0],"radius":0.17,"field":"temperature","operation":"add","value":7200},
+                {"shape":"sphere","center":[0,0.26,0],"radius":0.17,"field":"fuel","operation":"add","value":8}
+            ]}))?;
         let frames = sample_columns(&r,&scene,&[0],constants::SCENE_BUFFER_PAGE_BYTES,&["gas_page","gas_required"])?;
         let page = &frames[0][0];
         let keys: Vec<_> = page.iter().enumerate().filter(|(_, row)| **row != u32::MAX).collect();
@@ -1062,12 +1453,17 @@ void compute(ComputeContext tick, Inputs i) {
     }
 
     #[test]
-    #[ignore = "requires a real GPU, pinned Slang and VORK_EXPERIMENTAL=1"]
+    #[ignore = "requires a real GPU and pinned Slang"]
     fn smoke_rewind_and_disk_seek_across_growth() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let r = Renderer::new()?;
-        let value = scene(json!({}), json!({"name":"gas","boundary":"open","dt":"1/60",
-            "radius":0.03, "source":{"rate":[1,10000,8]},
-            "domain":{"origin":[0,0,0],"size":[0.25,4,0.25],"resolution":[8,128,8]}}))?;
+        let value = scene(json!({}), json!({"name":"gas","boundary":"open","dt":1.0/60.0,
+            "sources":[
+                {"shape":"sphere","center":[0.125,0.06,0.125],"radius":0.06,"field":"density","operation":"add","value":1},
+                {"shape":"sphere","center":[0.125,0.06,0.125],"radius":0.06,"field":"temperature","operation":"add","value":10000},
+                {"shape":"sphere","center":[0.125,0.06,0.125],"radius":0.06,"field":"fuel","operation":"add","value":8}
+            ],
+            "domain":{"center":[0.125,2,0.125],"size":[0.25,4,0.25],"voxel_size":0.03125}}))?;
         let scene = v2::Scene::from_json(&serde_json::to_vec(&value)?)?;
         let base = std::path::Path::new(".");
         let decoded = crate::buffers::SceneBuffers::decode(&scene, base)?;
@@ -1143,9 +1539,9 @@ void compute(ComputeContext tick, Inputs i) {
     fn sealed_stock_reaction_accounts_for_fuel_and_soot() -> Result<()> {
         let r = Renderer::new()?;
         let source = "import sim; public struct Inputs {}; public SmokeRate source(Cell c, Inputs i) { return {8.,19200.,16.}; }";
-        let value = scene(json!({"uniform":{"source":source}}),json!({"name":"gas","domain":{
-            "origin":[0,0,0],"size":[1,1,1],"resolution":[4,4,4]},
-            "dt":"1/16","source":{"program":"uniform"},"burn_rate":4,"cooling_rate":0,"soot_yield":0.6}))?;
+        let value = scene(json!({"uniform":{"source":source}}),json!({"name":"gas","boundary":"closed","domain":{
+            "center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.25},
+            "dt":1.0/16.0,"sources":[{"program":"uniform"}],"burn_rate":4,"cooling_rate":0,"soot_yield":0.6}))?;
         let values = sample_columns(&r,&value,&[0,1],65536,&["gas_flame","gas_fuel","gas_density"])?;
         let burned = 1. - (-0.25_f32).exp();
         for logical in 0..64 {
@@ -1160,8 +1556,9 @@ void compute(ComputeContext tick, Inputs i) {
     }
 
     #[test]
-    #[ignore = "requires a real GPU, pinned Slang and VORK_EXPERIMENTAL=1"]
+    #[ignore = "requires a real GPU and pinned Slang"]
     fn open_floor_fire_warns_once_when_ambient_air_reaches_unburned_fuel() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let r = Renderer::new()?;
         let inlet = "
             import sim;
@@ -1177,23 +1574,32 @@ void compute(ComputeContext tick, Inputs i) {
             public float3 force(Cell c, Inputs i) {
                 return float3(0., c.time < 0.04 ? -120. : 240., 0.);
             }";
-        for (label, source, bottom, expected) in [
-            ("stock", json!({"rate":[1,2880,1]}), 0., 1),
-            ("fuel without flow", json!({"rate":[0,0,1]}), 0., 0),
-            ("cold smoke", json!({"rate":[1,200,0]}), 0., 0),
-            ("authored floor", json!({"program":"inlet"}), 0., 1),
-            ("authored above floor", json!({"program":"inlet"}), 0.125, 0),
+        for (label, sources, bottom, expected) in [
+            ("stock", json!([
+                {"shape":"sphere","center":[0.5,0.1,0.5],"radius":0.25,"field":"density","operation":"add","value":1},
+                {"shape":"sphere","center":[0.5,0.1,0.5],"radius":0.25,"field":"temperature","operation":"add","value":2880},
+                {"shape":"sphere","center":[0.5,0.1,0.5],"radius":0.25,"field":"fuel","operation":"add","value":1}
+            ]), 0., 1),
+            ("fuel without flow", json!([
+                {"shape":"sphere","center":[0.5,0.1,0.5],"radius":0.25,"field":"fuel","operation":"add","value":1}
+            ]), 0., 0),
+            ("cold smoke", json!([
+                {"shape":"sphere","center":[0.5,0.1,0.5],"radius":0.25,"field":"density","operation":"add","value":1},
+                {"shape":"sphere","center":[0.5,0.1,0.5],"radius":0.25,"field":"temperature","operation":"add","value":200}
+            ]), 0., 0),
+            ("authored floor", json!([{"program":"inlet"}]), 0., 1),
+            ("authored above floor", json!([{"program":"inlet"}]), 0.125, 0),
         ] {
             let above_floor = bottom > 0.;
-            let mut options = json!({"name":"gas","boundary":"open","dt":"1/120",
-                "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[8,8,8]},"source":source});
+            let mut options = json!({"name":"gas","boundary":"open","dt":1.0/120.0,
+                "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.125},"sources":sources});
             if above_floor {
                 options["force"] = json!({"program":"lift"});
             }
             let mut value = scene(
                 json!({"inlet":{"source":inlet},"lift":{"source":lift}}), options,
             )?;
-            if source["program"].is_string() {
+            if sources[0]["program"].is_string() {
                 value["materials"]["gas_source_0"]["inputs"]["bottom"] = json!(bottom);
             }
             let notices = crate::warnings::Collector::quiet();
@@ -1219,8 +1625,9 @@ void compute(ComputeContext tick, Inputs i) {
     }
 
     #[test]
-    #[ignore = "requires a real GPU, pinned Slang and VORK_EXPERIMENTAL=1"]
+    #[ignore = "requires a real GPU and pinned Slang"]
     fn open_floor_campfire_ignites_when_collider_crosses_floor() -> Result<()> {
+        let _experimental = v2::experimental::override_for_test(true);
         let r = Renderer::new()?;
         // The Sizzle campfire's floor is y=0 and its cells are 0.025 m.
         for (label, slab_y, expected_warnings) in [
@@ -1233,9 +1640,16 @@ void compute(ComputeContext tick, Inputs i) {
                     "geometry":{"std":"box","size":[1.6,0.2,1.6]},
                     "translation":[0.,slab_y,0.],"materials":["ground"]
                 }],"materials":{"ground":{"inputs":{}}}},
-                "options":{"name":"fire","boundary":"open","dt":"1/24","radius":0.18,
-                    "domain":{"origin":[-0.6,0.,-0.6],"size":[1.2,2.,1.2],"resolution":[48,80,48]},
-                    "source":{"rate":[3,6000,3]},"collider":["floor_slab"]}
+                "options":{"name":"fire","boundary":"open","dt":1.0/24.0,
+                    "domain":{"center":[0.,1.,0.],"size":[1.2,2.,1.2],"voxel_size":0.025},
+                    // Keep the campfire bed hugging the open floor (top at y = 0.05 m,
+                    // ~0.23 m wide) so open-floor ambient inflow cools it below ignition
+                    // while a floor-crossing slab seals y_min and restores ignition.
+                    "sources":[
+                        {"shape":"sphere","center":[0.,-0.15,0.],"radius":0.2,"field":"density","operation":"add","value":24},
+                        {"shape":"sphere","center":[0.,-0.15,0.],"radius":0.2,"field":"temperature","operation":"add","value":48000},
+                        {"shape":"sphere","center":[0.,-0.15,0.],"radius":0.2,"field":"fuel","operation":"add","value":24}
+                    ],"collider":["floor_slab"]}
             });
             let notices = crate::warnings::Collector::quiet();
             let _scope = notices.enter();
@@ -1261,8 +1675,8 @@ void compute(ComputeContext tick, Inputs i) {
         let n = [4usize,6,8];
         let cells: usize = n.iter().product();
         let zero = "import sim; public struct Inputs {}; public float3 force(Cell c, Inputs i){return float3(0.);}";
-        let mut value = scene(json!({"zero":{"source":zero}}),json!({"name":"gas","boundary":"open","dt":"1/4",
-            "domain":{"origin":[0,0,0],"size":n,"resolution":n},"source":[],"force":{"program":"zero"}}))?;
+        let mut value = scene(json!({"zero":{"source":zero}}),json!({"name":"gas","boundary":"open","dt":0.25,
+            "domain":{"center":[2,3,4],"size":n,"voxel_size":1},"sources":[],"force":{"program":"zero"}}))?;
         // This operator fixture adds an ordinary initialization pass to prescribe
         // one uniform MAC field and a sheet of tracer beside its outflow face.
         value["simulation"].as_object_mut().unwrap().remove("solvers");
@@ -1358,7 +1772,7 @@ void compute(ComputeContext tick, Inputs i) {
         let request = json!({
             "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"}],"geometry":{"piece":{"attributes":{
                 "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}}},
-            "options":{"name":"rig","dt":"1/240","gravity":[0,0,0],"body":[
+            "options":{"name":"rig","dt":(1.0 / 240.0),"gravity":[0,0,0],"body":[
                 {"geometry":"piece","shape":{"type":"box","size":[0.5,0.5,0.5]},
                  "translation":[-0.3,0.1,0],"velocity":[8,0,0]},
                 {"geometry":"piece","shape":{"type":"box","size":[0.5,0.5,0.5]},
@@ -1474,7 +1888,7 @@ void compute(ComputeContext tick, Inputs i) {
         let mut scratch = std::collections::BTreeSet::new();
         for (_, material, program) in scene.compute_materials() {
             let Some(unit) = program.bundled_compute.as_deref() else { continue };
-            for &alias in vork_scene::libraries::rigid_attempt_scratch(unit) {
+            for &alias in vork_scene::libraries::attempt_scratch(unit) {
                 let (_, name) = material.buffer_inputs().find(|(key, _)| *key == alias).unwrap();
                 scratch.insert(name);
             }
@@ -1520,9 +1934,13 @@ void compute(ComputeContext tick, Inputs i) {
     #[ignore = "requires a real GPU and pinned Slang"]
     fn substepped_fire_publishes_the_interval_burn() -> Result<()> {
         let r=Renderer::new()?;
-        let options=json!({"name":"gas","dt":"1/20","boundary":"closed","source":{"rate":[0,20000,10]},
-            "radius":0.2,"buoyancy":0,"turbulence":0,
-            "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[4,4,4]}});
+        let options=json!({"name":"gas","dt":0.05,"boundary":"closed",
+            "sources":[
+                {"shape":"sphere","center":[0.375,0.375,0.375],"radius":0.45,"field":"temperature","operation":"add","value":20000},
+                {"shape":"sphere","center":[0.375,0.375,0.375],"radius":0.45,"field":"fuel","operation":"add","value":10}
+            ],
+            "buoyancy":0,
+            "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.25}});
         let mut divided=scene(json!({}),options.clone())?;
         // Force one subdivision through the generic demand word. The fine
         // reference runs the unmodified smoke builder at the same sample times.
@@ -1535,7 +1953,7 @@ void compute(ComputeContext tick, Inputs i) {
         let end=steps.len();
         divided["simulation"]["repeats"][0]["end"]=json!(end);
         let mut options=options;
-        options["dt"]=json!("1/40");
+        options["dt"]=json!(0.025);
         let fine=scene(json!({}),options)?;
         let fields=["gas_density","gas_temperature","gas_fuel","gas_flame"];
         let expected=sample_columns(&r,&fine,&[1,2],4096,&fields)?;
@@ -1798,7 +2216,7 @@ void compute(ComputeContext tick, Inputs i) {
         r.adapter_info = adapter.get_info();
         r.errors = crate::gpu_memory::Errors::install(&r.device, Default::default());
         let cache_mode = crate::pipelines::Mode::for_device(
-            crate::DeviceMode::Hardware, r.adapter_info.device_type, r.adapter_info.backend,
+            crate::DeviceMode::Hardware, r.adapter_info.backend,
             &r.device,
         );
         r.compiler = crate::pipelines::Compiler::general(&r.device, &r.disk_cache, &r.adapter_info, cache_mode);
@@ -1885,11 +2303,14 @@ void compute(ComputeContext tick, Inputs i) {
                 }
             }"
         );
-        for label in ["grown simulation columns", "previous simulation columns", "uncommitted simulation tick"] {
+        for (label, limit) in [
+            ("grown simulation columns", 260),
+            ("previous simulation columns", 260),
+            // The packed undo page also saves the required and result words.
+            ("uncommitted simulation tick", 268),
+        ] {
             contacts::GROW_ROLE_ATTEMPTS.with_borrow_mut(Vec::clear);
-            // The cap refuses 128 rows (512 bytes) but accepts 65 (260 bytes).
-            // The undo case admits both preferred pages before refusing their backup.
-            contacts::GROW_ALLOCATION_CAP.set(Some((label, 260)));
+            contacts::GROW_ALLOCATION_CAP.set(Some((label, limit)));
             let samples = sample_columns(&r, &value, &[1, 2], 4096, &["result"]);
             contacts::GROW_ALLOCATION_CAP.set(None);
             let samples = samples?;
@@ -1897,7 +2318,7 @@ void compute(ComputeContext tick, Inputs i) {
                 assert!((f32::from_bits(sample[0][0]) - expected).abs() <= 1e-5, "{label}");
             }
             contacts::GROW_ROLE_ATTEMPTS.with_borrow(|sizes| {
-                assert!(sizes.ends_with(&[512, 260]), "{label}: {sizes:?}");
+                assert!(sizes.iter().any(|&bytes| bytes > limit) && sizes.last() == Some(&limit), "{label}: {sizes:?}");
             });
         }
         Ok(())
@@ -1909,7 +2330,7 @@ void compute(ComputeContext tick, Inputs i) {
         let r = capped_grow_renderer()?;
         let mut value = grow_scene();
         value["programs"]["step"]["source"] = json!("struct Inputs {}; void compute(ComputeContext c, Inputs i) {
-            uint need = required_load(0) == 0u ? 8u : 9u;
+            uint need = required_load(0) == 0u ? 16u : 17u;
             required_store(0,need);
             column_store(0,previous_column_load(0)+0.25);
             result_store(0,float(column_count)+column_load(0));
@@ -1920,11 +2341,11 @@ void compute(ComputeContext tick, Inputs i) {
             contacts::FAIL_PREFERRED.set(None);
             Ok(f32::from_bits(samples?[1][0][0]))
         };
-        assert!((run(None)? - 16.5).abs() < 1e-5);
+        assert!((run(None)? - 18.5).abs() < 1e-5);
         let count = contacts::PREFERRED_ORDINAL.get();
         assert!(count >= 5, "expected pages, undo, binding records and bind groups");
         for ordinal in 1..=count {
-            assert!((run(Some(ordinal))? - 9.5).abs() < 1e-5, "reservation {ordinal}/{count}");
+            assert!((run(Some(ordinal))? - 17.5).abs() < 1e-5, "reservation {ordinal}/{count}");
         }
         Ok(())
     }
@@ -1937,7 +2358,7 @@ void compute(ComputeContext tick, Inputs i) {
         let r = capped_grow_renderer()?;
         let mut value = grow_scene();
         value["programs"]["step"]["source"] = json!("struct Inputs {}; void compute(ComputeContext c, Inputs i) {
-            uint need = required_load(0) == 0u ? 8u : 9u;
+            uint need = required_load(0) == 0u ? 16u : 17u;
             required_store(0,need);
             column_store(0,previous_column_load(0)+0.25);
             result_store(0,float(column_count)+column_load(0));
@@ -1945,8 +2366,8 @@ void compute(ComputeContext tick, Inputs i) {
         contacts::EXHAUST_PREFERRED_PLANNING.set(true);
         let samples = sample_columns(&r, &value, &[1, 2], 4096, &["result"]);
         contacts::EXHAUST_PREFERRED_PLANNING.set(false);
-        // Tick two wants 9 rows and prefers 16; the exact 9 is admitted.
-        assert!((f32::from_bits(samples?[1][0][0]) - 9.5).abs() < 1e-5);
+        // Tick two wants 17 rows and prefers 18; the exact demand is admitted.
+        assert!((f32::from_bits(samples?[1][0][0]) - 17.5).abs() < 1e-5);
         Ok(())
     }
 
@@ -2025,8 +2446,10 @@ void compute(ComputeContext tick, Inputs i) {
         let samples = sample_columns(&r, &value, &[64], 4096, &["result"])?;
         assert!((f32::from_bits(samples[0][0][0]) - 64.).abs() <= 1e-5);
         let allocations = contacts::GROW_ALLOCATIONS.get();
-        assert_eq!(contacts::RELOCATED_BYTES.get(), (64 - 1) * 4, "relocated the live prefix once per doubling");
-        assert_eq!(allocations, 6, "one page at each doubling from 1 to 64");
+        // Check the amortized growth contract: an eighth of spare capacity
+        // bounds cumulative prefix copies to roughly eight final extents.
+        assert!(contacts::RELOCATED_BYTES.get() <= 9 * 64 * 4);
+        assert!(allocations < 32, "allocated on {allocations} of 64 ticks");
         Ok(())
     }
 
@@ -2161,7 +2584,7 @@ void compute(ComputeContext tick, Inputs i) {
         }
         let mut scene = v2::Scene::from_json(&serde_json::to_vec(&value)?)?;
         let program = scene.programs.get_mut("step").unwrap();
-        program.sim_callback = Some(v2::SimCallback::RigidForce);
+        program.sim_callback = Some(v2::SimCallback::named("rigid_force").unwrap());
         program.callback_origin = Some("authored_force".into());
         program.source = Some("import sim; public struct Inputs {}; public float3 force(Point p, Inputs i) { return missing_force; }".into());
         let base = std::path::Path::new(".");
@@ -2229,6 +2652,157 @@ void compute(ComputeContext tick, Inputs i) {
 
     #[test]
     #[ignore = "requires a real GPU and pinned Slang"]
+    fn grow_history_seed_placement_matches_compiled_reflection() -> Result<()> {
+        let r = capped_grow_renderer()?;
+        let make_scene = |cols: &[(&str, u32)], step_source: &str| -> Value {
+            let mut value = grow_scene();
+            value["buffers"]["result"] = json!({"type":"u32","dims":[1,1,1],"data":[0]});
+            let mut state = vec![json!("capacity"), json!("required"), json!("result")];
+            let mut grow_names = Vec::new();
+            value["materials"]["step"]["inputs"] = json!({
+                "required": {"buffer": "required"},
+                "result": {"buffer": "result"},
+            });
+            value["materials"]["init"]["inputs"] = json!({
+                "capacity": {"buffer": "capacity"},
+                "column": {"buffer": cols[0].0},
+            });
+            value["programs"]["init"]["source"] = json!(
+                "struct Inputs {}; void compute(ComputeContext c, Inputs i) { capacity_store(0, column_count); }"
+            );
+            for &(name, init_val) in cols {
+                value["buffers"][name] = json!({"type":"u32","dims":[1,1,1],"data":[init_val]});
+                value["materials"]["step"]["inputs"][name] = json!({"buffer": name});
+                state.push(json!(name));
+                grow_names.push(name);
+            }
+            value["simulation"]["state"] = json!(state);
+            value["simulation"]["repeats"][0]["grow"]["buffers"] = json!(grow_names);
+            value["programs"]["step"]["source"] = json!(step_source);
+            value
+        };
+        let run_case = |renderer: &Renderer, value: &Value, base: &std::path::Path, col_a: &str, col_b: &str, expect_split: bool, expected_result: u32| -> Result<()> {
+            let scene = v2::Scene::from_json(&serde_json::to_vec(value)?)?;
+            let decoded = crate::buffers::SceneBuffers::decode(&scene, base)?;
+            let mut seed = ProgramBuffers::prepare_seed(renderer, &scene, &decoded, 4096, renderer.device.features())?;
+            let (prepared, pages) = admit_seed(renderer, &scene, base, &mut seed, &[], &Default::default(), |s| s.reserve(renderer))?;
+            let attrs = seed.install(pages);
+            let page_a = attrs.bindings[col_a].spans[0].page;
+            let page_b = attrs.bindings[col_b].spans[0].page;
+            assert_eq!(page_a != page_b, expect_split, "seed page split mismatch for ({col_a}={page_a}, {col_b}={page_b})");
+            let compute = Compute::install(renderer, &scene, base, Some(&attrs), &prepared, None, &[], &[], &[],
+                vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.unwrap();
+            let sim = scene.simulation.as_ref().unwrap();
+            let mut cursor = compute.cursor.lock().unwrap();
+            contacts::GROW_PIPELINE_REBUILDS.set(0);
+            let mut encoder = renderer.device.create_command_encoder(&Default::default());
+            compute.advance(&mut encoder, &mut cursor, vork_time::Request::Tick(1, sim.t0.clone(), sim.dt.clone()))?;
+            renderer.queue.submit([encoder.finish()]);
+            assert_eq!(contacts::GROW_PIPELINE_REBUILDS.get(), 0, "runtime growth rebuilt pipelines despite aligned seed");
+            assert!(cursor.contact_storage.capacities(&compute)[0] >= 8, "expected runtime growth");
+            let mut out = Vec::new();
+            for (page, offset, bytes) in compute.committed_column(&cursor, "result")? {
+                out.extend(read_words(renderer, page, offset, (bytes / 4) as usize)?);
+            }
+            assert_eq!(out[0], expected_result);
+            Ok(())
+        };
+
+        // 1. Prefix-colliding aliases: reading previous_a_b_load must not mark `a` as history.
+        let prefix = make_scene(
+            &[("a", 3), ("a_b", 5)],
+            "struct Inputs {}; void compute(ComputeContext c, Inputs i) {
+                required_store(0, 8u);
+                if (a_count >= 8u) {
+                    a_store(0, a_load(0) + 1u);
+                    a_b_store(0, previous_a_b_load(0) + 10u);
+                    result_store(0, a_load(0) + previous_a_b_load(0) * 100u);
+                }
+            }",
+        );
+        run_case(&r, &prefix, std::path::Path::new("."), "a", "a_b", true, 504)?;
+
+        // 2. Comment mentioning previous_a_load must not split seed pages.
+        let comment = make_scene(
+            &[("a", 3), ("b", 5)],
+            "struct Inputs {}; void compute(ComputeContext c, Inputs i) {
+                // previous_a_load(0) is only in a comment
+                required_store(0, 8u);
+                if (a_count >= 8u) {
+                    a_store(0, a_load(0) + 1u);
+                    result_store(0, a_load(0) + b_load(0) * 10u);
+                }
+            }",
+        );
+        run_case(&r, &comment, std::path::Path::new("."), "a", "b", false, 54)?;
+
+        // 3. Imported helper reading previous_a_load must split seed pages even though source omits previous_.
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("helper.slang"), "uint read_history(uint i) { return previous_a_load(i); }\n")?;
+        let imported = make_scene(
+            &[("a", 3), ("b", 5)],
+            "#include \"helper.slang\"\nstruct Inputs {}; void compute(ComputeContext c, Inputs i) {
+                required_store(0, 8u);
+                if (a_count >= 8u) {
+                    a_store(0, read_history(0) + 2u);
+                    result_store(0, a_load(0) + b_load(0) * 10u);
+                }
+            }",
+        );
+        run_case(&r, &imported, dir.path(), "a", "b", true, 55)?;
+
+        // 4. Tight stage budget (3 slots: 1 fixed + 1 shared grow + 1 shared previous) falls back to unsplit.
+        let tight = grow_renderer_with_stage_limit(3)?;
+        run_case(&tight, &prefix, std::path::Path::new("."), "a", "a_b", false, 504)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU and pinned Slang"]
+    fn rigid_grow_history_seed_matches_runtime_growth_without_rebuilds() -> Result<()> {
+        let r = Renderer::new()?;
+        let value = rigid_scene()?;
+        let scene = v2::Scene::from_json(&serde_json::to_vec(&value)?)?;
+        let base = std::path::Path::new(".");
+        let decoded = crate::buffers::SceneBuffers::decode(&scene, base)?;
+        let mut seed = ProgramBuffers::seed(&r, &scene, &decoded)?;
+        let (prepared, pages) = admit_seed(&r, &scene, base, &mut seed, &[], &Default::default(), |s| s.reserve(&r))?;
+        let attrs = seed.install(pages);
+        let compute = Compute::install(&r, &scene, base, Some(&attrs), &prepared, None, &[], &[], &[],
+            vork_time::Time::integer(24), 2., None, None, None, &[], &Default::default())?.unwrap();
+        let sim = scene.simulation.as_ref().unwrap();
+        let grow = sim.repeats.iter().find_map(|rep| rep.grow.as_ref()).context("missing rigid grow")?;
+        let history_ranges: BTreeSet<_> = compute.previous_state.ranges.iter()
+            .map(|&(_, page, offset, _)| (page, offset)).collect();
+        let mut history_pages = BTreeSet::new();
+        let mut non_history_pages = BTreeSet::new();
+        for name in &grow.buffers {
+            let span = &attrs.bindings[name].spans[0];
+            let key = (span.page as usize, u64::from(span.offset) * 4);
+            if history_ranges.contains(&key) {
+                history_pages.insert(span.page);
+            } else {
+                non_history_pages.insert(span.page);
+            }
+        }
+        assert!(!history_pages.is_empty(), "expected rigid history grow columns");
+        assert!(history_pages.is_disjoint(&non_history_pages),
+            "rigid seed mixed history {history_pages:?} and non-history {non_history_pages:?} pages");
+        let seed_rows = compute.arenas[0].seed_rows();
+        let mut cursor = compute.cursor.lock().unwrap();
+        contacts::GROW_PIPELINE_REBUILDS.set(0);
+        for tick in 1..=8 {
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            compute.advance(&mut encoder, &mut cursor, vork_time::Request::Tick(tick, sim.t0.clone(), sim.dt.clone()))?;
+            r.queue.submit([encoder.finish()]);
+        }
+        assert!(cursor.contact_storage.capacities(&compute)[0] > seed_rows, "expected rigid contact growth");
+        assert_eq!(contacts::GROW_PIPELINE_REBUILDS.get(), 0, "rigid contact growth triggered pipeline rebuilds");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU and pinned Slang"]
     fn rigid_growth_rewind_preserves_init_dimensions() -> Result<()> {
         let r = Renderer::new()?;
         for value in [grow_scene(), grow_repeat_scene()] {
@@ -2256,23 +2830,24 @@ void compute(ComputeContext tick, Inputs i) {
         check_growth_checkpoint(&capped_grow_renderer()?, &split_growth_scene())
     }
 
-    /// Three 510-row columns: one page on an ordinary device, split across
-    /// pages under the capped renderer's 4096-byte bindings.
+    /// Three 600-row columns (two with history, one without): the history class
+    /// shares one page on an ordinary device (2 pages total), and splits across
+    /// separate pages under the capped renderer's 4096-byte bindings (3 pages).
     fn split_growth_scene() -> Value {
         let mut value = grow_repeat_scene();
         let names = ["column", "second", "third"];
         for name in names {
-            value["buffers"][name] = json!({"type":"f32","dims":[170,1,1]});
+            value["buffers"][name] = json!({"type":"f32","dims":[200,1,1]});
             value["materials"]["step"]["inputs"][name] = json!({"buffer":name});
         }
         value["simulation"]["state"] = json!(["capacity","required","result","column","second","third"]);
         let repeat = &mut value["simulation"]["repeats"][0];
         repeat["grow"]["buffers"] = json!(names);
-        repeat["until"]["equals"] = json!(510);
+        repeat["until"]["equals"] = json!(600);
         value["programs"]["step"]["source"] = json!("struct Inputs {}; void compute(ComputeContext c, Inputs i) {
-            if(required_load(0)==510u) return; publish_stop(510u); if(column_count<510u) return;
-            column_store(509,previous_column_load(509)+0.125); second_store(509,previous_second_load(509)+0.125);
-            third_store(509,column_load(509)+second_load(509)); result_store(0,third_load(509));}");
+            if(required_load(0)==600u) return; publish_stop(600u); if(column_count<600u) return;
+            column_store(599,previous_column_load(599)+0.125); second_store(599,previous_second_load(599)+0.125);
+            third_store(599,column_load(599)+second_load(599)); result_store(0,third_load(599));}");
         value
     }
 
@@ -2329,7 +2904,10 @@ void compute(ComputeContext tick, Inputs i) {
         let (expected, wide_pages, simulated) = session(&wide, store.clone())?;
         assert_eq!(simulated, u64::from(CHECKPOINT_INTERVAL));
         let (restored, capped_pages, simulated) = session(&capped, store.clone())?;
-        assert_ne!(wide_pages, capped_pages, "the two devices must pack the columns differently");
+        assert!(
+            capped_pages > wide_pages,
+            "the capped device must split columns across more pages than the wide device (wide={wide_pages}, capped={capped_pages})"
+        );
         assert_eq!(simulated, 0, "another packing of the same logical state must resume the checkpoint");
         assert!((restored - expected).abs() <= 1e-5, "{restored} vs {expected}");
 
@@ -2435,6 +3013,59 @@ void compute(ComputeContext tick, Inputs i) {
         seek(&fresh, &mut cursor, CHECKPOINT_INTERVAL)?;
         assert_eq!(cursor.replay_ticks, 1);
         assert!((read_result(&fresh_attrs)? - 16.0).abs() <= 1e-5);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU and pinned Slang"]
+    fn gpu_only_simulation_scrub_cache_avoids_tick_zero_rewind() -> Result<()> {
+        let r = Renderer::new()?;
+        let value = split_growth_scene();
+        let scene = v2::Scene::from_json(&serde_json::to_vec(&value)?)?;
+        let base = std::path::Path::new(".");
+        let decoded = crate::buffers::SceneBuffers::decode(&scene, base)?;
+        let attrs = ProgramBuffers::install(&r, &scene, &decoded)?;
+        let mut compute = Compute::test_install(&r, &scene, base, Some(&attrs), &[], &[], &[],
+            vork_time::Time::integer(1), 64.)?.context("missing simulation")?;
+        compute.gpu_only_checkpoints = true;
+        let sim = scene.simulation.as_ref().unwrap();
+        let seek = |cursor: &mut Cursor, tick: u32| -> Result<()> {
+            let mut encoder = r.device.create_command_encoder(&Default::default());
+            let _ = compute.advance(&mut encoder, cursor,
+                vork_time::Request::Tick(tick, sim.t0.clone(), sim.dt.clone()))?;
+            r.queue.submit([encoder.finish()]);
+            r.wait(None)?;
+            Ok(())
+        };
+        let read_result = || -> Result<f32> {
+            let span = &attrs.bindings["result"].spans[0];
+            Ok(f32::from_bits(read_words(&r, &attrs.storage[span.page as usize],
+                u64::from(span.offset) * 4, 1)?[0]))
+        };
+
+        let mut cursor = Cursor::default();
+        seek(&mut cursor, 48)?;
+        assert_eq!(cursor.replay_ticks, 48);
+        assert!((read_result()? - 12.0).abs() <= 1e-5);
+
+        // Backward scrub to tick 20 should restore tick 16 from scrub_cache and replay only 4 ticks.
+        cursor.replay_ticks = 0;
+        seek(&mut cursor, 20)?;
+        assert_eq!(cursor.replay_ticks, 4, "backward scrub should restore tick 16 from scrub cache");
+        assert!((read_result()? - 5.0).abs() <= 1e-5);
+
+        // Forward scrub back to previously visited tick 48 should hit scrub_cache with 0 replayed ticks.
+        cursor.replay_ticks = 0;
+        seek(&mut cursor, 48)?;
+        assert_eq!(cursor.replay_ticks, 0, "forward scrub to cached tick 48 should replay 0 ticks");
+        assert!((read_result()? - 12.0).abs() <= 1e-5);
+
+        // Dirtying simulation clears stale scrub snapshots so rewind starts from seed.
+        cursor.simulation_dirty = true;
+        cursor.replay_ticks = 0;
+        seek(&mut cursor, 20)?;
+        assert_eq!(cursor.replay_ticks, 20, "dirty simulation must ignore stale scrub snapshots");
+        assert!((read_result()? - 5.0).abs() <= 1e-5);
         Ok(())
     }
 
@@ -3074,7 +3705,12 @@ void compute(ComputeContext ctx, Inputs inputs) {
         let mut words = [u32::MAX; layout::STATUS_WORDS];
         words[layout::EXHAUSTED + 3] = 0;
         words[layout::UNCERTIFIED_SECONDS] = 0;
-        let report = |words: &[u32]| report_rigid_status(words, "rig_finish_tick", &reported, &exhausted);
+        let contract = v2::SimReceipt::named("rigid").unwrap().contract();
+        let report = |words: &[u32]| {
+            for diagnostic in (contract.decode)(words, "rig_finish_tick", &reported, &exhausted) {
+                emit(diagnostic);
+            }
+        };
         report(&words);
 
         let checkpoint = crate::warnings::Checkpoint::current().unwrap();
@@ -3105,7 +3741,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
 
         // A later solver failure is independent of the notice group.
         words[layout::FAIL_TICK..layout::EXHAUSTED]
-            .copy_from_slice(&[220, 6, NONFINITE_VELOCITY, 0]);
+            .copy_from_slice(&[220, 6, 4, 0]);
         report(&words);
         let warnings = notices.snapshot();
         assert_eq!(warnings.len(), 2);
@@ -3156,7 +3792,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         let request = json!({
             "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"}],"geometry":{"piece":{
                 "attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}}},
-            "options":{"name":"rig","dt":"1/240","gravity":[0,0,0],"body":[ball(-0.03,30.),ball(0.,0.)]}
+            "options":{"name":"rig","dt":(1.0 / 240.0),"gravity":[0,0,0],"body":[ball(-0.03,30.),ball(0.,0.)]}
         });
         let scene = vork_std::sim::evaluate("rigid", &request.to_string())?["scene"].clone();
         let sample = sample_columns(&r, &scene, &[1], 65536, &["rig_position", "rig_velocity"])?;
@@ -3180,7 +3816,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
                 "POSITION":{"type":"vec3","data":[[0,0,0],[0.01,0,0],[0,0.01,0]]},
                 "NORMAL":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1]]}}}},
                 "nodes":[{"type":"camera","name":"camera"}]},
-            "options":{"name":"rig","dt":"1/240","gravity":[0,0,0],
+            "options":{"name":"rig","dt":(1.0 / 240.0),"gravity":[0,0,0],
                 "body":[{"geometry":"piece","shape":{"type":"sphere","radius":0.01},"mass":1,
                     "translation":[-0.06,0,0],"velocity":[30,12,0],"friction":1,"bounciness":0},
                     {"geometry":"piece","mass":1e9,"shape":{"type":"box","size":[0.002,0.5,0.5]},
@@ -3224,7 +3860,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
                 "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]},
                 "NORMAL":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1]]}}}},
                 "nodes":[{"type":"camera","name":"camera"},{"type":"mesh","name":"floor","geometry":"piece","translation":[0,-0.25,0]}]},
-            "options":{"name":"rig","dt":"1/240","body":[{"geometry":"piece","mass":1.152,
+            "options":{"name":"rig","dt":(1.0 / 240.0),"body":[{"geometry":"piece","mass":1.152,
                 "friction":0.7,"translation":[0,0.63658,0],"rotation":[0.22813,0.42647,-0.36367,0.79613],
                 "shape":{"type":"convex_hull","vertices":[[-0.05937,-0.05208,-0.0007],
                     [0.09544,-0.00578,0.0098],[0.08614,0.06321,0.00288],[0.04143,-0.0211,0.02272],
@@ -3239,7 +3875,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         std::fs::write(&file, serde_json::to_vec(&scene)?)?;
         let result = renderer.publish_take_with_result(&file, &archive)?;
         assert!(result.rigid_uncertified.is_empty(), "rock exhausted its sweep budget");
-        let mut reader = vork_take::Reader::open(&archive, &result.generation)?;
+        let reader = vork_take::Reader::open(&archive, &result.generation)?;
         let time = vork_time::exact::Germ::point(vork_time::Time::integer(1).exact());
         let sample = reader.read("rig_pieces_0", &time)?;
         let vertical = |name: &str| -> Result<f32> {
@@ -3279,7 +3915,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         let request = json!({
             "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"}],"geometry":{"piece":{
                 "attributes":{"POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}}},
-            "options":{"name":"rig","dt":"1/240","gravity":[0,0,0],"body":bodies}
+            "options":{"name":"rig","dt":(1.0 / 240.0),"gravity":[0,0,0],"body":bodies}
         });
         let scene = vork_std::sim::evaluate("rigid", &request.to_string())?["scene"].clone();
         let samples = sample_columns(&r, &scene, &[1, 0, 1], 65536, &["rig_velocity", "rig_position", "rig_work_counts", "rig_parent"])?;
@@ -3317,7 +3953,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         let request = json!({
             "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"}],"geometry":{"piece":{"attributes":{
                 "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}}},
-            "options":{"name":"rig","dt":"1/240","gravity":[0,-9.81,0],"body":bodies}
+            "options":{"name":"rig","dt":(1.0 / 240.0),"gravity":[0,-9.81,0],"body":bodies}
         });
         let built = vork_std::sim::evaluate("rigid", &request.to_string())?["scene"].clone();
         let x = |samples: &[Vec<Vec<u32>>], tick: usize, body: usize| f64::from(f32::from_bits(samples[tick][0][3 * body]));
@@ -3378,7 +4014,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         let request = json!({
             "scene":{"version":2,"nodes":[{"type":"camera","name":"camera"}],"geometry":{"piece":{"attributes":{
                 "POSITION":{"type":"vec3","data":[[0,0,0],[1,0,0],[0,1,0]]}}}}},
-            "options":{"name":"rig","dt":"1/240","body":[
+            "options":{"name":"rig","dt":(1.0 / 240.0),"body":[
                 {"geometry":"piece","shape":tile,"translation":[0,0.3,0],"mass":0.006},
                 {"geometry":"piece","shape":tile,"translation":[0.002,0.3,0],"mass":0.006,
                  "rotation":[0,half.sin(),0,half.cos()]},
@@ -3439,9 +4075,9 @@ void compute(ComputeContext ctx, Inputs inputs) {
             "#}
         });
         let options = json!({
-            "name":"gas", "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[4,4,4]},
-            "source":{"program":"inject"}, "modifier":{"program":"integrate"},
-            "turbulence":0, "buoyancy":0, "dt":"1/8"
+            "name":"gas", "boundary":"closed", "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.25},
+            "sources":[{"program":"inject"}], "modifier":{"program":"integrate"},
+            "buoyancy":0, "dt":0.125
         });
         let value = scene(programs, options)?;
         let actual = samples(&r, &value, &[1], 65536)?;
@@ -3467,19 +4103,19 @@ void compute(ComputeContext ctx, Inputs inputs) {
             "inject":{"source":"import sim; public struct Inputs { public float multiplier; }; public SmokeRate source(Cell c, Inputs i) { return {feed_load(feed_count-1)*i.multiplier, 0., 0.}; }"},
             "integrate":{"source":"import sim; public struct Inputs {}; public SmokeValues modifier(Cell c, SmokeRate rate, Inputs i) {return {c.density + c.dt * (rate.density + 1.),0.,0.};}"}
         });
-        let base = json!({"name":"gas","domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[4,4,4]},
-            "source":[{"program":"inject"},{"rate":[0,0,0]},{"program":"inject"}],"modifier":{"program":"integrate"},
-            "turbulence":0,"buoyancy":0,"dt":"1/8"});
+        let base = json!({"name":"gas","boundary":"closed","domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.25},
+            "sources":[{"program":"inject"},{"shape":"sphere","center":[0.5,0.5,0.5],"radius":0.25,"field":"density","operation":"add","value":0},{"program":"inject"}],"modifier":{"program":"integrate"},
+            "buoyancy":0,"dt":0.125});
         let mut mixed = scene(programs.clone(), base.clone())?;
         // Disable the fixed density-dependent downward acceleration to keep later ticks uniform.
         mixed["programs"]["gas_forces"]["source"] = json!(
-            "struct Inputs {float3 cell;float3 origin;float radius;float turbulence;float buoyancy;}; void compute(ComputeContext c, Inputs i){v2_store(c.id.x,float3(0.));}"
+            "struct Inputs {float3 cell;float3 origin;uint sphere_count;float buoyancy;float swirl_size;float amplitude;uint temperature_gate;float threshold;float vorticity;}; void compute(ComputeContext c, Inputs i){v2_store(c.id.x,float3(0.));}"
         );
         mixed["programs"]["gas_forces"]
             .as_object_mut()
             .unwrap()
             .remove("program");
-        for (slot, multiplier) in [(0, 1.), (2, 2.)] {
+        for (slot, multiplier) in [(0, 1.), (1, 2.)] {
             let inputs = &mut mixed["materials"][format!("gas_source_{slot}")]["inputs"];
             inputs["feed"] = json!({"buffer":"feed"});
             inputs["multiplier"] = json!(multiplier);
@@ -3498,7 +4134,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
         // Sequential edits are internal. Exercise the real modifier adapter at
         // each boundary with separate input and output field generations.
         let expected = samples(&r, &mixed, &[3], 4096)?;
-        for index in 0..=3 {
+        for index in 0..=2 {
             let mut edited = mixed.clone();
             edited["programs"]["identity"] = json!({"source":"import sim; public struct Inputs {}; public SmokeValues modifier(Cell c, SmokeRate r, Inputs i) {return {c.density,c.temperature,c.fuel};}"});
             edited["programs"]["edit"] = edited["programs"]["gas_modifier"].clone();
@@ -3518,7 +4154,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
                     .push(json!(name));
                 edited["materials"]["edit"]["inputs"][format!("__vork_sim_{output}")] =
                     json!({"buffer":name});
-                for pass in (index..3)
+                for pass in (index..2)
                     .map(|n| format!("gas_source_{n}"))
                     .chain(std::iter::once("gas_modifier".into()))
                 {
@@ -3532,7 +4168,7 @@ void compute(ComputeContext ctx, Inputs inputs) {
             assert_fields_close(&samples(&r, &edited, &[3], 4096)?[0], &expected[0]);
         }
         let mut empty = base;
-        empty["source"] = json!([]);
+        empty["sources"] = json!([]);
         let values = samples(&r, &scene(programs, empty)?, &[1], 4096)?;
         assert!(values[0][0].iter().all(|&w| w == 0.125_f32.to_bits()));
         Ok(())
@@ -3548,9 +4184,9 @@ void compute(ComputeContext ctx, Inputs inputs) {
             "cool":{"source":"import sim; public struct Inputs {}; public SmokeRate source(Cell c, Inputs i){return {-1.,-4.,2.};}"},
             "law":{"source":"import sim; public struct Inputs {}; public SmokeValues modifier(Cell c, SmokeRate r, Inputs i){return {r.density,r.temperature,r.fuel};}"}
         });
-        let value = scene(programs, json!({"name":"gas", "dt":"1/240",
-            "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[4,4,4]},
-            "source":[{"program":"heat"},{"program":"cool"}],"modifier":{"program":"law"}}))?;
+        let value = scene(programs, json!({"name":"gas", "dt":1.0/240.0, "boundary":"closed",
+            "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.25},
+            "sources":[{"program":"heat"},{"program":"cool"}],"modifier":{"program":"law"}}))?;
         let frames = samples(&r, &value, &[1, 2, 0, 1], 4096)?;
         for frame in [&frames[0], &frames[1], &frames[3]] {
             for (column, expected) in frame.iter().zip([2_f32, 8., 5.]) {
@@ -3576,8 +4212,8 @@ void compute(ComputeContext ctx, Inputs inputs) {
             "bad_law":{"source":"import sim; public struct Inputs {}; public SmokeValues modifier(Cell c, SmokeRate r, Inputs i){if (c.position.x < 0.5) return {1.,-1.,0.}; return {2.,0.,1.};}"},
             "overflow":{"source":"import sim; public struct Inputs {}; public float3 force(Cell c, Inputs i){return float3(3e38,0.,0.);}"}
         });
-        let options = json!({"name":"gas","domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[4,4,4]},
-            "dt":2,"source":{"program":"bad_rate"},"modifier":{"program":"bad_law"},"force":{"program":"overflow"}});
+        let options = json!({"name":"gas","boundary":"closed","domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.25},
+            "dt":2,"sources":[{"program":"bad_rate"}],"modifier":{"program":"bad_law"},"force":{"program":"overflow"}});
         let mut value = scene(programs, options)?;
         let mut density = vec![0.; 512];
         for z in 0..4 {
@@ -3620,6 +4256,382 @@ void compute(ComputeContext ctx, Inputs inputs) {
                 "{w:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU or lavapipe and pinned Slang"]
+    fn plume_curl_t1_aliasing_is_cfl_retry_invariant() -> Result<()> {
+        let r = Renderer::new()?;
+        let aliased = scene(json!({}), json!({
+            "name": "gas",
+            "dt": 0.25,
+            "domain": {"center": [0, 8, 0], "size": [16, 16, 16], "voxel_size": 0.5},
+            "sources": [
+                {"shape": "sphere", "center": [0, 3, 0], "radius": 2.5, "field": "density", "operation": "add", "value": 1.2},
+                {"shape": "sphere", "center": [0, 3, 0], "radius": 2.5, "field": "temperature", "operation": "add", "value": 160.0},
+                {"shape": "sphere", "center": [0, 3, 0], "radius": 2.5, "field": "velocity", "operation": "blend_to_target", "value": [1.0, 18.0, 0.0], "blend_rate": 8.0}
+            ],
+            "buoyancy": 0.02,
+            "cooling_rate": 0.2,
+            "shaping": {"turbulence": {"swirl_size": 4.0, "amplitude": 2.0, "threshold_field": "density", "threshold": 0.01}}
+        }))?;
+        assert_eq!(aliased["materials"]["gas_plume_curl"]["inputs"]["curl_z"]["buffer"], "gas_t1");
+
+        let mut dedicated = aliased.clone();
+        dedicated["simulation"].as_object_mut().unwrap().remove("solvers");
+        for axis in ["x", "y", "z"] {
+            let name = format!("gas_ref_curl_{axis}");
+            dedicated["buffers"][&name] = json!({"type": "f32", "dims": [512, 1, 1]});
+            dedicated["simulation"]["state"].as_array_mut().unwrap().push(json!(&name));
+            dedicated["simulation"]["repeats"][0]["grow"]["buffers"].as_array_mut().unwrap().push(json!(&name));
+            for pass in ["gas_plume_curl", "gas_forces"] {
+                dedicated["materials"][pass]["inputs"][format!("curl_{axis}")] = json!({"buffer": &name});
+            }
+        }
+
+        let ticks = [1, 2, 3, 4];
+        let cols = &["gas_density", "gas_temperature", "gas_velocity", "gas_substeps"];
+        let a = sample_columns(&r, &aliased, &ticks, constants::SCENE_BUFFER_PAGE_BYTES, cols)?;
+        let d = sample_columns(&r, &dedicated, &ticks, constants::SCENE_BUFFER_PAGE_BYTES, cols)?;
+        let max_substeps = a.iter().map(|frame| frame[3][2]).max().unwrap_or(0);
+        assert!(max_substeps >= 2, "expected multi-substep CFL retry, got max_substeps={max_substeps}");
+        for (tick_idx, (af, df)) in a.iter().zip(d.iter()).enumerate() {
+            assert_eq!(af[3], df[3], "substeps diverged at tick {}", ticks[tick_idx]);
+            for (field_idx, field) in ["density", "temperature", "velocity"].iter().enumerate() {
+                assert_eq!(
+                    af[field_idx], df[field_idx],
+                    "bit-exact mismatch in {field} at tick {}",
+                    ticks[tick_idx]
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU or lavapipe and pinned Slang"]
+    fn unrestricted_smoke_callbacks_inject_into_empty_and_clipped_tiles() -> Result<()> {
+        let r = Renderer::new()?;
+        // 10x11x9 spans 2x2x2 tiles with every axis clipped at the high edge.
+        // Source and force stay completely silent until tick 3 (time >= 0.25 at dt = 0.125),
+        // then inject density and accelerate quiescent air in the clipped far corner tile (row 7).
+        let programs = json!({
+            "delayed_inlet": {"source": r#"
+                import sim;
+                public struct Inputs {};
+                public SmokeRate source(Cell c, Inputs i) {
+                    if (c.time < 0.25) return {0., 0., 0.};
+                    if (all(c.position >= float3(0.85, 0.95, 0.75))) return {4., 0., 0.};
+                    return {0., 0., 0.};
+                }
+            "#},
+            "delayed_gust": {"source": r#"
+                import sim;
+                public struct Inputs {};
+                public float3 force(Cell c, Inputs i) {
+                    if (c.time < 0.25) return float3(0.);
+                    if (c.position.x >= 0.75) return float3(2., 0., 0.);
+                    return float3(0.);
+                }
+            "#}
+        });
+        for boundary in ["open", "closed"] {
+            let value = scene(programs.clone(), json!({
+                "name": "gas",
+                "boundary": boundary,
+                "dt": 0.125,
+                "domain": {"center": [0.5, 0.55, 0.45], "size": [1.0, 1.1, 0.9], "voxel_size": 0.1},
+                "sources": [{"program": "delayed_inlet"}],
+                "force": {"program": "delayed_gust"},
+                "buoyancy": 0,
+                "cooling_rate": 0,
+                "burn_rate": 0
+            }))?;
+            let frames = sample_columns(
+                &r,
+                &value,
+                &[1, 2, 3],
+                constants::SCENE_BUFFER_PAGE_BYTES,
+                &["gas_density", "gas_velocity", "gas_required"],
+            )?;
+            // Every tile stays admitted across ticks so delayed callbacks can write anywhere.
+            for frame in &frames {
+                assert_eq!(frame[2][0], 8, "{boundary}: expected all 8 tiles admitted");
+            }
+            // Ticks 1 and 2 (t = 0.0, 0.125): completely silent -> zero everywhere.
+            for silent in [&frames[0], &frames[1]] {
+                assert!(
+                    silent[0].iter().all(|&w| f32::from_bits(w) == 0.0),
+                    "{boundary}: unexpected density before delayed onset"
+                );
+                assert!(
+                    silent[1].iter().all(|&w| f32::from_bits(w) == 0.0),
+                    "{boundary}: unexpected velocity before delayed onset"
+                );
+            }
+            // Tick 3 (t = 0.25): corner cell (9, 10, 8) sits in clipped tile 7 at local (1, 2, 0).
+            let density = &frames[2][0];
+            let velocity = &frames[2][1];
+            let tile7_cell = |lx: usize, ly: usize, lz: usize| 7 * 512 + lx + 8 * (ly + 8 * lz);
+            let corner_d = f32::from_bits(density[tile7_cell(1, 2, 0)]);
+            assert!(
+                (corner_d - 0.5).abs() <= 1e-5,
+                "{boundary}: expected corner density 0.5 (4.0 * 0.125), got {corner_d}"
+            );
+            // Out-of-bounds padding voxels in tile 7 (lx >= 2 or ly >= 3 or lz >= 1) must stay 0.
+            for lz in 0..8 {
+                for ly in 0..8 {
+                    for lx in 0..8 {
+                        if lx < 2 && ly < 3 && lz < 1 {
+                            continue;
+                        }
+                        let idx = tile7_cell(lx, ly, lz);
+                        assert_eq!(
+                            f32::from_bits(density[idx]),
+                            0.0,
+                            "{boundary}: clipped padding density leaked at tile 7 local ({lx},{ly},{lz})"
+                        );
+                        for c in 0..3 {
+                            assert_eq!(
+                                f32::from_bits(velocity[3 * idx + c]),
+                                0.0,
+                                "{boundary}: clipped padding velocity leaked at tile 7 local ({lx},{ly},{lz}) axis {c}"
+                            );
+                        }
+                    }
+                }
+            }
+            // Open domain accelerated ambient air along +X in the clipped far tile;
+            // closed domain enforces zero net flux through the clipped high-X wall.
+            let vx_corner = f32::from_bits(velocity[3 * tile7_cell(1, 2, 0)]);
+            if boundary == "open" {
+                assert!(
+                    vx_corner > 0.05,
+                    "open: expected delayed force to accelerate quiescent air in clipped tile 7, got vx={vx_corner}"
+                );
+            } else {
+                // Closed box enforces zero normal flux on low faces and reduces the
+                // initial 2.5 s^-1 step-force divergence across clipped tiles by >50x.
+                let mut max_div = 0.0_f32;
+                let v_at = |x: usize, y: usize, z: usize, axis: usize| -> f32 {
+                    let row = (x >> 3) + 2 * ((y >> 3) + 2 * (z >> 3));
+                    let off = (x & 7) + 8 * ((y & 7) + 8 * (z & 7));
+                    f32::from_bits(velocity[3 * (row * 512 + off) + axis])
+                };
+                for z in 0..9 {
+                    for y in 0..11 {
+                        assert_eq!(v_at(0, y, z, 0), 0.0, "closed x=0 wall velocity leaked");
+                        for x in 0..10 {
+                            let dx = (if x + 1 < 10 { v_at(x + 1, y, z, 0) } else { 0.0 }) - v_at(x, y, z, 0);
+                            let dy = (if y + 1 < 11 { v_at(x, y + 1, z, 1) } else { 0.0 }) - v_at(x, y, z, 1);
+                            let dz = (if z + 1 < 9 { v_at(x, y, z + 1, 2) } else { 0.0 }) - v_at(x, y, z, 2);
+                            max_div = max_div.max(((dx + dy + dz) / 0.1).abs());
+                        }
+                    }
+                }
+                assert!(max_div < 0.05, "closed clipped domain projection divergence too large: {max_div}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a GPU or lavapipe and pinned Slang"]
+    fn fine_smoke_callbacks_preserve_identity_modifier_and_substepped_pulses() -> Result<()> {
+        let r = Renderer::new()?;
+        let domain = json!({"center": [0.4, 0.4, 0.4], "size": [0.8, 0.8, 0.8], "voxel_size": 0.1});
+
+        // 1. Identity modifier with nonzero heat and stock forces (plume_curl aliases curl_z to t1).
+        // On tick 1 we seed uniform (d=1, T=500); on tick 2 the modifier is pure identity.
+        // Fine temperature must remain ~500 across the whole 16^3 fine grid rather than doubling.
+        let id_scene = scene(
+            json!({
+                "id_mod": {"source": r#"
+                    import sim;
+                    public struct Inputs {};
+                    public SmokeValues modifier(Cell c, SmokeRate r, Inputs i) {
+                        if (c.time < 0.05) return {1.0, 500.0, 0.0};
+                        return {c.density, c.temperature, c.fuel};
+                    }
+                "#}
+            }),
+            json!({
+                "name": "gas",
+                "boundary": "closed",
+                "dt": 0.1,
+                "buoyancy": 0.0,
+                "cooling_rate": 0.0,
+                "domain": domain,
+                "sources": [],
+                "modifier": {"program": "id_mod"}
+            }),
+        )?;
+        assert_eq!(id_scene["materials"]["gas_plume_curl"]["inputs"]["curl_z"]["buffer"], "gas_t1");
+        let id_frames = sample_columns(
+            &r,
+            &id_scene,
+            &[1, 2],
+            constants::SCENE_BUFFER_PAGE_BYTES,
+            &["gas_temperature", "gas_fine_temperature", "gas_substeps"],
+        )?;
+        assert_eq!(id_frames[1][2], vec![0, 0, 1], "expected single substep on identity modifier case");
+        for (tick_idx, frame) in id_frames.iter().enumerate() {
+            let fine_t: Vec<f32> = frame[1].iter().map(|&w| f32::from_bits(w)).collect();
+            let min_t = fine_t.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_t = fine_t.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (min_t - 500.0).abs() < 1.0 && (max_t - 500.0).abs() < 1.0,
+                "tick {}: identity modifier with stock forces corrupted fine temperature (min={min_t}, max={max_t})",
+                tick_idx + 1
+            );
+        }
+
+        // 2. Time-varying source callback over a rejected trial followed by CFL subdivision
+        // (both first-half and second-half pulses, plus nonzero cooling_rate on the first-half pulse).
+        let gust = r#"
+            import sim;
+            public struct Inputs {};
+            public float3 force(Cell c, Inputs i) { return float3(30.0, 0.0, 0.0); }
+        "#;
+        let pulse_first = scene(
+            json!({
+                "pulse": {"source": r#"
+                    import sim;
+                    public struct Inputs {};
+                    public SmokeRate source(Cell c, Inputs i) {
+                        if (c.time < 0.05) return {4.0, 4000.0, 0.0};
+                        return {0.0, 0.0, 0.0};
+                    }
+                "#},
+                "gust": {"source": gust}
+            }),
+            json!({
+                "name": "gas",
+                "boundary": "open",
+                "dt": 0.1,
+                "buoyancy": 0.0,
+                "cooling_rate": 4.0,
+                "burn_rate": 0.0,
+                "domain": domain,
+                "sources": [{"program": "pulse"}],
+                "force": {"program": "gust"}
+            }),
+        )?;
+        let f1 = sample_columns(
+            &r,
+            &pulse_first,
+            &[1],
+            constants::SCENE_BUFFER_PAGE_BYTES,
+            &["gas_density", "gas_fine_density", "gas_temperature", "gas_fine_temperature", "gas_substeps"],
+        )?;
+        let n_sub = f1[0][4][2];
+        assert!(n_sub >= 2, "expected rejected trial followed by CFL subdivision, got substeps={:?}", f1[0][4]);
+        let dt_sub = 0.1_f32 / n_sub as f32;
+        let mut expected_d1 = 0.0_f32;
+        let mut expected_t1 = 0.0_f32;
+        for k in 0..n_sub {
+            expected_t1 *= (-4.0 * dt_sub).exp();
+            if (k as f32) * dt_sub < 0.05 {
+                expected_d1 += 4.0 * dt_sub;
+                expected_t1 += 4000.0 * dt_sub;
+            }
+        }
+        let max_fine_d1 = f1[0][1].iter().map(|&w| f32::from_bits(w)).fold(0.0_f32, f32::max);
+        let max_fine_t1 = f1[0][3].iter().map(|&w| f32::from_bits(w)).fold(0.0_f32, f32::max);
+        assert!(
+            (max_fine_d1 - expected_d1).abs() < 1e-3,
+            "first-half source pulse fine density {max_fine_d1} != expected {expected_d1} ({n_sub} substeps)"
+        );
+        assert!(
+            (max_fine_t1 - expected_t1).abs() < 0.5,
+            "first-half source pulse fine temperature {max_fine_t1} != expected {expected_t1} ({n_sub} substeps)"
+        );
+
+        let pulse_second = scene(
+            json!({
+                "pulse": {"source": r#"
+                    import sim;
+                    public struct Inputs {};
+                    public SmokeRate source(Cell c, Inputs i) {
+                        if (c.time >= 0.05) return {4.0, 4000.0, 0.0};
+                        return {0.0, 0.0, 0.0};
+                    }
+                "#},
+                "gust": {"source": gust}
+            }),
+            json!({
+                "name": "gas",
+                "boundary": "open",
+                "dt": 0.1,
+                "buoyancy": 0.0,
+                "cooling_rate": 0.0,
+                "burn_rate": 0.0,
+                "domain": domain,
+                "sources": [{"program": "pulse"}],
+                "force": {"program": "gust"}
+            }),
+        )?;
+        let f2 = sample_columns(
+            &r,
+            &pulse_second,
+            &[1],
+            constants::SCENE_BUFFER_PAGE_BYTES,
+            &["gas_fine_density", "gas_fine_temperature", "gas_substeps"],
+        )?;
+        assert_eq!(f2[0][2][2], n_sub);
+        let expected_d2 = 0.4 - expected_d1;
+        let max_fine_d2 = f2[0][0].iter().map(|&w| f32::from_bits(w)).fold(0.0_f32, f32::max);
+        assert!(
+            (max_fine_d2 - expected_d2).abs() < 1e-3,
+            "second-half source pulse fine density {max_fine_d2} != expected {expected_d2} (must not scale last rate by outer dt)"
+        );
+
+        // 3. Modifier first-half pulse over a rejected trial followed by CFL subdivision.
+        let mod_pulse = scene(
+            json!({
+                "mod_pulse": {"source": r#"
+                    import sim;
+                    public struct Inputs {};
+                    public SmokeValues modifier(Cell c, SmokeRate r, Inputs i) {
+                        if (c.time < 0.05) return {c.density + 4.0 * c.dt, c.temperature + 4000.0 * c.dt, c.fuel};
+                        return {c.density, c.temperature, c.fuel};
+                    }
+                "#},
+                "gust": {"source": gust}
+            }),
+            json!({
+                "name": "gas",
+                "boundary": "open",
+                "dt": 0.1,
+                "buoyancy": 0.0,
+                "cooling_rate": 0.0,
+                "burn_rate": 0.0,
+                "domain": domain,
+                "sources": [],
+                "modifier": {"program": "mod_pulse"},
+                "force": {"program": "gust"}
+            }),
+        )?;
+        let fm = sample_columns(
+            &r,
+            &mod_pulse,
+            &[1],
+            constants::SCENE_BUFFER_PAGE_BYTES,
+            &["gas_fine_density", "gas_fine_temperature", "gas_substeps"],
+        )?;
+        assert_eq!(fm[0][2][2], n_sub);
+        let max_fine_dm = fm[0][0].iter().map(|&w| f32::from_bits(w)).fold(0.0_f32, f32::max);
+        let max_fine_tm = fm[0][1].iter().map(|&w| f32::from_bits(w)).fold(0.0_f32, f32::max);
+        assert!(
+            (max_fine_dm - expected_d1).abs() < 1e-3,
+            "first-half modifier pulse fine density {max_fine_dm} != expected {expected_d1}"
+        );
+        assert!(
+            (max_fine_tm - expected_d1 * 1000.0).abs() < 0.5,
+            "first-half modifier pulse fine temperature {max_fine_tm} != expected {}",
+            expected_d1 * 1000.0
+        );
         Ok(())
     }
 }

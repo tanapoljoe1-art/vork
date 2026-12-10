@@ -1,15 +1,7 @@
-//! moda-engine — the moda-render engine core (PLAN.md M1).
+//! moda-engine — the 2D vector and text rendering engine core.
 //!
-//! Scene JSON → (moda-scene hydration/display list) → `frame::CoveragePlan`
+//! Scene JSON → (`moda-scene` hydration/display list) → `frame::CoveragePlan`
 //! → headless wgpu execution → readback → encoded bytes.
-//!
-//! Module ownership after M1 (PLAN §0 rule 4):
-//! - M1 (this milestone): lib.rs, seams.rs (FROZEN), device.rs, frame.rs,
-//!   depth.rs, readback.rs, color.rs, shape_to_path.rs
-//! - M2: tess/** (replaces the placeholder wholesale)
-//! - M3a: text_draw.rs · M3b: paint/** · M3d: effects/** · M3e: backdrop/**
-//!
-//! See SEAMS.md for the frozen cross-track contract.
 
 pub mod backdrop;
 pub mod boolean_operands;

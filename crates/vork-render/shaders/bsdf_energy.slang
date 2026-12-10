@@ -6,7 +6,7 @@ import dielectric_interface;
 import closure;
 import bsdf_microfacet;
 import bsdf_film;
-float3 integrate_surface_albedo<let long_film:bool>(Closure c, float3 view, bool sheet, bool unit_fresnel) {
+float3 integrate_surface_albedo<let long_film:bool, let allow_film:bool=true, let allow_sheet:bool=true, let unit_only:bool=false>(Closure c, float3 view, bool sheet, bool unit_fresnel) {
     var dielectric=c;dielectric.base_metalness=0.;
     let frame_=microfacet_frame(c);let a=microfacet_alpha(c);
     let v=mul(view,frame_);let no=max(v.z,.0001);
@@ -28,21 +28,45 @@ float3 integrate_surface_albedo<let long_film:bool>(Closure c, float3 view, bool
         if (light.z>0.) {
             let world_light=mul(light,transpose(frame_));
             let cosine=max(dot(v,h),0.);
-            let f=c.specular_color*(unit_fresnel ? 1. : fresnel(cosine,dielectric_ior(c)));
+            let f=c.specular_color*(unit_only || unit_fresnel ? 1. : fresnel(cosine,dielectric_ior(c)));
             float3 reflected;
-            if (long_film) {
+            if (unit_only) {
+                reflected=f;
+            } else if (!allow_film && !allow_sheet) {
+                reflected=f;
+            } else if (long_film) {
                 FilmSpectrum unused={};
                 let film=film_layer<false,true>(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness,unused,true);
                 reflected=lerp(f,film*c.specular_color,c.thin_film_weight);
-            } else if (sheet) {
-                reflected=dielectric_reflection_tint(c)*dielectric_reflectance(c,cosine,true);
-            } else {reflected=unit_fresnel ? f : surface_reflection(dielectric,cosine);}
+            } else if (unit_fresnel && !(allow_sheet && sheet)) {
+                reflected=f;
+            } else {
+                float3 single;
+                let use_sheet=(allow_sheet && sheet) || dielectric.geometry_thin_walled;
+#ifdef VORK_INLINE_FIRST_GUIDES
+                // Compute Surface and Metal strip DontInline anyway; inlining film_layer
+                // here avoids repeated ptxas re-inlining of film_dielectric across the
+                // quadrature loop while leaving SHADOW_SHADING_STAGE out of line.
+                let r=dielectric_reflectance_inline(dielectric,cosine,use_sheet,single);
+#else
+                let r=dielectric_reflectance(dielectric,cosine,use_sheet,single);
+#endif
+                reflected=dielectric_reflection_tint(dielectric)*((allow_sheet && sheet) ? r : lerp(single,r,dielectric.transmission_weight));
+            }
             result+=reflected*(4.*no*light.z*microfacet_visibility(c,view,world_light))/g1;
         }
     }
     return clamp(result/float(REG_SURFACE_ALBEDO_SAMPLES),float3(0.),float3(1.));
 }
 
+// Coat and unit-Fresnel directional albedos have no film, metal, or thin sheet.
+float3 bare_directional_albedo<let unit_only:bool>(Closure c, float3 view) {
+    return integrate_surface_albedo<false,false,false,unit_only>(c,view,false,unit_only);
+}
+
+#ifdef VORK_PATH_SURFACE_SLANG_OUTLINE
+[noinline]
+#endif
 float3 surface_directional_albedo(Closure c, float3 view, bool sheet=false, bool unit_fresnel=false) {
 #if defined(VORK_QUEUED_PATH) && !defined(VORK_NO_FILM) && !defined(VORK_METAL)
     // Duplicating this loop increases warm Surface cost on Metal.
@@ -82,22 +106,10 @@ float3 transport_metal_compensation(Closure c,float3 view,float2 moments,float a
         energy=moments.x+moments.y;
     } else {
         var unit=c;unit.base_metalness=0.;unit.specular_weight=1.;unit.specular_color=float3(1.);unit.thin_film_weight=0.;
-        energy=surface_directional_albedo(unit,view,false,true).x;
+        energy=bare_directional_albedo<true>(unit,view).x;
     }
     let missing=1./max(energy,1e-6)-1.;
     // Film-covered GGX uses the underlying F82 average.
     let average_fresnel=transport_metal_fresnel_average(c);
     return missing*average_fresnel*average_energy/max(1.-average_fresnel*(1.-average_energy),float3(1e-6));
-}
-// Compensate only the metallic component before outer-layer composition.
-float3 compensated_surface_reflection(Closure c,float3 view,float cosine,float3 compensation) {
-    var f=surface_reflection(c,cosine);
-    if(any(compensation>float3(0.))) {
-        if(c.base_metalness==1.) {f+=compensation*f;}
-        else {
-            var metal=c;metal.base_metalness=1.;
-            f+=c.base_metalness*compensation*surface_reflection(metal,cosine);
-        }
-    }
-    return f;
 }

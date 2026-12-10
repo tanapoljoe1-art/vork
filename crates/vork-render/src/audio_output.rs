@@ -191,7 +191,7 @@ mod tests {
                     anyhow::anyhow!(unreadable())
                 }
             })?;
-            let channels = streams.audio.as_ref().and_then(|audio| audio["channels"].as_u64());
+            let channels = streams.audio.as_ref().and_then(|audio| audio.channels);
             ensure!(matches!(channels, Some(1 | 2)), "{}", unreadable());
             Ok(channels == Some(1))
         })

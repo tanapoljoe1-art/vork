@@ -8,7 +8,6 @@ pub const HELP_TOPICS: &[&str] = &[
     "std",
     "blender",
     "fluid",
-    "cloth",
     "profiles",
     "sdk",
     "field",

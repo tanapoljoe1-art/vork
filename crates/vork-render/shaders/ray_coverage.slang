@@ -1,6 +1,6 @@
+import curve_candidate;
 #ifdef VORK_NATIVE_CURVES
 import dielectric_scene;
-import curve_candidate;
 #endif
 import dielectric_interface;
 // Candidate coverage shares the hit-to-surface evaluator with committed hits.
@@ -37,6 +37,11 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
 #else
     if (P.coverage && record.tag.x!=0u && record.extra.y>0.) {
 #endif
+#ifdef VORK_QUEUED_PATH
+        if (record.tag.x!=0u && material_words[record.tag.w-2u]==~0u) {
+            return candidate_scalar_opacity(r, 1.);
+        }
+#endif
         // Candidate masks sample a point, like the table path below. Keep
         // geometric derivatives for normal frames; only image LOD is zero.
         float4 answer;
@@ -44,14 +49,30 @@ public float candidate_coverage<P:IProgram,G:IHitGeometry,V:IVariant=Unspecializ
             return candidate_scalar_opacity(r,answer.w);
         }
         let texture_scale=material_texture_scale;material_texture_scale=0.;
-        #if defined(VORK_STAGED_CAMERA) && !defined(VORK_PROGRAM_TRACE)
-        // The fixed path table handles every nonzero program tag above.
-        let h=hit_surface<Unspecialized,NoPrograms,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(0u,0.));
-        #else
-        let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(0u,0.));
-        #endif
+        float alpha;
+#ifdef VORK_STAGED_CAMERA
+        if(record.tag.x==0u) {
+            let tri=hit_triangle<G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object);
+            let point=triangle_point(tri,hit.primitive_index,hit.barycentrics,direction,pixel);
+            alpha=table_hit_opacity(point.v,point.k);
+        } else
+#endif
+        {
+#if defined(VORK_STAGED_CAMERA) && !defined(VORK_PROGRAM_TRACE) && !defined(VORK_DIRECT_COVERAGE) && defined(VORK_QUEUED_PATH) && defined(VORK_MESH_SURFACE_CALLS)
+            // mesh_request has already handled any authored override.
+            let tri=hit_triangle<G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object);
+            let v=triangle_varying(tri,hit.primitive_index,hit.barycentrics);
+            alpha=authored_base_opacity(r,v.COLOR_0.a);
+#elif defined(VORK_STAGED_CAMERA) && !defined(VORK_PROGRAM_TRACE) && !defined(VORK_DIRECT_COVERAGE)
+            let h=hit_surface<Unspecialized,NoPrograms,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(0u,0.));
+            alpha=h.s.closure.geometry_opacity;
+#else
+            let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,world_to_object,hit.barycentrics,direction,pixel,Lobe(LOBE_COVERAGE,0.));
+            alpha=h.s.closure.geometry_opacity;
+#endif
+        }
         material_texture_scale=texture_scale;
-        return candidate_scalar_opacity(r,h.s.closure.geometry_opacity);
+        return candidate_scalar_opacity(r,alpha);
     }
     return ray_candidate_opacity<G>(g,words,hit,r);
 }
@@ -78,6 +99,38 @@ public bool reflection_candidate_accepts<P:IProgram,G:IHitGeometry>(G g,Structur
 }
 
 
+// An all-candidate ray query can report both triangles along a shared edge on
+// non-watertight intersectors, while watertight hardware reports only one
+// (using its own tie-breaker, which can disagree with any stateless rule).
+// Track the 4 most recent edge crossings (any barycentric <= 0) per ray in
+// registers and skip only duplicates at the same instance, facing, and distance.
+public struct EdgeCrossingDedup {
+    uint k0, k1, k2, k3;
+    float t0, t1, t2, t3;
+
+    public __init() {
+        k0 = ~0u; k1 = ~0u; k2 = ~0u; k3 = ~0u;
+        t0 = 0.; t1 = 0.; t2 = 0.; t3 = 0.;
+    }
+
+    [mutating]
+    public bool accept(uint instance_index, bool front_face, float2 barycentrics, float distance) {
+        let w = 1. - (barycentrics.x + barycentrics.y);
+        if (w > 0. && barycentrics.x > 0. && barycentrics.y > 0.) { return true; }
+        let key = (instance_index << 1u) | uint(front_face);
+        let tolerance = 4. * REG_FP32_GAMMA7 * max(1., abs(distance));
+        if ((k0 == key && abs(t0 - distance) <= tolerance)
+            || (k1 == key && abs(t1 - distance) <= tolerance)
+            || (k2 == key && abs(t2 - distance) <= tolerance)
+            || (k3 == key && abs(t3 - distance) <= tolerance)) {
+            return false;
+        }
+        k3 = k2; k2 = k1; k1 = k0; k0 = key;
+        t3 = t2; t2 = t1; t1 = t0; t0 = distance;
+        return true;
+    }
+};
+
 // All-candidate walks may report both triangles along a shared edge. A half-open edge
 // owns that crossing once, so a sheet does not square its RGB transmission.
 // Normalize projected winding before the top-left rule; separate coincident
@@ -101,33 +154,6 @@ public bool connection_owns_hit<G:IHitGeometry>(G g,RayIntersection hit,float3x4
     }
     return true;
 }
-// Exact straight-segment surface transmission. Coverage is scalar; a thin
-// null interface contributes its RGB closure throughput. Nonabsorbing IOR-1
-// solids also have a straight delta; refracting solids block this segment.
-// Installation records which materials can produce either
-// (REG_FLAG_NULL_CONNECTION): every other covered candidate blocks without
-// evaluating its closure, and a scene without one compiles no evaluation.
-// Shared by every triangle backend.
-public bool prepare_connection_candidate<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 inverse, float3 direction, float2 pixel, float3 world, uint sample_index, out float opacity,out Lobe lobe) {
-    opacity=1.; lobe=Lobe(0u,0.);
-    if(material_blocks_connection(objects[hit.instance_custom_data].material_index)) return false;
-    opacity=candidate_coverage<P,G,V>(g,words,hit,inverse,direction,pixel);
-    if (opacity<=0.) {return false;}
-    if (!V.has_null_connection || (material_records[objects[hit.instance_custom_data].material_index].tag.z&REG_FLAG_NULL_CONNECTION)==0u) {return false;}
-    let spatial=pixel_hash(asuint(world.x)^asuint(world.y)^asuint(world.z)^hit.instance_custom_data^hit.primitive_index);
-    let u=float(screen_ray_hash(uint2(spatial,hit.instance_custom_data),sample_index,REG_SAMPLING_STREAM_SHADOW_ALPHA)>>8u)*(256.*REG_RADICAL_INVERSE_SCALE);
-    lobe=Lobe(select(P.lobes,LOBE_PICK,0u),u);
-    return true;
-}
-public ConnectionVisibility connection_candidate_transmittance<P:IProgram,G:IHitGeometry,V:IVariant=Unspecialized>(G g,StructuredBuffer<uint> words, RayIntersection hit, float3x4 inverse, float3 direction, float2 pixel, float3 world, uint sample_index, DielectricSegment incident=DielectricSegment(float3(1.),0.,1.,1.,~0u)) {
-    float opacity; Lobe lobe;
-    if(!prepare_connection_candidate<P,G,V>(g,words,hit,inverse,direction,pixel,world,sample_index,opacity,lobe))
-        return ConnectionVisibility(float3(1.-opacity),0u);
-    let h=hit_surface<Unspecialized,P,G>(g,hit.instance_index,hit.primitive_index,hit.instance_custom_data,inverse,hit.barycentrics,direction,pixel,lobe);
-    let sheet=h.s.is_hair ? float3(0.) : transport_null_transmittance<V>(h.s.closure,-direction,incident,h.s.geometric,h.face,objects[h.v.object].material_index)*h.s.weight;
-    return ConnectionVisibility((1.-opacity)+opacity*sheet,any(sheet>float3(0.)) ? 1u : 0u);
-}
-
 // Only full coverage can terminate a diffuse visibility ray.
 public bool candidate_fully_covered<P:IProgram,G:IHitGeometry>(G g,StructuredBuffer<uint> words,RayIntersection hit,float3x4 inverse,float3 direction,float2 pixel) {
     if (P.coverage && (material_records[objects[hit.instance_custom_data].material_index].tag.z & REG_FLAG_FRACTIONAL_COVERAGE)!=0u) return false;
@@ -145,6 +171,9 @@ public bool diffuse_candidate_accepts<P:IProgram,G:IHitGeometry>(G g,StructuredB
 }
 
 // Shared any-hit traversal for diffuse occlusion and finite probe connections.
+#if defined(VORK_SURFACE_SLANG_OUTLINE) && (defined(VORK_NO_IMPLICIT) || !defined(VORK_CAMERA_SPLIT))
+[noinline]
+#endif
 public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,RayDesc ray,uint mask,float2 pixel) {
     let fields=ray_fields(words);
     for(uint i=0u;i<fields.y;i++) {
@@ -172,23 +201,24 @@ public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccele
     let equivalent=P.coverage && mask!=0u && (mask & ~frame.field_geometry.w)==0u;
     let traversal_mask=select(mask==REG_RAY_DIFFUSE || equivalent,REG_RAY_GI_OCCLUDER,mask);
     query.TraceRayInline(scene,RAY_FLAG_CULL_BACK_FACING_TRIANGLES,traversal_mask,ray);
-    float2 pending=float2(ray.TMax,0.);
+    var pending=curve_crossing_state();
     RayIntersection c={};
-    // Bounded walk (loop_bound.slang); an exhausted walk refuses the frame.
+    // Bounded walk (loop_bound.slang); advancing budget exhaustion retries across submissions.
     // Each delivered curve candidate can yield one deferred far crossing.
     // Budget both visits, saturating at the representable loop count.
-    let candidates_allowed=ray_query_candidate_allowance();
 #ifdef VORK_NATIVE_CURVES
-    let visits_allowed=candidates_allowed+min(candidates_allowed,0xffffffffu-candidates_allowed);
+    let visits_allowed=ray_query_crossing_allowance();
 #else
-    let visits_allowed=candidates_allowed;
+    let visits_allowed=ray_query_candidate_allowance();
 #endif
-    for(uint candidates=0u;pending.x<ray.TMax || query.Proceed();candidates++) {
-        if(loop_exhausted(candidates,visits_allowed,REG_LOOP_SITE_DIFFUSE_CANDIDATES)) break;
+    var progress=ray_query_progress(visits_allowed);
+    for(uint candidates=0u;pending.pending>=0. || query.Proceed();candidates++) {
+        if(ray_query_exhausted(candidates,visits_allowed,REG_LOOP_SITE_DIFFUSE_CANDIDATES,progress)) break;
+        ray_query_observe(progress,candidates,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
 #ifdef VORK_NATIVE_CURVES
         if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE) {
             float t;
-            if(!next_surface_crossing(g,scene,query,traversal_mask,ray,pending,c,t)) continue;
+            if(!next_surface_crossing(g,query,ray,pending,c,t)) continue;
             DielectricHit h={};
             h.object=c.instance_custom_data;h.instance=c.instance_index;h.primitive=c.primitive_index;
             h.world_to_object=query.CandidateWorldToObject3x4();h.barycentrics=c.barycentrics;
@@ -209,9 +239,8 @@ public bool diffuse_ray_occluded<P:IProgram,G:IHitGeometry>(G g,RaytracingAccele
 // offsetting toward that probe would step across a thin wall before tracing.
 public bool probe_connection_visible<P:IProgram,G:IHitGeometry>(G g,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,float3 world,float3 normal,float3 position_error,float3 probe) {
     let origin=surface_ray_origin(world,position_error,normal,normal);
-    let delta=probe-origin;let distance=length(delta);
-    if (distance==0.) {return true;}
-    let direction=delta/distance;
-    RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=distance;
+    let segment=finite_ray_segment(origin,probe);
+    if (segment.w<=0.) {return true;}
+    RayDesc ray;ray.Origin=origin;ray.Direction=segment.xyz;ray.TMin=0.;ray.TMax=segment.w;
     return !diffuse_ray_occluded<P,G>(g,scene,words,ray,REG_RAY_DIFFUSE,float2(0.));
 }

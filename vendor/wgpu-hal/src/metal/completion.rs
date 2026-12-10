@@ -123,10 +123,18 @@ impl Finished {
     }
 }
 
+struct SharedEventSlot(Retained<ProtocolObject<dyn MTLSharedEvent>>);
+
+// `MTLSharedEvent::setSignaledValue` is thread-safe and used only to unblock
+// queued waits when a queue errors or drops.
+unsafe impl Send for SharedEventSlot {}
+unsafe impl Sync for SharedEventSlot {}
+
 #[derive(Default)]
 struct Failures {
     first: Option<crate::DeviceError>,
     observer: Option<Box<dyn Fn(&crate::DeviceError) + Send + Sync>>,
+    timestamp_event: Option<SharedEventSlot>,
 }
 
 impl core::fmt::Debug for Failures {
@@ -137,6 +145,12 @@ impl core::fmt::Debug for Failures {
 
 impl Failures {
     fn record(&mut self, error: crate::DeviceError) {
+        // Unblock any queued timestamp resolve waits immediately so a GPU
+        // restart cannot leave a command buffer stalled on IOGPU sleep-port
+        // timeout (~9 s) during recovery or teardown.
+        if let Some(event) = &self.timestamp_event {
+            event.0.setSignaledValue(u64::MAX);
+        }
         // Already committed buffers can still report a timeout after an OOM.
         if let Some(observe) = &self.observer {
             observe(&error);
@@ -170,6 +184,14 @@ fn failure(buffer: &ProtocolObject<dyn MTLCommandBuffer>) -> Option<crate::Devic
 }
 
 impl QueueCompletion {
+    pub(super) fn with_timestamp_event(
+        event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    ) -> Self {
+        let completion = Self::default();
+        completion.failure.lock().timestamp_event = Some(SharedEventSlot(event));
+        completion
+    }
+
     pub(super) fn observe_errors(&self, observe: impl Fn(&crate::DeviceError) + Send + Sync + 'static) {
         let mut failures = self.failure.lock();
         if let Some(first) = &failures.first {
@@ -195,6 +217,10 @@ impl QueueCompletion {
     ) -> Result<u64, crate::DeviceError> {
         let serial = self.commit_if_healthy(|| {
             let serial = self.track(buffer);
+            static TRACE_COMMIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE_COMMIT.get_or_init(|| std::env::var_os("VORK_METAL_SUBMISSION_TRACE").is_some()) {
+                diagnostic!("Metal commit serial={serial} label={:?}", buffer.label());
+            }
             buffer.commit();
             if let Some(count) = unsubmitted {
                 let previous = count.fetch_sub(1, atomic::Ordering::AcqRel);
@@ -223,9 +249,19 @@ impl QueueCompletion {
                 // Latch a failure before waiters can be woken for it: the poll they make reports the latch.
                 let buffer = unsafe { buffer.as_ref() };
                 static TRACE_TIMES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *TRACE_TIMES.get_or_init(|| std::env::var_os("VORK_PATH_DISPATCH_TIMES").is_some()) {
-                    diagnostic!("Metal buffer {serial} {:?} gpu_ms={:.3} error={:?}", buffer.label(),
-                        (buffer.GPUEndTime() - buffer.GPUStartTime()) * 1000., buffer.error());
+                if *TRACE_TIMES.get_or_init(|| {
+                    std::env::var_os("VORK_PATH_DISPATCH_TIMES").is_some()
+                        || std::env::var_os("VORK_METAL_SUBMISSION_TRACE").is_some()
+                }) {
+                    let start = buffer.GPUStartTime();
+                    let end = buffer.GPUEndTime();
+                    diagnostic!(
+                        "Metal buffer {serial} {:?} status={:?} gpu_start={start:.6} gpu_end={end:.6} gpu_ms={:.3} error={:?}",
+                        buffer.label(),
+                        buffer.status(),
+                        (end - start) * 1000.,
+                        buffer.error()
+                    );
                 }
                 let failed = failure(buffer).map(|reason| {
                     latch.lock().record(reason);

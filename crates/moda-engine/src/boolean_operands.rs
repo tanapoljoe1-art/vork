@@ -15,31 +15,6 @@ use moda_scene::Scene;
 pub fn install_scene_seams() {
     moda_scene::boolean_node::install_operand_outliner(operand_outline);
     moda_scene::boolean_node::install_font_generation(crate::text_draw::text_host_generation);
-
-    moda_assets::svg::install_fontdb_provider(Box::new(svg_image_fontdb));
-}
-
-/// The text engine's fonts for SVG images' `<text>`, rebuilt only when the engine changes (the wasm
-/// editor installs a new one per font install). The wasm lane never builds an engine here: before
-/// its first font install there are no fonts to lay text out with.
-fn svg_image_fontdb() -> Option<std::sync::Arc<moda_assets::svg::FontDatabase>> {
-    #[cfg(test)]
-    crate::test_fonts();
-    #[cfg(target_arch = "wasm32")]
-    let engine = moda_text::degraded::installed_engine()?;
-    #[cfg(not(target_arch = "wasm32"))]
-    let engine = moda_text::degraded::engine().ok()?;
-    static CACHE: std::sync::Mutex<Option<(u64, std::sync::Arc<moda_assets::svg::FontDatabase>)>> =
-        std::sync::Mutex::new(None);
-    let mut cache = CACHE.lock().ok()?;
-    if let Some((id, db)) = cache.as_ref() {
-        if *id == engine.id() {
-            return Some(db.clone());
-        }
-    }
-    let db = std::sync::Arc::new(engine.svg_font_database());
-    *cache = Some((engine.id(), db.clone()));
-    Some(db)
 }
 
 /// Node-local outline of a rectangle, ellipse, polygon, star or rich text node, as drawn:
@@ -199,17 +174,6 @@ pub(crate) fn parse_glyph_d(d: &str, out: &mut Vec<P>) {
 mod tests {
     use super::*;
     use moda_scene::value::json;
-
-    /// An SVG image's `<text>` draws with the text engine's fonts once the scene seams are installed
-    /// (the editor's and the CLI's image decode), instead of rasterizing to nothing.
-    #[test]
-    fn svg_image_text_draws_with_the_engine_fonts() {
-        install_scene_seams();
-        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text x="100" y="40" text-anchor="middle" font-size="32" font-family="Noto Sans" fill="#222">WORDMARK</text></svg>"##;
-        let img = moda_assets::decode_pattern_bytes("wordmark.svg", svg, None).unwrap();
-        assert!(img.coverage_permille > 0, "the wordmark paints");
-        assert_eq!(img.blank_cause, "");
-    }
 
     fn area_of(points: &[P]) -> f64 {
         // The even-odd area (how the result is filled), sampled on a quarter-pixel grid over

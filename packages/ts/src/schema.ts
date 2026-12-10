@@ -47,6 +47,7 @@ export type Input =
   | boolean
   | BufferBinding
   | GeometryBinding
+  | GeometryArrayBinding
   | TextureBinding
   | AttributeBinding
   | GridBinding
@@ -75,9 +76,19 @@ export type MinFilter =
   | "linear_mipmap_linear";
 export type Clock = number | string;
 export type Wrap = "repeat" | "clamp_to_edge" | "mirrored_repeat";
-export type AovResolve = "coverage";
 export type KernelChannel =
-  "color" | "depth" | "view_normal" | "object_index" | "object_index_coverage" | "motion" | "shadow_catcher";
+  | (
+      | "color"
+      | "noisy_image"
+      | "depth"
+      | "view_normal"
+      | "object_index"
+      | "object_index_coverage"
+      | "motion"
+      | "shadow_catcher"
+    )
+  | string;
+export type AovResolve = "coverage";
 export type Opacity = "coverage" | "transmittance";
 /**
  * A resource name or inline definition.
@@ -89,7 +100,9 @@ export type Program = FileProgram | SourceProgram | NamedProgram;
  */
 export type ComputeDispatch = number | [number, number, number];
 export type ComputeSchedule = ("frame" | "install") | "simulation";
-export type SimCallback = "smoke_source" | "smoke_modifier" | "smoke_force" | "rigid_force";
+export type SimCallback =
+  "smoke_source" | "smoke_modifier" | "smoke_force" | "rigid_force" | "particle_force" | "particle_source";
+export type SimReceipt = "rigid" | "smoke_open_floor";
 export type CompositeResolution = [number, number] | number;
 /**
  * `2d`: a canvas. `3d`: a closed world (on a node in a canvas).
@@ -479,6 +492,10 @@ export interface Material {
     [k: string]: Input;
   };
   /**
+   * Source light group name for an emitting surface, hair or medium material on `std/path`.
+   */
+  lightgroup?: string | null;
+  /**
    * Meaning of geometry_opacity; the renderer owns its integration method.
    */
   opacity?: Opacity | null;
@@ -500,6 +517,12 @@ export interface BufferBinding {
  */
 export interface GeometryBinding {
   geometry: string;
+}
+/**
+ * Read-only evaluated geometry array of named mesh objects, sampled by the compute clock.
+ */
+export interface GeometryArrayBinding {
+  geometries: string[];
 }
 /**
  * An image handle. Standard material inputs can multiply the sampled image by an attribute and a factor.
@@ -577,11 +600,10 @@ export interface GridBinding {
   grid: NameOr3;
 }
 /**
- * A render.aovs entry: an Aov handle for surface programs, or the AOV image in compositor programs.
+ * A render.aovs write handle for surface and hair programs.
  */
 export interface AovBinding {
   aov: string;
-  resolve?: AovResolve | null;
 }
 export interface CoverageBinding {
   coverage: ObjectCoverage;
@@ -590,10 +612,11 @@ export interface ObjectCoverage {
   object_index: number[];
 }
 /**
- * A kernel image channel read by a compositor program.
+ * A render channel read by a compositor program (`color`, `noisy_image`, `aov:<name>`, `lightgroup:<name>`, or control channel).
  */
 export interface ChannelBinding {
   channel: KernelChannel;
+  resolve?: AovResolve | null;
 }
 /**
  * An earlier named compositor entry, local to this graph.
@@ -607,6 +630,7 @@ export interface FileProgram {
   program?: null;
   schedule?: ComputeSchedule | null;
   sim_callback?: SimCallback | null;
+  sim_receipt?: SimReceipt | null;
   source?: null;
   source_origin?: null;
   /**
@@ -620,6 +644,7 @@ export interface SourceProgram {
   program?: null;
   schedule?: ComputeSchedule | null;
   sim_callback?: SimCallback | null;
+  sim_receipt?: SimReceipt | null;
   source: string;
   source_origin?: string | null;
   /**
@@ -633,6 +658,7 @@ export interface NamedProgram {
   program: string;
   schedule?: ComputeSchedule | null;
   sim_callback?: SimCallback | null;
+  sim_receipt?: SimReceipt | null;
   source?: null;
   source_origin?: null;
   /**
@@ -1471,6 +1497,10 @@ export interface LightNode {
   isolation?: Isolation;
   light_link_tags?: string[];
   /**
+   * Source light group name for `lightgroup:NAME` passes on `std/path`.
+   */
+  lightgroup?: string | null;
+  /**
    * 2D canvas only: the named node's picture masks this node, drawn in this node's
    * coordinates (SVG mask, userSpaceOnUse).
    */
@@ -1806,6 +1836,10 @@ export interface Render {
   aovs?: Aov[];
   background?: Background;
   camera?: string | null;
+  /**
+   * Cryptomatte rank count per pixel for `crypto_object`, `crypto_material` and `crypto_asset` on `std/path`.
+   */
+  cryptomatte_levels?: number;
   duration?: Clock;
   fps?: Time;
   motion_blur?: MotionBlur | null;
@@ -1945,7 +1979,7 @@ export interface ProfileFile {
   /**
    * Scene-linear reconstruction. Auto selects fast OIDN or native fallback.
    */
-  reconstruct?: "auto" | "oidn" | "film" | "none";
+  reconstruct?: "auto" | "oidn" | "sequence" | "film" | "none";
   sampling?: Sampling;
   secondary?: Secondary;
   /**

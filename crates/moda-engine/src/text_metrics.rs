@@ -1,5 +1,5 @@
-//! A laid-out text layer's metrics, per line and per code point, for scripts (`text.metrics`, moda-wasm
-//! `text_metrics`) and for the reflow transition (`reflow` / `reflowWidth`, [`apply_reflow`]).
+//! A laid-out text layer's metrics, per line and per code point, for text
+//! queries and reflow transitions (`reflow` / `reflowWidth`, [`apply_reflow`]).
 //!
 //! Everything comes from the engine's own layout (`moda_text::vector::layout_rich_text_node_detail`, the walk the
 //! canvas draws), in node-local px, y down:
@@ -15,7 +15,6 @@
 //! a word is a run of non-whitespace, a line is a laid-out line (soft wraps included).
 
 use moda_scene::types::RawNode;
-use moda_scene::Scene;
 use moda_text::RichTextNodeSpec;
 use serde_json::{json, Value};
 
@@ -51,25 +50,6 @@ pub struct TextMetrics {
     pub lines: Vec<LineMetrics>,
     pub chars: Vec<Option<CharMetrics>>,
     pub height: f64,
-}
-
-/// The unit kinds of `text.units`.
-pub const UNIT_KINDS: &[&str] = &["char", "word", "line"];
-
-/// The layout spec of a richtext node, as the canvas lays it out (its area type included).
-pub fn node_rich_spec(scene: &Scene, node: &RawNode) -> RichTextNodeSpec {
-    RichTextNodeSpec {
-        node_id: node.id().to_string(),
-        html_content: crate::text_draw::node_html_in(scene, node),
-        width: node.f64("width"),
-        height: node.f64("height"),
-        paragraph_spacing: node.f64("paragraphSpacing").unwrap_or(0.0),
-        line_height_policy: Default::default(),
-        vertical_align: node.str("verticalAlign").map(str::to_string),
-        truncation: None,
-        auto_width: crate::text_draw::node_auto_width(node),
-        area: crate::text_area::node_area_spec(scene, node),
-    }
 }
 
 /// The layout's metrics, or why there are none (text the vector lane doesn't lay out: an unknown font, a complex
@@ -329,16 +309,6 @@ pub fn metrics_json(m: &TextMetrics, by: &str) -> Value {
         "lines": lines,
         "units": units,
     })
-}
-
-/// A richtext node's metrics JSON ([`metrics_json`]).
-pub fn node_text_metrics(scene: &Scene, node_id: &str, by: &str) -> Result<Value, String> {
-    let node = scene.effective_node(node_id).ok_or_else(|| format!("no node {node_id}"))?;
-    if node.str("type") != Some("richtext") {
-        return Err(format!("{node_id} isn't a text layer"));
-    }
-    let m = rich_text_metrics(&node_rich_spec(scene, node))?;
-    Ok(metrics_json(&m, by))
 }
 
 /// The reflow transition (`reflow`: 0…1, `reflowWidth`: px): each code point moves from where the text lays out

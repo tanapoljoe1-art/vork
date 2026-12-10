@@ -48,17 +48,33 @@ bool subsurface_sphere_exit<G:IHitGeometry>(G g,StructuredBuffer<uint> words,uin
     return t>=0.;
 #endif
 }
-SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint offset,uint identity,float3 p,float3 d,float limit,bool propagated=false,uint mask=0xffu) {
+bool subsurface_side_ok(bool front_face,uint side_mode) {
+    return side_mode==0u || (side_mode==1u ? !front_face : front_face);
+}
+bool subsurface_segment_hits_sphere(float3 p,float3 d,float limit,float4 sphere) {
+    let m=p-sphere.xyz;
+    let r2=sphere.w*sphere.w;
+    if (dot(m,m)<=r2) return true;
+    let b=dot(m,d);
+    if (b>0.) return false;
+    let q=m-b*d;
+    let disc=r2-dot(q,q);
+    if (disc<0.) return false;
+    return -b-sqrt(disc)<=limit;
+}
+SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint offset,uint identity,float3 p,float3 d,float limit,bool propagated=false,uint mask=0xffu,uint side_mode=1u) {
     RayDesc ray;ray.Origin=p;ray.Direction=d;ray.TMin=0.;ray.TMax=limit;
     // Adjacent segments own their shared endpoint. Native triangle queries
     // may exclude TMax and reject a zero-distance hit in the following segment.
     if(propagated && limit<REG_FP32_MAX) ray.TMax=asfloat(asuint(limit)+1u);
+    let cull=side_mode==0u ? RAY_FLAG_NONE
+        : (side_mode==1u ? RAY_FLAG_CULL_FRONT_FACING_TRIANGLES : RAY_FLAG_CULL_BACK_FACING_TRIANGLES);
     // Most flights encounter their own boundary first. Let traversal find that
     // triangle without reporting every candidate to the shader. Overlapping
     // meshes and two-sided instances can require the identity-filtered search.
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> nearest;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE> nearest;
     SubsurfaceBoundary result={};result.t=-1.;
-    nearest.TraceRayInline(scene,RAY_FLAG_NONE,mask,ray);
+    nearest.TraceRayInline(scene,cull,mask,ray);
     for (uint candidates=0u;nearest.Proceed();candidates++) {
         if(loop_exhausted(candidates,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_SUBSURFACE_NEAREST)) return result;
         float t;
@@ -78,15 +94,15 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
     if (nearest.CommittedStatus()!=COMMITTED_TRIANGLE_HIT) return result;
     let nearest_t=nearest.CommittedRayT();
     if (nearest_t>limit) return result;
-    if (!nearest.CommittedTriangleFrontFace() && nearest_t>0.
+    if (subsurface_side_ok(nearest.CommittedTriangleFrontFace(),side_mode) && nearest_t>0.
         && words[offset+nearest.CommittedInstanceIndex()]==identity) {
         result.t=nearest_t;result.object=nearest.CommittedInstanceID();result.instance=nearest.CommittedInstanceIndex();
         result.primitive=nearest.CommittedPrimitiveIndex();result.barycentrics=nearest.CommittedTriangleBarycentrics();
         result.world_to_object=nearest.CommittedWorldToObject3x4();
         return result;
     }
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> query;
-    query.TraceRayInline(scene,RAY_FLAG_NONE,mask,ray);
+    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> query;
+    query.TraceRayInline(scene,cull,mask,ray);
     for (uint candidates=0u;query.Proceed();candidates++) {
         if(loop_exhausted(candidates,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_SUBSURFACE_QUERY)) return result;
         if(query.CandidateType()==CANDIDATE_PROCEDURAL_PRIMITIVE && words[offset+query.CandidateInstanceIndex()]==identity) {
@@ -94,7 +110,8 @@ SubsurfaceBoundary subsurface_boundary<G:IHitGeometry>(G g,uint remap,Raytracing
             if(subsurface_sphere_exit(g,words,remap,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex(),
                 query.CandidateObjectRayOrigin(),query.CandidateObjectRayDirection(),limit,t)) query.CommitProceduralPrimitiveHit(t);
         } else if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE
-            && words[offset+query.CandidateInstanceIndex()]==identity && !query.CandidateTriangleFrontFace()
+            && words[offset+query.CandidateInstanceIndex()]==identity
+            && subsurface_side_ok(query.CandidateTriangleFrontFace(),side_mode)
             && query.CandidateTriangleRayT()>0. && query.CandidateTriangleRayT()<=limit) {query.CommitNonOpaqueTriangleHit();}
     }
     if (query.CommittedStatus()!=COMMITTED_NOTHING) {
@@ -115,7 +132,7 @@ interface ISubsurfaceSegments {
     static const bool propagated;
     static bool segment(float3 p,inout float3 d,inout bool escaped,inout float previous_distance,out float limit,out float3 transfer);
 };
-SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint remap,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint offset,uint identity,float3 p,float3 normal,Closure c,float3 incident,float entry_ratio,bool arrival_sensor,float3 prefix_basis,PathSampler sampler,inout uint rng,uint mask) {
+SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint remap,RaytracingAccelerationStructure scene,StructuredBuffer<uint> words,uint offset,uint identity,float3 p,float3 normal,Closure c,float3 incident,float entry_ratio,bool arrival_sensor,float3 prefix_basis,PathSampler sampler,inout uint rng,uint mask,bool entry_front=true,float4 owner_sphere=float4(0.,0.,0.,REG_FP32_MAX)) {
     SubsurfaceWalk result={};result.boundary.t=-1.;
     let color=clamp(c.subsurface_color,float3(0.),float3(1.));
     let deferred=any(prefix_basis>float3(0.));
@@ -143,6 +160,7 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
     let facet=transport_visible_normal(c,-incident,float2(u,v));
     var direction=refract(incident,facet,1./entry_ratio);
     if (dot(direction,normal)>=0.) return result;
+    let entry_p=p;
     var escaped=false;var previous_distance=0.;
     // Dwivedi's half-space proposal tilts both direction and distance toward the
     // entry interface. Only ordinary isotropic flights participate in this experiment.
@@ -150,17 +168,18 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
     let inv_length=sqrt(1.-pow(alpha,2.44294-.0215813*alpha+.578637/max(alpha,1e-8)));
     let guide=!S.propagated && g==0. && inv_length>1e-4 && inv_length<.99999;
     let phase_log=guide ? log((1.+inv_length)/(1.-inv_length)) : 0.;
+    var guided_step=false;
     var stretch=1.;
     var sampled_stretch=1.;
     var angular_ratio=1.;
+    let bounded_owner=!S.propagated && owner_sphere.w<REG_FP32_MAX;
+    var max_r=owner_sphere.w;
     // Count segments as well as collisions, including steps that round back to p.
     for (uint step=0u;step<REG_SUBSURFACE_WALK_ALLOWANCE;++step) {
         float limit;float3 transfer;
         if(!S.segment(p,direction,escaped,previous_distance,limit,transfer)) return result;
         weight*=transfer;
         if(deferred) spectral_weight*=transfer;
-        let boundary=subsurface_boundary(geom,remap,scene,words,offset,identity,p,direction,limit,S.propagated,mask);
-        if (boundary.t<0. && limit==REG_FP32_MAX) {return result;} // open meshes have no interior walk
         // A mixture of exponential free-flight laws has support for every
         // channel with current throughput. All RGB components follow the same geometric path, with
         // their exact spectral likelihood ratio instead of a hero-channel mask.
@@ -179,7 +198,16 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
         // The last interval must still choose a channel with positive weight.
         let channel=choice<probabilities.x ? 0u : (choice<probabilities.x+probabilities.y || proposal.z==0. ? 1u : 2u);
         let sampled=-log(stratified ? flight.y : path_random(rng))*(safe_radius[channel]/sampled_stretch);
-        let exiting=boundary.t>=0. && boundary.t<=sampled;let distance=exiting ? boundary.t : min(sampled,limit);
+        // Cull same-side faces while still at the entry point to prevent self-intersection;
+        // once inside the medium, accept exits from either side so open single-sided sheets
+        // scatter and exit cleanly just as closed solids do.
+        let side_mode=result.length==0. ? (entry_front ? 1u : 2u) : 0u;
+        let ray_limit=min(sampled,limit);
+        SubsurfaceBoundary boundary={};boundary.t=-1.;
+        if (!bounded_owner || subsurface_segment_hits_sphere(p,direction,ray_limit,owner_sphere)) {
+            boundary=subsurface_boundary(geom,remap,scene,words,offset,identity,p,direction,ray_limit,S.propagated && limit<=sampled,mask,side_mode);
+        }
+        let exiting=boundary.t>=0. && boundary.t<=sampled;let distance=exiting ? boundary.t : ray_limit;
         let scattering=!exiting && sampled<limit;
         result.length+=distance;
         var log_density=-distance/safe_radius;
@@ -190,7 +218,7 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
         let log_joint=select(positive,log_density+log(select(positive,proposal,float3(1.))),float3(-REG_FP32_MAX));
         var maximum=max(log_joint.x,max(log_joint.y,log_joint.z));
         var denominator_density=float3(0.);
-        if(guide && step>0u) {
+        if(guided_step) {
             let guided_density=(-distance/safe_radius)*stretch
                 + (scattering ? log(stretch)-log_radius : float3(0.));
             let guided_joint=select(positive,guided_density+log(select(positive,proposal,float3(1.)))
@@ -199,7 +227,7 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
             denominator_density=.5*exp(guided_joint-float3(maximum))*select(positive,float3(1.),float3(0.));
         }
         let density=exp(log_joint-float3(maximum))*select(positive,float3(1.),float3(0.));
-        denominator_density+=((guide && step>0u) ? .5 : 1.)*density;
+        denominator_density+=(guided_step ? .5 : 1.)*density;
         let weighted_density=density*(total/(denominator_density.x+denominator_density.y+denominator_density.z));
         if(deferred) {
             let denominator=select(positive,proposal,float3(1.));
@@ -213,15 +241,34 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
         if(!scattering) continue;
         escaped=false;previous_distance=0.;weight*=albedo;
         if(deferred) spectral_weight*=spectral_albedo;
-        let energy=subsurface_residual(weight,spectral_weight);
+        // Outside a finite mesh's bounding sphere, a 3D random walk returns to
+        // the sphere with harmonic probability R_0 / r. Weight throughput
+        // roulette by that potential and apply unbiased running-maximum
+        // distance Russian roulette whenever the walk reaches a new farthest
+        // excursion r_now > max_r. Closed solids remain inside owner_sphere
+        // and never trigger this branch.
+        let importance=bounded_owner ? (owner_sphere.w/max_r) : 1.;
+        let energy=subsurface_residual(weight,spectral_weight)*importance;
         let survive=min(max(energy.x,max(energy.y,energy.z)),1.);
         if ((stratified ? flight.z : path_random(rng))>=survive) {return result;}
         weight/=survive;
         if(deferred) spectral_weight/=survive;
+        if (bounded_owner) {
+            let r_now=length(p-owner_sphere.xyz);
+            if (!isfinite(r_now)) {return result;}
+            if (r_now>max_r) {
+                let keep=max_r/r_now;
+                if (path_random(rng)>=keep) {return result;}
+                weight/=keep;
+                if (deferred) spectral_weight/=keep;
+                max_r=r_now;
+            }
+        }
         let phase=stratified ? path_sample_group(sampler,group+1u).xy : float2(0.);
         let a=stratified ? phase.x : path_random(rng);
         let b=stratified ? phase.y : path_random(rng);
-        if(guide) {
+        guided_step=guide && dot(p-entry_p,normal)<0.;
+        if(guided_step) {
             let guided=(stratified ? flight.w : path_random(rng))<.5;
             if(guided) {
                 let cosine=clamp((1.-(1.+inv_length)*exp(-a*phase_log))/inv_length,-1.,1.);
@@ -231,7 +278,10 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
             stretch=1.-inv_length*dot(direction,normal);
             angular_ratio=2.*inv_length/(phase_log*stretch);
             sampled_stretch=guided ? stretch : 1.;
-        } else direction=subsurface_phase(direction,g,float2(a,b));
+        } else {
+            direction=subsurface_phase(direction,g,float2(a,b));
+            stretch=1.;angular_ratio=1.;sampled_stretch=1.;
+        }
     }
     // A straight segment either exits or scatters. Surviving the last
     // scattering roulette leaves at least one channel at unit weight.
@@ -244,9 +294,10 @@ SubsurfaceWalk subsurface_walk<S:ISubsurfaceSegments,G:IHitGeometry>(G geom,uint
 #ifndef VORK_PROPAGATION
     let lossless=select(albedo==float3(1.),weight,float3(0.));
     let spectral_lossless=spectral_albedo==1. ? spectral_weight : float3(0.);
-    if (!arrival_sensor && any(max(lossless,spectral_lossless)>float3(0.))) {
-        let forward=subsurface_boundary(geom,remap,scene,words,offset,identity,p,direction,REG_FP32_MAX,false,mask);
-        let back=subsurface_boundary(geom,remap,scene,words,offset,identity,p,-direction,REG_FP32_MAX,false,mask);
+    let inside_bounds=!bounded_owner || length(p-owner_sphere.xyz)<=owner_sphere.w;
+    if (!arrival_sensor && inside_bounds && any(max(lossless,spectral_lossless)>float3(0.))) {
+        let forward=subsurface_boundary(geom,remap,scene,words,offset,identity,p,direction,REG_FP32_MAX,false,mask,0u);
+        let back=subsurface_boundary(geom,remap,scene,words,offset,identity,p,-direction,REG_FP32_MAX,false,mask,0u);
         if (forward.t>0. || back.t>0.) {
             bool use_back=forward.t<=0.;
             if (forward.t>0. && back.t>0.) {

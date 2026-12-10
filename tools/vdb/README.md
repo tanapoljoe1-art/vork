@@ -1,11 +1,11 @@
 # VDB conversion
 
 `vork setup` installs the version-matched converter for a release build. For a development build,
-build `vork-vdb` with CMake against OpenVDB 13.1, matching NanoVDB headers,
-zlib and Blosc. Set `VORK_VDB` to the installed binary. No dependencies are
-downloaded by the renderer or CMake. OpenVDB/NanoVDB are Apache-2.0; system
-transitive libraries are Boost (BSL), TBB (Apache-2.0), Imath (BSD), Blosc (BSD)
-and zlib. No Blender code is used.
+build `vork-vdb` with CMake against OpenVDB 13.1 carrying the patches in `dist/vdb/patches/`
+(as built by `scripts/build-vdb`), matching NanoVDB headers, zlib and Blosc. Set `VORK_VDB`
+to the installed binary. No dependencies are downloaded by the renderer or CMake. OpenVDB/NanoVDB
+are Apache-2.0; system transitive libraries are Boost (BSL), TBB (Apache-2.0), Imath (BSD),
+Blosc (BSD) and zlib. No Blender code is used.
 
 For a standalone OpenVDB installation, point CMake at its installed find modules
 and the matching NanoVDB header root (the directory containing `nanovdb/`):

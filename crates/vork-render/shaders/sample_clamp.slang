@@ -5,16 +5,36 @@ import output_diagnostics;
 // A non-finite contribution (an infinite light sample, or inf*0 = NaN) is
 // dropped as zero: one bad sample must not make the pixel, and so the frame,
 // non-finite. Finite contributions are unchanged.
-public float3 clamp_sample(float3 value, float limit, inout uint dropped) {
-    float brightness=dot(abs(value),float3(1./3.));
-    if (!isfinite(brightness)) {
+// Aggregate clamp result shared with callers that distribute the same clamp
+// across constituent source records (such as light groups). A scale alone
+// cannot express a dropped non-finite vector because raw * 0 remains NaN when
+// any component of raw is infinite or NaN.
+public struct ClampedSample {
+    public float3 value;
+    public float scale;
+    public bool valid;
+};
+
+public ClampedSample clamp_sample_result(float3 value, float limit, inout uint dropped) {
+    float brightness = dot(abs(value), float3(1. / 3.));
+    bool valid = isfinite(brightness);
+    if (!valid) {
         dropped++;
         // Keep the final multiply outside the branch so finite contributions
         // can retain the accumulator's multiply-add contraction.
-        value=float3(0.);
-        brightness=0.;
+        value = float3(0.);
+        brightness = 0.;
     }
-    return value*select(limit>0. && brightness>limit,limit/select(brightness>0.,brightness,1.),1.);
+    float scale = select(valid, select(limit > 0. && brightness > limit, limit / select(brightness > 0., brightness, 1.), 1.), 0.);
+    ClampedSample result;
+    result.value = value * scale;
+    result.scale = scale;
+    result.valid = valid;
+    return result;
+}
+
+public float3 clamp_sample(float3 value, float limit, inout uint dropped) {
+    return clamp_sample_result(value, limit, dropped).value;
 }
 
 // Flush one path's total only when it dropped a contribution. Keeping buffer

@@ -1,6 +1,7 @@
 //! Immutable take archives. Little-endian packed arrays precede a seekable footer index.
 pub mod interchange;
 mod rigid_delta;
+mod rigid_intervals;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -45,10 +46,30 @@ impl Array {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveBasis {
+    Centripetal,
+    Linear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyKind {
+    Triangles,
+    Points,
+    Curves,
+    Instances,
+    InstanceRows,
+    Grid,
+    SparseVolume,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Topology {
     Triangles,
     Points,
+    Curves { basis: CurveBasis },
     /// Instance rows with stable identities, a mesh origin, a rotation and a centre of mass.
     /// The interval receipt says whether the advance ending at this sample was certified.
     Instances { certified: bool },
@@ -62,6 +83,62 @@ pub enum Topology {
         dimensions: [u32; 3],
         grid_to_world: [f64; 16],
     },
+    /// Compute-driven instance rows (fixed-count or counted live prefix), with optional IDs.
+    InstanceRows,
+}
+
+impl Topology {
+    pub fn kind(&self) -> TopologyKind {
+        match self {
+            Self::Triangles => TopologyKind::Triangles,
+            Self::Points => TopologyKind::Points,
+            Self::Curves { .. } => TopologyKind::Curves,
+            Self::Instances { .. } => TopologyKind::Instances,
+            Self::InstanceRows => TopologyKind::InstanceRows,
+            Self::Grid { .. } => TopologyKind::Grid,
+            Self::SparseVolume { .. } => TopologyKind::SparseVolume,
+        }
+    }
+}
+
+/// Column statistics aggregated across all samples of one take output from the index alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnSummary {
+    pub components: u8,
+    pub max_count: u64,
+    pub min_count: u64,
+    pub samples_present: usize,
+    pub scalar: Scalar,
+}
+
+/// Metadata summary for one output stream in a take archive, computed without reading payloads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<Clock>,
+    pub columns: BTreeMap<String, ColumnSummary>,
+    #[serde(with = "timestamp")]
+    pub first_time: Time,
+    #[serde(with = "timestamp")]
+    pub last_time: Time,
+    pub samples: usize,
+    pub topology: TopologyKind,
+    /// True when any column's element count or presence changes across samples
+    /// (for example remeshed triangles, dynamic curves, or counted particles).
+    pub varying_counts: bool,
+    /// True when sample topology kind or a column's scalar/component schema changes across samples.
+    pub varying_schema: bool,
+}
+
+/// Metadata summary of a take archive derived strictly from its footer index (zero payload reads).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArchiveSummary {
+    /// Committed non-empty event batches per source (index-only count, not individual event rows).
+    pub event_batches: BTreeMap<String, usize>,
+    pub generation: String,
+    pub outputs: BTreeMap<String, OutputSummary>,
+    pub rigid_uncertified: BTreeMap<String, UncertifiedSummary>,
+    pub simulation_notices: usize,
 }
 
 /// A runtime simulation callback notice, with its authored context.
@@ -102,8 +179,7 @@ pub struct RigidIsland {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub limiting_elements: Vec<u32>,
     pub sweeps: u32,
-    /// Seconds the island advanced past its last certificate after it spent
-    /// its sweep budget.
+    /// Seconds the island advanced past its last certificate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub uncertified_seconds: Option<f32>,
 }
@@ -157,10 +233,59 @@ pub struct UncertifiedSummary {
     ticks: u64,
 }
 
-/// The solver clock an output holds on. The take recorded every tick from the
-/// output's first sample through its last, and the output changes only at ticks,
-/// so a held tick is exact at any shutter or frame rate. Outputs without a clock
-/// are exact only at their recorded times.
+/// Body names and collider nodes retain their authored identity. Unnamed bodies
+/// carry the instance ID from the solver’s piece receipt.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Endpoint {
+    Named(String),
+    Collider { node: String },
+    Unnamed { id: u32 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    Impact,
+    Break {
+        /// Zero-based index in the authored joint list.
+        bond: u32,
+        // Internally tagged enums buffer their fields. With JSON arbitrary
+        // precision, buffered fractional numbers retain their lexical form.
+        #[serde(deserialize_with = "read_angular_impulse")]
+        angular_impulse: [f32; 3],
+    },
+}
+
+fn read_angular_impulse<'de, D: serde::Deserializer<'de>>(input: D) -> std::result::Result<[f32; 3], D::Error> {
+    serde_json::from_value(serde_json::Value::deserialize(input)?).map_err(serde::de::Error::custom)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RigidEvent {
+    #[serde(flatten)]
+    pub kind: EventKind,
+    pub tick: u32,
+    pub offset: f32,
+    pub time: f64,
+    pub a: Endpoint,
+    pub b: Endpoint,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub impulse: [f32; 3],
+}
+
+/// Byte range of one nonempty, committed batch in the payload.
+#[derive(Debug, Serialize, Deserialize)]
+struct EventBatch {
+    bytes: u64,
+    start: u64,
+}
+
+/// The solver clock for a recorded output. Rigid instances use it to interpolate
+/// between consecutive ticks and to detect gaps in frame-sampled takes. Other
+/// clocked outputs hold each recorded tick. Outputs without a clock are exact
+/// only at their recorded times.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Clock {
     #[serde(with = "timestamp")]
@@ -183,6 +308,8 @@ pub enum Hold {
     /// The request follows the output's coverage: the end of its last tick, or its
     /// last sample when it has no clock or playback interpolates toward the next tick.
     PastEnd { last: Time },
+    /// Rigid playback lacks consecutive solver ticks for interpolation.
+    MissingTicks { held: Time },
     /// An output without a clock is exact only at its recorded times.
     Unrecorded { held: Time },
 }
@@ -198,7 +325,7 @@ fn hold<T>(samples: &[T], clock: Option<&Clock>, at: &Germ, sample: impl Fn(&T) 
     if interpolates && let Some(clock) = clock && let Some(next) = samples.get(lower + 1)
         && at.compare_point(&held.exact()).is_gt() && time(next).exact() - held.exact() > clock.dt.exact()
     {
-        return Hold::Unrecorded { held };
+        return Hold::MissingTicks { held };
     }
     let past_end = match clock {
         Some(_) if interpolates => at.compare_point(&last.exact()).is_gt(),
@@ -228,10 +355,15 @@ impl UncertifiedSummary {
 struct Index {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     clocks: BTreeMap<String, Clock>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(alias = "rigid_events")]
+    events: BTreeMap<String, Vec<EventBatch>>,
     generation: String,
     outputs: BTreeMap<String, Vec<Sample>>,
     #[serde(default, skip_serializing_if = "Option::is_none", serialize_with = "serialize_restart")]
     restart: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rigid_interval_batches: Vec<EventBatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rigid_intervals: Vec<RigidInterval>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -276,6 +408,8 @@ impl Writer {
                 clocks: BTreeMap::new(),
                 generation,
                 outputs: BTreeMap::new(),
+                events: BTreeMap::new(),
+                rigid_interval_batches: Vec::new(),
                 rigid_intervals: Vec::new(),
                 rigid_uncertified: BTreeMap::new(),
                 simulation_notices: Vec::new(),
@@ -364,12 +498,16 @@ impl Writer {
     ) -> Result<bool> {
         ensure!(!self.rollback_failed, "cannot write take after failed rollback");
         let start = self.archive.stream_position()?;
-        let mut interval = Interval { writer: self, time, samples: BTreeMap::new() };
+        let mut interval = Interval { writer: self, time, samples: BTreeMap::new(), events: BTreeMap::new() };
         match capture(&mut interval) {
             Ok(()) => {
-                let wrote_samples = !interval.samples.is_empty();
-                for (name, sample) in interval.samples {
+                let Interval { samples, events, .. } = interval;
+                let wrote_samples = !samples.is_empty();
+                for (name, sample) in samples {
                     self.index.outputs.entry(name).or_default().push(sample);
+                }
+                for (solver, batches) in events {
+                    self.index.events.entry(solver).or_default().extend(batches);
                 }
                 Ok(wrote_samples)
             }
@@ -390,7 +528,7 @@ impl Writer {
         &mut self,
         intervals: Vec<RigidInterval>,
         notices: Vec<SimulationNotice>,
-    ) {
+    ) -> Result<()> {
         for interval in &intervals {
             let mut longest = 0.0_f32;
             for island in &interval.islands {
@@ -406,12 +544,25 @@ impl Writer {
                 summary.seconds += f64::from(longest);
             }
         }
-        self.index.rigid_intervals.extend(intervals);
+        if !intervals.is_empty() {
+            let encoded = rigid_intervals::encode(&intervals)?;
+            let start = self.archive.stream_position()?;
+            self.archive.write_all(&encoded)?;
+            self.index.rigid_interval_batches.push(EventBatch {
+                start,
+                bytes: encoded.len() as u64,
+            });
+        }
         self.index.simulation_notices.extend(notices);
+        Ok(())
     }
 
     pub fn rigid_uncertified(&self) -> &BTreeMap<String, UncertifiedSummary> {
         &self.index.rigid_uncertified
+    }
+
+    pub fn has_event_sources(&self) -> bool {
+        !self.index.events.is_empty()
     }
 
     /// Declare the solver clock. Adjacent rigid samples more than one tick apart
@@ -463,9 +614,21 @@ pub struct Interval<'a> {
     writer: &'a mut Writer,
     time: Time,
     samples: BTreeMap<String, Sample>,
+    events: BTreeMap<String, Vec<EventBatch>>,
 }
 
 impl Interval<'_> {
+    /// Register the stream even when this interval had no observations.
+    pub fn events<T: Serialize>(&mut self, solver: &str, rows: &[T]) -> Result<()> {
+        let batches = self.events.entry(solver.to_owned()).or_default();
+        if !rows.is_empty() {
+            let start = self.writer.archive.stream_position()?;
+            serde_json::to_writer(&mut self.writer.archive, rows)?;
+            batches.push(EventBatch { start, bytes: self.writer.archive.stream_position()? - start });
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, name: &str, topology: Topology, arrays: &[(Array, &[u8])]) -> Result<()> {
         ensure!(!self.samples.contains_key(name), "duplicate take output {name:?}");
         let sample = self.writer.write_sample(name, self.time, topology, arrays)?;
@@ -498,6 +661,30 @@ pub struct Reader {
     archive: std::sync::Arc<File>,
     index: std::sync::Arc<Index>,
 }
+/// Serialize committed observations one batch at a time from the pinned archive.
+pub struct EventStreams(pub Reader);
+
+impl Serialize for EventStreams {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        struct Stream<'a>(&'a Reader, &'a str);
+        impl Serialize for Stream<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut sequence = serializer.serialize_seq(None)?;
+                for row in self.0.events(self.1).map_err(serde::ser::Error::custom)? {
+                    sequence.serialize_element(&row.map_err(serde::ser::Error::custom)?)?;
+                }
+                sequence.end()
+            }
+        }
+        let mut map = serializer.serialize_map(Some(self.0.index.events.len()))?;
+        for source in self.0.event_sources() {
+            map.serialize_entry(source, &Stream(&self.0, source))?;
+        }
+        map.end()
+    }
+}
+
 pub struct Snapshot {
     pub time: Time,
     pub topology: Topology,
@@ -522,17 +709,123 @@ impl Reader {
 
     /// Read the index and payload from the archive pinned during export admission.
     pub fn from_file(archive: File) -> Result<Self> {
-        let index = read_index(&archive, archive.metadata()?.len())?;
-        Ok(Self { archive: archive.into(), index: index.into() })
+        Self::from_shared_file(archive.into())
+    }
+
+    /// Read the index and payload from an already-shared pinned archive handle.
+    pub fn from_shared_file(archive: std::sync::Arc<File>) -> Result<Self> {
+        let index = read_index(&*archive, archive.metadata()?.len())?;
+        Ok(Self { archive, index: index.into() })
     }
 
     pub fn generation(&self) -> &str {
         &self.index.generation
     }
 
-    /// Per-solver diagnostics for the uncertified intervals in this archive.
-    pub fn rigid_intervals(&self) -> &[RigidInterval] {
-        &self.index.rigid_intervals
+    /// Summarize outputs, clocks, column count ranges, event batches, and diagnostics
+    /// from the already-parsed footer index without reading any payload bytes.
+    pub fn summary(&self) -> ArchiveSummary {
+        let mut outputs = BTreeMap::new();
+        for (name, samples) in &self.index.outputs {
+            let first = samples.first().expect("validated take outputs have samples");
+            let last = samples.last().expect("validated take outputs have samples");
+            let first_topology = first.topology.kind();
+            let mut columns: BTreeMap<String, ColumnSummary> = BTreeMap::new();
+            let mut last_sample: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut varying_schema = false;
+            for (sample_idx, sample) in samples.iter().enumerate() {
+                if sample.topology.kind() != first_topology {
+                    varying_schema = true;
+                }
+                for span in &sample.columns {
+                    let array = &span.array;
+                    let first_in_sample = last_sample.insert(array.semantic.as_str(), sample_idx)
+                        != Some(sample_idx);
+                    if let Some(col) = columns.get_mut(&array.semantic) {
+                        if col.scalar != array.scalar || col.components != array.components {
+                            varying_schema = true;
+                        }
+                        col.min_count = col.min_count.min(array.count);
+                        col.max_count = col.max_count.max(array.count);
+                        if first_in_sample {
+                            col.samples_present += 1;
+                        }
+                    } else {
+                        columns.insert(
+                            array.semantic.clone(),
+                            ColumnSummary {
+                                scalar: array.scalar,
+                                components: array.components,
+                                min_count: array.count,
+                                max_count: array.count,
+                                samples_present: 1,
+                            },
+                        );
+                    }
+                }
+            }
+            let sample_count = samples.len();
+            let varying_counts = columns.values().any(|col| {
+                col.min_count != col.max_count || col.samples_present != sample_count
+            });
+            outputs.insert(
+                name.clone(),
+                OutputSummary {
+                    clock: self.index.clocks.get(name).copied(),
+                    columns,
+                    first_time: first.time,
+                    last_time: last.time,
+                    samples: sample_count,
+                    topology: first_topology,
+                    varying_counts,
+                    varying_schema,
+                },
+            );
+        }
+        ArchiveSummary {
+            event_batches: self
+                .index
+                .events
+                .iter()
+                .map(|(source, batches)| (source.clone(), batches.len()))
+                .collect(),
+            generation: self.index.generation.clone(),
+            outputs,
+            rigid_uncertified: self.index.rigid_uncertified.clone(),
+            simulation_notices: self.index.simulation_notices.len(),
+        }
+    }
+
+    /// Per-solver diagnostics for degraded intervals in this archive.
+    /// Reads both legacy inline JSON entries and compact binary payload batches.
+    pub fn rigid_intervals(&self) -> Result<Vec<RigidInterval>> {
+        let mut intervals = self.index.rigid_intervals.clone();
+        for batch in &self.index.rigid_interval_batches {
+            let mut bytes = vec![0; usize::try_from(batch.bytes)?];
+            self.archive.read_exact_at(&mut bytes, batch.start)?;
+            intervals.extend(rigid_intervals::decode(&bytes)?);
+        }
+        Ok(intervals)
+    }
+
+    pub fn event_sources(&self) -> impl Iterator<Item = &str> {
+        self.index.events.keys().map(String::as_str)
+    }
+
+    pub fn events(&self, solver: &str) -> Result<impl Iterator<Item = Result<serde_json::Value>> + '_> {
+        let batches = self.index.events.get(solver)
+            .with_context(|| format!("take has no recorded event stream for solver {solver:?}"))?;
+        Ok(batches.iter().flat_map(|batch| {
+            let read = || -> Result<Vec<serde_json::Value>> {
+                let mut bytes = vec![0; usize::try_from(batch.bytes)?];
+                self.archive.read_exact_at(&mut bytes, batch.start)?;
+                Ok(serde_json::from_slice(&bytes)?)
+            };
+            match read() {
+                Ok(rows) => rows.into_iter().map(Ok).collect(),
+                Err(error) => vec![Err(error)],
+            }
+        }))
     }
 
     pub fn simulation_notices(&self) -> &[SimulationNotice] {
@@ -581,6 +874,18 @@ impl Reader {
         let samples = self.index.outputs.get(name).context("unknown take output")?;
         let sample = &samples[held_index(samples, at, |s| s.time)];
         Ok(sample.columns.iter().any(|span| span.array.semantic == column))
+    }
+
+    /// Seconds elapsed since the held sample when `at` falls strictly inside a
+    /// recorded interval `[held, next)`. Returns `0.0` at exact sample instants
+    /// or outside the recorded range `[first, last]`.
+    pub fn elapsed_in_interval(&self, name: &str, at: &Germ) -> Result<f32> {
+        let samples = self
+            .index
+            .outputs
+            .get(name)
+            .context("unknown take output")?;
+        interval_elapsed(samples, self.index.clocks.get(name), at, |sample| sample.time)
     }
 
     /// The strictly following sample and fractional offset from the held
@@ -707,6 +1012,14 @@ fn read_index(archive: &impl ReadAt, length: u64) -> Result<Index> {
     archive.read_exact_at(&mut bytes, offset)?;
     let index: Index = serde_json::from_slice(&bytes)?;
     ensure!(!index.generation.is_empty(), "missing take generation");
+    for batch in index.events.values().flatten() {
+        ensure!(batch.start >= 8 && batch.start <= offset && batch.bytes <= offset - batch.start,
+            "event batch outside take payload");
+    }
+    for batch in &index.rigid_interval_batches {
+        ensure!(batch.start >= 8 && batch.start <= offset && batch.bytes <= offset - batch.start,
+            "rigid interval batch outside take payload");
+    }
     check_clocks(&index.clocks, &index.outputs)?;
     for samples in index.outputs.values() {
         ensure!(
@@ -746,6 +1059,40 @@ fn held_index<T>(samples: &[T], time: &Germ, at: impl Fn(&T) -> Time) -> usize {
         .saturating_sub(1)
 }
 
+fn interval_elapsed<T>(
+    samples: &[T],
+    clock: Option<&Clock>,
+    at: &Germ,
+    time: impl Fn(&T) -> Time,
+) -> Result<f32> {
+    let lower = held_index(samples, at, &time);
+    let held = time(&samples[lower]).exact();
+    let elapsed = if let Some(clock) = clock {
+        let (t0, dt) = (clock.t0.exact(), clock.dt.exact());
+        if at.value() <= &t0 || held < t0 {
+            return Ok(0.);
+        }
+        let tick = ((held - &t0) / &dt).floor();
+        let origin = t0 + tick * &dt;
+        let offset = at.value() - &origin;
+        if offset <= Default::default() || offset >= dt {
+            return Ok(0.);
+        }
+        offset
+    } else {
+        if samples.get(lower + 1).is_none() {
+            return Ok(0.);
+        }
+        let offset = at.value() - &held;
+        if offset <= Default::default() {
+            return Ok(0.);
+        }
+        offset
+    };
+    let seconds = Germ::point(elapsed).numeric()?;
+    Ok(if seconds.is_finite() && seconds > 0. { seconds } else { 0. })
+}
+
 pub enum Playback {
     Native(Reader),
     Interchange(interchange::Interchange),
@@ -765,6 +1112,13 @@ impl Playback {
         match self {
             Self::Native(r) => r.held_time(name, time),
             Self::Interchange(r) => r.held_time(name, time),
+        }
+    }
+
+    pub fn elapsed_in_interval(&self, name: &str, at: &Germ) -> Result<f32> {
+        match self {
+            Self::Native(r) => r.elapsed_in_interval(name, at),
+            Self::Interchange(r) => r.elapsed_in_interval(name, at),
         }
     }
 
@@ -831,7 +1185,7 @@ mod tests {
         writer.publish(&path)?;
         let reader = Reader::open_archive(&path)?;
         let gap = Germ::point(quarter(2).exact());
-        assert_eq!(reader.hold("pieces", &gap)?, Hold::Unrecorded { held: quarter(1) });
+        assert_eq!(reader.hold("pieces", &gap)?, Hold::MissingTicks { held: quarter(1) });
         assert!(reader.interval("pieces", &gap)?.is_none());
         let midpoint = Germ::point(Time::new(1, 8)?.exact());
         assert_eq!(reader.hold("pieces", &midpoint)?, Hold::Faithful);
@@ -927,6 +1281,53 @@ mod tests {
     }
 
     #[test]
+    fn break_event_reads_fractional_angular_impulse() {
+        let row = RigidEvent {
+            kind: EventKind::Break { bond: 3, angular_impulse: [0.125, -0.25, 0.5] },
+            tick: 1, offset: 0.0, time: 0.0, a: Endpoint::Named("rotor".into()),
+            b: Endpoint::Named("world".into()), point: [0.; 3], normal: [1., 0., 0.], impulse: [0.; 3],
+        };
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let decoded: RigidEvent = serde_json::from_slice(&bytes).unwrap();
+        let EventKind::Break { angular_impulse, bond: 3 } = decoded.kind else { panic!("expected break"); };
+        assert_eq!(angular_impulse, [0.125, -0.25, 0.5]);
+    }
+
+    #[test]
+    fn committed_event_batches_survive_reopen_and_interval_rollback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut writer = Writer::new(dir.path(), "g".into())?;
+        let event = RigidEvent {
+            kind: EventKind::Impact, tick: 2, offset: 0.0, time: 0.1,
+            a: Endpoint::Unnamed { id: 17 }, b: Endpoint::Collider { node: "floor".into() },
+            point: [0.; 3], normal: [0., -1., 0.], impulse: [0., -2., 0.],
+        };
+        let rejected = writer.interval(Time::ZERO, |i| {
+            i.events("rejected", std::slice::from_ref(&event))?;
+            anyhow::bail!("retry interval")
+        });
+        assert!(rejected.is_err());
+        writer.interval(Time::ZERO, |i| {
+            i.events::<RigidEvent>("quiet", &[])?;
+            i.events("marker", &[serde_json::json!({"type":"crossing","time":0.1,"channel":4})])?;
+            i.events("marbles", std::slice::from_ref(&event))
+        })?;
+        let path = dir.path().join("test.vtake");
+        writer.publish(&path)?;
+        let reader = Reader::open(&path, "g")?;
+        assert!(reader.events("rejected").is_err());
+        assert_eq!(reader.events("quiet")?.count(), 0);
+        assert_eq!(reader.events("marker")?.next().unwrap()?["channel"], 4);
+        let rows = reader.events("marbles")?.collect::<Result<Vec<_>>>()?;
+        assert_eq!(serde_json::to_value(rows)?, serde_json::json!([event]));
+        let report = serde_json::to_value(EventStreams(reader))?;
+        assert_eq!(report["marbles"], serde_json::json!([event]));
+        assert_eq!(report["marker"][0]["channel"], 4);
+        assert_eq!(report["quiet"], serde_json::json!([]));
+        Ok(())
+    }
+
+    #[test]
     fn published_index_matches_canonical_json() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("take.vtake");
@@ -960,9 +1361,10 @@ mod tests {
             code: "warning".into(),
             details: serde_json::from_str(r#"{"木":1.2300,"a":{"z":1e-1000,"b":0}}"#)?,
             message: "café".into(),
-        }]);
+        }])?;
         writer.index.restart = Some(serde_json::from_str(r#"{"z":["😀"],"a":123456789012345678901234567890}"#)?);
 
+        writer.index.events.insert("marbles".into(), vec![EventBatch { bytes: 0, start: 0 }]);
         let expected = serde_json::to_vec(&writer.index)?;
         let offset = writer.archive.stream_position()? as usize;
         writer.publish(&path)?;
@@ -1023,7 +1425,7 @@ mod tests {
         writer.record_diagnostics(vec![
             interval(1, vec![island(2, Some(0.125)), island(5, Some(0.25))]),
             interval(2, vec![island(2, Some(0.125)), island(8, None)]),
-        ], vec![]);
+        ], vec![])?;
         let path = dir.path().join("stack.vtake");
         writer.publish(&path)?;
         let reader = Reader::open(&path, "test")?;
@@ -1085,23 +1487,30 @@ mod tests {
             writer.interval(Time::new(tick, 240)?, |interval|
                 interval.append("wall", grid.clone(), &[(column.clone(), &(tick as f32).to_le_bytes())]))?;
         }
-        // Thousands of islands in hundreds of uncertified ticks: an index of megabytes.
+        // Thousands of islands in hundreds of degraded ticks stay compact in the payload
+        // rather than bloating the JSON footer index.
         writer.record_diagnostics((0..400).map(|tick| RigidInterval {
             tick, solver: "rigid".into(), outputs: vec!["wall".into()], sweeps: 32,
             islands: (0..50).map(|id| RigidIsland {
-                id, bodies: (id * 100..id * 100 + 100).collect(), sweeps: 32, uncertified_seconds: None,
+                id, bodies: (id * 100..id * 100 + 100).collect(), sweeps: 32, uncertified_seconds: Some(0.001),
                 limiting_elements: Vec::new(),
             }).collect(),
             notices: Vec::new(),
-        }).collect(), Vec::new());
+        }).collect(), Vec::new())?;
         writer.publish(&path)?;
         let bytes = std::fs::read(&path)?;
-        assert!(bytes.len() > 4 << 20, "{}", bytes.len());
+        // Compact binary RLE payload + tiny JSON footer (instead of >4 MB JSON footer).
+        assert!(bytes.len() < 1 << 20, "{}", bytes.len());
         let counted = Counted(bytes, Default::default());
         let index = read_index(&counted, counted.0.len() as u64)?;
-        assert_eq!((counted.1.get(), index.rigid_intervals.len()), (3, 400));
+        assert_eq!((counted.1.get(), index.rigid_interval_batches.len()), (3, 1));
+        assert!(index.rigid_intervals.is_empty());
 
         let reader = Reader::open(&path, "wall")?;
+        let decoded = reader.rigid_intervals()?;
+        assert_eq!(decoded.len(), 400);
+        assert_eq!(decoded[399].islands[49].bodies.len(), 100);
+        assert_eq!(decoded[399].islands[49].bodies[99], 4999);
         let clone = reader.clone();
         assert!(std::sync::Arc::ptr_eq(&reader.index, &clone.index));
         let late = Germ::point(Time::new(1, 240)?.exact());
@@ -1152,6 +1561,179 @@ mod tests {
         assert_eq!(current.arrays[0].1, 2f32.to_le_bytes());
         let previous = reader.read("water_display", &Germ::left(subframe.exact()))?;
         assert_eq!(previous.arrays[0].1, 1f32.to_le_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn curves_archive_round_trips_and_holds_on_clock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("hair.vtake");
+        let mut writer = Writer::new(dir.path(), "hair-gen".into())?;
+        writer.set_clock("guides", Clock { t0: Time::ZERO, dt: quarter(1) })?;
+        for tick in 0..=2 {
+            let y = tick as f32;
+            let positions: Vec<u8> = [0f32, y, 0., 0., y + 1., 0.]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let widths: Vec<u8> = [0.004f32, 0.002f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let counts: Vec<u8> = [2u32].into_iter().flat_map(u32::to_le_bytes).collect();
+            writer.append(
+                "guides",
+                quarter(tick),
+                Topology::Curves { basis: CurveBasis::Centripetal },
+                &[
+                    (Array { scalar: Scalar::F32, components: 3, count: 2, semantic: "POSITION".into() }, &positions),
+                    (Array { scalar: Scalar::F32, components: 1, count: 2, semantic: "widths".into() }, &widths),
+                    (Array { scalar: Scalar::U32, components: 1, count: 1, semantic: "curve_vertex_counts".into() }, &counts),
+                ],
+            )?;
+        }
+        writer.publish(&path)?;
+
+        let reader = Reader::open(&path, "hair-gen")?;
+        let mid = Germ::point(Time::new(3, 8)?.exact());
+        assert_eq!(reader.hold("guides", &mid)?, Hold::Faithful);
+        assert_eq!(reader.hold("guides", &Germ::point(quarter(3).exact()))?, Hold::PastEnd { last: quarter(2) });
+        let snap = reader.read("guides", &mid)?;
+        assert_eq!(snap.time, quarter(1));
+        assert_eq!(snap.topology, Topology::Curves { basis: CurveBasis::Centripetal });
+        assert_eq!(snap.arrays.len(), 3);
+        let summary = reader.summary();
+        let guides = &summary.outputs["guides"];
+        assert_eq!(guides.topology, TopologyKind::Curves);
+        assert_eq!(guides.samples, 3);
+        assert!(!guides.varying_counts);
+        assert!(!guides.varying_schema);
+        assert_eq!(guides.columns["POSITION"].min_count, 2);
+        assert_eq!(guides.columns["curve_vertex_counts"].max_count, 1);
+
+        let export_dir = dir.path().join("export");
+        let export_err = interchange::export(&path, &export_dir)
+            .expect_err("curves interchange export should be refused until OCurves lands");
+        assert!(format!("{export_err:#}").contains("native .vtake archive"), "{export_err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn summary_reports_varying_topology_events_and_notices_from_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let empty_path = dir.path().join("empty.vtake");
+        Writer::new(dir.path(), "empty-gen".into())?.publish(&empty_path)?;
+        let empty_summary = Reader::open(&empty_path, "empty-gen")?.summary();
+        assert!(empty_summary.outputs.is_empty());
+        assert!(empty_summary.event_batches.is_empty());
+
+        let path = dir.path().join("coupled.vtake");
+        let mut writer = Writer::new(dir.path(), "coupled-gen".into())?;
+        writer.set_clock("water", Clock { t0: Time::ZERO, dt: quarter(1) })?;
+        // Remeshed water: vertex and index counts change every tick; optional column appears only on tick 1.
+        for (tick, verts, indices) in [(0, 3u64, 3u64), (1, 5u64, 9u64), (2, 4u64, 6u64)] {
+            let pos = vec![0u8; (verts * 12) as usize];
+            let vel = vec![0u8; (verts * 12) as usize];
+            let idx = vec![0u8; (indices * 4) as usize];
+            let pt = vec![0u8; 24];
+            let foam = vec![0u8; 8];
+            writer.interval(quarter(tick), |interval| {
+                interval.append(
+                    "water",
+                    Topology::Triangles,
+                    &[
+                        (Array { scalar: Scalar::F32, components: 3, count: verts, semantic: "POSITION".into() }, &pos),
+                        (Array { scalar: Scalar::F32, components: 3, count: verts, semantic: "velocity".into() }, &vel),
+                        (Array { scalar: Scalar::U32, components: 1, count: indices, semantic: "indices".into() }, &idx),
+                    ],
+                )?;
+                let mut spray_cols = vec![
+                    (Array { scalar: Scalar::F32, components: 3, count: 2, semantic: "POSITION".into() }, pt.as_slice()),
+                ];
+                if tick == 1 {
+                    spray_cols.push((Array { scalar: Scalar::F32, components: 1, count: 2, semantic: "foam".into() }, foam.as_slice()));
+                }
+                interval.append("spray", Topology::Points, &spray_cols)?;
+                // Two event rows in one committed batch confirm event_batches counts batches, not rows.
+                interval.events("rigid", &[
+                    serde_json::json!({"type": "impact", "tick": tick}),
+                    serde_json::json!({"type": "break", "tick": tick}),
+                ])
+            })?;
+        }
+        writer.record_diagnostics(
+            vec![],
+            vec![SimulationNotice {
+                code: "test_notice".into(),
+                details: serde_json::json!({"tick": 1}),
+                message: "ok".into(),
+            }],
+        )?;
+        writer.publish(&path)?;
+
+        let reader = Reader::open(&path, "coupled-gen")?;
+        let summary = reader.summary();
+        assert_eq!(summary.generation, "coupled-gen");
+        assert_eq!(summary.simulation_notices, 1);
+        assert_eq!(summary.event_batches.get("rigid"), Some(&3));
+
+        let water = &summary.outputs["water"];
+        assert_eq!(water.topology, TopologyKind::Triangles);
+        assert_eq!(water.samples, 3);
+        assert_eq!(water.first_time, quarter(0));
+        assert_eq!(water.last_time, quarter(2));
+        assert!(water.varying_counts);
+        assert!(!water.varying_schema);
+        assert_eq!((water.columns["POSITION"].min_count, water.columns["POSITION"].max_count), (3, 5));
+        assert_eq!((water.columns["indices"].min_count, water.columns["indices"].max_count), (3, 9));
+
+        let spray = &summary.outputs["spray"];
+        assert_eq!(spray.topology, TopologyKind::Points);
+        // Optional column present on only 1 of 3 samples triggers varying_counts even though POSITION stayed at 2.
+        assert!(spray.varying_counts);
+        assert!(!spray.varying_schema);
+        assert_eq!(spray.columns["foam"].samples_present, 1);
+        assert_eq!((spray.columns["POSITION"].min_count, spray.columns["POSITION"].max_count), (2, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn elapsed_in_interval_tracks_sub_tick_offsets_and_clamps_outside_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("points.vtake");
+        let mut writer = Writer::new(dir.path(), "gen".into())?;
+        let pos = Array { scalar: Scalar::F32, components: 3, count: 1, semantic: "POSITION".into() };
+        for tick in [1, 2, 3] {
+            writer.append("rain", quarter(tick), Topology::Points, &[(pos.clone(), &[0; 12])])?;
+        }
+        writer.publish(&path)?;
+        let playback = Playback::open(&path, "gen")?;
+        let at = |n, d| Germ::point(Time::new(n, d).unwrap().exact());
+        assert_eq!(playback.elapsed_in_interval("rain", &at(0, 1))?, 0.);
+        assert_eq!(playback.elapsed_in_interval("rain", &at(1, 8))?, 0.);
+        assert_eq!(playback.elapsed_in_interval("rain", &at(1, 4))?, 0.);
+        assert!((playback.elapsed_in_interval("rain", &at(3, 8))? - 0.125).abs() < 1e-6);
+        assert_eq!(playback.elapsed_in_interval("rain", &at(2, 4))?, 0.);
+        assert!((playback.elapsed_in_interval("rain", &at(5, 8))? - 0.125).abs() < 1e-6);
+        assert_eq!(playback.elapsed_in_interval("rain", &at(3, 4))?, 0.);
+        assert_eq!(playback.elapsed_in_interval("rain", &at(1, 1))?, 0.);
+
+        // Clocked simulation takes may record extra shutter-endpoint samples holding
+        // the preceding canonical tick; elapsed time must stay relative to that tick.
+        let clocked_path = dir.path().join("clocked.vtake");
+        let mut writer = Writer::new(dir.path(), "gen2".into())?;
+        writer.set_clock("rain", Clock { t0: Time::ZERO, dt: Time::new(1, 48)? })?;
+        for n in 0..=4 {
+            writer.append("rain", Time::new(n, 96)?, Topology::Points, &[(pos.clone(), &[0; 12])])?;
+        }
+        writer.publish(&clocked_path)?;
+        let clocked = Playback::open(&clocked_path, "gen2")?;
+        assert_eq!(clocked.elapsed_in_interval("rain", &at(2, 96))?, 0.);
+        assert!((clocked.elapsed_in_interval("rain", &at(3, 96))? - 1. / 96.).abs() < 1e-6);
+        assert!((clocked.elapsed_in_interval("rain", &at(7, 192))? - 3. / 192.).abs() < 1e-6);
+        assert_eq!(clocked.elapsed_in_interval("rain", &at(4, 96))?, 0.);
+        // Past the final tick's dt span [4/96, 6/96), elapsed clamps back to zero.
+        assert_eq!(clocked.elapsed_in_interval("rain", &at(6, 96))?, 0.);
         Ok(())
     }
 }

@@ -1,19 +1,15 @@
-//! Shared distort homography math — the moda-scene mirror of the pure TS
-//! bakers/validators in `core/scene/projectiveTransform.ts` (node-distort).
+//! Shared distort homography validation and normalization math.
 //!
-//! The stored-distort validity check (`display_list.rs`) lives here.
-//!
-//! Every function mirrors its TS twin op-for-op (same order of float
-//! operations, same epsilons, same accept/reject gates) so the two engines
-//! agree for bit-identical parsed inputs. (moda-engine's `paint/homography.rs` carries the READER
-//! half — validation/consumption of a stored matrix — for the render lane.)
+//! Used by stored-distort validation in `display_list.rs` and by animation
+//! tilt/skew bakers. `moda-engine`'s `paint/homography.rs` carries the reader
+//! half for the render lane.
 
-/// `EPSILON` (projectiveTransform.ts:17).
+/// Tolerance for degenerate areas, turns, determinants, and denominators.
 pub(crate) const QUAD_EPSILON: f64 = 1e-10;
 
 pub(crate) const IDENTITY_DISTORT: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
 
-/// The TL/TR/BR/BL unit square (`UNIT_QUAD`, projectiveTransform.ts:44).
+/// The TL/TR/BR/BL unit square.
 pub(crate) const UNIT_QUAD: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
 
 fn cross(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
@@ -32,7 +28,7 @@ fn signed_area(q: &[(f64, f64); 4]) -> f64 {
     area / 2.0
 }
 
-/// `isValidConvexQuad` (projectiveTransform.ts:103).
+/// Returns `true` if `q` is a finite, non-degenerate, strictly convex quad.
 pub(crate) fn is_valid_convex_quad(q: &[(f64, f64); 4]) -> bool {
     if q.iter().any(|p| !p.0.is_finite() || !p.1.is_finite()) {
         return false;
@@ -56,8 +52,8 @@ pub(crate) fn is_valid_convex_quad(q: &[(f64, f64); 4]) -> bool {
     true
 }
 
-/// `normalizeDistortMatrix` (projectiveTransform.ts): rescale so h33 == 1
-/// (`+ 0.0` canonicalizes -0 for clean storage).
+/// Rescale a 3x3 homography matrix so `h33 == 1` (`+ 0.0` canonicalizes `-0.0`
+/// for clean storage). Returns `None` if `h33` is near zero or any entry becomes non-finite.
 pub(crate) fn normalize_distort_matrix(m: &[f64; 9]) -> Option<[f64; 9]> {
     let h33 = m[8];
     if !h33.is_finite() || h33.abs() < QUAD_EPSILON {
@@ -73,16 +69,15 @@ pub(crate) fn normalize_distort_matrix(m: &[f64; 9]) -> Option<[f64; 9]> {
     Some(out)
 }
 
-/// `isValidDistortMatrix` (projectiveTransform.ts): finite, invertible (the
-/// full `invertProjective` gate — determinant AND every inverse entry finite,
-/// mirroring moda-engine's `paint::homography::is_valid_distort_matrix`),
-/// positive projective denominator at every unit corner, and the image of the
-/// unit square is a non-degenerate convex quad.
+/// Returns `true` if `m` is a valid projective distort matrix: finite, invertible
+/// (non-degenerate determinant and every inverse entry finite), positive projective
+/// denominator at every unit corner, and mapping the unit square to a non-degenerate
+/// convex quad.
 pub(crate) fn is_valid_distort_matrix(m: &[f64; 9]) -> bool {
     if !m.iter().all(|v| v.is_finite()) {
         return false;
     }
-    // Cofactor expansion in the exact TS `invertProjective` op order.
+    // 3x3 cofactor expansion for invertibility check.
     let c11 = m[4] * m[8] - m[5] * m[7];
     let c12 = -(m[3] * m[8] - m[5] * m[6]);
     let c13 = m[3] * m[7] - m[4] * m[6];
@@ -97,8 +92,8 @@ pub(crate) fn is_valid_distort_matrix(m: &[f64; 9]) -> bool {
         return false;
     }
     let inv_det = 1.0 / det;
-    // TS additionally requires every inverse entry to be finite; a matrix with
-    // ~1e150+ entries can overflow a cofactor while keeping det finite.
+    // Every inverse entry must be finite; a matrix with ~1e150+ entries
+    // can overflow a cofactor while keeping `det` finite.
     if ![c11, c12, c13, c21, c22, c23, c31, c32, c33]
         .iter()
         .all(|c| (c * inv_det).is_finite())

@@ -22,6 +22,9 @@ struct ShadowFootprint<V:IVariant> : ISlotVisitor {
 bool has_lighting_record(int2 q,uint width) {
     return uint(q.x)<width && uint(q.y)>=camera_config.band && uint(q.y)<camera_config.band_end;
 }
+#ifdef VORK_CAMERA_SLANG_OUTLINE
+[noinline]
+#endif
 float neighboring_shadow_radius<V:IVariant>(SlotLayout layout,uint2 pixel,uint2 size,uint object,uint light,float3 world,float3 normal) {
     ShadowFootprint<V> probe;
     probe.object=object;probe.light=light;probe.radius=0.;probe.world=world;probe.normal=normal;
@@ -51,13 +54,13 @@ struct SolarMoments {
 };
 SolarMoments solar_moments(uint first,uint samples,uint light,float3 receiver_scale) {
     var result=(SolarMoments)0;
-    let stride=REG_CAMERA_INCIDENT_WORDS+2u*camera_config.spatial_lights;
-    let source=incident_address(first)+REG_CAMERA_INCIDENT_WORDS+2u*light;
+    let stride=REG_CAMERA_INCIDENT_WORDS+REG_CAMERA_INCIDENT_LIGHT_WORDS*camera_config.spatial_lights;
+    let source=incident_address(first)+REG_CAMERA_INCIDENT_WORDS+REG_CAMERA_INCIDENT_LIGHT_WORDS*light;
     for(uint i=0u;i<samples;i++) {
-        let scale=unpack_rgb9e5(evaluation_allocator[source+i*stride]);
+        let scale=load_incident(source+i*stride);
         let compatible=(scale>float3(0.)) & (min(scale,receiver_scale)>=.5*max(scale,receiver_scale));
         let mass=select(compatible,float3(1.),float3(0.));
-        let value=unpack_rgb9e5(evaluation_allocator[source+i*stride+1u])/max(scale,float3(.000001));
+        let value=load_incident(source+i*stride+3u)/max(scale,float3(1e-30));
         result.mass+=mass;result.sum+=mass*value;result.squares+=mass*value*value;
     }
     return result;
@@ -91,11 +94,11 @@ struct IncidentNeighbors<V:IVariant> : ISlotVisitor {
         let normal_power=max(float(REG_AO_BLUR_NORMAL_POWER),2./max(pair_roughness*pair_roughness,.0004));
         let w=spatial_weight*float(count)*pow(saturate(dot(n,normal)),normal_power);
         if(light<camera_config.spatial_lights) {
-            let source=dst+REG_CAMERA_INCIDENT_WORDS+2u*light;
-            let scale=unpack_rgb9e5(evaluation_allocator[source]);
+            let source=dst+REG_CAMERA_INCIDENT_WORDS+REG_CAMERA_INCIDENT_LIGHT_WORDS*light;
+            let scale=load_incident(source);
             let compatible=(scale>float3(0.)) & (min(scale,receiver_scale)>=.5*max(scale,receiver_scale));
             let mass=select(compatible,float3(w),float3(0.));
-            let value=unpack_rgb9e5(evaluation_allocator[source+1u])/max(scale,local_light ? float3(1e-30) : float3(.000001));
+            let value=load_incident(source+3u)/max(scale,float3(1e-30));
             if(local_light) {
                 // Opposite visits use the same conductance and opposite radiance
                 // differences. Rejected taps retain their mass at the receiver.
@@ -151,6 +154,9 @@ int incident_ring_sectors(int radius,int2 border,bool reduce) {
     // loses valid symmetric support or carries mass from outside the image.
     return reduce && all(border>=radius) ? min(2*radius,4) : 2*radius;
 }
+#ifdef VORK_CAMERA_SLANG_OUTLINE
+[noinline]
+#endif
 void add_material_incident<V:IVariant>(uint at,uint2 pixel,SlotLayout layout,uint2 size,float3 world,inout SolarVisibility solar,inout Response response) {
     if(!reconstruct_material_incident()) {return;}
     let dst=incident_address(evaluation_index(at,shading_sample));
@@ -166,9 +172,9 @@ void add_material_incident<V:IVariant>(uint at,uint2 pixel,SlotLayout layout,uin
         let shadow=light<camera_config.spatial_lights;
         var scale=load_incident(dst+3u);var center=load_incident(dst);
         if(shadow) {
-            let source=dst+REG_CAMERA_INCIDENT_WORDS+2u*light;
-            scale=unpack_rgb9e5(evaluation_allocator[source]);
-            center=unpack_rgb9e5(evaluation_allocator[source+1u])/max(scale,float3(1e-30));
+            let source=dst+REG_CAMERA_INCIDENT_WORDS+REG_CAMERA_INCIDENT_LIGHT_WORDS*light;
+            scale=load_incident(source);
+            center=load_incident(source+3u)/max(scale,float3(1e-30));
         }
         if(all(scale==float3(0.))) {continue;}
         let local_light=shadow && ((camera_config.local_lights>>light)&1u)!=0u;

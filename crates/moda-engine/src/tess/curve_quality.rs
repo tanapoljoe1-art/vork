@@ -2,10 +2,7 @@
 use super::TrimParams;
 use moda_scene::types::RawNode;
 use std::cell::Cell;
-/// Outline fit + flattening tolerance at band 0 (1 px per canvas unit), in
-/// canvas units — i.e. a fifth of a device pixel at every band.
 
-pub const OUTLINE_TOLERANCE_PX: f64 = 0.2;
 /// Keep at least the 1/16× geometry for a zoomed-out view.
 pub const MIN_BAND: i32 = -4;
 /// True when any node strokes or fills curves (ellipses, curved or rounded
@@ -105,11 +102,6 @@ pub fn band_for_scale(px_per_unit: f64) -> i32 {
         return 0;
     }
     (px_per_unit.log2().ceil() as i32).max(MIN_BAND)
-}
-/// Fit / flattening tolerance (canvas units) at `band`.
-
-pub fn tolerance_for_band(band: i32) -> f64 {
-    OUTLINE_TOLERANCE_PX * 2f64.powi(-band.max(MIN_BAND))
 }
 thread_local! {
     /// Camera frames: device px per canvas unit (zoom × dpr), set for the

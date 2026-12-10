@@ -61,13 +61,30 @@ float spatial_span(PathMediumInterval medium,float3 origin,float3 direction,floa
     let a=mul(float4(origin+direction*begin,1.),inverse).xyz;
     let velocity=mul(float4(direction,0.),inverse).xyz;
     if(!all(isfinite(a)) || !all(isfinite(velocity)) || !all(width>0.)) return medium.majorant;
-    let cell=clamp(floor((a-lo)/width),float3(0.),dims-1.);
-    let low_face=lo+cell*width;
+    var cell=clamp(floor((a-lo)/width),float3(0.),dims-1.);
+    var low_face=lo+cell*width;
     for(uint axis=0u;axis<3u;++axis) {
         let v=velocity[axis];
         if(v==0.) continue;
-        let face=low_face[axis]+(v>0. ? width[axis] : 0.);
-        let step=(face-a[axis])/v;
+        var face=low_face[axis]+(v>0. ? width[axis] : 0.);
+        var step=(face-a[axis])/v;
+        // Landing on or within one ULP of the outgoing face means the chord is
+        // already entering the neighbouring cell. Advance the cell index so
+        // the next face clips `end` instead of falling back to the global
+        // majorant for the remainder of the ray.
+        if(!(step>0. && begin+step>begin)) {
+            if(v<0. && cell[axis]>0.) {
+                cell[axis]-=1.;
+                low_face[axis]=lo[axis]+cell[axis]*width[axis];
+                face=low_face[axis];
+                step=(face-a[axis])/v;
+            } else if(v>0. && cell[axis]+1.<dims[axis]) {
+                cell[axis]+=1.;
+                low_face[axis]=lo[axis]+cell[axis]*width[axis];
+                face=low_face[axis]+width[axis];
+                step=(face-a[axis])/v;
+            }
+        }
         if(step>0. && begin+step>begin) end=min(end,begin+step);
     }
     // Very thick limb intervals can touch dense air only at one endpoint.
@@ -113,16 +130,53 @@ float spatial_span(PathMediumInterval medium,float3 origin,float3 direction,floa
     return min(medium.majorant,medium_majorant_add(medium.other_majorant,bound));
 }
 #endif
+// Always-compiled tracking work guard for one ray-interval phase (transmission
+// or collision). The base allowance covers thin/empty intervals and normal
+// Poisson upper tails while catching runaway loose bounds with negligible real
+// extinction. Observed real optical depth (sum of max-channel sigma/rate)
+// scales the allowance so thick valid heterogeneous media integrate through
+// their full fp32 transmittance range at moderate majorant looseness, capped
+// by an unconditional hard ceiling per phase and per invocation.
+static const uint MEDIUM_TRACKING_BASE_PROPOSALS=448u;
+static const float MEDIUM_TRACKING_PROPOSALS_PER_TAU=32.;
+static const uint MEDIUM_TRACKING_MAX_PROPOSALS=4096u;
+static const uint MEDIUM_INVOCATION_MAX_PROPOSALS=16384u;
+
+static uint medium_invocation_proposals=0u;
+
+struct MediumTrackingWork {
+    uint proposals;
+    float optical_depth;
+};
+
+void medium_tracking_observe(inout MediumTrackingWork tracking,float3 ratio) {
+    let real=saturate(max(ratio.x,max(ratio.y,ratio.z)));
+    if(isfinite(real)) tracking.optical_depth=min(tracking.optical_depth+real,1e6);
+}
+
+bool medium_tracking_allow(inout MediumTrackingWork tracking) {
+    let scaled=float(MEDIUM_TRACKING_BASE_PROPOSALS)
+        +MEDIUM_TRACKING_PROPOSALS_PER_TAU*tracking.optical_depth;
+    let limit=min(MEDIUM_TRACKING_MAX_PROPOSALS,uint(min(scaled,float(MEDIUM_TRACKING_MAX_PROPOSALS))));
+    if(tracking.proposals>=limit || medium_invocation_proposals>=MEDIUM_INVOCATION_MAX_PROPOSALS) {
+        path_boundary_error(REG_PATH_MEDIUM_WORK,0u);
+        return false;
+    }
+    tracking.proposals++;
+    medium_invocation_proposals++;
+    return true;
+}
+
 float next_medium_proposal(inout PathMediumInterval medium,float3 origin,float3 direction,float cursor,
-    float limit,bool collision,out float rate,inout uint rng VORK_WORK_PARAMETER) {
+    float limit,bool collision,out float rate,inout uint rng,inout MediumTrackingWork tracking VORK_WORK_PARAMETER) {
     rate=medium.majorant;
+    if(!medium.valid) return limit;
     // One representable distance per proposal guarantees progress but can
     // still spend millions of coefficient evaluations inside a single span.
-    if(medium.tracking_proposals>=256u) {
-        path_boundary_error(REG_PATH_MEDIUM_WORK,0u);
+    if(!medium_tracking_allow(tracking)) {
+        medium.valid=false;
         return limit;
     }
-    medium.tracking_proposals++;
 #ifdef VORK_SPATIAL_MAJORANTS
     // Below one expected arrival even an empty table saves less than one
     // coefficient query. The original process is exact over that tail.

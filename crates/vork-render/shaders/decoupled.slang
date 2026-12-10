@@ -11,6 +11,11 @@ import vork_constants;
 import loop_bound;
 import camera_config;
 import fibre_transport;
+#ifdef VORK_CAMERA_SLANG_OUTLINE
+#define VORK_CAMERA_NOINLINE [noinline]
+#else
+#define VORK_CAMERA_NOINLINE
+#endif
 #define VORK_CAMERA_AOVS camera_config.aovs
 #if defined(VORK_CENTROID_COMPOSITION) || (defined(VORK_CAMERA_OPAQUE_SLOTS) && defined(VORK_COMPOSE_STORED))
 #define VORK_CAMERA_DIFFUSION 0u
@@ -29,6 +34,7 @@ import light_connection;
 import stream;
 import variant;
 import material;
+import closure;
 import emitter;
 import material_layout;
 import surface;
@@ -37,6 +43,7 @@ import surface;
 #endif
 #ifdef VORK_CAMERA_SHADES
 import hit_lighting;
+import dielectric_scene;
 import ray_coverage;
 import vork_ray_alpha;
 import vork_ray_sampling;
@@ -70,10 +77,23 @@ import transmission;
 import transmission_mesh;
 #endif
 import subsurface_capture;
-import rgb9e5;
 import reflection_receiver;
 #if defined(VORK_COMPOSE_STORED)
-import forward;
+import vork_visibility;
+bool reflection_world_specular(uint object) {
+    return light_receives(frame.environment_links.x,frame.environment_links.y,objects[object].metadata.x) && (frame.environment_links.x&REG_RAY_SPECULAR)!=0u;
+}
+float reflection_tag(float value,uint object) {
+    let world_specular=reflection_world_specular(object);
+    return select(world_specular,value,-value-REG_WORLD_SPECULAR_OFFSET);
+}
+float reflection_roughness_payload(float roughness) {return REG_REFLECTION_PACK_BASE*round(roughness*REG_REFLECTION_PACK_LEVELS);}
+float2 reflection_payload(float3 reflected,float roughness,uint object) {
+    let packed=round(sqrt(clamp(reflected,float3(0.),float3(1.)))*REG_REFLECTION_PACK_LEVELS);
+    let rg=packed.x+REG_REFLECTION_PACK_BASE*packed.y;
+    return float2(reflection_tag(rg,object),
+        surface_encode_visibility(packed.z+reflection_roughness_payload(roughness),objects[object].metadata.y));
+}
 #endif
 
 struct CameraPolicy : IVariant {
@@ -207,12 +227,7 @@ bool reconstruct_material_incident() {
 [[vk::binding(9,4)]] Texture2DArray<uint2> visibility_keys : register(t13);
 [[vk::binding(11,4)]] [[vk::image_format("rgba16f")]] WTexture2D<float4> refraction_output : register(u14);
 // Slang assigns Metal's write-only texture slots in declaration order.
-#ifdef VORK_RASTER_MSAA
-#define AMBIENT_FORMAT "rgba32f"
-#else
-#define AMBIENT_FORMAT "rgba16f"
-#endif
-[[vk::binding(14,4)]] [[vk::image_format(AMBIENT_FORMAT)]] WTexture2D<float4> ambient : register(u15);
+[[vk::binding(14,4)]] [[vk::image_format("rgba32f")]] WTexture2D<float4> ambient : register(u15);
 static float4 surface_aovs[VORK_AOV_SLOTS];
 static float4 pixel_aovs[VORK_AOV_SLOTS];
 struct EvaluatedSlot {
@@ -283,14 +298,11 @@ float2 visibility_lattice(uint index) {
 }
 #ifdef VORK_CAMERA_ENVIRONMENT
 export float4 camera_environment_image(uint address,float2 uv) {
-    return environment_image_sample(environment_images,uv,
-        uint2(material_words[address],material_words[address+1u]),
-        uint3(material_words[address+2u],material_words[address+3u],material_words[address+4u]),
-        material_words[address+5u]);
+    return environment_image_at(environment_images,material_words,address,uv);
 }
 #endif
 // The camera background seen through image position `position` with lens offset `lens`.
-float4 camera_background_at(float2 position, uint2 size, float2 lens) {
+VORK_CAMERA_NOINLINE float4 camera_background_at(float2 position, uint2 size, float2 lens) {
     var background=float4(frame.background.rgb,1.-frame.flags.z);
     // Environment-background selection also admits declared sun discs. A
     // constant World already lives in frame.background and has no texture.
@@ -331,7 +343,9 @@ float3 sample_offset(uint index) {
 // Triangle shadows of a slot: one emitter ray per
 // covered sample at that sample's receiver point, using RasterShadows.
 // Previs instead evaluates one central light connection at the slot centroid.
+#ifndef VORK_NO_SPATIAL_LIGHTING
 static float camera_blocker_radius[REG_ANALYTIC_LIGHT_SAMPLES];
+#endif
 struct SlotShadows<V:IVariant> : IShadows {
 #ifdef VORK_NATIVE_CURVES
     static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
@@ -344,12 +358,7 @@ struct SlotShadows<V:IVariant> : IShadows {
     static uint integration_count(uint index,out float3 normalization) {
         normalization=float3(1.);
         if(shading_sample!=0xffffffffu || (frame.integrator.w&REG_INTEGRATOR_PREVIS_CENTER)!=0u) {return 1u;}
-        normalization=float3(0.);
-        for(uint word=0u;word<shading_masks;word++) {
-            var bits=coverage_word(shading_key,word);
-            while(bits!=0u) {let i=word*32u+firstbitlow(bits);bits&=bits-1u;normalization+=float3(1.);}
-        }
-        normalization=select(normalization>float3(0.),normalization,float3(1.));
+        normalization=float3(float(max(shading_count,1u)));
         return visibility_samples();
     }
     static float3 integration_sample(uint tap,inout uint index,inout float3 world) {
@@ -389,6 +398,10 @@ struct SlotShadows<V:IVariant> : IShadows {
     static float thickness(uint object,float3 world,float3 direction) {return RasterShadows<V>.thickness(object,world,direction);}
 };
 #endif
+// Screen transport still follows the local solid and probe on an empty capture.
+bool screen_transport() {
+    return camera_config.screen!=0u || (camera_config.flags&REG_CAMERA_EMPTY_REFRACTION_RECEIVERS)!=0u;
+}
 // A slot's key: its object and the object's draw. A transparent draw's slot
 // (object_draws' top bit) blends over the opaque ones.
 uint2 slot_key(uint at) {if (direct_keys) {return pixel_key;}return uint2(slots[at],slots[at+1u]);}
@@ -422,7 +435,7 @@ HitSurface slot_surface<V:IVariant,P:IProgram,let decode_table:bool=true>(Surfac
         var root=field_crossing<CameraGeometry>(geometry,descriptor,st.t.object,st.primitive,origin,direction,camera_near_distance(origin,direction),REG_FP32_MAX);
         // A curved silhouette can cover samples but miss their centroid.
         // Start refraction at an actual covered crossing in that case.
-        let refracting=camera_config.screen!=0u && transparent_slot(at);
+        let refracting=screen_transport() && transparent_slot(at);
         if(refracting && !root.found && shading_sample==0xffffffffu) {
             for(uint word=0u;word<shading_masks && !root.found;word++) {
                 var bits=coverage_word(at,word);
@@ -468,7 +481,7 @@ void clear_slot_reflection<V:IVariant>(uint at,SlotLayout layout) {
 // Keep each reflection lobe with its coverage mask. Post tracing reads the
 // record only for indices this triangle actually covered. The lobe's weight
 // carries the slot's mean transmittance (exact where it is uniform over the slot).
-bool slot_reflection<V:IVariant>(uint at,SlotLayout layout,float3 world,float3 geometric,Response response,uint object,float transmittance) {
+VORK_CAMERA_NOINLINE bool slot_reflection<V:IVariant>(uint at,SlotLayout layout,float3 world,float3 geometric,Response response,uint object,float transmittance) {
     if (!V.has_reflections || frame.projection.z!=REG_REFLECTIONS_RAY) {return false;}
     let base=layout.reflection(at,direct_keys);
     let payload=reflection_payload(response.reflected*transmittance,response.roughness,object);
@@ -479,7 +492,9 @@ bool slot_reflection<V:IVariant>(uint at,SlotLayout layout,float3 world,float3 g
     reflection_records[0u][base]=asuint(geometric.x);reflection_records[1u][base]=asuint(geometric.y);reflection_records[2u][base]=asuint(geometric.z);
     reflection_records[3u][base]=asuint(dot(geometric,world-frame.eye.xyz));
     reflection_records[4u][base]=packHalf2x16(encode_octahedron(response.normal));
-    reflection_bsdf_set_environment(response.reflection,reflection_bsdf_environment(response.reflection)*transmittance);
+    // Retain the slot's exact FP32 environment baseline outside the half-float BSDF words.
+    let env=reflection_bsdf_environment(response.reflection);
+    reflection_bsdf_set_environment(response.reflection,float3(0.));
     // The last vector shares the two otherwise unused BSDF components.
     // Every live component still makes exactly the same half-float round trip.
     for(uint i=0u;i<REG_REFLECTION_BSDF_VECTORS-1u;i++) {
@@ -489,7 +504,10 @@ bool slot_reflection<V:IVariant>(uint at,SlotLayout layout,float3 world,float3 g
         reflection_records[6u+i*2u][base]=packHalf2x16(value.xy);
         reflection_records[7u+i*2u][base]=packHalf2x16(value.zw);
     }
-    reflection_records[REG_VISIBILITY_REFLECTION_WORDS-1u][base]=packHalf2x16(response.reflection.data[11].xy);
+    reflection_records[28u][base]=packHalf2x16(response.reflection.data[11].xy);
+    reflection_records[29u][base]=asuint(env.x);
+    reflection_records[30u][base]=asuint(env.y);
+    reflection_records[31u][base]=asuint(env.z);
     return true;
 }
 #endif
@@ -526,7 +544,7 @@ uint retained_coverage(uint at, SlotLayout layout, out float2 centroid, out floa
     return evaluation_metadata[record+2u];
 }
 #endif
-uint slot_coverage(uint at, SlotLayout layout, out float2 centroid, out float2 lens) {
+VORK_CAMERA_NOINLINE uint slot_coverage(uint at, SlotLayout layout, out float2 centroid, out float2 lens) {
     // Circular/anamorphic aperture shaping is linear: its covered lens sum
     // shares the coverage lookup. Polygonal apertures retain the exact walk.
     let lookup_lens=frame.post.w<=0. || frame.aperture.x<3.;
@@ -591,7 +609,7 @@ uint evaluation_index(uint at,uint sample) {
 bool evaluation_available(uint at,uint sample) {
     return evaluation_index(at,sample)<evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY];
 }
-EvaluatedSlot read_evaluation<V:IVariant>(uint at,uint sample) {
+VORK_CAMERA_NOINLINE EvaluatedSlot read_evaluation<V:IVariant>(uint at,uint sample) {
     let index=evaluation_index(at,sample);if(index>=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {return (EvaluatedSlot)0;}
     return evaluation_read<V>(index);
 }
@@ -615,28 +633,28 @@ bool composited_transparent(uint at,SlotLayout layout) {
 
 #endif
 
-bool varying_opacity<V:IVariant>(SurfaceTriangle st) {
-    return field_primitive(st.primitive) || material_varying_opacity<V>(material_record(st.t.object),
-        float3(st.t.c[0].COLOR_0.a,st.t.c[1].COLOR_0.a,st.t.c[2].COLOR_0.a));
-}
 // A pass over a pixel's slots: its dense slots, then its overflow list (a pixel
 // lists overflow only once its dense slots are full).
 interface ISlotVisitor {[mutating] void visit(uint at);}
-void visit_slots<F:ISlotVisitor>(SlotLayout layout, uint index, inout F f) {
+VORK_CAMERA_NOINLINE void visit_slots<F:ISlotVisitor>(SlotLayout layout, uint index, inout F f) {
     // Keep the dense trip count uniform, including lanes whose pixels are empty.
     // Nested early returns can lower descriptor loads under an empty execution mask.
-    let dense=direct_keys ? 1u : REG_VISIBILITY_SLOTS;var live=true;
-    for (uint s=0u;s<dense;s++) {
-        let at=layout.dense(index,s);
-        if (live) {live=slot_key(at).x!=0u;}
-        if (live) {f.visit(at);}
-    }
-    if (!direct_keys && live) {
-        let pool=layout.pool_size(slots);
-        for(uint e=slots[layout.head(index)],visits=0u;e!=0u;e=slots[layout.entry(e-1u)],visits++) {
-            if(loop_exhausted(e>pool ? pool : visits,pool,REG_LOOP_SITE_CAMERA_VISIT_SLOTS)) break;
-            f.visit(layout.entry(e-1u)+1u);
+    let dense=direct_keys ? 1u : REG_VISIBILITY_SLOTS;
+    let pool=direct_keys ? 0u : layout.pool_size(slots);
+    let max_steps=dense+min(pool,0xffffffffu-dense-1u)+1u;
+    var live=true;var e=0u;var visits=0u;
+    for (uint s=0u;s<max_steps;s++) {
+        uint at=0u;var run=false;
+        if (s<dense) {
+            at=layout.dense(index,s);
+            if (live) {live=slot_key(at).x!=0u;}
+            run=live;
+            if (s+1u==dense && !direct_keys && live) {e=slots[layout.head(index)];}
+        } else {
+            if (e==0u || loop_exhausted(e>pool ? pool : visits,pool,REG_LOOP_SITE_CAMERA_VISIT_SLOTS)) break;
+            at=layout.entry(e-1u)+1u;e=slots[layout.entry(e-1u)];visits++;run=true;
         }
+        if (run) {f.visit(at);}
     }
 }
 
@@ -682,7 +700,7 @@ uint coverage_id_link(uint pool, uint link, uint id) {
     }
     return link;
 }
-void add_ranked_id(uint header, uint id, float weight) {
+VORK_CAMERA_NOINLINE void add_ranked_id(uint header, uint id, float weight) {
     let ranks = composition_weights[header+COV_HEADER_RANKS] + coverage_pixel*COV_RANKS*COV_PAIR_WORDS;
     let lowest=ranks+(COV_RANKS-1u)*COV_PAIR_WORDS;
     uint insertion = COV_RANKS;
@@ -739,7 +757,7 @@ void add_ranked_id(uint header, uint id, float weight) {
     composition_weights[at+COV_NODE_ID]=id;
     composition_weights[at+COV_NODE_WEIGHT]=asuint(weight);
 }
-void add_camera_coverage(uint id,float sample_weight,bool surface) {
+VORK_CAMERA_NOINLINE void add_camera_coverage(uint id,float sample_weight,bool surface) {
     if(!write_coverage || sample_weight<=0.) return;
     let header=camera_config.packet_core_rows.z;
     let weight=sample_weight/(float(visibility_samples())*frame.temporal.y);
@@ -843,7 +861,7 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
     }
     // Transparent surfaces retain their own receiver, weighted by exactly the
     // incoming coverage transmittance and opacity used by front composition.
-    [mutating] void transparent_reflection(uint at) {
+    VORK_CAMERA_NOINLINE [mutating] void transparent_reflection(uint at) {
         clear_slot_reflection<V>(at,layout);reset_diffusion();
         if (camera_config.lit==0u || !composited_transparent(at,layout)) {capture_diffusion(at);return;}
         let reflection_enabled=V.has_reflections && frame.projection.z==REG_REFLECTIONS_RAY;
@@ -888,10 +906,10 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
         if(!reflection_enabled || weight<=0.) {return;}
         if(!all(isfinite(normal))) {InterlockedMax(shader_errors[0],REG_RADIANCE_NONFINITE);return;}
         if(!(dot(normal,normal)>0.)) {return;}
-        reflection_bsdf_set_environment(lobe.reflection,environment/weight);
+        reflection_bsdf_set_environment(lobe.reflection,environment);
         lobe.reflection.data[8].xyz=transport/weight;
         lobe.reflected/=weight;lobe.roughness/=weight;lobe.normal=normalize(normal);
-        reflects(at,count,weight,world,geometric,lobe,slot_triangle(at));
+        reflects(at,count,weight,world,geometric,lobe,slot_object(at),slot_key(at).y);
     }
     [mutating] void visit(uint at) {
         // Incomplete views publish empty evaluation records. They are not
@@ -968,30 +986,33 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
         if(!all(isfinite(normal))) {InterlockedMax(shader_errors[0],REG_RADIANCE_NONFINITE);clear_slot_reflection<V>(at,layout);return;}
         if(!(dot(normal,normal)>0.)) {clear_slot_reflection<V>(at,layout);return;}
         let receiver_normal=normalize(normal);
-        let st=slot_triangle(at);
+        let object=slot_object(at);let primitive=slot_key(at).y;
         let n=float(count);let lobe_weight=max(weight,1e-20);
         // Average in triangle coordinates: a long world-position sum can drift
         // off the plane, outside the geometry uncertainty used by AO/GI origins.
         // Reconstruct once so that bound covers the retained receiver too.
         var point=world;
-        if (!shared && !field_primitive(st.primitive)) {
+        if (!shared && !field_primitive(primitive)) {
+            let sp=slot_positions(at);
             var b=max(mean/n,float2(0.));if (b.x+b.y>1.) {b/=b.x+b.y;}
-            point=hit_point(st.t,float3(1.-b.x-b.y,b));
+            let p=sp.c0*(1.-b.x-b.y)+sp.c1*b.x+sp.c2*b.y;
+            point=mul(float4(p,1.),object_model(object)).xyz;
         }
-        if (count>receiver.samples || (count==receiver.samples && receiver_before(point,receiver_normal,receiver.world,receiver.normal))) {receiver=AoReceiver(count,uint2(st.t.object,st.primitive),point,receiver_normal,geometric);}
-        reflection_bsdf_set_environment(lobe.reflection,reflection_bsdf_environment(lobe.reflection)/lobe_weight);
+        if (count>receiver.samples || (count==receiver.samples && receiver_before(point,receiver_normal,receiver.world,receiver.normal))) {receiver=AoReceiver(count,uint2(object,primitive),point,receiver_normal,geometric);}
         lobe.reflected/=lobe_weight;lobe.roughness/=lobe_weight;lobe.normal=receiver_normal;
-        reflects(at,count,weight,point,geometric,lobe,st);
+        reflects(at,count,weight,point,geometric,lobe,object,primitive);
     }
     // One evaluation standing for `n` covered samples of transmitted weight `w`.
-    [mutating] void add(Response response, float n, float w, float3 vw, float3 world, Diffusion d, float2 barycentrics, inout float3 normal, inout float2 mean, inout Response lobe) {
+    VORK_CAMERA_NOINLINE [mutating] void add(Response response, float n, float w, float3 vw, float3 world, Diffusion d, float2 barycentrics, inout float3 normal, inout float2 mean, inout Response lobe) {
 #ifndef VORK_CAMERA_NO_RECEIVERS
         if((camera_config.flags&REG_CAMERA_SLOT_HEMISPHERE)!=0u && publishes_camera_outputs(pixel.y)) {
             let index=pixel.y*size.x+pixel.x;
             let dst=4u*size.x*size.y+(index*visibility_samples()+hemisphere_count++)*REG_CAMERA_HEMISPHERE_WORDS;
+            let samples=float(visibility_samples());
             for(uint c=0u;c<3u;c++) {
                 diffuse_response[dst+c]=world[c];
-                diffuse_response[dst+5u+c]=asfloat(packHalf2x16(float2(response.baseline.diffuse[c],response.diffuse[c])*vw[c]/float(visibility_samples())));
+                diffuse_response[dst+5u+c]=response.baseline.diffuse[c]*vw[c]/samples;
+                diffuse_response[dst+8u+c]=response.diffuse[c]*vw[c]/samples;
             }
             diffuse_response[dst+3u]=asfloat(packHalf2x16(encode_octahedron(response.normal)));
             diffuse_response[dst+4u]=asfloat(ao_receiver_key(hemisphere_object,diffuse_world_received(frame,objects[hemisphere_object].metadata.x)));
@@ -1018,10 +1039,10 @@ struct OpaqueShade<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,le
         }
     }
     // A slot's reflection record and its class's coverage and receiver.
-    [mutating] void reflects(uint at, uint count, float weight, float3 world, float3 geometric, Response lobe, SurfaceTriangle st) {
-        if (!slot_reflection<V>(at,layout,world,geometric,lobe,st.t.object,weight/float(count))) {return;}
-        let c=select(reflection_world_specular(st.t.object),0u,1u);reflection.samples[c]+=weight;
-        let r=reflection.receivers[c];let key=uint2(st.t.object,st.primitive);
+    [mutating] void reflects(uint at, uint count, float weight, float3 world, float3 geometric, Response lobe, uint object, uint primitive) {
+        if (!slot_reflection<V>(at,layout,world,geometric,lobe,object,weight/float(count))) {return;}
+        let c=select(reflection_world_specular(object),0u,1u);reflection.samples[c]+=weight;
+        let r=reflection.receivers[c];let key=uint2(object,primitive);
         if (weight>r.weight || (weight==r.weight && (receiver_before(world,lobe.normal,r.world,r.normal) || (all(world==r.world) && all(lobe.normal==r.normal) && lobe.roughness<r.roughness)))) {reflection.receivers[c]=ReflectionReceiver(weight,key,world,lobe.normal,lobe.roughness);}
     }
 };
@@ -1037,6 +1058,14 @@ bool full_refraction_cover(uint object) {
         && !material_alpha_bound<Unspecialized>(material)
         && (material_byte<Unspecialized>(material,MATERIAL_TRANSMISSION)&15u)==0u;
 }
+// Provably unit-opacity transparent triangle slots extinguish camera transmittance
+// to zero on every covered sample, so strictly deeper transparent slots on those
+// samples cannot contribute to colour, AOVs, coverage or reflection guides.
+bool full_transparent_cover(uint object) {
+    let material=material_record(object);
+    return objects[object].opacity.x>=1.
+        && (material_records[material].tag.z&REG_FLAG_FULL_COVERAGE)!=0u;
+}
 #ifdef VORK_CAMERA_SHADES
 #ifndef VORK_REFRACTION_BOUNDARIES
 #define VORK_REFRACTION_BOUNDARIES 0
@@ -1044,7 +1073,6 @@ bool full_refraction_cover(uint object) {
 #ifdef VORK_RAY_REFRACTION
 #if VORK_REFRACTION_BOUNDARIES > 0
 import refraction_transport;
-import dielectric_scene;
 import path_boundary;
 // Null transport can only borrow GI from the opaque camera samples it
 // actually reaches. Visibility masks can select another receiver on the same
@@ -1220,7 +1248,7 @@ float3 slot_transmitted<V:IVariant,P:IProgram>(Varying v,Surface s,Coordinates k
             refraction_camera_ray(sample_v.position.xy,size,shading_sample==0xffffffffu ? shading_mean_lens : sample_lens(shading_sample),camera_origin,camera_direction);
             color+=refraction_transport<V,P,SlotRefractionReceiver,VORK_REFRACTION_BOUNDARIES>(sample_v,sample_s,k,camera_origin,read_refraction_occupancy<V,P>(shading_pixel,size.x,shading_sample==0xffffffffu ? 0u : shading_sample,camera_origin,float2(2.)/float2(size)),shading_face,float2(2.)/float2(size),shading_pixel,lighting_sample(),null_ambient,null_diffuse);
 #else
-            color+=transmission_radiance<V,SlotTransmission,P>(sample_v,sample_s,shading_face,camera_config.screen!=0u);
+            color+=transmission_radiance<V,SlotTransmission,P>(sample_v,sample_s,shading_face,screen_transport());
 #endif
         }
     }
@@ -1233,6 +1261,10 @@ float3 slot_transmitted<V:IVariant,P:IProgram>(Varying v,Surface s,Coordinates k
 // screen capture. Only the composite can read the capture written by Opaque.
 struct SlotTransmission : ITransmission {
     static uint2 size() {uint w,h;hdr.GetDimensions(w,h);return uint2(w,h);}
+    static bool has_receivers() {
+        return camera_config.screen!=0u && camera_config.lit!=0u
+            && (camera_config.flags&REG_CAMERA_EMPTY_REFRACTION_RECEIVERS)==0u;
+    }
     static float4 receiver(int2 pixel) {
         return camera_config.screen!=0u && camera_config.lit!=0u ? refraction_receivers[pixel.y*int(size().x)+pixel.x] : float4(0.,0.,1.,-1.);
     }
@@ -1241,7 +1273,7 @@ struct SlotTransmission : ITransmission {
     }
     static float3 background(float2 uv) {return camera_background_at(uv*float2(size()),size(),float2(0.)).rgb;}
     static SolidExit solid_exit(uint object,float3 origin,float3 direction,float eta) {
-        if (camera_config.screen!=0u && field_primitive(slot_key(shading_key).y)) {
+        if (screen_transport() && field_primitive(slot_key(shading_key).y)) {
             let descriptor=draw_table[slot_draw(shading_key)*REG_RAY_SLOT_WORDS+1u];
             let minimum=REG_FP32_GAMMA7*max(1.,length(origin));
             let root=field_intersection<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),descriptor,object,origin,direction,minimum,REG_FP32_MAX);
@@ -1269,6 +1301,17 @@ float4 slot_transparency<V:IVariant>(uint at,uint sample,out float3 receiver_amb
 // camera grazing into glass).
 // Coverage ordering retains a plane, never the full material vertex payload.
 struct SlotPlane {uint object;uint primitive;float3 point;float3 normal;};
+VORK_CAMERA_NOINLINE SurfacePositions slot_positions(uint at) {
+    return surface_positions<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),slot_draw(at),slot_key(at).y,slot_object(at));
+}
+VORK_CAMERA_NOINLINE SlotPlane slot_plane(SurfacePositions sp) {
+    if(field_primitive(sp.primitive)) return SlotPlane(sp.object,sp.primitive,float3(0.),float3(0.));
+    let model=object_model(sp.object);
+    let geometric=exit_face(sp.c0,sp.c1,sp.c2,(float3x3)model);
+    // Orient the robust plane normal to the winding side for solid exit suppression.
+    let normal=dot(geometric,sp.face)<0. ? -geometric : geometric;
+    return SlotPlane(sp.object,sp.primitive,mul(float4(sp.c0,1.),model).xyz,normal);
+}
 SlotPlane slot_plane(SurfaceTriangle st) {
     if(field_primitive(st.primitive)) return SlotPlane(st.t.object,st.primitive,float3(0.),float3(0.));
     let model=(float3x3)object_model(st.t.object);
@@ -1277,8 +1320,8 @@ SlotPlane slot_plane(SurfaceTriangle st) {
     let normal=dot(geometric,hit_face(st.t))<0. ? -geometric : geometric;
     return SlotPlane(st.t.object,st.primitive,st.p0,normal);
 }
-SlotPlane slot_plane(uint at) {return slot_plane(slot_triangle(at));}
-float ray_plane(float3 origin,float3 direction,SlotPlane st) {
+VORK_CAMERA_NOINLINE SlotPlane slot_plane(uint at) {return slot_plane(slot_positions(at));}
+VORK_CAMERA_NOINLINE float ray_plane(float3 origin,float3 direction,SlotPlane st) {
     if(field_primitive(st.primitive)) {
         let draw=object_draws[st.object]&0x7fffffffu;
         let root=field_crossing<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),draw_table[draw*REG_RAY_SLOT_WORDS+1u],st.object,st.primitive,origin,direction,camera_near_distance(origin,direction),REG_FP32_MAX);
@@ -1302,7 +1345,7 @@ float ray_plane(float3 origin,float3 direction,SlotPlane st) {
     return dot(st.point-origin,st.normal)/dot(direction,st.normal);
 #endif
 }
-bool ray_front(float3 origin,float3 direction,SlotPlane st) {
+VORK_CAMERA_NOINLINE bool ray_front(float3 origin,float3 direction,SlotPlane st) {
     if(!field_primitive(st.primitive)) return dot(st.normal,direction)<0.;
     let draw=object_draws[st.object]&0x7fffffffu;
     let hit=field_crossing<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),draw_table[draw*REG_RAY_SLOT_WORDS+1u],st.object,st.primitive,origin,direction,camera_near_distance(origin,direction),REG_FP32_MAX);
@@ -1320,6 +1363,9 @@ bool before(RayOrder a,RayOrder b) {
 }
 struct FrontCover : ISlotVisitor {
     SlotPlane rear;uint2 pixel;uint2 size;uint word;uint candidates;uint bits;
+    __init(SlotPlane rear, uint2 pixel, uint2 size, uint word, uint candidates) {
+        this.rear=rear;this.pixel=pixel;this.size=size;this.word=word;this.candidates=candidates;bits=0u;
+    }
     __init(SurfaceTriangle rear, uint2 pixel, uint2 size, uint word, uint candidates) {
         this.rear=slot_plane(rear);this.pixel=pixel;this.size=size;this.word=word;this.candidates=candidates;bits=0u;
     }
@@ -1381,7 +1427,7 @@ bool varying_slot_opacity(uint at) {
     let material=material_record(slot_object(at));
     if(material_alpha_bound<Unspecialized>(material)) {return true;}
     if((material_records[material].tag.z&REG_FLAG_VERTEX_ALPHA)==0u) {return false;}
-    return varying_opacity<Unspecialized>(slot_triangle(at));
+    return material_varying_opacity<Unspecialized>(material,surface_vertex_alphas<CameraGeometry>(CameraGeometry(draw_table,camera_hit_buffers),slot_draw(at),slot_key(at).y));
 }
 // A constant front opacity only changes a rear slot's sample result when
 // that rear covers both transmitted and uncovered samples of the front.
@@ -1429,8 +1475,29 @@ struct SlotTransmittanceSampling : ISlotVisitor {
     }
 };
 uint evaluation_bin(uint at) {
-    let tag=material_records[material_record(slot_object(at))].tag.x;
-    return tag!=0u ? tag : (!transparent_slot(at) ? camera_config.materials-1u : 0u);
+    let record=material_records[material_record(slot_object(at))];
+    let tag=record.tag.x;
+    return tag!=0u ? (record.tag.y!=0u ? record.tag.y : tag) : (!transparent_slot(at) ? camera_config.materials-1u : 0u);
+}
+uint add_bin_atomic(uint bin, uint word, uint count) {
+#ifdef VORK_METAL
+    let uniform_bin = WaveActiveAllTrue(bin == WaveReadLaneFirst(bin));
+#else
+    let uniform_bin = WaveActiveAllEqual(bin);
+#endif
+    if (uniform_bin) {
+        let total = WaveActiveSum(count);
+        uint base = 0u;
+        if (WaveIsFirstLane() && total != 0u) {
+            InterlockedAdd(evaluation_bins[bin*REG_CAMERA_BIN_WORDS+word], total, base);
+        }
+        return WaveReadLaneFirst(base) + WavePrefixSum(count);
+    }
+    uint offset = 0u;
+    if (count != 0u) {
+        InterlockedAdd(evaluation_bins[bin*REG_CAMERA_BIN_WORDS+word], count, offset);
+    }
+    return offset;
 }
 uint table_index(uint bin) {return bin==camera_config.materials-1u ? 0u : (bin==0u ? 1u : 0xffffffffu);}
 uint table_bin(uint table) {return table==0u ? camera_config.materials-1u : 0u;}
@@ -1453,39 +1520,196 @@ struct CountTableEvaluations : ISlotVisitor {
         if((policy&2u)==0u) {table_count[table]+=(policy&1u)!=0u ? evaluation_metadata[record+2u] : 1u;}
     }
 };
-struct ClassifyEvaluation : ISlotVisitor {
-    SlotLayout layout; uint pixel; bool scatter;
-    __init(SlotLayout layout,uint pixel,bool scatter) {this.layout=layout;this.pixel=pixel;this.scatter=scatter;}
+static const uint FULL_COVER_SAMPLES = 8u;
+// Whether a provably unit-opacity transparent triangle slot cannot be
+// discarded by sidedness or suppressed by solid-exit FrontCover.
+bool full_cover_facing(uint object,SlotPlane plane,float3 face,uint2 pixel,uint2 size,float2 centroid,float2 lens,uint count,out bool double_sided_safe) {
+    let flags=material_records[material_record(object)].tag.z;
+    double_sided_safe=(flags&REG_FLAG_DOUBLE_SIDED)!=0u && (camera_config.flags&8u)==0u;
+    if(double_sided_safe) {return true;}
+    float3 origin,direction;
+    let center=sample_position(pixel,centroid/float(count));
+    camera_ray(center,size,origin,direction);
+    if(dot(plane.normal,direction)>=-1e-5 || dot(face,direction)>=0.) {return false;}
+    if(frame.post.w>0.) {
+        camera_ray(center,size,lens/float(count),origin,direction);
+        if(dot(plane.normal,direction)>=-1e-5 || dot(face,direction)>=0.) {return false;}
+    }
+    return true;
+}
+struct NearestFullCover : ISlotVisitor {
+    SlotLayout layout;uint2 pixel;uint2 size;uint samples;
+    uint transparent_count;uint covered_mask;bool has_full_cover;
+    float depth[FULL_COVER_SAMPLES];
+    uint slot_at[FULL_COVER_SAMPLES];
+    __init(SlotLayout layout,uint2 pixel,uint2 size,uint samples) {
+        this.layout=layout;this.pixel=pixel;this.size=size;this.samples=samples;
+        transparent_count=0u;covered_mask=0u;has_full_cover=false;
+        [unroll] for(uint i=0u;i<FULL_COVER_SAMPLES;i++) {depth[i]=REG_FP32_MAX;slot_at[i]=0xffffffffu;}
+    }
     [mutating] void visit(uint at) {
-        let material=material_record(slot_object(at));let bin=evaluation_bin(at);let record=layout.record(at,direct_keys)*metadata_words();
-        if(scatter) {
-            if((evaluation_metadata[record+1u]&2u)!=0u) {return;}
-            let per=(evaluation_metadata[record+1u]&1u)!=0u;
-            let count=per ? evaluation_metadata[record+2u] : 1u;
-            uint offset;
-            let table=table_index(bin);
-            if(table<2u) {offset=table_cursor[table];table_cursor[table]+=count;}
-            else {InterlockedAdd(evaluation_bins[bin*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_CURSOR],count,offset);}
-            let base=evaluation_bins[bin*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_BASE]+offset;
-            evaluation_metadata[record]=base;
-            var rank=0u;
-            for(uint word=0u;word<(per ? layout.masks : 1u);word++) {
-                var bits=per ? coverage_word(at,word) : 1u;
-                while(bits!=0u) {
-                    let sample=per ? word*32u+firstbitlow(bits) : 0xffffffffu;bits&=bits-1u;
-                    let entry=camera_config.materials*REG_CAMERA_BIN_WORDS+(evaluation_bins[bin*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_BASE]+offset+rank)*4u;
-                    if(base+rank<evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {
-                        evaluation_bins[entry]=pixel;evaluation_bins[entry+1u]=at;
-                        evaluation_bins[entry+2u]=sample;evaluation_bins[entry+3u]=base+rank;
+        if(!transparent_slot(at)) {return;}
+        transparent_count++;
+        let object=slot_object(at);
+        if(!full_transparent_cover(object)) {return;}
+        let key=slot_key(at);
+#if !defined(VORK_NO_IMPLICIT)
+        if(field_primitive(key.y)) {return;}
+#endif
+        has_full_cover=true;
+        if(samples>FULL_COVER_SAMPLES) {return;}
+        let mask=coverage_word(at,0u);
+        if(mask==0u) {return;}
+        float2 centroid,lens;let count=slot_coverage(at,layout,centroid,lens);
+        let sp=slot_positions(at);let plane=slot_plane(sp);let face=sp.face;
+        bool double_sided_safe;
+        if(!full_cover_facing(object,plane,face,pixel,size,centroid,lens,count,double_sided_safe)) {return;}
+        [unroll] for(uint i=0u;i<FULL_COVER_SAMPLES;i++) {
+            if(i<samples && ((mask&(1u<<i))!=0u)) {
+                float3 origin,direction;
+                camera_ray(sample_position(pixel,visibility_lattice(i)-.5),size,sample_lens(i),origin,direction);
+                if(double_sided_safe || (dot(plane.normal,direction)<-1e-5 && dot(face,direction)<0.)) {
+                    let d=ray_plane(origin,direction,plane);
+                    if(isfinite(d)) {
+                        let bit=1u<<i;
+                        let better=(covered_mask&bit)==0u || d<depth[i] || (d==depth[i] && before(key,slot_key(slot_at[i])));
+                        if(better) {depth[i]=d;slot_at[i]=at;covered_mask|=bit;}
                     }
-                    rank++;
                 }
             }
-            return;
         }
+    }
+};
+struct TransparentFullCover : ISlotVisitor {
+    SlotLayout layout;SlotPlane rear;uint2 rear_key;uint rear_at;uint2 pixel;uint2 size;uint word;uint candidates;uint bits;
+    __init(SlotLayout layout,SlotPlane rear,uint rear_at,uint2 pixel,uint2 size,uint word,uint candidates) {
+        this.layout=layout;this.rear=rear;this.rear_key=slot_key(rear_at);this.rear_at=rear_at;
+        this.pixel=pixel;this.size=size;this.word=word;this.candidates=candidates;bits=0u;
+    }
+    [mutating] void visit(uint at) {
+        if(at==rear_at || !transparent_slot(at)) {return;}
+        var shared=coverage_word(at,word)&candidates&~bits;
+        if(shared==0u) {return;}
+        let object=slot_object(at);
+        if(!full_transparent_cover(object)) {return;}
+        let key=slot_key(at);
+#if !defined(VORK_NO_IMPLICIT)
+        if(field_primitive(key.y)) {return;}
+#endif
+        float2 centroid,lens;let count=slot_coverage(at,layout,centroid,lens);
+        let sp=slot_positions(at);let front=slot_plane(sp);let face=sp.face;
+        bool double_sided_safe;
+        if(!full_cover_facing(object,front,face,pixel,size,centroid,lens,count,double_sided_safe)) {return;}
+#ifndef VORK_SOFTWARE_RASTER
+        if(frame.post.w<=0.) {
+            var all_hidden=true;var stable=true;
+            for(uint corner=0u;corner<4u;corner++) {
+                let offset=float2(float(corner&1u),float(corner>>1u))-.5;
+                float3 origin,direction;camera_ray(sample_position(pixel,offset),size,origin,direction);
+                let front_dot=dot(front.normal,direction);let rear_dot=dot(rear.normal,direction);
+                let front_ok=double_sided_safe || (front_dot<-1e-5 && dot(face,direction)<0.);
+                let tf=ray_plane(origin,direction,front);let tr=ray_plane(origin,direction,rear);
+                stable=stable && abs(front_dot)>1e-5 && abs(rear_dot)>1e-5 && isfinite(tf) && isfinite(tr) && tf>0. && tr>0.;
+                all_hidden=all_hidden && front_ok && (tf<tr-1e-6);
+            }
+            if(stable && all_hidden) {bits|=shared;return;}
+        }
+#endif
+        while(shared!=0u) {
+            let bit=firstbitlow(shared);shared&=shared-1u;let sample=word*32u+bit;
+            float3 origin,direction;
+            camera_ray(sample_position(pixel,visibility_lattice(sample)-.5),size,sample_lens(sample),origin,direction);
+            if(double_sided_safe || (dot(front.normal,direction)<-1e-5 && dot(face,direction)<0.)) {
+                let front_order=ray_order(origin,direction,front,key);
+                let rear_order=ray_order(origin,direction,rear,rear_key);
+                if(before(front_order,rear_order)) {bits|=1u<<bit;}
+            }
+        }
+    }
+};
+struct ScatterEvaluation : ISlotVisitor {
+    SlotLayout layout; uint pixel;
+    __init(SlotLayout layout,uint pixel) {this.layout=layout;this.pixel=pixel;}
+    [mutating] void visit(uint at) {
+        let bin=evaluation_bin(at);let record=layout.record(at,direct_keys)*metadata_words();
+        if((evaluation_metadata[record+1u]&2u)!=0u) {return;}
+        let per=(evaluation_metadata[record+1u]&1u)!=0u;
+        let count=per ? evaluation_metadata[record+2u] : 1u;
+        uint offset;
+        let table=table_index(bin);
+        if(table<2u) {offset=table_cursor[table];table_cursor[table]+=count;}
+        else {offset=add_bin_atomic(bin,REG_CAMERA_BIN_CURSOR,count);}
+        let base=evaluation_bins[bin*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_BASE]+offset;
+        evaluation_metadata[record]=base;
+        var rank=0u;
+        for(uint word=0u;word<(per ? layout.masks : 1u);word++) {
+            var bits=per ? coverage_word(at,word) : 1u;
+            while(bits!=0u) {
+                let sample=per ? word*32u+firstbitlow(bits) : 0xffffffffu;bits&=bits-1u;
+                let entry=camera_config.materials*REG_CAMERA_BIN_WORDS+(evaluation_bins[bin*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_BASE]+offset+rank)*4u;
+                if(base+rank<evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]) {
+                    evaluation_bins[entry]=pixel;evaluation_bins[entry+1u]=at;
+                    evaluation_bins[entry+2u]=sample;evaluation_bins[entry+3u]=base+rank;
+                }
+                rank++;
+            }
+        }
+    }
+};
+struct ClassifyEvaluation : ISlotVisitor {
+    SlotLayout layout; uint pixel; NearestFullCover cover;
+    __init(SlotLayout layout,uint pixel,NearestFullCover cover) {
+        this.layout=layout;this.pixel=pixel;this.cover=cover;
+    }
+    [mutating] void visit(uint at) {
+        let material=material_record(slot_object(at));let bin=evaluation_bin(at);let record=layout.record(at,direct_keys)*metadata_words();
         float2 centroid,lens;let count=slot_coverage(at,layout,centroid,lens);
         let pixel_xy=uint2(pixel%layout_width(),pixel/layout_width());
         let size=uint2(layout_width(),layout.pixels/layout_width());
+        var hidden_all=false;
+        if(VORK_CAMERA_TRANSPARENT!=0 && transparent_slot(at) && cover.transparent_count>1u && cover.has_full_cover
+#if !defined(VORK_NO_IMPLICIT)
+            && !field_primitive(slot_key(at).y)
+#endif
+        ) {
+            let samples=visibility_samples();
+            if(samples<=FULL_COVER_SAMPLES) {
+                let mask=coverage_word(at,0u);
+                if(mask!=0u && (cover.covered_mask&mask)==mask) {
+                    let key=slot_key(at);let plane=slot_plane(at);
+                    var all_occluded=true;
+                    [unroll] for(uint i=0u;i<FULL_COVER_SAMPLES;i++) {
+                        if(all_occluded && i<samples && ((mask&(1u<<i))!=0u)) {
+                            if(cover.slot_at[i]==at) {all_occluded=false;}
+                            else {
+                                float3 origin,direction;
+                                camera_ray(sample_position(pixel_xy,visibility_lattice(i)-.5),size,sample_lens(i),origin,direction);
+                                let d=ray_plane(origin,direction,plane);
+                                if(!isfinite(d) || !(cover.depth[i]<d || (cover.depth[i]==d && before(slot_key(cover.slot_at[i]),key)))) {
+                                    all_occluded=false;
+                                }
+                            }
+                        }
+                    }
+                    hidden_all=all_occluded;
+                }
+            } else {
+                let plane=slot_plane(at);
+                hidden_all=true;
+                for(uint word=0u;word<layout.masks && hidden_all;word++) {
+                    let candidates=coverage_word(at,word);
+                    if(candidates==0u) {continue;}
+                    var occluder=TransparentFullCover(layout,plane,at,pixel_xy,size,word,candidates);
+                    visit_slots(layout,pixel,occluder);
+                    hidden_all=(candidates&~occluder.bits)==0u;
+                }
+            }
+        }
+        if(hidden_all) {
+            evaluation_metadata[record+1u]=2u;
+            retain_slot_coverage(record,count,centroid,lens);
+            return;
+        }
         // Programs and varying opacity preserve their existing sample evaluation.
         var per=material_sampled(material) || varying_slot_opacity(at);
         if(!per && !single_sample && VORK_CAMERA_TRANSPARENT!=0) {
@@ -1493,13 +1717,12 @@ struct ClassifyEvaluation : ISlotVisitor {
         }
         // Programs already evaluate each sample. A table rear can share a zero
         // result when its constant solid-transmission closure is hidden everywhere.
-        var hidden_all=false;
         // Every sample covered by an earlier root is already owned by the
         // same scene continuation used in evaluate_slot. This proof needs no
         // root normal, so apply it before allocating per-sample rear work.
 #if !defined(VORK_NO_IMPLICIT)
         let field_key=slot_key(at).y;
-        let staged_solid=camera_config.screen!=0u
+        let staged_solid=screen_transport()
             && (material_byte<Unspecialized>(material,MATERIAL_THIN)&15u)==0u
             && material_value(material,MATERIAL_THIN_WORD)<=.5;
         if(((camera_config.lit!=0u && (camera_config.flags&16u)!=0u) || staged_solid) && transparent_slot(at)
@@ -1519,12 +1742,12 @@ struct ClassifyEvaluation : ISlotVisitor {
             let transmission_mapped=(material_byte<Unspecialized>(material,MATERIAL_TRANSMISSION)&15u)!=0u;
             if(wall_mapped || transmission_mapped) {per=true;}
             else if(material_value(material,MATERIAL_THIN_WORD)<=.5 && material_value(material,MATERIAL_TRANSMISSION_WORD)>0.) {
-                let st=slot_triangle(at);float3 origin,direction;
+                let plane=slot_plane(at);float3 origin,direction;
                 camera_ray(sample_position(pixel_xy,centroid/float(count)),size,origin,direction);
-                if(!ray_front(origin,direction,slot_plane(st))) {
+                if(!ray_front(origin,direction,plane)) {
                     uint hidden=0u;
                     for(uint word=0u;word<layout.masks;word++) {
-                        var front=FrontCover(st,pixel_xy,size,word,coverage_word(at,word));
+                        var front=FrontCover(plane,pixel_xy,size,word,coverage_word(at,word));
                         visit_slots(layout,pixel,front);hidden+=countbits(front.bits);
                     }
                     hidden_all=hidden==count;per=per || hidden!=0u;
@@ -1535,7 +1758,7 @@ struct ClassifyEvaluation : ISlotVisitor {
         // receivers anywhere, change across covered samples even with uniform
         // opacity. Sample that front itself; its constant opacity does not
         // expand unrelated slots behind it.
-        if(transparent_slot(at) && (count<visibility_samples() || camera_config.screen!=0u) && material_records[material].tag.x==0u) {
+        if(transparent_slot(at) && (count<visibility_samples() || screen_transport()) && material_records[material].tag.x==0u) {
             per=per || material_value(material,MATERIAL_TRANSMISSION_WORD)>0.;
         }
         // A shared glass slot traces every covered ray in slot_transmitted.
@@ -1546,7 +1769,7 @@ struct ClassifyEvaluation : ISlotVisitor {
         let evaluations=hidden_all ? 0u : (per ? count : 1u);
         let table=table_index(bin);
         if(table<2u) {table_count[table]+=evaluations;}
-        else if(evaluations!=0u) {uint ignored;InterlockedAdd(evaluation_bins[bin*REG_CAMERA_BIN_WORDS+REG_CAMERA_BIN_COUNT],evaluations,ignored);}
+        else if(evaluations!=0u) {add_bin_atomic(bin,REG_CAMERA_BIN_COUNT,evaluations);}
         evaluation_metadata[record+1u]=uint(per)|select(hidden_all,2u,0u);
         retain_slot_coverage(record,count,centroid,lens);
     }
@@ -1607,13 +1830,15 @@ void classify_evaluations(uint3 band_gid,uint lane,bool scatter) {
         if(direct_keys) {pixel_key=visibility_keys.Load(int4(pixel,0,0));}
         if(scatter) {var counts=CountTableEvaluations(layout);visit_slots(layout,index,counts);}
         else {
-            var visitor=ClassifyEvaluation(layout,index,false);visit_slots(layout,index,visitor);
+            var cover=NearestFullCover(layout,pixel,uint2(w,h),visibility_samples());
+            if(VORK_CAMERA_TRANSPARENT!=0 && !direct_keys) {visit_slots(layout,index,cover);}
+            var visitor=ClassifyEvaluation(layout,index,cover);visit_slots(layout,index,visitor);
         }
     }
     let offsets=reserve_table_evaluations(lane,table_count,scatter ? REG_CAMERA_BIN_CURSOR : REG_CAMERA_BIN_COUNT,2u);
     if(scatter && valid) {
         table_cursor=offsets;
-        var visitor=ClassifyEvaluation(layout,index,true);visit_slots(layout,index,visitor);
+        var visitor=ScatterEvaluation(layout,index);visit_slots(layout,index,visitor);
     }
 }
 
@@ -1656,6 +1881,7 @@ struct StoredEvaluation<V:IVariant> : IEvaluationSink {
     }
     [mutating] void deliver(EvaluatedSlot slot) {
         evaluation_write<V>(output,slot);
+#ifndef VORK_NO_SPATIAL_LIGHTING
         if(reconstruct_material_incident()) {
             let dst=incident_address(output);
             for(uint c=0u;c<3u;c++) {
@@ -1669,12 +1895,15 @@ struct StoredEvaluation<V:IVariant> : IEvaluationSink {
                 else if(camera_blocker_radius[light]<REG_FP32_MAX) {
                     radii|=uint(min(ceil(camera_blocker_radius[light]),float(REG_INCIDENT_GATHER_RADIUS)))<<(4u*light);
                 }
-                let address=dst+REG_CAMERA_INCIDENT_WORDS+2u*light;
-                evaluation_allocator[address]=pack_rgb9e5(camera_direct_scale[light]);
-                evaluation_allocator[address+1u]=pack_rgb9e5(camera_shadowed[light]);
+                let address=dst+REG_CAMERA_INCIDENT_WORDS+REG_CAMERA_INCIDENT_LIGHT_WORDS*light;
+                for(uint c=0u;c<3u;c++) {
+                    evaluation_allocator[address+c]=asuint(camera_direct_scale[light][c]);
+                    evaluation_allocator[address+3u+c]=asuint(camera_shadowed[light][c]);
+                }
             }
             evaluation_allocator[dst+7u]=radii;
         }
+#endif
         let consumes=slot.response.missing_lit || any(slot.response.missing_diffuse!=float3(0.)) || (VORK_CAMERA_DIFFUSION!=0u && any(slot.diffusion.radius>float3(0.)) && any(slot.diffusion.missing!=float3(0.)));
 #ifdef VORK_PROBES
         if((camera_config.flags&REG_CAMERA_PROBE_WORK)!=0u && consumes && camera_config.lit!=0u) {
@@ -1718,6 +1947,8 @@ struct ReturnedEvaluation : IEvaluationSink {
         this.slot.alpha.rgb+=transport;this.slot.response.baseline.diffuse+=receiver_ambient;this.slot.response.diffuse+=receiver_diffuse;
     }
 };
+static uint camera_prepared_eval=0u;
+// PREPARED_CAMERA_PROGRAMS
 void evaluate_slot<S:IEvaluationSink,V:IVariant,P:IProgram,let decode_table:bool,Q:IProgram,let primary_transparent:int=-1>(uint at,uint2 pixel,uint2 size,float2 centroid,uint sample,inout S sink) {
     // Capacity feedback has already proved this view incomplete. Keep valid empty
     // records for downstream consumers, but do not trace lighting or transport
@@ -1795,14 +2026,18 @@ void evaluate_slot<S:IEvaluationSink,V:IVariant,P:IProgram,let decode_table:bool
     }
     // The only camera surface+lighting site. Coverage expansion is outside this kernel.
     if((!transparent || lit) && !interface_transport) {
+#ifndef VORK_NO_SPATIAL_LIGHTING
         capture_camera_visibility=reconstruct_material_incident();
         if(capture_camera_visibility) {
             for(uint light=0u;light<camera_config.spatial_lights;light++) {
                 camera_direct_scale[light]=float3(0.);camera_shadowed[light]=float3(0.);camera_blocker_radius[light]=-1.;
             }
         }
+#endif
         result.response=surface_radiance<V,SlotShadows<V>,P,decode_table>(hsurf.v,hsurf.entering,hsurf.k,hsurf.s,hit_site(hsurf.v,hsurf.k,hsurf.face,pixel,lighting_sample(),false,true),result.diffusion,transparent && !replaced);
+#ifndef VORK_NO_SPATIAL_LIGHTING
         capture_camera_visibility=false;
+#endif
     }
     result.world=hsurf.v.world;result.geometric=hsurf.face;result.barycentrics=barycentrics;result.ray_distance=ray_distance;
     if(transparent) {
@@ -1829,6 +2064,7 @@ void evaluate_material<V:IVariant,P:IProgram,let decode_table:bool=true,Q:IProgr
     let material=camera_config.material;
     let group_width=REG_CAMERA_BIN_GROUP_WIDTH;
     gid.x+=gid.y*REG_CAMERA_BIN_DISPATCH_LIMIT*group_width;
+    camera_prepared_eval=gid.x;
     gid.x=(gid.x/group_width)*group_width*camera_config.evaluation_group_stride+(gid.x%group_width)+camera_config.evaluation_first;
     uint w,h;hdr.GetDimensions(w,h);let size=uint2(w,h);
     // Keep neighbouring lanes on an 8x8 camera tile, as in the visibility and
@@ -1890,46 +2126,41 @@ float3 indirect_connection<V:IVariant,P:IProgram>(EvaluatedSlot e,uint2 pixel,ui
     // cosine-weighted hemisphere; only directions below the surface are void.
     if(dot(direction,e.geometric)<0.) {return float3(0.);}
     let error=surface_position_error(object,e.world);
+#ifdef VORK_NATIVE_CURVES
+    let origin=objects[object].padding.x==~0u
+        ? curve_raster_strand_origin(ray_scene,ReceiverGeometry(ray_alpha,ray_hit_buffers),object,~0u,e.world,error,e.geometric,direction)
+        : ray_origin(e.world,e.geometric,direction,error);
+#else
     let origin=ray_origin(e.world,e.geometric,direction,error);
+#endif
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
-    RayQuery<RAY_FLAG_NONE> query;
-    query.TraceRayInline(ray_scene,RAY_FLAG_FORCE_NON_OPAQUE,REG_RAY_GI_OCCLUDER,ray);
-    for(uint candidates=0u;query.Proceed();candidates++) {
-        if(loop_exhausted(candidates,ray_query_candidate_allowance(),REG_LOOP_SITE_CAMERA_GI)) return float3(0.);
-        let hit=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
-        if(diffuse_candidate_accepts<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_alpha,hit,query.CandidateTriangleFrontFace(),query.CandidateWorldToObject3x4(),direction,float2(0.))) {query.CommitNonOpaqueTriangleHit();}
-    }
-    if(query.CommittedStatus()==COMMITTED_NOTHING) {
+    bool exhausted;
+    let closest=trace_diffuse_hit<V,P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,ray,REG_RAY_GI_OCCLUDER,REG_RAY_DIFFUSE,true,float2(0.),REG_LOOP_SITE_CAMERA_GI,exhausted);
+    if(exhausted) {return float3(0.);}
+    if(closest.t<0.) {
         var radiance=world_radiance(direction);
         return radiance*direction_weight;
     }
-    let hit=RayIntersection(query.CommittedInstanceIndex(),query.CommittedInstanceID(),query.CommittedPrimitiveIndex(),query.CommittedTriangleBarycentrics());
-    if(ray_alpha[hit.instance_index*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {
+    var curve=false;
+#ifdef VORK_NATIVE_CURVES
+    curve=closest.barycentrics.x==-2.;
+#endif
+    if(!closest.field && !curve && ray_alpha[closest.instance*REG_RAY_SLOT_WORDS+2u]==REG_RAY_NO_ALPHA) {
         return float3(0.);
     }
-    let u=select(P.lobes,float(screen_ray_hash(pixel,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE,0.);
-    let h=hit_surface<V,P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),hit.instance_index,hit.primitive_index,hit.instance_custom_data,query.CommittedWorldToObject3x4(),hit.barycentrics,direction,float2(0.),Lobe(select(P.lobes,LOBE_PICK,0u),u));
-    var radiance=finalized_hit_radiance<V,IndirectShadows<P>,P>(h,pixel,index,REG_RAY_DIFFUSE);
+    let pick_lobe=!closest.field && !curve && P.lobes;
+    let u=select(pick_lobe,float(screen_ray_hash(pixel,index,REG_SAMPLING_STREAM_RAY_GI_LOBE))*REG_RADICAL_INVERSE_SCALE,0.);
+    let h=dielectric_surface<V,P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),closest,direction,float2(0.),Lobe(select(pick_lobe,LOBE_PICK,0u),u));
+    var radiance=finalized_hit_radiance<V,IndirectShadows<V,P>,P>(h,pixel,index,REG_RAY_DIFFUSE);
     return radiance*direction_weight;
 }
-struct IndirectShadows<P:IProgram> : IShadows {
-#ifdef VORK_NATIVE_CURVES
-    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
-        return curve_strand_origin(ray_scene,ReceiverGeometry(ray_alpha,ray_hit_buffers),object,strand,world,error,outward,direction);
-    }
-#endif
-    static const bool probe_rays=true;
-    static bool probe_visible(float3 world,float3 normal,float3 error,float3 probe) {return probe_connection_visible<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,world,normal,error,probe);}
-    static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
-    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
+struct IndirectShadowScene : IHitShadowScene {
+    static RaytracingAccelerationStructure scene() {return ray_scene;}
+    static RayGeometry geometry() {return ReceiverGeometry(ray_alpha,ray_hit_buffers);}
     static uint sample_count() {return visibility_samples()*uint(max(frame.temporal.y,1.));}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
-        return visibility_by_lobe(world,normal,record,light,direction,distance,error,index,count,fibre).diffuse;
-    }
-    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,error,direction,distance,index,count);}
     static const bool subsurface=false;
-    static float thickness(uint object,float3 world,float3 direction) {return 0.;}
 };
+typealias IndirectShadows<V:IVariant,P:IProgram> = HitShadows<V,P,IndirectShadowScene,false,false,true>;
 void indirect_material<V:IVariant,P:IProgram>(uint3 gid) {
     let capacity=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY];
     if(evaluation_allocator[REG_CAMERA_CENTROID_COUNT]>capacity || evaluation_allocator[REG_CAMERA_SAMPLED_COUNT]>capacity-min(evaluation_allocator[REG_CAMERA_CENTROID_COUNT],capacity)) {return;}
@@ -2045,7 +2276,7 @@ struct CompositionCandidate {RayOrder order;uint at;uint index;};
 // Whether slot `at` is a composited layer of `sample`. When composition keeps
 // weights, a shared evaluation's weight is cleared at its first covered sample
 // and then sums its samples.
-bool composition_candidate(uint at,SlotLayout layout,uint sample,float3 origin,float3 direction,bool weights,out CompositionCandidate c) {
+VORK_CAMERA_NOINLINE bool composition_candidate(uint at,SlotLayout layout,uint sample,float3 origin,float3 direction,bool weights,out CompositionCandidate c) {
     c=(CompositionCandidate)0;
     if(!composited_transparent(at,layout) || (coverage_word(at,sample/32u)&(1u<<(sample%32u)))==0u) {return false;}
     let shared=!per_sample(at);
@@ -2111,7 +2342,7 @@ struct CompositionLayers : ISlotVisitor {
 };
 // Bottom-up merge sort of a linked list, as the visibility merge sorts its
 // fragments. Each node belongs to one allocated evaluation record.
-uint sort_composition(uint head) {
+VORK_CAMERA_NOINLINE uint sort_composition(uint head) {
     if(head==0u) {return 0u;}
     let capacity=evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY];
     uint span=1u;
@@ -2148,7 +2379,7 @@ uint sort_composition(uint head) {
 // `transported_ambient`/`transported_diffuse` gain the transparent slots' null-interface receiver terms
 // with the same weights as their colour, for the pixel's GI correction.
 // One layer over sample `i`. False once the sample is exactly extinguished.
-bool compose_layer<V:IVariant,R:ITransmittance,let AOVS:int>(uint at,uint index,uint i,bool lit,bool weights,inout R t,inout float4 front,inout float3 transported_ambient,inout float3 transported_diffuse) {
+VORK_CAMERA_NOINLINE bool compose_layer<V:IVariant,R:ITransmittance,let AOVS:int>(uint at,uint index,uint i,bool lit,bool weights,inout R t,inout float4 front,inout float3 transported_ambient,inout float3 transported_diffuse) {
     float3 receiver_ambient,receiver_diffuse;
     let c=slot_transparency<V>(at,per_sample(at) ? i : 0xffffffffu,receiver_ambient,receiver_diffuse);
     if(c.a<=0.) {return true;}
@@ -2160,17 +2391,15 @@ bool compose_layer<V:IVariant,R:ITransmittance,let AOVS:int>(uint at,uint index,
     if(lit) {add_aovs<AOVS>(t.at(i)*c.a);}
     front+=t.at(i)*float4(c.rgb*float3(1.)*c.a,c.a);
     transported_ambient+=t.at(i)*c.a*receiver_ambient;transported_diffuse+=t.at(i)*c.a*receiver_diffuse;t.scale(i,1.-c.a);
-#if !defined(VORK_NO_IMPLICIT)
     // An exactly extinguished camera sample has no later colour
-    // or AOV contribution. Do not sort another scalar-field suffix.
+    // or AOV contribution.
     if(t.at(i)==0.) {return false;}
-#endif
     return true;
 }
 // `weights`: keep each evaluation's composition weight for transparent receivers.
 // `transported_ambient`/`transported_diffuse` gain the transparent slots' null-interface receiver terms
 // with the same weights as their colour, for the pixel's GI correction.
-void blend_transparent<V:IVariant,P:IProgram,R:ITransmittance,let AOVS:int>(SlotLayout layout,uint index,uint2 pixel,uint2 size,inout R t,inout float4 front,bool lit,bool weights,inout float3 transported_ambient,inout float3 transported_diffuse) {
+VORK_CAMERA_NOINLINE void blend_transparent<V:IVariant,P:IProgram,R:ITransmittance,let AOVS:int>(SlotLayout layout,uint index,uint2 pixel,uint2 size,inout R t,inout float4 front,bool lit,bool weights,inout float3 transported_ambient,inout float3 transported_diffuse) {
     for(uint word=0u;word<layout.masks;word++) {
         var covered=SlotCoverage(word,true);visit_slots(layout,index,covered);
         var bits=covered.bits;
@@ -2202,7 +2431,7 @@ void blend_transparent<V:IVariant,P:IProgram,R:ITransmittance,let AOVS:int>(Slot
 float4 camera_background(uint2 pixel, uint2 size, float2 offset) {
     return camera_background_at(sample_position(pixel,offset),size,shading_lens);
 }
-float4 uncovered_camera_sample(uint2 pixel,uint2 size,uint sample) {
+VORK_CAMERA_NOINLINE float4 uncovered_camera_sample(uint2 pixel,uint2 size,uint sample) {
     let position=sample_position(pixel,visibility_lattice(sample)-.5);
     let lens=frame.post.w>0. ? sample_lens(sample) : float2(0.);
     if(frame.shadow_links.w!=0u) {
@@ -2218,7 +2447,17 @@ float4 uncovered_camera_sample(uint2 pixel,uint2 size,uint sample) {
 // With screen refraction the shade runs twice: this opaque pass, whose transparent
 // slots give only opacity and which writes the refraction image and receivers,
 // then composite_pixel.
-void shade_pixel<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,let AOVS:int>(uint3 band_gid) {
+VORK_CAMERA_NOINLINE void visit_opaque_slots<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,let AOVS:int>(SlotLayout layout,uint index,inout OpaqueShade<V,P,R,C,AOVS> opaque) {
+    let pool=direct_keys ? 0u : layout.pool_size(slots);
+    let limit=direct_keys ? 1u : REG_VISIBILITY_SLOTS+pool;
+    var at=direct_keys ? (pixel_key.x!=0u ? layout.dense(index,0u) : 0xffffffffu) : layout.first(slots,index,pool);
+    for(uint visits=0u;at!=0xffffffffu;visits++) {
+        if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_CAMERA_METADATA_SLOTS)) break;
+        opaque.visit(at);
+        at=direct_keys ? 0xffffffffu : layout.next(slots,index,at,pool);
+    }
+}
+VORK_CAMERA_NOINLINE void shade_pixel<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,let AOVS:int>(uint3 band_gid) {
     let row=(band_gid.y/8u)*8u*camera_config.evaluation_group_stride+(band_gid.y%8u)+(camera_config.evaluation_first/64u)*8u;
     let gid=uint3(band_gid.x,row+camera_config.band,band_gid.z);
     if(gid.y>=camera_config.band_end) {return;}
@@ -2249,16 +2488,7 @@ void shade_pixel<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,let 
     var opaque=OpaqueShade<V,P,R,C,AOVS>(layout,pixel,size,t);
     // The merged layout walks dense and overflow records in the same order.
     // Keep the material gather at one driver call site across both lists.
-    if (!direct_keys) {
-        let pool=layout.pool_size(slots);
-        let limit=REG_VISIBILITY_SLOTS+pool;
-        for(uint at=layout.first(slots,index,pool),visits=0u;at!=0xffffffffu;at=layout.next(slots,index,at,pool),visits++) {
-            if(loop_exhausted(at==0xfffffffeu ? limit : visits,limit,REG_LOOP_SITE_CAMERA_METADATA_SLOTS)) break;
-            opaque.visit(at);
-        }
-    } else if(pixel_key.x!=0u) {
-        opaque.visit(layout.dense(index,0u));
-    }
+    visit_opaque_slots(layout,index,opaque);
     if(!publishes_camera_outputs(pixel.y)) {return;}
     // Uncovered samples see the camera background along the ray through their
     // centroid (weighted by what they transmit). A pixel's lattice offsets sum
@@ -2375,7 +2605,7 @@ void shade_pixel<V:IVariant,P:IProgram,R:ITransmittance,C:IDiffusionCapture,let 
 }
 // Screen refraction's composite pass: the pixel's transparent slots, lit and
 // refracting the opaque pass's image, over its colour; with their AOVs.
-void composite_pixel<V:IVariant,P:IProgram,R:ITransmittance,let AOVS:int>(uint3 band_gid) {
+VORK_CAMERA_NOINLINE void composite_pixel<V:IVariant,P:IProgram,R:ITransmittance,let AOVS:int>(uint3 band_gid) {
     let row=(band_gid.y/8u)*8u*camera_config.evaluation_group_stride+(band_gid.y%8u)+(camera_config.evaluation_first/64u)*8u;
     let gid=uint3(band_gid.x,row+camera_config.band,band_gid.z);
     if(gid.y>=camera_config.band_end) {return;}
@@ -2406,7 +2636,7 @@ void composite_pixel<V:IVariant,P:IProgram,R:ITransmittance,let AOVS:int>(uint3 
     // Rebuild reflection records from those final evaluations before tracing.
     if (reflections) {
         var reflected=OpaqueShade<V,P,R,CameraDiffusion,AOVS>(layout,pixel,size,t);
-        visit_slots(layout,index,reflected);reflected.write_reflection_guides(index);
+        visit_opaque_slots(layout,index,reflected);reflected.write_reflection_guides(index);
     }
     let shade_output=hdr[pixel]+float4(front.rgb,0.)/samples;
     if (!all(isfinite(shade_output))) {InterlockedMax(shader_errors[0],REG_RADIANCE_NONFINITE);}

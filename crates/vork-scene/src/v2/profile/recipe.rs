@@ -23,6 +23,7 @@ pub enum Shading {
 pub enum Reconstruction {
     Auto,
     Oidn,
+    Sequence,
     Film,
     #[default]
     None,
@@ -133,7 +134,7 @@ impl Secondary {
                     glossy: limit(&secondary.glossy),
                     transmission: limit(&secondary.transmission),
                     volume: total,
-                    transparent: 8,
+                    transparent: PathBounces::TRANSPARENT_CROSSING_LIMIT,
                 },
                 sample_clamp: SampleClamp {
                     direct: 0.,
@@ -142,7 +143,7 @@ impl Secondary {
                 caustics: Caustics {
                     reflective: true,
                     refractive: true,
-                    photon: false,
+                    photon: true,
                 },
                 adaptive: AdaptiveSampling {
                     enabled: noise_target.is_some(),
@@ -211,10 +212,10 @@ pub(super) fn overlay(base: &mut serde_json::Value, patch: serde_json::Value) {
 
 fn retired_repair(path: &str) -> Option<&'static str> {
     Some(match path {
-        "settings.samples" => "use sampling.samples",
-        "settings.seed" => "use sampling.seed",
-        "settings.denoise" => {
-            "use reconstruct (oidn for required denoising, auto for preferred OIDN, film for native raster, none for raw ray samples)"
+        "samples" | "settings.samples" => "use sampling.samples in profile files or --set samples",
+        "seed" | "settings.seed" => "use sampling.seed in profile files or --set seed",
+        "denoise" | "settings.denoise" | "sampling.denoise" => {
+            "use reconstruct in profile files (auto for preferred OIDN, oidn for required denoising, sequence for cross-frame denoising, film for native raster, none for raw samples); --set denoise is CLI-only"
         }
         "raster.filtering" => "use reconstruct=auto; the installer selects spatial gathering",
         "raster.fallback_samples" => "use sampling.samples=auto",
@@ -255,6 +256,7 @@ fn retired_repair(path: &str) -> Option<&'static str> {
         }
         "resolution" => "use render.resolution or --set resolution",
         "fps" => "use render.fps or --set fps",
+        "camera" => "use render.camera or --set camera",
         "clay" => "use shading=clay and fragment=std/studio",
         "settings" => "use sampling and reconstruct",
         "path" | "raster" => "use primary and secondary",
@@ -262,16 +264,21 @@ fn retired_repair(path: &str) -> Option<&'static str> {
     })
 }
 
-fn reject_field(path: &str, field: &serde_json::Value) -> Result<()> {
-    if let Some(fields) = field.as_object()
-        && !matches!(path, "clay.lighting.studio")
-    {
+fn find_retired_repair(path: &str, field: &serde_json::Value) -> Option<(String, &'static str)> {
+    if let Some(fields) = field.as_object() {
         for (key, child) in fields {
-            reject_field(&format!("{path}.{key}"), child)?;
+            if let Some(found) = find_retired_repair(&format!("{path}.{key}"), child) {
+                return Some(found);
+            }
         }
     }
-    let repair = retired_repair(path).unwrap_or("remove this field");
-    anyhow::bail!("unknown field {path}: {repair}");
+    retired_repair(path).map(|repair| (path.to_owned(), repair))
+}
+
+fn reject_field(path: &str, field: &serde_json::Value) -> Result<()> {
+    let (target, repair) = find_retired_repair(path, field)
+        .unwrap_or_else(|| (path.to_owned(), "remove this field"));
+    anyhow::bail!("unknown field {target}: {repair}");
 }
 
 fn validate_fields(value: &serde_json::Value, parent: &str) -> Result<()> {
@@ -284,10 +291,13 @@ fn validate_fields(value: &serde_json::Value, parent: &str) -> Result<()> {
         "sampling" => "samples auto_samples fallback_samples noise_target seed",
         _ => return Ok(()),
     };
-    for (key, field) in value
-        .as_object()
-        .with_context(|| format!("{parent} must be an object"))?
-    {
+    for (key, field) in value.as_object().with_context(|| match parent {
+        "" => "profile must be an object".to_owned(),
+        "secondary.diffuse" | "secondary.glossy" | "secondary.transmission" => {
+            format!(r#"{parent} must be an object, e.g. {{"bounces": 4}}"#)
+        }
+        _ => format!("{parent} must be an object"),
+    })? {
         let path = if parent.is_empty() {
             key.clone()
         } else {
@@ -757,23 +767,30 @@ impl Profile {
             raster || self.rig.is_none(),
             "fragment currently requires primary=raster"
         );
-        let reconstruction = match explicit.get("denoise").and_then(|v| v.as_bool()) {
-            Some(true) => Reconstruction::Oidn,
-            Some(false) if raster && blocks.reconstruct != Reconstruction::None => {
-                Reconstruction::Film
-            }
-            Some(false) => Reconstruction::None,
+        let reconstruction = match explicit.get("denoise") {
+            Some(v) => match DenoiseMode::deserialize(v)? {
+                DenoiseMode::Enabled(true) => Reconstruction::Oidn,
+                DenoiseMode::Named(DenoisePreset::Sequence) => Reconstruction::Sequence,
+                DenoiseMode::Enabled(false) if raster && blocks.reconstruct != Reconstruction::None => {
+                    Reconstruction::Film
+                }
+                DenoiseMode::Enabled(false) => Reconstruction::None,
+            },
             None if !raster && blocks.reconstruct == Reconstruction::Auto => Reconstruction::Oidn,
             None => blocks.reconstruct,
         };
-        let denoise = matches!(reconstruction, Reconstruction::Auto | Reconstruction::Oidn);
+        let denoise = matches!(
+            reconstruction,
+            Reconstruction::Auto | Reconstruction::Oidn | Reconstruction::Sequence
+        );
+        let sequence = reconstruction == Reconstruction::Sequence;
         let sampling = &blocks.sampling;
         let profile_samples = match sampling.samples {
             Choice::Fixed(n) => n,
             Choice::Auto(_) => {
                 match reconstruction {
                     Reconstruction::None => sampling.fallback_samples,
-                    Reconstruction::Auto | Reconstruction::Oidn | Reconstruction::Film => sampling.auto_samples,
+                    Reconstruction::Auto | Reconstruction::Oidn | Reconstruction::Sequence | Reconstruction::Film => sampling.auto_samples,
                 }
                     .context("sampling.samples=auto requires sampling.auto_samples and sampling.fallback_samples")?
             }
@@ -812,7 +829,7 @@ impl Profile {
                     shadow_method: ShadowMethod::Auto,
                     probes: None,
                     subsurface_method: None,
-                    denoiser: denoise.then(Denoiser::default),
+                    denoiser: denoise.then_some(Denoiser { sequence }),
                 }))
             }
         } else {
@@ -820,7 +837,7 @@ impl Profile {
             Settings::with_integrator(Integrator::Path(PathIntegrator {
                 quality: picks.quality,
                 subsurface_method: picks.subsurface.transport(),
-                denoiser: denoise.then(Denoiser::default),
+                denoiser: denoise.then_some(Denoiser { sequence }),
             }))
         };
         settings.samples = samples;

@@ -11,8 +11,6 @@
 //! on the host. Case counts are sized to keep the whole module well under a
 //! second in debug.
 
-use crate::value::Value;
-
 use super::tests::{ellipse, even_odd_area, operand, rect, rect_ccw, rounded_rect, run, shape};
 use super::*;
 
@@ -294,84 +292,81 @@ fn adversarial_shape(rng: &mut Rng) -> Vec<PathPoint> {
 }
 
 #[test]
-fn fuzz_never_panics_and_always_returns_a_valid_envelope() {
+fn fuzz_never_panics_and_always_returns_valid_output() {
     let mut rng = Rng::new(0xF0FF_1CE0_DEAD_BEEF);
-    let ops = ["union", "subtract", "intersect", "exclude"];
+    let ops = [
+        BooleanOp::Union,
+        BooleanOp::Subtract,
+        BooleanOp::Intersect,
+        BooleanOp::Exclude,
+    ];
     for case in 0..300 {
         let op = ops[case % ops.len()];
         let a = adversarial_shape(&mut rng);
         let b = adversarial_shape(&mut rng);
-        let body = crate::value::json!({
-            "op": op,
-            "operands": [
-                { "points": a.iter().map(PathPoint::to_json).collect::<Vec<_>>(),
-                  "fillRule": if rng.below(2) == 0 { "nonzero" } else { "evenodd" } },
-                { "points": b.iter().map(PathPoint::to_json).collect::<Vec<_>>(),
-                  "fillRule": if rng.below(2) == 0 { "nonzero" } else { "evenodd" } },
+        let request = BooleanRequest {
+            op,
+            operands: vec![
+                BooleanOperand {
+                    points: a,
+                    fill_rule: if rng.below(2) == 0 {
+                        FillRule::NonZero
+                    } else {
+                        FillRule::EvenOdd
+                    },
+                },
+                BooleanOperand {
+                    points: b,
+                    fill_rule: if rng.below(2) == 0 {
+                        FillRule::NonZero
+                    } else {
+                        FillRule::EvenOdd
+                    },
+                },
             ],
-        })
-        .to_string();
-        let response = boolean_paths_json(&body);
-        let parsed: Value = crate::value::from_str(&response)
-            .unwrap_or_else(|e| panic!("case {case} ({op}): invalid envelope {e}: {response}"));
-        let status = parsed["status"].as_str().unwrap_or("");
-        assert!(
-            matches!(status, "ok" | "empty" | "error"),
-            "case {case} ({op}): unexpected status in {response}"
-        );
-        if status == "ok" {
-            assert_eq!(parsed["fillRule"], "evenodd", "case {case}");
-            assert_eq!(parsed["closed"], true, "case {case}");
-            let points = parsed["points"].as_array().expect("points");
-            assert!(
-                points.len() >= 3,
-                "case {case}: ok with {} points",
-                points.len()
-            );
-            for p in points {
+            accuracy: None,
+        };
+        match boolean_paths(&request) {
+            Ok(BooleanOutcome::Shape {
+                points,
+                subpath_count,
+                bounds,
+            }) => {
                 assert!(
-                    PathPoint::from_json(p).is_some(),
-                    "case {case}: bad point {p}"
+                    points.len() >= 3,
+                    "case {case}: ok with {} points",
+                    points.len()
                 );
-                // Production enforces this too, since `solve` gained
-                // `check_output_finite`: a non-finite coordinate is now a
-                // `solver_failed` envelope rather than an `ok` one carrying
-                // `null` (`json!` encodes a non-finite f64 as `null`). Kept
-                // here as the end-to-end witness — this asserts on the emitted
-                // JSON, which is what a caller actually persists.
+                assert!(subpath_count >= 1, "case {case}: bad subpath_count");
+                for p in &points {
+                    let j = p.to_json();
+                    assert!(
+                        j["x"].as_f64().is_some_and(f64::is_finite)
+                            && j["y"].as_f64().is_some_and(f64::is_finite),
+                        "case {case}: non-finite output coordinate {j}"
+                    );
+                }
                 assert!(
-                    p["x"].as_f64().is_some_and(f64::is_finite)
-                        && p["y"].as_f64().is_some_and(f64::is_finite),
-                    "case {case}: non-finite output coordinate {p}"
+                    bounds.min_x.is_finite()
+                        && bounds.min_y.is_finite()
+                        && bounds.max_x.is_finite()
+                        && bounds.max_y.is_finite(),
+                    "case {case}: bounds not finite: {bounds:?}"
                 );
             }
-            assert!(
-                parsed["subpathCount"].as_u64().is_some_and(|n| n >= 1),
-                "case {case}: bad subpathCount"
-            );
-            for key in ["minX", "minY", "maxX", "maxY"] {
-                assert!(
-                    parsed["bounds"][key].as_f64().is_some_and(f64::is_finite),
-                    "case {case}: bounds.{key} not finite"
+            Ok(BooleanOutcome::Empty) => {}
+            Err(e) => {
+                // 10.1 — the resource this fuzz exists to pin is "flo_curves did not
+                // panic", and on native a panic does NOT surface as a failure: it is
+                // caught by the `catch_unwind` in `boolean_paths` and returned as a
+                // `solver_failed` error. A refusal from one of the module's own caps
+                // is expected; a panic is not.
+                assert_ne!(
+                    e.code, "solver_failed",
+                    "case {case} ({op:?}): flo_curves panicked: {}",
+                    e.message
                 );
             }
-        } else if status == "error" {
-            let code = parsed["code"].as_str();
-            assert!(code.is_some(), "case {case}: error without a code");
-            // 10.1 — the resource this fuzz exists to pin is "flo_curves did not
-            // panic", and on native a panic does NOT surface as a failure: it is
-            // caught by the `catch_unwind` in `boolean_paths` and returned as a
-            // perfectly well-shaped `solver_failed` envelope. Accepting any
-            // coded error would let all 300 cases panic and stay green — and
-            // wasm, where the release profile is `panic = "abort"`, has no
-            // `catch_unwind` to convert anything: the same panic takes down the
-            // shared engine instance. A refusal from one of the module's own
-            // caps is expected; a panic is not.
-            assert_ne!(
-                code,
-                Some("solver_failed"),
-                "case {case} ({op}): flo_curves panicked on {body}"
-            );
         }
     }
 }

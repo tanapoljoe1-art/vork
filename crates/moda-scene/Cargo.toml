@@ -8,11 +8,11 @@ publish = false
 description = "Moda's scene layer: scene JSON to a normalized, expanded display list; paints, strokes, effects and path geometry."
 
 [dependencies]
+moda-color = { path = "../moda-color" }
 rayon = "1.12"
 kurbo = "0.13.1"
 flo_curves = "=0.8.1"
-# Integer-robust polygon booleans: Offset Path (path_geom/offset_path.rs) and the
-# boolean / Pathfinder solver's polygon lane (path_bool/overlay.rs).
+# Integer-robust polygon booleans: the boolean solver's polygon lane (path_bool/overlay.rs).
 i_overlay = { version = "=9.0.0", default-features = false }
 # Typed paint stacks (src/paint.rs), the first serde structs in the scene layer.
 serde = { version = "1", features = ["derive", "rc"] }

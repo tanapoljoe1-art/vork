@@ -1,31 +1,11 @@
-//! M2 — line → path conversion: body + arrowheads + dash routing.
+//! Line → path conversion: body, arrowheads, dash routing, and text-gap carving.
 //!
-//! Faithful ports of (line citations to each file):
-//! - `utils/lineToPath.ts`: `lineToPathPoints` (:68-106),
-//!   `dashedLineToPathPoints` (:1004-1102), `lineWithArrowsToPathPoints`
-//!   (:1109-1243), `elbowedLineToPathPoints` (:1489-1557) +
-//!   `dashedElbowedLineToPathPoints` (:1572-1601) + `buildRoundedCorner`
-//!   (:1872-1917) + `elbowedLineWithArrowsToPathPoints` (:1673-1857),
-//!   `curvedLineToPathPoints` (:1999-2001) — now a THIN DELEGATOR to the
-//!   elbowed builder with `CURVED_LINE_CORNER_RADIUS` (:1980), so the curved
-//!   stroke hugs the avoiding waypoints (line segments + quadratic corner
-//!   arcs) instead of a single cubic Bezier that could cut through a shape.
-//!   The old cubic helpers (`generateSmoothCurve`, `computeCurveControlPoints`,
-//!   `dashedCurvedLineToPathPoints`, …) were deleted on both sides.
-//! - `renderers/webgpu/utils/WebGPULineToPath.ts`: `convertLineToPathNode`
-//!   (:239-550), `convertLineBodyToPathNode` (:910-1137),
-//!   `convertArrowHeadsToPathNode` (:728-857), `computeEndpointTangent`
-//!   (:560-598), `generateFilledArrowShapePoints` (:620-692),
-//!   `generateOpenArrowStrokePoints` (:698-716)
-//! - `core/scene/arrowheads.ts`: `arrowTrimDistance` (:60-86)
+//! Curved lines delegate to the elbowed builder with `CURVED_LINE_CORNER_RADIUS`
+//! so the stroke hugs orthogonal avoiding waypoints (line segments + quadratic
+//! corner fillets) instead of cutting through connected shapes.
 //!
-//! TEXT GAPS (M4b): carved via `line_parts_with_gap` /
-//! `*_with_text_gap_to_path_points` (`utils/lineToPath.ts` :113-153,
-//! :1615-1661, :2085-2116, :2720-2779) with measurement supplied by
-//! text_draw (production measures with Canvas2D — `WebGPUShapeSystem.ts:
-//! 896-915`). The no-gap `line_parts` keeps the frozen M2 behavior — the
-//! tessellation oracle's bodies stay UN-gapped
-//! (`textGap: "omitted-browser-measure"`).
+//! Text gaps are carved via `line_parts_with_gap` with label dimensions
+//! supplied by `text_draw`. The no-gap `line_parts` leaves line bodies ungapped.
 
 use super::dash::{
     build_elbowed_path_segments, normalize_dash_pattern, scale_dash_pattern,
@@ -34,20 +14,16 @@ use super::dash::{
 use super::moda_engine_path_types::PathCmd;
 use moda_scene::value::Value;
 
-/// `BASE_DASH_STROKE_WIDTH` default used when strokeWidth is undefined in the
-/// dash-capable generators (lineToPath.ts:69, :1498, :1993).
+/// Default stroke width used when `strokeWidth` is omitted in dash-capable
+/// generators.
 const BASE_DASH_STROKE_WIDTH: f64 = 2.0;
-/// Cubic arcs in a circle arrowhead (the TS port's `CIRCLE_TESSELLATION_SEGMENTS`, WebGPULineToPath.ts:553,
-/// was a fixed 32-gon).
+/// Number of cubic Bezier arcs used to approximate a circle arrowhead.
 const CIRCLE_ARCS: usize = 8;
-/// `CURVED_LINE_CORNER_RADIUS` (lineToPath.ts:1980). Curved lines reuse the
-/// elbowed rounded-corner builder so the stroke HUGS the orthogonal avoiding
-/// waypoints instead of cutting a single cubic Bezier through a connected
-/// shape. The radius is capped at the auto-route clearance (`MIN_EXIT_DISTANCE`
-/// in `lineRouting.ts`, 20) so every corner fillet stays within
-/// `disk(waypoint, 20)` and can never cross a connected shape. Exposed
-/// `pub(crate)` so `connector_text.rs` shares the SAME source of truth when it
-/// delegates the curved arc-length/sampling/projection helpers to elbowed.
+/// Corner fillet radius (px) for curved lines. Curved lines reuse the elbowed
+/// rounded-corner builder so the stroke hugs orthogonal avoiding waypoints
+/// instead of cutting a single cubic Bezier through a connected shape. Capped
+/// at the auto-route clearance (20 px) so every corner fillet stays within
+/// `disk(waypoint, 20)`. Shared `pub(crate)` with `connector_text.rs`.
 pub(crate) const CURVED_LINE_CORNER_RADIUS: f64 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,14 +69,10 @@ pub struct LineSpec {
     pub start_arrow: Option<ArrowShape>,
     pub end_arrow: Option<ArrowShape>,
     /// Raw `startArrowShape` key present with ANY value, including explicit
-    /// JSON `null` — TS `line.startArrowShape !== undefined`
-    /// (WebGPULineToPath.ts:273-276). Real API envelopes serialize unset
-    /// arrow shapes as explicit `null`, which production treats as a
-    /// "defined" non-triangle/non-open arrowhead: `convertLineToPathNode`
-    /// flips into filled-silhouette mode (stroke stripped, path closed) and,
-    /// since no arrow geometry is generated for a falsy shape, the line
-    /// paints ZERO pixels in the browser. Copy-the-bugs parity (WF5 v3
-    /// b284e190; quirk Q-91).
+    /// JSON `null`. Real API envelopes may serialize unset arrow shapes as
+    /// explicit `null`, which flips `convert_line_to_path` into
+    /// filled-silhouette mode (stroke stripped, path closed) so an unset null
+    /// shape with no arrow geometry paints zero pixels.
     pub start_arrow_defined: bool,
     /// Raw `endArrowShape` key present with any value — see
     /// `start_arrow_defined`.
@@ -169,7 +141,7 @@ impl LineSpec {
     }
 
     fn valid(&self) -> bool {
-        self.points.len() >= 4 // hasValidLinePoints (WebGPULineToPath.ts:43-45)
+        self.points.len() >= 4
     }
 
     pub fn has_arrows(&self) -> bool {
@@ -208,8 +180,8 @@ pub struct LinePart {
     pub line_join: Option<String>,
 }
 
-/// `TextGap` (`utils/lineToPath.ts:25-28`) — arc-length fractions of the
-/// rendered line ([0,1]) to carve out for a connector text label.
+/// Arc-length fractions of the rendered line (`[0, 1]`) to carve out for a
+/// connector text label.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextGap {
     pub start_t: f64,
@@ -218,12 +190,12 @@ pub struct TextGap {
 
 impl TextGap {
     pub fn active(&self) -> bool {
-        // Every TS gap arm guards `textGap.startT < textGap.endT`.
         self.start_t < self.end_t
     }
 }
 
-/// `arrowTrimDistance` (arrowheads.ts:60-86).
+/// Distance (px) to trim a line endpoint back beneath an arrowhead, adding half
+/// the stroke width when the line cap is `"round"` or `"square"`.
 pub fn arrow_trim_distance(
     shape: ArrowShape,
     pointer_length: f64,
@@ -243,19 +215,14 @@ pub fn arrow_trim_distance(
     base
 }
 
-/// Mirror of `WebGPUShapeSystem.renderLine` / dump-tessellation
-/// `itemsForNode('line')`: with arrowheads → stroked body +
-/// `convertArrowHeadsToPathNode` parts; without → single
-/// `convertLineToPathNode` part. Body part is always FIRST.
+/// Convert a line into its renderable parts: with arrowheads → stroked body +
+/// arrowhead parts; without → single body part. Body part is always first.
 pub fn line_parts(spec: &LineSpec) -> Vec<LinePart> {
     line_parts_with_gap(spec, None)
 }
 
-/// M4b: `line_parts` with connector-text gap carving
-/// (`WebGPUShapeSystem.renderLine` :918-983 — the gap is carved into the
-/// body/integrated path; arrowheads are never gapped). The tessellation
-/// oracle's line bodies are UN-gapped (`textGap: "omitted-browser-measure"`)
-/// — oracle callers must keep passing `None` (i.e. use `line_parts`).
+/// `line_parts` with connector-text gap carving: the gap is carved into the
+/// body/integrated path; arrowheads are never gapped.
 pub fn line_parts_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) -> Vec<LinePart> {
     if spec.has_arrows() {
         let mut parts = vec![convert_line_body_with_gap(spec, text_gap)];
@@ -267,17 +234,15 @@ pub fn line_parts_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) -> Vec<Li
 }
 
 // ---------------------------------------------------------------------------
-// convertLineToPathNode (no-arrow primary path + full silhouette fallbacks)
+// Primary line → path conversion (no-arrow path + silhouette fallbacks)
 // ---------------------------------------------------------------------------
 
-/// `convertLineToPathNode` (WebGPULineToPath.ts:239-550), without text gaps.
+/// Convert a line without text gaps into a single `LinePart`.
 pub fn convert_line_to_path(spec: &LineSpec) -> LinePart {
     convert_line_to_path_with_gap(spec, None)
 }
 
-/// `convertLineToPathNode` with a pre-computed text gap (the
-/// `options.textGap` arm — :294-298; the auto-calc-from-measurements arm is
-/// browser-only and never taken natively: the caller always measures first).
+/// Convert a line into a `LinePart`, carving a pre-computed text gap if active.
 pub fn convert_line_to_path_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) -> LinePart {
     if !spec.valid() {
         return LinePart {
@@ -294,10 +259,9 @@ pub fn convert_line_to_path_with_gap(spec: &LineSpec, text_gap: Option<TextGap>)
     let integrate_end = spec.end_arrow == Some(ArrowShape::Triangle);
     let has_integrated = integrate_start || integrate_end;
 
-    // TS `!== undefined` (WebGPULineToPath.ts:273-276): an explicit JSON
-    // null (or unparseable string) arrow shape still counts as "defined",
-    // forcing filled-silhouette mode with no arrow geometry → the body
-    // paints nothing. Key-presence, NOT parsed-shape presence (Q-91).
+    // An explicit JSON `null` (or unparseable string) arrow shape still counts
+    // as "defined", forcing filled-silhouette mode with no arrow geometry so
+    // the body paints nothing (key-presence, not parsed-shape presence).
     let needs_extra_start = spec.start_arrow_defined
         && spec.start_arrow != Some(ArrowShape::Triangle)
         && spec.start_arrow != Some(ArrowShape::Open);
@@ -328,10 +292,9 @@ pub fn convert_line_to_path_with_gap(spec: &LineSpec, text_gap: Option<TextGap>)
     let mut points: Vec<PathCmd>;
 
     if spec.routing == Routing::Curved && !spec.waypoints.is_empty() {
-        // Curved lines now follow the waypoint polyline with rounded corners
-        // (same as elbowed), so trim the endpoints along the first/last
-        // waypoint segment direction — NOT a Bezier tangent
-        // (WebGPULineToPath.ts:302-334).
+        // Curved lines follow the waypoint polyline with rounded corners (same
+        // as elbowed), so trim the endpoints along the first/last waypoint
+        // segment direction rather than a Bezier tangent.
         let mut adj = [x1, y1, x2, y2];
         if start_trim > 0.0 || end_trim > 0.0 {
             if start_trim > 0.0 {
@@ -507,8 +470,8 @@ fn sw_or_base(spec: &LineSpec) -> f64 {
     spec.stroke_width.unwrap_or(BASE_DASH_STROKE_WIDTH)
 }
 
-/// `lineToPathPoints` defaults strokeWidth to BASE_DASH_STROKE_WIDTH (:69)
-/// but `lineWithArrowsToPathPoints` defaults it to 1 (:1112).
+/// Plain line generators default `stroke_width` to `BASE_DASH_STROKE_WIDTH`,
+/// whereas integrated-arrow silhouettes default it to `1.0`.
 fn sw_or_base_arrow(spec: &LineSpec, integrated: bool) -> f64 {
     match spec.stroke_width {
         Some(w) => w,
@@ -518,17 +481,16 @@ fn sw_or_base_arrow(spec: &LineSpec, integrated: bool) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// convertLineBodyToPathNode (:910-1137), no text gap
+// Line body conversion (trimmed for separate arrowheads)
 // ---------------------------------------------------------------------------
 
 pub fn convert_line_body(spec: &LineSpec) -> LinePart {
     convert_line_body_with_gap(spec, None)
 }
 
-/// `convertLineBodyToPathNode` with a pre-computed text gap (:913-944):
-/// when arrows shorten the body, the gap t-values (fractions of the FULL
-/// line) are remapped into the shortened body's t-space
-/// (`remapTextGapForShortenedLine`, :864-900).
+/// Convert the stroked line body with an optional pre-computed text gap:
+/// when arrows shorten the body, gap t-values (fractions of the full line)
+/// are remapped into the shortened body's t-space.
 pub fn convert_line_body_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) -> LinePart {
     if !spec.valid() {
         return LinePart {
@@ -558,7 +520,7 @@ pub fn convert_line_body_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) ->
     let start_trim = spec.start_arrow.map(|s| set_back(s, 0)).unwrap_or(0.0);
     let end_trim = spec.end_arrow.map(|s| set_back(s, 1)).unwrap_or(0.0);
 
-    // `if (textGap && (hasStartArrow || hasEndArrow))` (:941-944).
+    // Remap the text gap into the arrow-shortened body's t-space.
     let text_gap = match text_gap {
         Some(gap) if has_start || has_end => {
             let full_length = super::connector_text::get_line_length(spec);
@@ -578,10 +540,9 @@ pub fn convert_line_body_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) ->
     let points: Vec<PathCmd>;
 
     if spec.routing == Routing::Curved && !spec.waypoints.is_empty() {
-        // Curved lines now follow the waypoint polyline with rounded corners
-        // (same as elbowed), so trim the endpoints along the first/last
-        // waypoint segment direction — NOT a Bezier tangent
-        // (WebGPULineToPath.ts:302-334).
+        // Curved lines follow the waypoint polyline with rounded corners (same
+        // as elbowed), so trim the endpoints along the first/last waypoint
+        // segment direction rather than a Bezier tangent.
         let mut adj = [x1, y1, x2, y2];
         if has_start {
             let wp0 = spec.waypoints[0];
@@ -690,7 +651,7 @@ pub fn convert_line_body_with_gap(spec: &LineSpec, text_gap: Option<TextGap>) ->
 }
 
 // ---------------------------------------------------------------------------
-// convertArrowHeadsToPathNode (:728-857)
+// Arrowhead geometry generation
 // ---------------------------------------------------------------------------
 
 struct Tangent {
@@ -700,7 +661,7 @@ struct Tangent {
     perp_y: f64,
 }
 
-/// `computeEndpointTangent` (:560-598).
+/// Compute the unit tangent and perpendicular vectors at the start or end of a line.
 fn endpoint_tangent(spec: &LineSpec, start: bool) -> Option<Tangent> {
     let (x1, y1, x2, y2) = spec.xy();
     let has_waypoints = !spec.waypoints.is_empty();
@@ -734,7 +695,7 @@ fn endpoint_tangent(spec: &LineSpec, start: bool) -> Option<Tangent> {
     })
 }
 
-/// `generateFilledArrowShapePoints` (:620-692). None for `open`.
+/// Generate closed path commands for a filled arrowhead (`None` for `Open`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn filled_arrow_shape_points(
     shape: ArrowShape,
@@ -805,8 +766,8 @@ pub(crate) fn filled_arrow_shape_points(
             if radius <= 0.001 {
                 return None;
             }
-            // Eight cubic arcs (45° each, within 5e-6 of the radius), so the path's flattening makes the
-            // disc as round as the zoom band needs (the TS port drew a fixed 32-gon).
+            // Eight cubic arcs (45° each, within 5e-6 of the radius), so path
+            // flattening makes the disc as round as the zoom band requires.
             let at = |theta: f64, r: f64| {
                 let (c, s) = (theta.cos() * r, theta.sin() * r);
                 (tip_x + unit_x * c + perp_x * s, tip_y + unit_y * c + perp_y * s)
@@ -839,7 +800,7 @@ pub(crate) fn filled_arrow_shape_points(
     }
 }
 
-/// `generateOpenArrowStrokePoints` (:698-716).
+/// Generate open-caret stroke path commands for an `Open` arrowhead.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn open_arrow_stroke_points(
     tip_x: f64,
@@ -867,8 +828,7 @@ pub(crate) fn open_arrow_stroke_points(
     ]
 }
 
-/// `convertArrowHeadsToPathNode` (:728-857) — filled batch first, then the
-/// open-caret stroked batch.
+/// Generate arrowhead `LinePart`s: filled arrowheads first, then open-caret strokes.
 pub fn convert_arrow_heads(spec: &LineSpec) -> Vec<LinePart> {
     if !spec.valid() || !spec.has_arrows() {
         return Vec::new();
@@ -938,10 +898,10 @@ pub fn convert_arrow_heads(spec: &LineSpec) -> Vec<LinePart> {
 }
 
 // ---------------------------------------------------------------------------
-// lineToPath.ts generators (no text gap)
+// Straight, elbowed, and curved line path generators
 // ---------------------------------------------------------------------------
 
-/// `lineToPathPoints` (:68-106).
+/// Build path commands for a straight line (with optional arrows, text gap, or dash).
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn line_to_path_points(
@@ -967,8 +927,8 @@ fn line_to_path_points(
 
     let [x1, y1, x2, y2] = points;
 
-    // `if (textGap && textGap.startT < textGap.endT)` (:80-81) — gap beats
-    // the dash branch; the gap generator handles dash itself.
+    // Active text gap takes priority over the plain dash branch (the gap
+    // generator dashes each side itself).
     if let Some(gap) = text_gap.filter(TextGap::active) {
         return line_with_text_gap_to_path_points(x1, y1, x2, y2, gap, dash, stroke_width);
     }
@@ -982,9 +942,9 @@ fn line_to_path_points(
     }
 }
 
-/// `lineWithTextGapToPathPoints` (:113-153): two disconnected runs —
-/// start→gapStart and gapEnd→end (each dash-walked independently when
-/// dashed, so the pattern restarts on each side).
+/// Carve a text gap into a straight line as two disconnected runs
+/// (`start → gap_start` and `gap_end → end`); when dashed, each side restarts
+/// the dash pattern independently.
 fn line_with_text_gap_to_path_points(
     x1: f64,
     y1: f64,
@@ -1035,7 +995,8 @@ fn line_with_text_gap_to_path_points(
     path_points
 }
 
-/// `remapTextGapForShortenedLine` (`WebGPULineToPath.ts:864-900`).
+/// Remap a full-line text gap `[start_t, end_t]` into the parameter range of a
+/// line body shortened by start/end arrowhead trims.
 fn remap_text_gap_for_shortened_line(
     text_gap: TextGap,
     full_length: f64,
@@ -1070,7 +1031,7 @@ fn remap_text_gap_for_shortened_line(
     }
 }
 
-/// `dashedLineToPathPoints` (:1004-1102).
+/// Walk a straight line segment emitting dashed sub-segments.
 fn dashed_line_to_path_points(
     x1: f64,
     y1: f64,
@@ -1240,7 +1201,8 @@ fn line_with_arrows_to_path_points(
     p
 }
 
-/// `elbowedLineToPathPoints` (:1489-1557), no text gap.
+/// Build path commands for an elbowed line with optional rounded corners,
+/// arrows, text gap, or dashes.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn elbowed_line_to_path_points(
@@ -1270,7 +1232,7 @@ fn elbowed_line_to_path_points(
     }
 
     if waypoints.is_empty() {
-        // `if (textGap && ...) return lineWithTextGapToPathPoints` (:1509-1510).
+        // Active text gap takes priority over the plain dash branch.
         if let Some(gap) = text_gap.filter(TextGap::active) {
             return line_with_text_gap_to_path_points(x1, y1, x2, y2, gap, dash, stroke_width);
         }
@@ -1290,7 +1252,8 @@ fn elbowed_line_to_path_points(
     all_points.extend_from_slice(waypoints);
     all_points.push([x2, y2]);
 
-    // Gap beats dash (:1526-1527); the gap carver dash-walks each side.
+    // Active text gap takes priority over plain dashing; the gap carver
+    // dash-walks each side independently.
     if let Some(gap) = text_gap.filter(TextGap::active) {
         return elbowed_line_with_text_gap_to_path_points(
             &all_points,
@@ -1340,10 +1303,9 @@ fn elbowed_line_to_path_points(
     path_points
 }
 
-/// `elbowedLineWithTextGapToPathPoints` (:1615-1661): gap start/end are
-/// fractions of the RENDERED arc length (line segments + quadratic corner
-/// arcs); the rendered path is cut at those distances with De Casteljau
-/// splits so the corner radius is preserved up to the gap edge.
+/// Carve a text gap into an elbowed line: `gap.start_t` and `gap.end_t` are
+/// fractions of the rendered arc length (line segments + quadratic corner
+/// arcs), split via De Casteljau so corner fillets are preserved up to the gap.
 fn elbowed_line_with_text_gap_to_path_points(
     all_points: &[Pt],
     gap: TextGap,
@@ -1400,8 +1362,8 @@ fn elbowed_line_with_text_gap_to_path_points(
     path_points
 }
 
-/// `pathSegmentsToPathPoints` (:981-995): M at the first segment's start,
-/// then L/Q/C per segment.
+/// Convert extracted arc-length segments into `PathCmd`s (`Move` at the first
+/// segment's start, then `Line` / `Quadratic` / `Curve` per segment).
 fn path_segments_to_path_cmds(segments: &[PathSegment]) -> Vec<PathCmd> {
     let mut result: Vec<PathCmd> = Vec::new();
     let Some(first) = segments.first() else {
@@ -1430,7 +1392,7 @@ fn path_segments_to_path_cmds(segments: &[PathSegment]) -> Vec<PathCmd> {
     result
 }
 
-/// `dashedElbowedLineToPathPoints` (:1572-1601).
+/// Walk an elbowed line (with optional rounded corners) emitting dashed sub-segments.
 fn dashed_elbowed_line_to_path_points(
     all_points: &[Pt],
     dash_pattern: &[f64],
@@ -1457,7 +1419,7 @@ fn dashed_elbowed_line_to_path_points(
     walk_cmds_to_path_cmds(walk_path_by_arc_length(&segments, &normalized))
 }
 
-/// `buildRoundedCorner` (:1872-1917).
+/// Emit a quadratic corner fillet (or straight corner line when degenerate).
 fn build_rounded_corner(prev: Pt, corner: Pt, next: Pt, radius: f64) -> Vec<PathCmd> {
     let dist_to_prev = (corner[0] - prev[0]).hypot(corner[1] - prev[1]);
     let dist_to_next = (next[0] - corner[0]).hypot(next[1] - corner[1]);
@@ -1477,7 +1439,7 @@ fn build_rounded_corner(prev: Pt, corner: Pt, next: Pt, radius: f64) -> Vec<Path
     let d2x = (next[0] - corner[0]).signum_js();
     let d2y = (next[1] - corner[1]).signum_js();
 
-    // Colinear → plain line (:1898-1903).
+    // Colinear segments emit a plain line.
     if (d1x == d2x && d1y == d2y)
         || (d1x == 0.0 && d2x == 0.0 && d1y == d2y)
         || (d1y == 0.0 && d2y == 0.0 && d1x == d2x)
@@ -1501,7 +1463,8 @@ fn build_rounded_corner(prev: Pt, corner: Pt, next: Pt, radius: f64) -> Vec<Path
     ]
 }
 
-/// `elbowedLineWithArrowsToPathPoints` (:1673-1857).
+/// Build a filled silhouette outline for an elbowed line with integrated
+/// triangle arrowheads.
 #[allow(clippy::too_many_arguments)]
 fn elbowed_line_with_arrows_to_path_points(
     points: [f64; 4],
@@ -1666,14 +1629,12 @@ fn elbowed_line_with_arrows_to_path_points(
     p
 }
 
-/// `curvedLineToPathPoints` (lineToPath.ts:1999-2001) — now a THIN DELEGATOR.
+/// Build path commands for a curved line by delegating to the elbowed builder
+/// with `CURVED_LINE_CORNER_RADIUS`.
 ///
-/// Curved lines follow the same orthogonal avoiding waypoints as elbowed
-/// lines, but with generous rounded corners so the stroke reads as a smooth
-/// flowing curve while still hugging the shape-avoiding route. We delegate to
-/// the elbowed builder with `CURVED_LINE_CORNER_RADIUS`; the rendered path is
-/// the waypoint polyline with quadratic-arc fillets at each corner (was a
-/// single cubic Bezier that could cut straight through a connected shape).
+/// Curved lines follow the same orthogonal avoiding waypoints as elbowed lines,
+/// with generous rounded quadratic-arc fillets at each corner so the stroke
+/// reads as a smooth curve while hugging the shape-avoiding route.
 #[allow(clippy::too_many_arguments)]
 fn curved_line_to_path_points(
     points: [f64; 4],
@@ -1709,10 +1670,9 @@ fn walk_cmds_to_path_cmds(cmds: Vec<WalkCmd>) -> Vec<PathCmd> {
         .collect()
 }
 
-/// M4b: serialize `PathCmd`s as PathNode-style JSON `points` (the array
-/// shape `cmds_from_node_points` parses back). Used by the blend-node
-/// expansion to feed line-conversion output through the standard path body
-/// builder, mirroring how `convertLineToPathNode` returns a PathNode.
+/// Serialize `PathCmd`s as PathNode-style JSON `points` (the array shape
+/// `cmds_from_node_points` parses back), used by blend-node expansion to feed
+/// line-conversion output through the standard path body builder.
 pub fn path_cmds_to_json_points(cmds: &[PathCmd]) -> Value {
     use moda_scene::value::json;
     Value::Array(

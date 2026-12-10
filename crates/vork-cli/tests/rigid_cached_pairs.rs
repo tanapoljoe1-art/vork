@@ -38,3 +38,9 @@ fn rigid_stages_agree_on_cached_pairs_after_row_moves() {
 fn exhaustion_counts_only_final_island_trajectories() {
     run_stages("rigid_clock_replay.py", &["clock"]);
 }
+
+#[test]
+#[ignore = "requires a supported GPU and pinned Slang"]
+fn multi_sweep_shutter_turns_land_on_committed_rotation() {
+    run_stages("rigid_shutter_turn.py", &["advance_pose"]);
+}

@@ -95,7 +95,7 @@ impl ColorFunction {
             }
             Self::Grayscale | Self::Sepia | Self::Saturate | Self::HueRotate => {
                 let (rows, fraction) = match self {
-                    Self::Grayscale => ([[0.2126, 0.7152, 0.0722]; 3], a),
+                    Self::Grayscale => ([vork_scene::v2::LUMINANCE_REC709.map(f64::from); 3], a),
                     Self::Sepia => (
                         [
                             [0.393, 0.769, 0.189],

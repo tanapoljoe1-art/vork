@@ -3,6 +3,10 @@
 
 pub mod host;
 pub mod shader_proof;
+pub mod test_heap;
+
+/// Bounds incident-edge scans per candidate and greedy joint solver colours (at most 2D-1).
+pub const MAX_RIGID_JOINTS_PER_BODY: usize = 32;
 
 /// Maximum subdivisions around one bevel arc.
 pub const MAX_BEVEL_SEGMENTS: u32 = 256;

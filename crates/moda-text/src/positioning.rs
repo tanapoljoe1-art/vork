@@ -1,40 +1,36 @@
-//! Alignment, segment positioning, list indentation and bullet metrics —
-//! ports of `utils/richtext/positioning.ts`, `utils/richtext/lists.ts` and
-//! `utils/richtext/bulletMetrics.ts`.
+//! Alignment, segment positioning, list indentation, and bullet metrics.
 
 use crate::measure::TextMeasurer;
 use crate::types::Line;
 
-/// `LIST_PADDING_LEFT_MIN_PX` (`lists.ts:16`).
+/// Minimum hanging left padding for list items (px).
 pub const LIST_PADDING_LEFT_MIN_PX: f64 = 24.0;
-/// `INDENT_PER_LEVEL_FACTOR` (`lists.ts:17`).
+/// Indentation multiplier per nested list level (in ems).
 pub const INDENT_PER_LEVEL_FACTOR: f64 = 1.5;
-/// `MARKER_BOX_FACTOR` (`lists.ts:18`).
+/// Default marker box width as a multiple of font size.
 pub const MARKER_BOX_FACTOR: f64 = 0.9;
-/// `MARKER_BOX_MAX_FACTOR` (`lists.ts:19`).
+/// Maximum marker box width as a multiple of font size.
 pub const MARKER_BOX_MAX_FACTOR: f64 = 1.0;
-/// `MARKER_GAP_MIN` (`lists.ts:20`).
+/// Minimum gap between a list marker and item text (px).
 pub const MARKER_GAP_MIN: f64 = 4.0;
-/// `MARKER_GAP_FACTOR` (`lists.ts:21`).
+/// Marker gap as a fraction of font size.
 pub const MARKER_GAP_FACTOR: f64 = 0.25;
 
-/// `BULLET_DIAMETER_TO_XHEIGHT_RATIO` (`bulletMetrics.ts:26`).
+/// Bullet diameter relative to x-height.
 pub const BULLET_DIAMETER_TO_XHEIGHT_RATIO: f64 = 0.6;
-/// `BULLET_MIN_DIAMETER_PX` (`bulletMetrics.ts:31`).
+/// Minimum bullet diameter (px).
 pub const BULLET_MIN_DIAMETER_PX: f64 = 3.0;
-/// `BULLET_VERTICAL_OFFSET_FACTOR` (`bulletMetrics.ts:40`) — the −0.1·xHeight
-/// empirical browser nudge.
+/// Vertical bullet nudge factor (`−0.1·xHeight`).
 pub const BULLET_VERTICAL_OFFSET_FACTOR: f64 = 0.1;
-/// `BULLET_HORIZONTAL_OFFSET_FACTOR` (`bulletMetrics.ts:49`) — the
-/// −0.15·diameter empirical browser nudge.
+/// Horizontal bullet nudge factor (`−0.15·diameter`).
 pub const BULLET_HORIZONTAL_OFFSET_FACTOR: f64 = 0.15;
 
-/// `XHEIGHT_TO_ASCENT_FALLBACK_RATIO` (`metricsConstants.ts:11`).
+/// Fallback x-height-to-ascent ratio when font x-height is unavailable.
 pub const XHEIGHT_TO_ASCENT_FALLBACK_RATIO: f64 = 0.52;
 
-/// `computeLineStartX` (`positioning.ts:16-48`): a justified line starts at
+/// Starting x offset of a line within `box_width`: a justified line starts at
 /// the left edge (its word spaces widen instead, [`justify_space_px`]); list
-/// paragraphs always left.
+/// paragraphs always align left.
 pub fn compute_line_start_x(
     align: &str,
     total_line_width: f64,
@@ -61,7 +57,7 @@ pub fn segment_advance<M: TextMeasurer + ?Sized>(seg: &crate::types::LineSegment
     }
 }
 
-/// `measureLineWidth` (`positioning.ts:58-64`): the line as drawn, with the composer's word spacing
+/// Measure a line's total width as drawn, including the composer's word spacing
 /// (`Line::space_px`).
 pub fn measure_line_width<M: TextMeasurer>(line: &Line, measurer: &M) -> f64 {
     let mut total = 0.0;
@@ -97,7 +93,7 @@ pub fn line_extent_px<M: TextMeasurer>(line: &Line, measurer: &M) -> f64 {
     }
 }
 
-/// `computeListIndentPx` (`lists.ts:28-31`): `Math.max(0, level|0) × 1.5em`.
+/// Compute nested list indentation: `max(0, level) × 1.5em`.
 pub fn compute_list_indent_px(level: i64, font_size_px: f64) -> f64 {
     let safe_level = level.max(0) as f64;
     safe_level * (INDENT_PER_LEVEL_FACTOR * font_size_px)
@@ -111,7 +107,8 @@ pub struct BulletMetrics {
     pub horizontal_adjustment_px: f64,
 }
 
-/// `computeBulletMetrics` (`bulletMetrics.ts:108-151`).
+/// Compute bullet diameter, vertical offset, and horizontal adjustment from
+/// font size and optional x-height/ascent metrics.
 pub fn compute_bullet_metrics(
     font_size_px: f64,
     x_height_px: Option<f64>,
@@ -144,7 +141,7 @@ pub struct MarkerMetrics {
     pub bullet_radius_px: f64,
 }
 
-/// `computeMarkerMetrics` (`lists.ts:40-63`).
+/// Compute list marker box width, gap, and bullet metrics.
 pub fn compute_marker_metrics(
     font_size_px: f64,
     x_height_px: Option<f64>,
@@ -170,9 +167,8 @@ pub struct ListIndentation {
     pub bullet_radius_px: f64,
 }
 
-/// The hanging indent of a list's items at level 0: `max(24px, 1em)` for bullets (ProseMirror padding-left
-/// parity), `max(24px, 1.5em)` for numbered items so a counter like `10.` fits before the text (E7.16; the
-/// editing surface pads `<ol>` the same, `ProseMirrorEditor.tsx`).
+/// The hanging indent of a list's items at level 0: `max(24px, 1em)` for bullets,
+/// `max(24px, 1.5em)` for numbered items so a counter like `10.` fits before the text.
 pub fn list_padding_left_px(list_kind: Option<&str>, font_size: f64) -> f64 {
     let em = if list_kind == Some("ol") {
         ORDERED_LIST_PADDING_FACTOR * font_size
@@ -182,12 +178,11 @@ pub fn list_padding_left_px(list_kind: Option<&str>, font_size: f64) -> f64 {
     LIST_PADDING_LEFT_MIN_PX.max(crate::jsnum::js_math_round(em))
 }
 
-/// `ORDERED_LIST_PADDING_FACTOR` (`lists.ts`): a numbered item's hanging indent, in ems.
+/// Hanging indent factor for ordered list items, in ems.
 pub const ORDERED_LIST_PADDING_FACTOR: f64 = 1.5;
 
-/// `computeListIndentation` (`positioning.ts:77-123`): UL **and** OL get the
-/// indent math; text starts at `indent + max(24px, round(fontSize))`
-/// (ProseMirror padding-left parity, positioning.ts:106-114).
+/// Compute list indentation for both `ul` and `ol` items; text starts at
+/// `indent + list_padding_left_px(...)`.
 pub fn compute_list_indentation(
     list_kind: Option<&str>,
     list_level: i64,
@@ -223,8 +218,7 @@ pub struct SegmentPosition {
     pub width: f64,
 }
 
-/// `computeSegmentPositions` (`positioning.ts:135-154`): pure prefix sums of
-/// measured widths.
+/// Compute segment x-positions across a line as prefix sums of measured widths.
 pub fn compute_segment_positions<M: TextMeasurer>(
     line: &Line,
     line_start_x: f64,
@@ -338,7 +332,7 @@ pub fn compute_segment_positions_justified<M: TextMeasurer + ?Sized>(
     positions
 }
 
-/// `computeBulletCenterX` (`bulletMetrics.ts:176-189`).
+/// Compute the horizontal center of a bullet disc relative to `text_start_x`.
 pub fn compute_bullet_center_x(
     text_start_x: f64,
     marker_box_width_px: f64,
@@ -355,7 +349,8 @@ pub fn compute_bullet_center_x(
     base_center_x + horizontal_adjustment_px
 }
 
-/// `advancePenYForParagraphBreak` (`utils/richtext/paragraphSpacing.ts:1-9`).
+/// Advance `pen_y` by `paragraph_spacing` between paragraphs (no-op before the
+/// first paragraph).
 pub fn advance_pen_y_for_paragraph_break(
     pen_y: f64,
     is_first_paragraph: bool,

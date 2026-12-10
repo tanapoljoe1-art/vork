@@ -2,9 +2,13 @@
 //!
 //! A module named `<library>/<module>` is imported as `import <library>.<module>;`;
 //! a material program is referenced as `"program": "<library>/<module>"`.
-pub mod simulation;
-pub mod terrain;
+pub mod builders;
+pub mod geo;
 pub mod modelling;
+pub mod sim;
+pub mod simulation;
+pub mod std_helpers;
+pub mod terrain;
 
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -32,13 +36,23 @@ pub enum ProgramImage {
     File(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputeRecipe {
+    pub name: &'static str,
+    pub scene: &'static str,
+    /// Warm during common setup (not only exhaustive setup).
+    pub common: bool,
+    /// Create explicit driver pipelines during setup, not only portable Slang artifacts.
+    pub warm_pipelines: bool,
+}
+
 pub struct Library {
     pub listed: bool,
     pub name: &'static str,
     /// `vork help <library>`.
     pub help: &'static str,
-    /// A small ordinary scene exposing the fixed compute interfaces warmed by setup.
-    pub compute_scenes: &'static [&'static str],
+    /// Small ordinary scenes exposing the fixed compute interfaces warmed by setup.
+    pub compute_scenes: &'static [ComputeRecipe],
     pub modules: &'static [Module],
     /// Data a bundled program reads through an `Image` input the author leaves
     /// unbound. It ships with the library, like the program's source.
@@ -62,23 +76,7 @@ pub struct ProgramData {
     pub read_when: Option<(&'static str, &'static str)>,
 }
 
-macro_rules! modules {
-    ($library:literal: $($module:literal $material:literal $(=> $exposure:literal)?),* $(,)? $(; $root:literal)?) => {
-        &[$(Module {
-            name: $root,
-            source: include_str!(concat!("../../../libraries/", $root, "/", $root, ".slang")),
-            material: false,
-            exposure_input: None,
-        },)? $(Module {
-            name: concat!($library, "/", $module),
-            source: include_str!(concat!("../../../libraries/", $library, "/", $module, ".slang")),
-            material: $material,
-            exposure_input: modules!(@exposure $($exposure)?),
-        }),*]
-    };
-    (@exposure $input:literal) => { Some($input) };
-    (@exposure) => { None };
-}
+include!(concat!(env!("OUT_DIR"), "/library_modules.rs"));
 
 // The tables are statics: each is in the executable once, and `LIBRARIES` points at
 // it. As consts their bytes were copied into every crate that names `LIBRARIES`
@@ -97,12 +95,7 @@ pub const LIBRARIES: &[Library] = &[
         listed: true,
         help: include_str!("../../../libraries/std/HELP.txt"),
         compute_scenes: &[],
-        modules: modules!("std":
-            "openpbr_core" false, "texture" false, "normal_filter" false, "hair" true, "hair_bsdf" false,
-            "ground" true, "soil" true, "stone" true, "terrain" true, "terrain_core" false, "terrain_scan" false,
-            "height_fog" true, "camera" true, "sky" true, "environment_image" true, "grid" false, "pnanovdb" false,
-            "color" false, "white_balance" false, "bloom" true, "procedurals" false, "vector" false,
-            "agx" true => "exposure", "agx_destination" false, "standard" true => "exposure", "view" false, "gaussian_math" false, "gaussian" true),
+        modules: modules_for("std"),
         images: &[
             ProgramData { program: "std/agx", input: "lut", image: ProgramImage::Embedded(&AGX_LUT), displays: &[], luminances: &[], instead_of: None, read_when: None },
             // The destination bakes are the default look's; the other looks are baked for sRGB only.
@@ -120,16 +113,27 @@ pub const LIBRARIES: &[Library] = &[
         listed: false,
         help: include_str!("../../../libraries/geo/HELP.txt"),
         compute_scenes: &[],
-        modules: &[], images: &[],
+        modules: modules_for("geo"), images: &[],
     },
     Library {
         name: "sim",
         listed: false,
         help: include_str!("../../../libraries/sim/HELP.txt"),
-        compute_scenes: &[include_str!("../../../libraries/sim/smoke/compute.json"),
-            RIGID_RECIPE],
-        modules: modules!("sim": "sparse/grid" false, "sparse/cut_face" false, "sparse/collider_queries" false, "smoke/grid" false, "smoke/velocity" false, "smoke/advect" false, "smoke/sources" false,
-            "smoke/forces" false, "smoke/divergence" false, "smoke/pressure" false, "smoke/project" false; "sim"), images: &[],
+        compute_scenes: &[
+            ComputeRecipe {
+                name: "smoke",
+                scene: include_str!("../../../libraries/sim/smoke/compute.json"),
+                common: false,
+                warm_pipelines: false,
+            },
+            ComputeRecipe {
+                name: "rigid",
+                scene: RIGID_RECIPE,
+                common: false,
+                warm_pipelines: true,
+            },
+        ],
+        modules: modules_for("sim"), images: &[],
     },
     // Blender node and socket compatibility for the bridge and Blender-faithful scenes.
     Library {
@@ -137,29 +141,15 @@ pub const LIBRARIES: &[Library] = &[
         listed: true,
         help: include_str!("../../../libraries/blender/HELP.txt"),
         compute_scenes: &[],
-        modules: modules!("blender":
-            "nodes" false, "volume" false, "white_balance" false,
-            "texture_coordinate" false, "color" false, "vector" false, "procedurals" false, "filmic" true => "exposure", "display_lut" false),
+        modules: modules_for("blender"),
         images: &[ProgramData { program: "blender/filmic", input: "lut", image: ProgramImage::File("libraries/blender/filmic.exr"), displays: &[], luminances: &[], instead_of: None, read_when: None }],
     },
     Library {
         name: "fluid",
         listed: true,
-        help: include_str!("../../../libraries/fluid/HELP.txt"),
+        help: include_str!("../../../libraries/sim/fluid/HELP.txt"),
         compute_scenes: &[],
-        modules: modules!("fluid": "config" false, "solver" false, "surface" false, "whitewater" false, "film" false, "particles" false, "volume" false, "reconstruction" false, "entry" false),
-        images: &[],
-    },
-    Library {
-        name: "cloth",
-        listed: true,
-        help: include_str!("../../../libraries/sim/soft/cloth-help.txt"),
-        compute_scenes: &[],
-        modules: modules!("sim/soft":
-            "solver" false, "stretch" false, "hinge" false, "body" false, "body_contacts" false,
-            "body_contact_geometry" false, "body_memberships" false, "self" false, "self_geometry" false,
-            "closest" false, "volume" false, "iso_constraint" false, "membrane" false, "triangle_pair" false,
-            "contact" false, "contact_constraint" false, "rate" false),
+        modules: modules_for("fluid"),
         images: &[],
     },
 
@@ -341,8 +331,8 @@ pub fn module_source(name: &str) -> Option<&'static str> {
 /// Resolved setup bindings from the bundled rigid solver description.
 pub const RIGID_RECIPE: &str = include_str!(concat!(env!("OUT_DIR"), "/rigid_compute.json"));
 
-/// Bindings initialized by this kernel on every simulation attempt.
-pub fn rigid_attempt_scratch(unit: &str) -> &'static [&'static str] {
+/// Bindings initialized by a bundled compute kernel on every simulation attempt.
+pub fn attempt_scratch(unit: &str) -> &'static [&'static str] {
     let unit = unit.strip_suffix("_world").unwrap_or(unit);
     include!(concat!(env!("OUT_DIR"), "/rigid_scratch.rs"))
 }
@@ -359,6 +349,7 @@ pub fn compute_program(name: &str) -> Option<&'static str> {
         ($mode:literal, $stage:literal $(, $features:literal)*) => { concat!(
             $mode,
             include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
+            include_str!("../../../libraries/sim/rigid/prescribed_motion.slang"),
             include_str!("../../../libraries/sim/rigid/pair_pose.slang"),
             $(include_str!(concat!("../../../libraries/sim/rigid/", $features)),)*
             include_str!(concat!("../../../libraries/sim/rigid/programs/", $stage, ".slang"))) };
@@ -367,27 +358,67 @@ pub fn compute_program(name: &str) -> Option<&'static str> {
         ($($stage:literal $( => $features:literal)*),+) => { match name {
             $(concat!("sim/rigid_", $stage) => return Some(pair_source!("", $stage $(, $features)*)),
               concat!("sim/rigid_", $stage, "_world") =>
-                  return Some(pair_source!("#define RIGID_WORLD_FEATURES_ONLY 1\n", $stage $(, $features)*)),)+
+                  return Some(pair_source!("#define RIGID_WORLD_FEATURES_ONLY 1\n", $stage $(, $features)*)),
+              concat!("sim/rigid_", $stage, "_compound") =>
+                  return Some(pair_source!("#define RIGID_COMPOUND 1\n", $stage $(, $features)*)),
+              concat!("sim/rigid_", $stage, "_world_compound") =>
+                  return Some(pair_source!("#define RIGID_WORLD_FEATURES_ONLY 1\n#define RIGID_COMPOUND 1\n", $stage $(, $features)*)),)+
             _ => {}
         } };
     }
-    pair_entries!("sphere_contact" => "pair_features.slang", "convex_axes" => "pair_features.slang" => "cached_pair.slang",
+    pair_entries!("sphere_contact" => "pair_features.slang" => "pair_support.slang" => "cached_pair.slang",
+        "analytic_contact" => "pair_features.slang" => "pair_support.slang" => "cached_pair.slang",
+        "convex_axes" => "pair_features.slang" => "pair_support.slang" => "cached_pair.slang",
+        "convex_axes_sat" => "pair_features.slang" => "pair_support.slang",
         "face_contact" => "pair_features.slang", "edge_contact" => "pair_features.slang",
-        "advance_limit" => "pair_features.slang" => "cached_pair.slang", "prepare_contacts" => "cached_pair.slang",
-        "solve_contacts" => "contact_impulse.slang", "dense_solve" => "contact_impulse.slang", "cache_contacts");
+        "advance_limit" => "pair_features.slang" => "pair_support.slang" => "cached_pair.slang", "prepare_contacts" => "cached_pair.slang" => "event_record.slang",
+        "solve_contacts" => "contact_impulse.slang", "dense_solve" => "contact_impulse.slang", "cache_contacts" => "event_record.slang");
     macro_rules! entry {
         ("soft", "self_count") => { concat!("#define CLOTH_COUNT_ONLY\n",
             include_str!("../../../libraries/sim/soft/programs/self_generate.slang")) };
+        ("soft", "body_count") => { concat!("#define CLOTH_COUNT_ONLY\n",
+            include_str!("../../../libraries/sim/soft/programs/body_generate.slang")) };
+        ("soft", "surface_count") => { concat!("#define CLOTH_COUNT_ONLY\n",
+            include_str!("../../../libraries/sim/soft/programs/surface_generate.slang")) };
         ("rigid", "color_pairs") => { concat!(include_str!("../../../libraries/sim/rigid/contact_colour.slang"),
             include_str!("../../../libraries/sim/rigid/programs/color_pairs.slang")) };
         ("rigid", "dense_colour") => { concat!(include_str!("../../../libraries/sim/rigid/contact_colour.slang"),
             include_str!("../../../libraries/sim/rigid/programs/dense_colour.slang")) };
+        ("rigid", "build_bounds") => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
+            include_str!("../../../libraries/sim/rigid/bounds_heap.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/build_bounds.slang")) };
+        ("rigid", "query_pairs") => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
+            include_str!("../../../libraries/sim/rigid/bounds_heap.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/query_pairs.slang")) };
+        ("rigid", "sort_bounds") => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
+            include_str!("../../../libraries/sim/rigid/bounds_heap.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/sort_bounds.slang")) };
         ("rigid", "wake_changes") => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
             include_str!("../../../libraries/sim/rigid/cached_pair.slang"),
             include_str!("../../../libraries/sim/rigid/programs/wake_changes.slang")) };
         ("rigid", $stage:tt) => { concat!(include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
             include_str!(concat!("../../../libraries/sim/rigid/programs/", $stage, ".slang"))) };
         ($module:tt, $stage:tt) => { include_str!(concat!("../../../libraries/sim/", $module, "/programs/", $stage, ".slang")) };
+    }
+    match name {
+        "sim/rigid_end_episodes" => return Some(concat!(
+            include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
+            include_str!("../../../libraries/sim/rigid/event_record.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/end_episodes.slang"))),
+        "sim/rigid_joint_load" => return Some(pair_source!("", "joint_load", "event_record.slang")),
+        "sim/rigid_islands_joints" => return Some(concat!("#define RIGID_JOINTS 1\n", entry!("rigid", "islands"))),
+        "sim/rigid_query_pairs_joints" => return Some(concat!("#define RIGID_JOINTS 1\n", entry!("rigid", "query_pairs"))),
+        "sim/rigid_query_pairs_compound" => return Some(concat!("#define RIGID_COMPOUND 1\n", entry!("rigid", "query_pairs"))),
+        "sim/rigid_query_pairs_joints_compound" => return Some(concat!("#define RIGID_JOINTS 1\n#define RIGID_COMPOUND 1\n", entry!("rigid", "query_pairs"))),
+        "sim/rigid_order_pairs_compound" => return Some(concat!("#define RIGID_COMPOUND 1\n", entry!("rigid", "order_pairs"))),
+        "sim/rigid_wake_changes_compound" => return Some(concat!("#define RIGID_COMPOUND 1\n", entry!("rigid", "wake_changes"))),
+        "sim/rigid_solve_contacts_joints" => return Some(concat!("#define RIGID_JOINTS 1\n",
+            include_str!(concat!(env!("OUT_DIR"), "/rigid_receipt.slang")),
+            include_str!("../../../libraries/sim/rigid/prescribed_motion.slang"),
+            include_str!("../../../libraries/sim/rigid/pair_pose.slang"),
+            include_str!("../../../libraries/sim/rigid/contact_impulse.slang"),
+            include_str!("../../../libraries/sim/rigid/programs/solve_contacts.slang"))),
+        _ => {}
     }
     macro_rules! entries {
         ($($module:tt => [$($stage:tt),+]),+) => { match name {
@@ -397,9 +428,9 @@ pub fn compute_program(name: &str) -> Option<&'static str> {
     }
     entries!(
         "sparse" => ["reserve_rows", "collider_clock", "collider_incoming", "collider_vertices"],
-        "soft" => ["visual","snapshot", "self_count", "self_generate", "self_refit", "self_solve", "save_tick", "start_tick", "check_tets", "finish_particles", "finish_attempt", "finish_tick", "bend", "contact", "apply_surface_contact", "surface_features", "active_contacts", "contact_patch", "assemble_contact", "refit_collider", "elastic", "predict", "publish", "reset_bend", "reset_membrane", "reset_tet", "strain", "update_velocity"],
+        "soft" => ["visual","snapshot", "self_count", "self_generate", "self_refit", "self_solve", "body_refit", "body_count", "body_generate", "surface_count", "surface_generate", "surface_solve", "apply_contacts", "save_tick", "start_tick", "check_tets", "finish_particles", "finish_attempt", "finish_tick", "bend", "contact", "active_contacts", "contact_patch", "assemble_contact", "refit_collider", "elastic", "predict", "predict_pinned", "publish", "publish_surface", "reset_bend", "reset_membrane", "reset_tet", "strain", "update_velocity"],
         "smoke" => ["advect", "combustion", "forces", "divergence", "pressure", "project"],
-        "rigid" => ["support_load", "wake_changes", "clock", "free_velocity", "sample_collider",
+        "rigid" => ["support_load", "wake_changes", "clock", "free_velocity", "glue_rigid", "sample_collider",
             "pose_shape", "advance_pose", "build_bounds", "color_pairs", "dense_colour", "islands", "kinematic_velocity",
             "order_pairs", "pair_offsets", "publish_instances", "query_pairs", "sort_bounds", "swept_bounds"]
     )
@@ -449,6 +480,20 @@ fn geometry_and_simulation_libraries_have_help() {
         assert!(!library.listed);
         assert!(library.help.starts_with(name));
     }
+}
+
+#[test]
+fn library_registry_matches_modules_manifest() {
+    let mut registered: Vec<&str> = LIBRARIES.iter().map(|library| library.name).collect();
+    registered.sort_unstable();
+    assert_eq!(registered, DECLARED_LIBRARY_NAMES);
+    assert!(module("sim").is_some());
+    assert!(module("sim/smoke/grid").is_some());
+    assert!(module("fluid/config").is_some());
+    assert_eq!(module("std/agx").and_then(|m| m.exposure_input), Some("exposure"));
+    assert_eq!(module("blender/filmic").and_then(|m| m.exposure_input), Some("exposure"));
+    assert!(module("std/hair").is_some_and(|m| m.material));
+    assert!(module("std/openpbr_core").is_some_and(|m| !m.material));
 }
 
 #[cfg(test)]

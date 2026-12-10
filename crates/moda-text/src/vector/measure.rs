@@ -1,9 +1,5 @@
-//! The vector engine's font store, measurer and glyph placement — ports of
-//! `renderers/webgpu/text/vector/vectorLayout.ts` (createVectorMeasurer,
-//! VectorGlyphShaper, normalizeTextForShaping, styleToVariant),
-//! `renderers/webgpu/text/vector/glyphPlacement.ts` (Phase 3: ShapedGlyph,
-//! shapeWithKerning, placeGlyphs / measureGlyphRun) and the store side of
-//! `VectorFontCache.ts`.
+//! The vector engine's font store, measurer, shaping dispatch, and glyph
+//! placement.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -23,8 +19,9 @@ use crate::vector::hb::{shape_canvas2d_hb, shape_vector_hb, HbFace};
 use crate::vector::otjs::{OtjsFont, ShapeError};
 use crate::vector::varfont::{variation_axes, AxisInfo, Variation};
 
-/// `styleToVariant` (vectorLayout.ts:41-47): `parseInt(fontWeight, 10) || 400`
-/// — NOTE no 'bold' handling (unlike `styleToFontKey`); 'bold' → NaN → 400.
+/// Extract `(family, numeric_weight, style)` from an [`InlineStyle`]:
+/// `parse_int(font_weight) || 400` (non-numeric values like `"bold"` default
+/// to `400`, unlike `style_to_font_key`).
 pub fn style_to_variant(style: &InlineStyle) -> (String, i64, &'static str) {
     let weight = crate::jsnum::js_parse_int(&style.font_weight)
         .filter(|w| *w != 0)
@@ -37,7 +34,7 @@ pub fn style_to_variant(style: &InlineStyle) -> (String, i64, &'static str) {
     (style.font_family.clone(), weight, st)
 }
 
-/// `styleFontKey` (vectorLayout.ts:50-53).
+/// Format an [`InlineStyle`]'s variant key as `"{family}|{weight}|{style}"`.
 pub fn style_font_key(style: &InlineStyle) -> String {
     let (family, weight, st) = style_to_variant(style);
     format!("{family}|{weight}|{st}")
@@ -75,15 +72,14 @@ impl<'a> Instance<'a> {
     }
 }
 
-/// Width fallback ratio for unresolved fonts (vectorLayout.ts:86).
+/// Width fallback ratio (fraction of font size) for unresolved fonts.
 const MISSING_FONT_ADVANCE_RATIO: f64 = 0.5;
 
-/// The vendored-TTF font store — the oracle-lane mirror of `VectorFontCache`
-/// and `createVectorFontHost` (tools/oracle/dump-linebox.mjs): resolve a
-/// variant through the catalog's EXACT-match `getVariantTtfPath`, read the
-/// vendored bytes, parse. A catalog TTF that is NOT vendored panics (the JS
-/// dump's `VendorGapError` — never a silent fallback); a TTF that fails to
-/// parse mirrors `VectorFontCache.failed` (font unavailable → fallback).
+/// Font store for vector text: resolves a variant via exact catalog lookup
+/// (`get_variant_ttf_path`), reads font bytes, and caches parsed `OtjsFont` /
+/// `HbFace` entries. When `lenient_vendor_gaps` is false, a missing catalog
+/// TTF panics; a TTF that fails to parse is cached as unavailable so callers
+/// fall back cleanly.
 pub struct VectorFontStore {
     pub(crate) authored_fonts: Option<Arc<crate::authored_fonts::AuthoredFonts>>,
     pub(crate) vfs_lease: Option<Arc<crate::host::VfsLease>>,
@@ -97,10 +93,9 @@ pub struct VectorFontStore {
     /// font (named instances and optical sizes are separate cache entries over
     /// one buffer).
     bytes: RefCell<HashMap<String, (Arc<Vec<u8>>, Rc<Vec<AxisInfo>>)>>,
-    /// Track C: vendor-gap policy. The ORACLE store panics on a catalog TTF
-    /// that is not vendored (drift must scream); the ENGINE store is lenient
-    /// — a missing vendored TTF behaves like the browser's not-yet-loaded
-    /// font (None → per-node MSDF fallback, `font-unavailable` class).
+    /// Missing-font policy: strict mode panics on a catalog TTF that cannot be
+    /// found on disk; lenient mode treats a missing TTF as unavailable
+    /// (`None` → per-node fallback).
     lenient_vendor_gaps: bool,
     /// The last variant [`Self::load_variant`] resolved, by its exact arguments. The vector lane asks for one variant
     /// thousands of times in a row (each shaping, measure and metrics call of every word), and its answer is a
@@ -124,22 +119,20 @@ struct LastVariant {
     entry: Rc<StoreEntry>,
 }
 
-/// One parsed font plus everything the Phase 2 lane needs from the same
-/// vendored bytes: the raw binary (HB faces shape from it — the mirror of
-/// `harfbuzzShaper.ts::registerShapingFontData`) and the lazily-built
-/// rustybuzz face (`getHbFont`'s WeakMap cache; `Some(None)` = creation
-/// failed once, don't retry — callers fall back to the opentype path).
+/// One parsed font plus everything HarfBuzz shaping needs from the same bytes:
+/// the raw binary and the lazily-built `rustybuzz` face (`Some(None)` means
+/// creation failed once so callers fall back to the opentype path without
+/// retrying).
 struct StoreEntry {
     font: Rc<OtjsFont>,
     bytes: Arc<Vec<u8>>,
     /// The instance coordinates `font` was parsed at (the HB face must match).
     variations: Vec<Variation>,
     hb: RefCell<Option<Option<Rc<HbFace>>>>,
-    /// Per-font opentype.js shaping-capability memo (the
-    /// mirror of `fontShapingCapability.ts`): `Some(true)` = route this font's
-    /// runs through rustybuzz, either because the otjs walk cannot shape it at
-    /// all (type-7-GSUB class) OR because it carries a REQUIRED GSUB feature the
-    /// otjs walk never applies (`rvrn`/`rclt`) but HarfBuzz/browsers always do.
+    /// Per-font shaping-capability memo: `Some(true)` routes this font's runs
+    /// through rustybuzz, either because the otjs walk cannot shape it at all
+    /// (e.g. type-7 GSUB extension lookups) or because it carries a required
+    /// GSUB feature the otjs walk skips (`rvrn`/`rclt`) that HarfBuzz applies.
     needs_hb: Cell<Option<bool>>,
     /// The GSUB feature tags the font declares, read once on first ask
     /// (synthesized small caps, `crate::small_caps`).
@@ -289,9 +282,8 @@ pub fn manifest_files(manifest: &Value) -> HashMap<String, String> {
     files
 }
 
-/// The capability probe text (mirror of `OPENTYPE_SHAPING_PROBE_TEXT`): a
-/// Latin word exercising the latn 'liga' lookup walk, where opentype.js
-/// throws for unsupported lookup formats regardless of text content.
+/// Capability probe text: a Latin word exercising the `latn` `'liga'` lookup
+/// walk, which fails for unsupported lookup formats regardless of text content.
 const OPENTYPE_SHAPING_PROBE_TEXT: &str = "ffi";
 
 impl StoreEntry {
@@ -314,10 +306,9 @@ impl StoreEntry {
         created
     }
 
-    /// One-shot probe, memoized per parsed font (`fontNeedsHarfBuzz`). Routes a
-    /// font through rustybuzz when the otjs walk throws OR when the font carries
-    /// a required GSUB feature the otjs walk skips (`rvrn`/`rclt`) — see
-    /// `fontShapingCapability.ts`.
+    /// One-shot probe, memoized per parsed font. Routes a font through
+    /// rustybuzz when the otjs walk fails or when the font carries a required
+    /// GSUB feature the otjs walk skips (`rvrn`/`rclt`).
     fn needs_harfbuzz(&self) -> bool {
         if let Some(cached) = self.needs_hb.get() {
             return cached;
@@ -450,10 +441,9 @@ impl VectorFontStore {
                  but not vendored — re-run fetch-fonts.mjs --vector-fallbacks"
             );
         };
-        // VFS-first (wasm-editor): the in-memory overlay the TextHost loads
-        // from is consulted before std::fs, so the vector store reads the same
-        // browser-fetched bytes. Native behavior is unchanged when no overlay
-        // is installed (`read_file_bytes` falls through to std::fs).
+        // VFS-first: the in-memory overlay `TextHost` installs is consulted
+        // before `std::fs`. Native behavior is unchanged when no overlay is
+        // installed (`read_file_bytes` falls through to `std::fs`).
         let bytes = if let Some(authored) = self.authored_fonts.as_ref().and_then(|fonts| fonts.standalone_bytes(url)) {
             authored?
         } else {
@@ -591,9 +581,9 @@ impl VectorFontStore {
         parsed
     }
 
-    /// `VectorFontCache.getFontForVariant` (VectorFontCache.ts:65-67) in a
-    /// settled frame (loads are synchronous here). `size_px` is the run's font
-    /// size, which picks a variable font's optical size (see `load_variant`).
+    /// Load (or fetch from cache) the parsed [`OtjsFont`] for a catalog
+    /// variant. `inst` carries the run's font size (for automatic optical size)
+    /// and explicit variation coordinates.
     pub fn font_for_variant<'v>(
         &self,
         catalog: &Catalog,
@@ -636,10 +626,9 @@ impl VectorFontStore {
             .unwrap_or(false)
     }
 
-    /// Phase 2 (Q-122): the rustybuzz face over the SAME vendored bytes the
-    /// otjs parse used — the hybrid arm's `Canvas2dParity` ls==0 shaper.
-    /// `None` (no TTF, parse failed, or face creation failed) sends callers
-    /// down the opentype path, mirroring `shapeWithHarfBuzz`'s null returns.
+    /// Return the lazily-built `rustybuzz` face over the same font bytes the
+    /// otjs parse used. `None` (no TTF, parse failed, or face creation failed)
+    /// sends callers down the opentype path.
     pub fn hb_face_for_variant<'v>(
         &self,
         catalog: &Catalog,
@@ -653,12 +642,10 @@ impl VectorFontStore {
             .hb_face()
     }
 
-    /// True when the VECTOR lane must reroute this font's
-    /// runs through rustybuzz — either the otjs walk cannot shape it (type-7
-    /// GSUB class) or it carries a required GSUB feature the otjs walk skips
-    /// (`rvrn`/`rclt`). Mirror of `fontNeedsHarfBuzz` (probe memoized per parsed
-    /// font). An unresolved / unloaded variant reports false (the caller's font
-    /// lookup already handled that case).
+    /// True when the vector lane must reroute this font's runs through
+    /// rustybuzz — either the otjs walk cannot shape it (e.g. type-7 GSUB) or
+    /// it carries a required GSUB feature the otjs walk skips (`rvrn`/`rclt`).
+    /// An unresolved or unloaded variant reports false.
     pub fn font_needs_harfbuzz<'v>(
         &self,
         catalog: &Catalog,
@@ -706,7 +693,7 @@ impl VectorFontStore {
         }
     }
 
-    /// `VectorFontCache.getMetricsForVariant` (VectorFontCache.ts:73-75).
+    /// Return parsed baseline [`TtfMetrics`] for a catalog variant.
     pub fn metrics_for_variant<'v>(
         &self,
         catalog: &Catalog,
@@ -772,10 +759,8 @@ fn instance_key(url: &str, coords: &[Variation]) -> String {
     key
 }
 
-/// `normalizeTextForShaping` (vectorLayout.ts:69-81): tabs → space; other
-/// whitespace the font can't map → space; non-whitespace never substituted.
-/// The two identical branches are kept separate on purpose — they mirror the
-/// TS conditions line-for-line.
+/// Normalize text for shaping: tabs become ASCII spaces; other whitespace the
+/// font cannot map becomes ASCII space; non-whitespace is never substituted.
 #[allow(clippy::if_same_then_else)]
 pub fn normalize_text_for_shaping(font: &OtjsFont, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -791,10 +776,10 @@ pub fn normalize_text_for_shaping(font: &OtjsFont, text: &str) -> String {
     out
 }
 
-/// `ShapedGlyph` (glyphPlacement.ts:13-28, Phase 3) — one shaped glyph ready
-/// for placement, in font units. `x_offset`/`y_offset` are 0 on the opentype.js
-/// path (no GPOS). `cluster` is NOT the glyph ordinal — it is the source
-/// CODE-POINT index, uniform across all shaping paths (see the field doc below);
+/// One shaped glyph ready for placement, in font units. `x_offset`/`y_offset`
+/// are 0 on the opentype path (no GPOS). `cluster` is NOT the glyph ordinal —
+/// it is the source code-point index, uniform across all shaping paths (see the
+/// field doc below);
 /// the per-glyph KineticText transform is addressed by it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShapedGlyph {
@@ -807,8 +792,8 @@ pub struct ShapedGlyph {
     pub x_offset: f64,
     /// Offset from the baseline in font units, y-up (HarfBuzz GPOS; 0 here).
     pub y_offset: f64,
-    /// Source CODE-POINT index of this glyph in its run text — letter spacing
-    /// applies once per cluster (glyphPlacement.ts:23-27), and KineticText maps
+    /// Source code-point index of this glyph in its run text — letter spacing
+    /// applies once per cluster, and KineticText maps
     /// `unitTransforms[cluster]`. On the otjs path it is the source
     /// code point (a ligature survivor keeps its FIRST component's index, the
     /// rest deleted); the GSUB-free degraded path emits one glyph per code point
@@ -818,10 +803,8 @@ pub struct ShapedGlyph {
     pub cluster: usize,
 }
 
-/// `shapeWithKerning` (glyphPlacement.ts:43-51): wrap opentype-shaped glyph
-/// ids as `ShapedGlyph`s, folding each pair's kerning into the leading
-/// glyph's advance — pen positions identical to the historical
-/// kern-before-glyph walk.
+/// Wrap opentype-shaped glyph ids as [`ShapedGlyph`]s, folding each pair's
+/// kerning into the leading glyph's advance.
 pub fn shape_with_kerning(font: &OtjsFont, gids: &[u32]) -> Result<Vec<ShapedGlyph>, ShapeError> {
     // One glyph per code point (no GSUB substitution), so the source cluster IS
     // the glyph index — used by the GSUB-free degraded path.
@@ -858,10 +841,9 @@ pub fn shape_with_kerning_clustered(
     Ok(shaped)
 }
 
-/// `VectorGlyphShaper.shape` (vectorLayout.ts:115-135) minus the cache:
-/// normalize + `stringToGlyphs` + `shapeWithKerning`. The production
-/// dispatcher's complex-script / RTL HarfBuzz branch is deliberately absent
-/// — complex text that would diverge is unreachable (coverage fallback) or
+/// Shape a run through the opentype path: normalize, `string_to_glyphs`, and
+/// `shape_with_kerning`. Complex-script / RTL runs route to the Degraded tier
+/// upstream rather than here.
 /// errors loudly (otjs.rs Arabic guard, Q-118). The FONT-capability HarfBuzz
 /// branch lives in [`shape_vector`], which is the vector
 /// lane's entry point; this bare otjs walk also serves the hybrid lane's
@@ -903,10 +885,9 @@ enum VectorShapeRoute {
     Degraded,
 }
 
-/// The VECTOR lane's shaping dispatch — the mirror of
-/// `VectorGlyphShaper.shape`'s font-capability branch. Fonts the otjs walk
-/// cannot shape (per-font probe memo: Lato's type-7 GSUB extension lookups)
-/// route through rustybuzz against the same vendored bytes. When such a font
+/// The vector lane's shaping dispatch: fonts the otjs walk cannot shape
+/// (per-font probe memo, e.g. Lato's type-7 GSUB extension lookups) route
+/// through rustybuzz against the same font bytes. When such a font
 /// has NO usable HarfBuzz face (face creation failed), the run falls to the
 /// GSUB-free degraded codepoint backstop ([`shape_degraded`]) instead of
 /// re-throwing the opentype `UnsupportedLookup` every frame: the node keeps
@@ -1002,28 +983,15 @@ pub fn shape_segment<'v>(
     Ok(shaped)
 }
 
-/// Q-121 (FIX r3): the Canvas2D pipeline's letter-spacing lane. When
-/// `letterSpacing != 0` the browser's fallback raster draws PER CHARACTER
-/// (`drawTextWithLetterSpacing`, utils/canvas/text.ts:26-28 — one `fillText`
-/// per grapheme advanced by `measureText(char).width + letterSpacing`) and
-/// measures the same way (`measureTextWithLetterSpacing`,
-/// utils/richtext/measurement.ts:197-213 — per-char widths + spacing BETWEEN
-/// chars only). Per-char shaping means NO kerning, NO cross-character GSUB
-/// (liga/calt can never see a context) — so this lane maps each code point
-/// straight through cmap and uses bare hmtx advances. One cluster per code
-/// point; combining sequences therefore over-segment relative to the
-/// browser's grapheme segmenter (recorded deviation, quirk Q-121).
-/// ELIGIBILITY mirrors the browser vector engine's shaping dispatch: the
-/// [`shape_vector`] walk runs first and its errors (Q-118 Arabic guard,
-/// malformed tables) still decline the node to the Degraded tier exactly
-/// like `VectorParity` — a node the browser's vector engine cannot shape
-/// must not become vector-eligible just because the hybrid arm would place
-/// it per-char (FIX r3 round-2 finding: bypassing the guard re-routed Arabic
-/// canvases to ISOLATED forms, aad05362 −0.009..−0.024 vs msdf). Now
-/// the browser dispatch reroutes otjs-incompatible fonts (Lato's
-/// type-7 liga lookups) through HarfBuzz instead of throwing, so the probe
-/// here does too — letter-spaced Lato nodes are now vector-eligible on the
-/// hybrid arm, matching the regenerated oracle.
+/// Per-character unkerned shaping for `Canvas2dParity` when
+/// `letter_spacing != 0`: maps each code point straight through `cmap` with
+/// bare `hmtx` advances (no kerning, no cross-character GSUB), one cluster per
+/// code point.
+///
+/// Eligibility runs [`shape_vector`] first so its errors (Arabic guard,
+/// malformed tables) still decline the node to the Degraded tier just like
+/// `VectorParity`; fonts that require HarfBuzz (e.g. Lato's type-7 `liga`
+/// lookups) pass through the HarfBuzz probe instead of failing.
 #[allow(clippy::too_many_arguments)]
 pub fn shape_canvas2d_letter_spacing<'v>(
     store: &VectorFontStore,
@@ -1053,10 +1021,9 @@ pub fn shape_canvas2d_letter_spacing<'v>(
         .collect())
 }
 
-/// `placeGlyphs` (glyphPlacement.ts:74-91, Phase 3): pen walk over pre-shaped
-/// glyphs — `visit` gets each glyph's placed x origin (pen + shaping
-/// x-offset) and y-up baseline offset in px; pen advances by
-/// `xAdvance·scale`, plus letter spacing after every CLUSTER including the
+/// Pen walk over pre-shaped glyphs: `visit` receives each glyph's placed x
+/// origin (pen + shaping x-offset) and y-up baseline offset in px; pen advances
+/// by `x_advance · scale`, plus letter spacing after every cluster including the
 /// last (per-glyph on the opentype path, Q-106). Returns the final pen x.
 pub fn place_glyphs<F: FnMut(u32, f64, f64, usize)>(
     font: &OtjsFont,
@@ -1066,7 +1033,7 @@ pub fn place_glyphs<F: FnMut(u32, f64, f64, usize)>(
     mut visit: F,
     letter_spacing_px: f64,
 ) -> f64 {
-    // `fontSizePx / (font.unitsPerEm || 1000)` (glyphPlacement.ts:82)
+    // Scale = font_size_px / (units_per_em || 1000).
     let upm = if font.units_per_em != 0 {
         font.units_per_em as f64
     } else {
@@ -1084,15 +1051,7 @@ pub fn place_glyphs<F: FnMut(u32, f64, f64, usize)>(
     pen_x
 }
 
-/// `measureGlyphRun` (glyphPlacement.ts:99-101).
-///
-/// MIRRORED IN PYTHON: `backend/app/services/pptx/font_metrics.py` reimplements
-/// this accumulation (and `place_glyphs` above) so the PDF importer can size a
-/// text box to the width this lane will draw. It is pinned to constants captured
-/// FROM here, so it cannot notice this file changing underneath it -- if you
-/// alter how advances, kerning, ligatures or letter spacing accumulate, that
-/// module and `backend/app/services/pptx/tests/test_font_metrics.py` need the
-/// same change and a re-capture.
+/// Measure the total advance width of a pre-shaped glyph run (via [`place_glyphs`]).
 pub fn measure_glyph_run(
     font: &OtjsFont,
     shaped: &[ShapedGlyph],
@@ -1109,10 +1068,9 @@ pub fn measure_glyph_run(
     )
 }
 
-/// Q-121: `measureTextWithLetterSpacing` (utils/richtext/measurement.ts:
-/// 197-213) — per-char widths with letter spacing BETWEEN clusters only
-/// (`if (i < chars.length - 1) width += letterSpacing`), no trailing term.
-/// The vector engine's `measureGlyphRun` adds spacing after EVERY cluster
+/// Per-character widths with letter spacing between clusters only (no trailing
+/// spacing term), used by `Canvas2dParity`. The vector engine's
+/// [`measure_glyph_run`] adds spacing after every cluster instead.
 /// including the last; the Canvas2D pipeline does not — a one-`ls` per-run
 /// difference that compounds at every word gap (word + trailing-ls + space
 /// + trailing-ls vs word + space).
@@ -1130,22 +1088,16 @@ pub fn measure_glyph_run_canvas2d(
     }
 }
 
-/// `createVectorMeasurer` (vectorLayout.ts:146-181) behind the shared
-/// `TextMeasurer` trait. The JS measurer can THROW (opentype.js shaping on a
-/// font the capability probe missed, malformed tables) and
-/// `renderWithVector`'s catch turns that into a whole-node MSDF fallback;
-/// the trait returns plain f64, so the
-/// first error is recorded as poison (and 0 returned) for the caller to
-/// surface — the call order matches JS, so the poisoned error is the same
-/// error JS would have thrown first.
+/// Vector text width measurer implementing [`TextMeasurer`]. Because the trait
+/// returns a plain `f64`, the first shaping error is recorded in `poison` (and
+/// `0.0` returned) so callers can detect it and fall back cleanly.
 pub struct VectorMeasurer<'a> {
     pub store: &'a VectorFontStore,
     pub catalog: &'a Catalog,
     pub poison: RefCell<Option<ShapeError>>,
-    /// Q-121: under `Canvas2dParity` (the hybrid arm) letter-spaced text
-    /// measures with the Canvas2D pipeline's semantics (per-char unkerned,
-    /// spacing between clusters only); `VectorParity` keeps the browser
-    /// vector engine's `measureGlyphRun` byte-exact.
+    /// Under `Canvas2dParity`, letter-spaced text measures per-char unkerned
+    /// with spacing between clusters only; `VectorParity` uses
+    /// [`measure_glyph_run`].
     pub placement: crate::vector::ops::VectorPlacement,
 }
 
@@ -1197,8 +1149,8 @@ impl TextMeasurer for VectorMeasurer<'_> {
         if text.is_empty() {
             return 0.0;
         }
-        // Emoji placeholders (`runs::EMOJI_PLACEHOLDER`) take 1 em + letter spacing each,
-        // the rest shapes as text (vectorLayout.ts `makeVectorMeasurer`).
+        // Emoji placeholders (`runs::EMOJI_PLACEHOLDER`) take 1 em + letter spacing each;
+        // the rest shapes as text.
         if text.contains(crate::runs::EMOJI_PLACEHOLDER) {
             let mut width = 0.0;
             for (i, chunk) in text.split(crate::runs::EMOJI_PLACEHOLDER).enumerate() {
@@ -1215,7 +1167,7 @@ impl TextMeasurer for VectorMeasurer<'_> {
             self.store
                 .font_for_variant(self.catalog, &family, weight, st, Instance::of(style))
         else {
-            // vectorLayout.ts:149-154 — count code points (for..of)
+            // Count Unicode scalar values for the missing-font width fallback.
             let count = text.chars().count() as f64;
             return count * (style.font_size * MISSING_FONT_ADVANCE_RATIO + letter_spacing);
         };
@@ -1286,11 +1238,8 @@ impl TextMeasurer for VectorMeasurer<'_> {
             }
         }
         // Q-122 (Phase 2): ls==0 runs on the hybrid arm measure with the
-        // Canvas2D pipeline's HarfBuzz semantics (`measureText` — kerning
-        // through extension lookups + default GSUB). No otjs shape gate on
-        // this lane: eligibility is HB's, exactly like the golden's engine.
-        // A missing HB face falls through to the opentype path (the browser
-        // shaper's null fallback, harfbuzzShaper.ts:163-165).
+        // Canvas2D HarfBuzz semantics (kerning through extension lookups +
+        // default GSUB). A missing HB face falls through to the opentype path.
         if canvas2d && letter_spacing == 0.0 {
             if let Some(hb) = self.store.hb_face_for_variant(
                 self.catalog,

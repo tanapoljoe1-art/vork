@@ -1,13 +1,7 @@
-//! Vector-engine node ops — the plan side of `--text-engine vector`.
-//!
-//! Rust mirror of the browser's vector text draw orchestration:
-//! `WebGPUTextSystem.renderWithVector` (WebGPUTextSystem.ts:633-762) →
-//! `VectorTextRenderer.drawRuns` → `buildLayout`/`walkLines` →
-//! `drawRunsAnalytic` (VectorTextRenderer.ts:352-658) with the Phase-1
-//! stroke/shadow effect passes (`vectorTextEffects.ts`). Output is a flat,
-//! ordered op stream (`VectorNodeOps`) the engine draws verbatim — draw
-//! order == blend order, one shared node depth, exactly like the MSDF lane's
-//! `TextNodeOps`.
+//! Vector-engine node ops: layout, analytic curve extraction, and effect pass
+//! planning (drop shadow, glow, echo, extrude, stroke). Output is a flat,
+//! ordered op stream (`VectorNodeOps`) drawn verbatim — draw order equals blend
+//! order with one shared node depth.
 //!
 //! Only the ANALYTIC fill is ported (`?text=vector`, the engine the flag
 //! ships). The tess A/B baseline (`?text=vector-tess`) is not a CLI mode; its
@@ -48,17 +42,17 @@ use crate::vector::node_layout::{
 use crate::vector::otjs::ShapeError;
 
 /// Manifest-pinned constants (`vector_text` section).
-/// `ANALYTIC_AA_PAD_DEVICE_PX` (VectorTextRenderer.ts:155).
+/// Analytic anti-aliasing quad padding in device pixels.
 pub const ANALYTIC_AA_PAD_DEVICE_PX: f64 = 2.0;
-/// `EFFECT_PAD_MAX_EM` (vectorTextEffects.ts:271).
+/// Maximum effect padding in ems.
 pub const EFFECT_PAD_MAX_EM: f64 = 4.0;
-/// `DEFAULT_EXTRUDE_ANGLE_DEG` (vectorTextEffects.ts:43).
+/// Default extrude sweep angle in degrees (y-down local space).
 pub const DEFAULT_EXTRUDE_ANGLE_DEG: f64 = 45.0;
-/// `ECHO_COUNT_MAX` (core/scene/nodeEffects.ts:22).
+/// Maximum number of echo copies.
 pub const ECHO_COUNT_MAX: f64 = 50.0;
-/// `ECHO_SCALE_MAX` (vectorTextEffects.ts:117).
+/// Maximum cumulative scale for echo copies.
 pub const ECHO_SCALE_MAX: f64 = 16.0;
-/// `BULLET_DISC_SEGMENTS` (VectorTextRenderer.ts:165).
+/// Number of segments used to triangulate a bullet disc.
 const BULLET_DISC_SEGMENTS: u32 = 16;
 
 /// Resolved per-glyph transform (KineticText). Geometry-INDEPENDENT:
@@ -102,8 +96,7 @@ impl GlyphXform {
 
     /// Resolve a `GlyphTransform` (offsetX/offsetY/scale/rotation/opacity) into the
     /// stored center-independent form. Rotation is degrees, scale uniform; both
-    /// pivot about the glyph center (applied in the shader). Mirrors the TS
-    /// `GlyphTransform` field semantics (core/scene/nodes.ts).
+    /// pivot about the glyph center (applied in the shader).
     pub fn resolve(
         offset_x: f64,
         offset_y: f64,
@@ -363,9 +356,8 @@ pub struct VectorOp {
     pub pipeline: VectorOpPipeline,
     /// DrawUniforms.color (straight rgba).
     pub color: [f32; 4],
-    /// params.y — node opacity. Drop shadow: its opacity REPLACES it;
-    /// structured effects MULTIPLY it (`writeDrawUniforms`,
-    /// VectorTextRenderer.ts:1320 — may exceed 1 for glow intensity).
+    /// `params.y` — node opacity. Drop shadow replaces it; structured effects
+    /// multiply it (may exceed 1 for glow intensity).
     pub opacity: f32,
     /// params.z — blur px, LOCAL canvas px (shadow / glow passes).
     pub blur_px: f32,
@@ -373,8 +365,7 @@ pub struct VectorOp {
     /// differs from MSDF's screen-px widths (quirk ledger).
     pub stroke_px: f32,
     /// Glow only (`Analytic` pipeline): render through the additive
-    /// (emitted-light) blend variant — `createVectorAnalyticAdditivePipeline`
-    /// (vectorTextShaders.ts:886-906, TEXT_ADDITIVE_BLEND :92-95).
+    /// (emitted-light) blend variant.
     pub additive: bool,
     /// Tess: flat `[x0,y0, x1,y1, ...]` triangle list.
     pub tris: std::sync::Arc<Vec<f32>>,
@@ -490,10 +481,9 @@ pub const EMOJI_CELL_ASCENT_EM: f64 = 1.0;
 #[allow(clippy::large_enum_variant)] // mirrors ops::TextEngineDecision
 pub enum VectorEngineDecision {
     Vector(VectorNodeOps),
-    /// The browser would not draw this node through the vector path —
-    /// `selectTextEngine` chose another engine, run resolution failed, or
-    /// the vector path threw (`renderWithVector`'s catch → `renderWithMsdf`).
-    /// The caller re-plans through the MSDF lane.
+    /// This node cannot be drawn through the vector path — engine selection
+    /// chose another engine, run resolution failed, or shaping/extraction
+    /// errored. The caller falls back to the Degraded lane.
     Fallback {
         reason: String,
         /// A LOW-CARDINALITY class for the decline, safe to group and
@@ -513,7 +503,7 @@ pub enum VectorEngineDecision {
     },
 }
 
-/// `colorKey` (VectorTextRenderer.ts:1259-1261): toFixed(4) bucket key.
+/// 4-decimal RGBA bucket key for grouping draws by color.
 fn color_key(c: [f32; 4]) -> String {
     format!("{:.4},{:.4},{:.4},{:.4}", c[0], c[1], c[2], c[3])
 }
@@ -530,8 +520,7 @@ fn css_rgba_or_black(css: &str) -> [f32; 4] {
     [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32]
 }
 
-/// `appendIndexedTrianglesXY` (vectorLayout.ts:128-139): de-index 4-float
-/// `[x, y, u, v]` vertices into a flat xy triangle list.
+/// De-index 4-float `[x, y, u, v]` vertices into a flat xy triangle list.
 fn append_indexed_triangles_xy(
     out: &mut Vec<f32>,
     verts: &[f32],
@@ -555,7 +544,7 @@ fn map_xy_into_column(verts: &mut [f32], column: &crate::vertical::ColumnFrame) 
     }
 }
 
-/// `translateTriangles` (VectorTextRenderer.ts:1274-1281).
+/// Translate every `(x, y)` vertex in a flat triangle list by `(dx, dy)`.
 fn translate_triangles(tris: &[f32], dx: f32, dy: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(tris.len());
     let mut i = 0;
@@ -569,8 +558,8 @@ fn translate_triangles(tris: &[f32], dx: f32, dy: f32) -> Vec<f32> {
 
 /// The ordered draws of one kind (glyph records, or a primitive's triangles), each with its colour.
 ///
-/// A range that names no paint goes to its colour's bucket, in the order colours first come (JS Map iteration
-/// order). A range that names a paint is drawn where it comes: it joins the entry before it when that entry names
+/// A range that names no paint goes to its colour's bucket, in the order colours first appear.
+/// A range that names a paint is drawn where it comes: it joins the entry before it when that entry names
 /// the same paint with the same colour, and never an earlier one, so ranges draw in text order however their paints
 /// and colours repeat, and no entry is searched for.
 struct Buckets<T> {
@@ -619,7 +608,7 @@ impl<T> Buckets<T> {
     }
 }
 
-/// Pass kind — `VectorTextEffectPass.kind` (vectorTextEffects.ts:82).
+/// Kind of text effect render pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EffectPassKind {
     Shadow,
@@ -629,9 +618,8 @@ enum EffectPassKind {
     Extrude,
 }
 
-/// `VectorTextEffectPass` (vectorTextEffects.ts:81-103): one effect render
-/// pass over the node's placed glyph instances (or, for extrude, its wall
-/// geometry).
+/// One resolved effect render pass over the node's placed glyph instances
+/// (or, for extrude, its wall geometry).
 struct EffectPass {
     kind: EffectPassKind,
     color: [f32; 4],
@@ -674,12 +662,12 @@ impl EffectPass {
     }
 }
 
-/// `clamp01` (vectorTextEffects.ts:105-107).
+/// Clamp `value` to `[0.0, 1.0]`.
 fn clamp01(value: f64) -> f64 {
     value.clamp(0.0, 1.0)
 }
 
-/// `lerpRgba` (vectorTextEffects.ts:109-111).
+/// Linearly interpolate two RGBA colors by `t`.
 fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
     let t = t as f32;
     [
@@ -690,14 +678,13 @@ fn lerp_rgba(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
     ]
 }
 
-/// `Number.isFinite(x ?? d)` over an `Option<f64>` (JS `undefined ?? d`).
+/// Unwrap `v` with `default` and return `Some` iff the result is finite.
 fn finite_or(v: Option<f64>, default: f64) -> Option<f64> {
     let x = v.unwrap_or(default);
     x.is_finite().then_some(x)
 }
 
-/// `appendEchoPasses` (vectorTextEffects.ts:126-160): expand one echo effect
-/// into its per-copy passes, FARTHEST COPY FIRST.
+/// Expand one echo effect into its per-copy passes, farthest copy first.
 fn append_echo_passes(
     count: Option<f64>,
     offset_x: f64,
@@ -720,16 +707,15 @@ fn append_echo_passes(
     let color_start_rgba = css_color_to_normalized_rgba(color_start.unwrap_or("#000000"))
         .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32])
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    // `effect.colorEnd ? (parse ?? colorStart) : colorStart` — empty string
-    // is falsy in JS.
+    // Empty or unparseable `color_end` falls back to `color_start_rgba`.
     let color_end_rgba = match color_end.filter(|s| !s.is_empty()) {
         Some(s) => css_color_to_normalized_rgba(s)
             .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32])
             .unwrap_or(color_start_rgba),
         None => color_start_rgba,
     };
-    // Non-finite steps fall back to 1; scaleStep floors at 0, opacityStep
-    // clamps to [0,1] (vectorTextEffects.ts:140-141).
+    // Non-finite steps fall back to 1; scale_step floors at 0, opacity_step
+    // clamps to [0, 1].
     let scale_step = finite_or(scale_step, 1.0)
         .map(|s| s.max(0.0))
         .unwrap_or(1.0);
@@ -741,7 +727,7 @@ fn append_echo_passes(
         } else {
             0.0
         };
-        // Cumulative-scale floor/cap (vectorTextEffects.ts:145-147).
+        // Cumulative-scale floor and cap.
         let scale = scale_step.powi(k as i32).clamp(1e-3, ECHO_SCALE_MAX);
         passes.push(EffectPass {
             pen_offset_x: offset_x * k as f64,
@@ -757,11 +743,10 @@ fn append_echo_passes(
     }
 }
 
-/// The effect passes of the text effect list, back to front (the `for effect
-/// of args.effects` loop, vectorTextEffects.ts:187-232). `with_shadows`
-/// includes the drop shadows (in list order); without them this is the
-/// structured-effects set the engine's routing predicate
-/// (`structured_effects_active`) tests, so both share one set of activity
+/// Resolve the effect passes of `effects`, back to front. `with_shadows`
+/// includes drop shadows (in list order); without them this is the
+/// structured-effects set tested by [`structured_effects_active`], so both
+/// share one set of activity
 /// rules.
 fn effect_passes(effects: &[crate::ops::TextEffectSpec], with_shadows: bool) -> Vec<EffectPass> {
     use crate::ops::TextEffectSpec as E;
@@ -788,8 +773,7 @@ fn effect_passes(effects: &[crate::ops::TextEffectSpec], with_shadows: bool) -> 
                 intensity,
                 opacity,
             } => {
-                // Finite guards mirror vectorTextEffects.ts:189-199: radius 0
-                // = no halo (render NOTHING, not an additive fill duplicate).
+                // Radius 0 means no halo: render nothing (not an additive fill duplicate).
                 let Some(radius_px) = radius_px.filter(|r| r.is_finite()) else {
                     continue;
                 };
@@ -861,20 +845,18 @@ fn effect_passes(effects: &[crate::ops::TextEffectSpec], with_shadows: bool) -> 
     passes
 }
 
-/// Engine routing predicate (task #142, Q-124): does this node carry
-/// structured effects (glow / echo / extrude) that would actually emit a
-/// render pass? Used by the msdf/hybrid lanes to route the node through the
-/// vector arm — the only engine that renders them, in the browser and
-/// natively. A drop shadow does not route (the MSDF lane draws it too), and
-/// pass-inert entries (radius-0 glow, count-0 echo, depth-0 extrude,
-/// malformed params) keep the node on its byte-identical default lane.
+/// Engine routing predicate: does this node carry structured effects
+/// (glow / echo / extrude) that actually emit a render pass? Used to route the
+/// node through the vector arm (the only lane that renders them). A drop
+/// shadow does not route on its own, and pass-inert entries (radius-0 glow,
+/// count-0 echo, depth-0 extrude, malformed params) stay inert.
 pub fn structured_effects_active(spec: &TextNodeSpec) -> bool {
     !effect_passes(&spec.effects, false).is_empty()
 }
 
-/// `resolveVectorTextEffectPasses` (vectorTextEffects.ts:168-250): the effect
-/// list in node array order (drop shadows, glow, echo expanding farthest copy
-/// first, extrude) → legacy stroke. Submission order is back-to-front.
+/// Resolve all effect passes in back-to-front order: `effects` in node array
+/// order (drop shadows, glow, echo farthest copy first, extrude) followed by
+/// legacy stroke.
 fn resolve_effect_passes(spec: &TextNodeSpec) -> Vec<EffectPass> {
     let mut passes = effect_passes(&spec.effects, true);
     let stroke_width = spec.stroke_width.unwrap_or(0.0);
@@ -897,46 +879,31 @@ fn resolve_effect_passes(spec: &TextNodeSpec) -> Vec<EffectPass> {
     passes
 }
 
-/// Which engine's vertical-placement semantics the vector lane uses for
-/// `verticalAlign: middle|bottom` (FIX r2, task #128).
+/// Vertical-placement semantics for `vertical_align: middle | bottom`.
 ///
-/// The two browser engines genuinely disagree here:
+/// - [`VectorPlacement::VectorParity`] offsets by the laid-out `total_height_px`
+///   (`Σ line_height_px`);
+/// - [`VectorPlacement::Canvas2dParity`] measures content height with a
+///   per-paragraph last-line content-box overflow term
+///   (`max(0, last_content_box - last_line_height_px)`) and positions the text
+///   by that ceiled height (matching `degraded.rs`).
 ///
-/// - the VECTOR engine offsets by the laid-out `totalHeightPx` — a bare
-///   `Σ lineHeightPx` (`paragraphLayout.ts:80`, `drawRuns`:364-367);
-/// - the CANVAS2D pipeline measures content height with a PER-PARAGRAPH
-///   last-line content-box overflow term (`intrinsicSize.ts:70`:
-///   `Math.max(0, lastContentBox - lastLineHeightPx)`) and positions the
-///   raster quad by that measured height (`WebGPURichTextSystem` →
-///   `measureRichTextContentSize`; ported in `degraded.rs`).
-///
-/// Whenever a font's ascent+descent exceeds the line height (negative
+/// Whenever a font's `ascent + descent` exceeds the line height (negative
 /// leading — e.g. Onest's 1.275 em content box under the default 1.2
-/// line-height), the two place middle-aligned text `overflow/2` apart
-/// (2.81 px at 74.94 px — the dominant term of the IB53 hybrid
-/// regressions). `--text-engine vector` keeps `VectorParity` (browser
-/// `?text=vector` truth, pinned by `vector_oracle_parity` /
-/// goldens-vector); the HYBRID arm uses `Canvas2dParity` because its
-/// comparison target is the default-config golden, where fallback-class
-/// nodes are Canvas2D (quirk Q-120).
+/// line-height), the two place middle-aligned text `overflow/2` apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VectorPlacement {
-    /// `drawRuns`:364-367 — offset from the laid-out `Σ lineHeightPx`.
+    /// Offset from the laid-out `Σ line_height_px`.
     VectorParity,
-    /// Canvas2D-pipeline placement: `Σ lineHeightPx` plus each paragraph's
-    /// last-line content-box overflow (`intrinsicSize.ts:35-71`).
+    /// Canvas2D placement: `Σ line_height_px` plus each paragraph's last-line
+    /// content-box overflow.
     Canvas2dParity,
 }
 
-/// The Canvas2D pipeline's measured content height over an ALREADY laid-out
-/// vector layout — `measureParagraphsIntrinsicSize`'s height aggregation
-/// (`intrinsicSize.ts:35-79`) replayed on the vector lines: per paragraph,
-/// `Σ lineHeightPx` plus `max(0, lastContentBox − lastLineHeightPx)`, with
-/// paragraph spacing between paragraphs. Content boxes come from the SAME
-/// metrics provider the vector walk uses for baselines (TTF
-/// `chooseBaselineMetrics`) — for chain-rewritten coverage chunks this is
-/// the fallback family's metrics where the browser's intrinsic measure used
-/// the styled (primary) family's; recorded deviation, see Q-120.
+/// Measured content height over an already laid-out vector layout: per
+/// paragraph, `Σ line_height_px` plus `max(0, last_content_box − last_line_height_px)`,
+/// with paragraph spacing between paragraphs. Content boxes come from the same
+/// metrics provider used for baselines.
 pub(crate) fn canvas2d_placement_height(
     layout: &crate::paragraph_layout::ParagraphLayoutResult,
     paragraph_spacing_px: f64,
@@ -977,15 +944,10 @@ pub(crate) fn canvas2d_placement_height(
 ///
 /// - `VectorParity` (drawRuns:364-367): offset within the text box from
 ///   the laid-out `Σ lineHeightPx`.
-/// - `Canvas2dParity` (Q-120 + Q-125): the Canvas2D pipeline aligns the
-///   raster QUAD against the full node box —
-///   `(node.height − textureLogicalHeight) / 2` for middle and the full
-///   difference for bottom (`transforms.ts:96-100`) — where
-///   `textureLogicalHeight` is the raster's CEILED logical height,
-///   `ceil(intrinsic content height)`
-///   (`measureRichTextContentSize`, canvas2dRichTextRenderer.ts:443), and
-///   the intrinsic aggregation runs over the Chromium-rounded canvas
-///   metrics the caller passes as `provider`.
+/// - `Canvas2dParity`: aligns the raster quad against the full node box —
+///   `(node.height − texture_logical_height) / 2` for middle and the full
+///   difference for bottom — where `texture_logical_height` is
+///   `ceil(intrinsic_content_height)` computed with Chromium-rounded metrics.
 pub(crate) fn placement_v_offset(
     placement: VectorPlacement,
     vertical_align: &str,
@@ -1254,8 +1216,7 @@ impl VectorLayout {
     }
 }
 
-/// A glyph instance retained for the effect passes (`PlacedGlyphInstance`,
-/// vectorTextEffects.ts:105-112).
+/// A glyph instance retained for the effect passes.
 struct PlacedGlyphInstance {
     code_point: u32,
     pen_x: f64,
@@ -1270,9 +1231,8 @@ struct PlacedGlyphInstance {
     xform: GlyphXform,
 }
 
-/// Why the vector lane does not draw a node: the browser would not draw it through the vector path
-/// (`selectTextEngine` chose another engine, run resolution failed, or the vector path threw: `renderWithVector`'s
-/// catch → `renderWithMsdf`).
+/// Why the vector lane declined a node (engine selection chose another lane,
+/// run resolution failed, or shaping/extraction errored).
 #[derive(Debug, Clone)]
 pub struct VectorDecline {
     pub reason: String,
@@ -1315,7 +1275,7 @@ pub fn accept_vector_layout(
         families,
         outlines: false,
     };
-    // selectTextEngine with the vector flag ON (WebGPUTextSystem.ts:339-370).
+    // Engine routing check.
     let engine_choice = select_text_engine_with(&spec.html, catalog, EmojiRuns::Draw);
     if engine_choice != "vector" {
         return Err(routed(
@@ -1355,7 +1315,7 @@ pub fn accept_vector_layout(
         return Err(routed("no-runs".to_string(), "no-runs".to_string(), Vec::new()));
     }
 
-    // resolveVectorRuns (VectorTextRenderer.ts:1098-1133).
+    // Resolve run variants and per-script fallbacks.
     let mut resolved = match resolve_vector_runs_with(&runs, store, catalog, EmojiRuns::Draw) {
         RunResolution::Resolved(r) => r,
         RunResolution::Fallback {
@@ -1400,8 +1360,7 @@ pub fn accept_vector_layout(
         resolved = crate::vertical::split_runs(&resolved, writing_mode);
     }
 
-    // renderWithVector's catch (WebGPUTextSystem.ts:758-761): ANY vector-
-    // path throw → MSDF fallback for the node.
+    // Any vector-path shaping error declines the node to fallback.
     let thrown = |e: ShapeError, outlines: bool| VectorDecline {
         reason: format!("vector-error: {}", e.message()),
         cause: "vector-error".to_string(),
@@ -1419,9 +1378,8 @@ pub fn accept_vector_layout(
 /// Build the ordered vector op stream for one node, or the routing fallback: its layout
 /// ([`accept_vector_layout`]) and that layout's draws ([`VectorLayout::ops`]).
 ///
-/// `analytic_pad_scale` mirrors `VectorDrawArgs.analyticPadScale`
-/// (WebGPUTextSystem.ts:712-715): min real local→screen axis scale ×
-/// viewZoom × DPR — on the export path, min(model sx, sy) × export scale.
+/// `analytic_pad_scale` is the minimum local→screen axis scale × viewZoom × DPR
+/// (on export, `min(model sx, sy) × export scale`).
 pub fn build_vector_node_ops(
     spec: &TextNodeSpec,
     store: &VectorFontStore,
@@ -1437,8 +1395,7 @@ pub fn build_vector_node_ops(
     };
     match layout.ops(spec, store, catalog, analytic_pad_scale) {
         Ok(ops) => VectorEngineDecision::Vector(ops),
-        // renderWithVector's catch (WebGPUTextSystem.ts:758-761): ANY vector-
-        // path throw → MSDF fallback for the node.
+        // Any vector-path error declines the node to fallback.
         Err(e) => VectorEngineDecision::Fallback {
             reason: format!("vector-error: {}", e.message()),
             cause: "vector-error".to_string(),
@@ -1512,7 +1469,7 @@ fn place_vector_layout(
     let writing_mode = crate::vertical::runs_writing_mode(resolved);
     let vertical = writing_mode.is_vertical() && resolved.iter().any(|r| r.vertical.glyph.is_some());
 
-    // buildLayout (VectorTextRenderer.ts:1073-1087).
+    // Build paragraph layout.
     let mut paragraphs = convert_msdf_runs_to_paragraphs(resolved);
     if let Some(host) = font_host {
         for slot in paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
@@ -1620,7 +1577,7 @@ fn place_vector_layout(
         )
     };
 
-    // ── walkLines (VectorTextRenderer.ts:387-494) ──
+    // ── Walk laid-out lines into placed segments ──
     let mut segments: Vec<PlacedSegment> = Vec::new();
     let mut lines: Vec<LaidLine> = Vec::new();
 
@@ -1864,11 +1821,9 @@ fn place_vector_layout(
                 // one fillText per char (unkerned, no cross-char GSUB).
                 // Q-122 (Phase 2): ls==0 hybrid segments shape with HarfBuzz
                 // semantics (rustybuzz — extension-lookup kerning + default
-                // GSUB + per-segment bidi), the golden Canvas2D engine's own
-                // shaper; an unavailable HB face falls back to the opentype
-                // path like the browser shaper's null return. The vector
-                // lane keeps the browser vector engine's dispatch: otjs, with
-                // the HarfBuzz reroute for fonts otjs cannot shape.
+                // GSUB + per-segment bidi); an unavailable HB face falls back
+                // to the opentype path. `VectorParity` uses otjs with the
+                // HarfBuzz reroute for fonts otjs cannot shape.
                 let glyphs = crate::vector::measure::shape_segment(
                     store, catalog, &family, weight, st, size, &font, &seg.text, &seg.style, placement,
                 )?;
@@ -2122,7 +2077,7 @@ pub fn draw_ops(
     let mut pivot_spacing = path_spacing.clone();
     let mut moved_spacing = path_spacing.clone();
 
-    // ── drawRunsAnalytic (VectorTextRenderer.ts:509-658) ──
+    // ── Emit analytic glyph records and effect/fill/stroke ops ──
     let has_gradient = spec
         .gradient
         .as_ref()
@@ -2175,9 +2130,9 @@ pub fn draw_ops(
         let color = bucket_override
             .unwrap_or_else(|| paint.and_then(|p| spec.run_colors.get(p as usize)).copied().unwrap_or(seg.color));
 
-        // placeGlyphs (kerning + letter spacing) over the shaped glyphs; the
-        // curve ensure happens in visit order (store append order matches the
-        // browser's). Kerning/outline errors both unwind to the node catch.
+        // `place_glyphs` (kerning + letter spacing) over the shaped glyphs;
+        // curve extraction runs in visit order. Kerning/outline errors unwind
+        // to the node fallback.
         let instance = crate::vector::measure::Instance {
             size_px: Some(seg.font_size_px),
             variations: &seg.variations,
@@ -2680,9 +2635,7 @@ pub fn draw_ops(
 
     let opacity = spec.opacity as f32;
 
-    // Gradient uniform for the node fill.
-    // textBounds = {x:0, y:0, width:boxW, height:boxH}
-    // (resolveTextNodeFill, WebGPUTextSystem.ts:573/593).
+    // Gradient uniform for the node fill (`textBounds = {x: 0, y: 0, width: box_w, height: box_h}`).
     if has_gradient {
         let g = spec.gradient.as_ref().unwrap();
         out.gradient = Some(crate::run_fill::gradient_uniforms(g, box_w, box_h));
@@ -2696,8 +2649,7 @@ pub fn draw_ops(
     let mut stroke_ops = Vec::new();
     for pass in &effect_passes {
         let ops = if pass.kind == EffectPassKind::Stroke { &mut stroke_ops } else { &mut out.ops };
-        // `writeDrawUniforms` u[21] (VectorTextRenderer.ts:1320):
-        // override REPLACES node opacity; factor MULTIPLIES it.
+        // Uniform opacity: override replaces node opacity; factor multiplies it.
         let pass_opacity =
             pass.opacity_override
                 .unwrap_or(spec.opacity * pass.opacity_factor.unwrap_or(1.0)) as f32;
@@ -2750,10 +2702,9 @@ pub fn draw_ops(
             });
         }
         if !effect_glyphs.is_empty() && !curve_points.is_empty() {
-            // buildEffectInstanceRecords (vectorTextEffects.ts:280-311):
-            // pens shifted by the pass offset, quads padded to the effect's
-            // reach; a pass `scale` (echo) shrinks each instance's font size
-            // and pulls its pen toward the text box center.
+            // Build effect instance records: pens shifted by the pass offset,
+            // quads padded to the effect's reach; a pass `scale` (echo) shrinks
+            // each instance's font size and pulls its pen toward the text box center.
             let scale = pass.scale;
             let (ox, oy) = scale_origin;
             let records: Vec<VectorAnalyticRecord> = effect_glyphs
@@ -2775,8 +2726,7 @@ pub fn draw_ops(
                         oy + (g.baseline_y - oy) * scale
                     };
                     let extra_pad_em = pass.extra_pad_local_px / font_size_px.max(1e-3);
-                    // Re-derive the base AA pad for the scaled size
-                    // (vectorTextEffects.ts:294-296).
+                    // Re-derive the base AA pad for the scaled size.
                     let base_pad_em = if scale == 1.0 {
                         g.base_pad_em
                     } else {
@@ -3374,10 +3324,9 @@ mod tests {
         assert_eq!(ops.ops[1].blur_px, 0.0);
     }
 
-    /// Canvas2dParity expected baseline for a single-style spec — the
-    /// browser Canvas2D raster pipeline's math (Q-120 + Q-125): per-line
-    /// baseline from Chromium-ROUNDED canvas metrics, middle/bottom offset
-    /// from the CEILED raster logical height against the full node box.
+    /// `Canvas2dParity` expected baseline for a single-style spec: per-line
+    /// baseline from rounded canvas metrics, middle/bottom offset from the
+    /// ceiled raster logical height against the full node box.
     /// `lines` is the per-line (line_height_px) list; returns the FIRST
     /// line's baseline.
     fn c2d_expected_first_baseline(
@@ -3406,14 +3355,10 @@ mod tests {
         v_offset + (line_height_px - (ai + di)) / 2.0 + ai
     }
 
-    /// Q-120 (FIX r2) + Q-125: the hybrid arm's `Canvas2dParity` middle
-    /// placement is the Canvas2D raster pipeline's — intrinsic height incl.
-    /// the last-line content-box overflow (`intrinsicSize.ts:70`), measured
-    /// with Chromium-rounded canvas metrics, CEILED to the raster's logical
-    /// height (`measureRichTextContentSize`), quad-aligned against the full
-    /// node box (`transforms.ts:96-100`). Formula pin against the TTF
-    /// metrics the provider itself serves; the pixel truth is the browser
-    /// golden + IB53 measurement.
+    /// `Canvas2dParity` middle placement uses intrinsic height including the
+    /// last-line content-box overflow, measured with rounded metrics, ceiled
+    /// to the raster's logical height, and quad-aligned against the full node
+    /// box.
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn canvas2d_parity_middle_align_uses_ceiled_raster_height_and_rounded_metrics() {
@@ -3524,10 +3469,9 @@ mod tests {
         );
     }
 
-    /// Multi-paragraph: the overflow term accumulates PER PARAGRAPH
-    /// (`intrinsicSize.ts` adds it inside the paragraph loop), not just for
-    /// the final line of the node — pinned through the full browser-pipeline
-    /// formula (rounded metrics + per-paragraph overflow + ceil).
+    /// Multi-paragraph: the overflow term accumulates per paragraph, not just
+    /// for the final line of the node (rounded metrics + per-paragraph overflow
+    /// + ceil).
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn canvas2d_parity_overflow_accumulates_per_paragraph() {
@@ -3699,9 +3643,8 @@ mod tests {
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn glow_emits_additive_pass_behind_fill() {
-        // vectorTextEffects.ts:188-210: glow = additive analytic pass, blur =
-        // radius, quad padded by radius, opacityFactor = clamp01(opacity) ×
-        // max(0, intensity) MULTIPLYING node opacity.
+        // Glow = additive analytic pass, blur = radius, quad padded by radius,
+        // opacity_factor = clamp01(opacity) × max(0, intensity) multiplying node opacity.
         let (store, catalog) = store_and_catalog();
         let mut s = spec("<p><span style=\"font-family: Inter; font-size: 32px\">Fx</span></p>");
         s.opacity = 0.5;
@@ -3732,8 +3675,8 @@ mod tests {
         assert_eq!(glow.records[0].pen_x, fill.records[0].pen_x);
         assert!(glow.records[0].em_box[0] < fill.records[0].em_box[0]);
 
-        // radius 0 / non-finite radius = pass-inert: no glow op, and the
-        // routing predicate stays false (vectorTextEffects.ts:193-197).
+        // Radius 0 / non-finite radius is pass-inert: no glow op, and the
+        // routing predicate stays false.
         let mut s0 = s.clone();
         s0.effects = vec![crate::ops::TextEffectSpec::Glow {
             color: "#00ff00".into(),
@@ -3756,9 +3699,8 @@ mod tests {
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn echo_expands_farthest_copy_first_with_scale_and_lerp() {
-        // appendEchoPasses (vectorTextEffects.ts:126-160): copy k at
-        // k × offset, scaleStep^k about the box center, colorStart→colorEnd
-        // lerp, opacityStep^k × node opacity; farthest copy first.
+        // Echo: copy k at k × offset, scale_step^k about the box center,
+        // color_start→color_end lerp, opacity_step^k × node opacity; farthest copy first.
         let (store, catalog) = store_and_catalog();
         let mut s = spec("<p><span style=\"font-family: Inter; font-size: 32px\">Fx</span></p>");
         s.effects = vec![crate::ops::TextEffectSpec::Echo {
@@ -3825,9 +3767,8 @@ mod tests {
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn extrude_emits_swept_wall_behind_fill() {
-        // vectorTextExtrude.ts: a swept side wall (Tess pipeline) behind the
-        // crisp analytic front face; depth in local px at the node-local
-        // y-down angle (0° = +x).
+        // Extrude: a swept side wall (Tess pipeline) behind the crisp analytic
+        // front face; depth in local px at the node-local y-down angle (0° = +x).
         let (store, catalog) = store_and_catalog();
         let mut s = spec("<p><span style=\"font-family: Inter; font-size: 32px\">Fx</span></p>");
         s.effects = vec![crate::ops::TextEffectSpec::Extrude {
@@ -3867,9 +3808,8 @@ mod tests {
     #[test]
     #[cfg(vork_private_tests)] // Reads the private world-type fonts.
     fn pass_order_shadow_effects_stroke_fill() {
-        // resolveVectorTextEffectPasses order contract (vectorTextEffects.ts
-        // module doc): effects[] (array order: drop shadow first here; echo
-        // expands) → fill → legacy stroke.
+        // Pass order contract: effects[] (array order: drop shadow first here;
+        // echo expands) → fill → legacy stroke.
         let (store, catalog) = store_and_catalog();
         let mut s = spec("<p><span style=\"font-family: Inter; font-size: 32px\">Fx</span></p>");
         s.stroke_color = Some("#ff0000".into());
@@ -5160,8 +5100,8 @@ mod tests {
             one_zero > 0 && one_zero < full,
             "the opacity-0 glyph's extrude walls must be skipped: {one_zero} vs {full}"
         );
-        // Documented limitation (nodes.ts GlyphTransform): extrude honors opacity
-        // as BINARY visibility — a partially-faded glyph (0.5) still emits its FULL
+        // Documented limitation: extrude honors glyph opacity as binary
+        // visibility — a partially-faded glyph (0.5) still emits its full
         // wall geometry (the Tess pipeline has no per-vertex alpha), identical to
         // the fully-opaque case. Pin it so the contract and behavior stay aligned.
         let one_half = wall_tris(vec![

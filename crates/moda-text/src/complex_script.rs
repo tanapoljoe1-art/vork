@@ -35,27 +35,10 @@
 /// True when `cp` belongs to a script that requires HarfBuzz complex shaping
 /// and/or bidi reordering the otjs/MSDF lanes cannot perform.
 ///
-/// MIRRORED IN PYTHON: `_SIMPLE_RANGES` in
-/// `backend/app/services/pptx/font_metrics.py` is the COMPLEMENT of this — the
-/// codepoints the PDF importer will measure by summing advances. It is written
-/// as an allow-list precisely so that growing this matcher makes that module
-/// decline to measure rather than measure wrongly, but a script MOVING from
-/// complex to simple here will not reach it.
-///
-/// MIRROR: `COMPLEX_SHAPING_RANGES` in
-/// `renderers/webgpu/text/vector/complexScripts.ts` is a TypeScript twin of this
-/// table, read by the WebGPU text lane and by the PDF export's raster-fallback gate.
-/// It must stay a SUPERSET of the ranges below — narrower means text silently drawn
-/// on a lane that cannot shape it. The two drifted once (Mongolian, Syriac Supplement
-/// and Brahmi were here and missing there), so
-/// `tests/vitest/text/complexScripts.ownerParity.test.ts` parses this function and
-/// fails when the TS side stops covering it. ADD A RANGE HERE, ADD IT THERE TOO.
-///
-/// The ranges are inclusive and cover the BMP scripts plus the SMP RTL/Brahmic
-/// blocks a customer can realistically type; it is intentionally broader than
-/// `vector::unicode_scripts::classify_codepoint` (which omits some SMP/RTL
-/// blocks) so nothing in the "complex" space slips through onto the broken
-/// otjs path.
+/// Inclusive Unicode ranges requiring complex-script shaping (BMP scripts plus
+/// SMP RTL/Brahmic blocks). Intentionally broader than
+/// `vector::unicode_scripts::classify_codepoint` so complex scripts always
+/// route to the full shaper.
 pub fn codepoint_needs_complex_shaping(cp: u32) -> bool {
     matches!(cp,
         // ── RTL scripts (bidi + joining) ──────────────────────────────────

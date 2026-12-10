@@ -1,0 +1,352 @@
+{
+  "version": 3,
+  "fixture": {
+    "identity": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "catalogue": "vork-portable-catalogue-v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+    "catalogue_escaped": "vork-portable-catalogue-v1\\/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\/",
+    "portable_hex": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "metal_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "portable_kinds": [
+      "path-engine-v1",
+      "path-stage-v1",
+      "path-stage-v2",
+      "slang-variant-v1",
+      "slang-program-v2",
+      "slang-closed-input-v1"
+    ],
+    "portable_payload": "shader",
+    "blob_payload": "driver",
+    "metal_payload": "MTLB"
+  },
+  "cases": [
+    {
+      "id": "valid_canonical",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_null_catalogue",
+      "payload": "native_only",
+      "manifest": "{\"version\":3,\"portable_catalogue\":null,\"entries\":[[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_escaped_portable_entry_name",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE_ESCAPED}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_escaped_ledger_and_blob_names",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER_ESCAPED}}\",{{LEDGER_LEN}}],[\"{{BLOB_ESCAPED}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_escaped_portable_catalogue",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE_ESCAPED}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_escaped_object_keys",
+      "payload": "standard",
+      "manifest": "{\"\\u0076ersion\":3,\"\\u0070ortable_catalogue\":\"{{CATALOGUE}}\",\"\\u0065ntries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_empty_ledger_keys_when_optional",
+      "payload": "zero_key_ledger",
+      "require_keys": false,
+      "manifest": "{\"version\":3,\"portable_catalogue\":null,\"entries\":[[\"{{LEDGER}}\",{{LEDGER_EMPTY_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": true
+    },
+    {
+      "id": "valid_all_portable_kinds",
+      "payload": "all_portable_kinds",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":{{ALL_PORTABLE_ENTRIES}}}",
+      "valid": true
+    },
+    {
+      "id": "reject_empty_ledger_keys_when_required",
+      "payload": "zero_key_ledger",
+      "require_keys": true,
+      "manifest": "{\"version\":3,\"portable_catalogue\":null,\"entries\":[[\"{{LEDGER}}\",{{LEDGER_EMPTY_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_positional_array",
+      "payload": "standard",
+      "manifest": "[3,\"{{CATALOGUE}}\",[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]]",
+      "valid": false
+    },
+    {
+      "id": "reject_null_root",
+      "payload": "standard",
+      "manifest": "null",
+      "valid": false
+    },
+    {
+      "id": "reject_empty_array_root",
+      "payload": "standard",
+      "manifest": "[]",
+      "valid": false
+    },
+    {
+      "id": "reject_version_2",
+      "payload": "standard",
+      "manifest": "{\"version\":2,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_version_string",
+      "payload": "standard",
+      "manifest": "{\"version\":\"3\",\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_version_float",
+      "payload": "standard",
+      "manifest": "{\"version\":3.0,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_version_bool",
+      "payload": "standard",
+      "manifest": "{\"version\":true,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_missing_version",
+      "payload": "standard",
+      "manifest": "{\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_missing_portable_catalogue",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_missing_entries",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\"}",
+      "valid": false
+    },
+    {
+      "id": "reject_unknown_field",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]],\"extra\":0}",
+      "valid": false
+    },
+    {
+      "id": "reject_duplicate_field",
+      "payload": "standard",
+      "manifest": "{\"version\":2,\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_duplicate_escaped_field",
+      "payload": "standard",
+      "manifest": "{\"\\u0076ersion\":3,\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_invalid_catalogue_string",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"foreign catalogue\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_uppercase_catalogue_hex",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"vork-portable-catalogue-v1/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_non_string_catalogue",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":123,\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_entries_not_array",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":{}}",
+      "valid": false
+    },
+    {
+      "id": "reject_entries_empty",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[]}",
+      "valid": false
+    },
+    {
+      "id": "reject_entries_missing_ledger",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_entries_swapped_ledger_blob",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_duplicate_entry",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_duplicate_escaped_entry",
+      "payload": "duplicate_portable",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{PORTABLE_ESCAPED}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_metal_library_entry",
+      "payload": "metal_prefix",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{METAL}}\",{{METAL_LEN}}],[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_row_null",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[null,[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_row_object",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[{},[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_row_empty",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_row_short",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\"],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_row_int_name",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[1,64],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_row_extra_elem",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}},64],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_null",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",null],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_string",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",\"64\"],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_bool",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",true],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_float",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",64.0],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_exponent",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",1e2],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_32",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",32],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_negative",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",-1],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_size_u64_overflow",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",18446744073709551616],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_nan_constant",
+      "payload": "standard",
+      "manifest": "{\"version\":NaN,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_trailing_json",
+      "payload": "standard",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]} 0",
+      "valid": false
+    },
+    {
+      "id": "reject_utf8_bom",
+      "payload": "standard",
+      "prefix_hex": "efbbbf",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_invalid_utf8",
+      "payload": "standard",
+      "manifest_hex": "fffe",
+      "valid": false
+    },
+    {
+      "id": "reject_utf16_manifest",
+      "payload": "standard",
+      "utf16": true,
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    },
+    {
+      "id": "reject_deep_nesting_200",
+      "payload": "empty",
+      "deep_nesting": 200,
+      "valid": false
+    },
+    {
+      "id": "reject_deep_nesting_10000",
+      "payload": "empty",
+      "deep_nesting": 10000,
+      "valid": false
+    },
+    {
+      "id": "reject_uppercase_seed_filename",
+      "payload": "standard",
+      "seed_name": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.pipeline-v3.vorkseed",
+      "manifest": "{\"version\":3,\"portable_catalogue\":\"{{CATALOGUE}}\",\"entries\":[[\"{{PORTABLE}}\",{{PORTABLE_LEN}}],[\"{{LEDGER}}\",{{LEDGER_LEN}}],[\"{{BLOB}}\",{{BLOB_LEN}}]]}",
+      "valid": false
+    }
+  ]
+}

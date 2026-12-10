@@ -8,7 +8,7 @@ fn progress_state_can_be_constructed_downstream() {
 
 #[test]
 fn progress_snapshot_tracks_nested_install_stages() {
-    progress::enable(Phase::Setup("starting"));
+    let collection = progress::enable(Phase::Setup("starting"));
     let phase = Phase::Setup("warming");
     progress::phase(phase, 3);
     progress::completed(1);
@@ -27,8 +27,21 @@ fn progress_snapshot_tracks_nested_install_stages() {
     replay.at(1.25);
     let (snapshot, completed) = progress::snapshot();
     assert_eq!((snapshot.simulation, completed), (Some((1.25, 2.0)), 1));
+    let earlier_samples = progress::sample_counter().unwrap();
+    let earlier_job = progress::Job::start(true);
+    drop(collection);
+    assert!(progress::sample_counter().is_none());
+
+    let _next = progress::enable(Phase::Render("next"));
+    let _next_replay = progress::simulation(0.5, 1.0).unwrap();
+    earlier_samples.store(9, std::sync::atomic::Ordering::Relaxed);
+    drop(earlier_job);
+    replay.at(1.9);
     drop(replay);
-    assert_eq!(progress::snapshot().0.simulation, None);
+    let (state, _) = progress::snapshot();
+    assert_eq!(state.samples_done.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(state.pipelines_done, 0);
+    assert_eq!(state.simulation, Some((0.5, 1.0)));
 }
 
 #[test]

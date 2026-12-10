@@ -3,6 +3,12 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
     Usage,
+    /// Invalid placement or optics on a request-local camera.
+    InvalidView,
+    /// A session request that requires an open scene arrived before any scene was opened.
+    NoOpenScene,
+    /// A 3D-only request or question was sent for a 2D canvas scene.
+    Requires3dScene,
     /// An output would replace a file vork may not replace: one it did not write, or one the scene reads.
     Output,
     Scene,
@@ -16,7 +22,7 @@ pub enum FailureKind {
 impl std::fmt::Display for FailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Usage => "invalid command usage",
+            Self::Usage | Self::InvalidView | Self::NoOpenScene | Self::Requires3dScene => "invalid command usage",
             Self::Output => "output conflict",
             Self::Scene => "invalid scene",
             Self::BufferValue => "invalid buffer",

@@ -76,7 +76,7 @@ impl Drop for SupersampledGuard {
 }
 
 /// Renders on this thread until the guard drops are supersampled captures: a target drawn at least 2× sharper than
-/// it is shown and filtered down (moda-cli's 3D units), single-sampled. Their capture shadows take the body's one
+/// it is shown and filtered down, single-sampled. Their capture shadows take the body's one
 /// sample too, rather than MSAA ×4: the downsampling already antialiases the knockout at the body's edge.
 pub fn enter_supersampled_capture() -> SupersampledGuard {
     SupersampledGuard(SUPERSAMPLED.with(|c| c.replace(true)))

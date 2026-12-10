@@ -18,10 +18,17 @@
 //! when its ops carry passes a flat fill can't express (shadow / glow blur, text stroke,
 //! additive glow, gradient or shader fills) — the exporter rasterizes those nodes instead.
 
+use std::rc::Rc;
+use std::sync::Arc;
+
+use moda_scene::types::RawNode;
 use moda_scene::Scene;
 use moda_text::node_layout::RichTextNodeSpec;
+use moda_text::ops::TextNodeSpec;
 use moda_text::vector::extract::{extract_vector_text_runs, ExtractedRun};
-use moda_text::vector::{VectorEngineDecision, VectorOpPipeline, VectorPlacement};
+use moda_text::vector::ops::VectorNodeOps;
+use moda_text::vector::{VectorEngineDecision, VectorFontStore, VectorOpPipeline, VectorPlacement};
+use moda_text::TextHost;
 
 /// One filled path of a text node, node-local px.
 #[derive(Debug, Clone)]
@@ -271,8 +278,22 @@ fn gradient_paint_json(g: &moda_text::ops::TextGradientUniforms) -> moda_scene::
     }
 }
 
-/// The vector geometry of one richtext node, or why it can't be expressed as flat fills.
-pub(crate) fn node_text_geometry(scene: &Scene, node_id: &str) -> Result<TextGeometry, String> {
+/// Resolved richtext node, spec, font resources and vector ops shared by [`node_text_geometry`]
+/// and [`node_solid_fills`].
+struct PreparedRichtextVector<'a> {
+    node: &'a RawNode,
+    spec: TextNodeSpec,
+    store: Rc<VectorFontStore>,
+    host: Arc<TextHost>,
+    ops: VectorNodeOps,
+}
+
+/// Resolve a richtext node, apply its text area, reject node-level gradients, resolve fonts and
+/// build its vector draw ops.
+fn prepare_richtext_vector<'a>(
+    scene: &'a Scene,
+    node_id: &str,
+) -> Result<PreparedRichtextVector<'a>, String> {
     let node = scene
         .effective_node(node_id)
         .ok_or_else(|| format!("no node {node_id}"))?;
@@ -297,31 +318,43 @@ pub(crate) fn node_text_geometry(scene: &Scene, node_id: &str) -> Result<TextGeo
             return Err(format!("not vector text: {reason}"))
         }
     };
-    if !ops.emojis.is_empty() {
+    Ok(PreparedRichtextVector {
+        node,
+        spec,
+        store,
+        host,
+        ops,
+    })
+}
+
+/// The vector geometry of one richtext node, or why it can't be expressed as flat fills.
+pub(crate) fn node_text_geometry(scene: &Scene, node_id: &str) -> Result<TextGeometry, String> {
+    let prepared = prepare_richtext_vector(scene, node_id)?;
+    if !prepared.ops.emojis.is_empty() {
         // Colour emoji are images, not outlines: the exporter rasterizes the node.
         return Err("colour emoji".into());
     }
-    let fills = fills_from_ops(&ops, FillMode::Strict)?;
+    let fills = fills_from_ops(&prepared.ops, FillMode::Strict)?;
     // Type on a path (F7.2): the runs' straight positions don't say where the glyphs are; exporters that keep text
     // live write the path's own text instead (SVG `<textPath>`), or the outlines.
-    let runs = if spec.text_path.is_some() {
+    let runs = if prepared.spec.text_path.is_some() {
         None
     } else {
         extract_vector_text_runs(
             &RichTextNodeSpec {
-                node_id: node.id().to_string(),
-                html_content: spec.html.to_string(),
-                width: spec.width,
-                height: spec.height,
-                paragraph_spacing: spec.paragraph_spacing,
-                line_height_policy: spec.line_height_policy,
-                vertical_align: spec.vertical_align.clone(),
-                truncation: spec.truncation,
-                auto_width: spec.auto_width,
-                area: spec.area.clone(),
+                node_id: prepared.node.id().to_string(),
+                html_content: prepared.spec.html.to_string(),
+                width: prepared.spec.width,
+                height: prepared.spec.height,
+                paragraph_spacing: prepared.spec.paragraph_spacing,
+                line_height_policy: prepared.spec.line_height_policy,
+                vertical_align: prepared.spec.vertical_align.clone(),
+                truncation: prepared.spec.truncation,
+                auto_width: prepared.spec.auto_width,
+                area: prepared.spec.area.clone(),
             },
-            &store,
-            &host.catalog,
+            &prepared.store,
+            &prepared.host.catalog,
         )
     };
     Ok(TextGeometry {
@@ -342,7 +375,7 @@ enum FillMode {
 
 /// The ops' fills as path data, per [`FillMode`].
 fn fills_from_ops(
-    ops: &moda_text::vector::ops::VectorNodeOps,
+    ops: &VectorNodeOps,
     mode: FillMode,
 ) -> Result<Vec<TextGeometryFill>, String> {
     let strict = mode == FillMode::Strict;
@@ -419,22 +452,8 @@ fn fills_from_ops(
 /// at opacity 0 is left out). Colour emoji (images) and the effect passes (shadows, glows, strokes) have no outline
 /// to sweep and are left out, so the rest of the text still extrudes; a gradient fill declines.
 pub(crate) fn node_solid_fills(scene: &Scene, node_id: &str) -> Result<Vec<TextGeometryFill>, String> {
-    let node = scene
-        .effective_node(node_id)
-        .ok_or_else(|| format!("no node {node_id}"))?;
-    if node.node_type() != "richtext" {
-        return Err(format!("{node_id} is a {}, not richtext", node.node_type()));
-    }
-    let mut spec = crate::text_draw::node_to_text_spec_in(scene, node);
-    crate::text_area::apply_to_spec(scene, node, &mut spec);
-    if spec.gradient.is_some() {
-        return Err("gradient text".into());
-    }
-    let (store, host) = crate::text_draw::vector_store_and_host().map_err(|e| format!("{e:#}"))?;
-    match moda_text::vector::build_vector_node_ops(&spec, &store, &host.catalog, 1.0, VectorPlacement::VectorParity) {
-        VectorEngineDecision::Vector(ops) => fills_from_ops(&ops, FillMode::GlyphOpacity),
-        VectorEngineDecision::Fallback { reason, .. } => Err(format!("not vector text: {reason}")),
-    }
+    let prepared = prepare_richtext_vector(scene, node_id)?;
+    fills_from_ops(&prepared.ops, FillMode::GlyphOpacity)
 }
 
 #[cfg(test)]
@@ -622,6 +641,86 @@ mod tests {
             - ys.iter().cloned().fold(f32::MAX, f32::min);
         assert!(span > 60.0, "glyphs on one baseline: {ys:?}");
         assert!(g.runs.is_none(), "path text has no straight runs");
+    }
+
+    #[test]
+    fn shared_preparation_declines_missing_non_richtext_gradient_and_fallback_nodes() {
+        let s = scene(
+            json!([
+                {"id":"r","type":"rectangle","x":0.0,"y":0.0,"width":100.0,"height":50.0},
+                {
+                    "id":"grad",
+                    "type":"richtext",
+                    "x":0.0,"y":0.0,"width":200.0,"height":80.0,
+                    "htmlContent":"<p><span style=\"font-family: Inter; font-size: 32px; color: #112233;\">Hi</span></p>",
+                    "textFills":[{"id":"f0","paint":{"type":"linear","start":{"x":0,"y":0},"end":{"x":100,"y":0},"stops":[{"offset":0,"color":"#ff0000"},{"offset":1,"color":"#0000ff"}]}}]
+                },
+                {
+                    "id":"empty",
+                    "type":"richtext",
+                    "x":0.0,"y":0.0,"width":200.0,"height":80.0,
+                    "htmlContent":""
+                }
+            ]),
+            vec!["r", "grad", "empty"],
+        );
+
+        assert!(node_text_geometry(&s, "missing").is_err(), "missing node declines");
+        assert!(node_solid_fills(&s, "missing").is_err(), "missing node declines");
+
+        assert!(node_text_geometry(&s, "r").is_err(), "non-richtext node declines");
+        assert!(node_solid_fills(&s, "r").is_err(), "non-richtext node declines");
+
+        assert_eq!(node_text_geometry(&s, "grad").unwrap_err(), "gradient text");
+        assert_eq!(node_solid_fills(&s, "grad").unwrap_err(), "gradient text");
+
+        assert!(node_text_geometry(&s, "empty").is_err(), "vector fallback declines");
+        assert!(node_solid_fills(&s, "empty").is_err(), "vector fallback declines");
+    }
+
+    #[test]
+    fn vectorizable_glyphs_share_preparation_while_preserving_caller_behavior() {
+        let html = "<p><span style=\"font-family: Inter; font-size: 32px; color: #336699;\">Hi</span></p>";
+        let s = scene(
+            json!([
+                {"id":"plain","type":"richtext","x":0.0,"y":0.0,"width":200.0,"height":80.0,"htmlContent": html},
+                {"id":"inset","type":"richtext","x":0.0,"y":0.0,"width":200.0,"height":80.0,"htmlContent": html,"area":{"inset":20.0}},
+                {
+                    "id":"stroked",
+                    "type":"richtext",
+                    "x":0.0,"y":0.0,"width":200.0,"height":80.0,
+                    "htmlContent": html,
+                    "strokes":[{"id":"s0","width":2.0,"paint":{"type":"solid","color":"#000000"}}]
+                }
+            ]),
+            vec!["plain", "inset", "stroked"],
+        );
+
+        let geom = node_text_geometry(&s, "plain").expect("vectorizable richtext");
+        let solid = node_solid_fills(&s, "plain").expect("vectorizable richtext");
+        assert_eq!(geom.node_id, "plain");
+        assert_eq!(geom.fills.len(), 1);
+        assert_eq!(solid.len(), 1);
+        assert_eq!(geom.fills[0].kind, "glyphs");
+        assert_eq!(geom.fills[0].paths.len(), 2);
+        assert_eq!(geom.fills[0].paths, solid[0].paths);
+        assert_eq!(geom.fills[0].color, solid[0].color);
+        assert_eq!(geom.fills[0].opacity, solid[0].opacity);
+        let runs = geom.runs.as_ref().expect("straight text yields extracted runs");
+        let extracted: String = runs.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(extracted, "Hi");
+
+        // Both callers apply the text area before building vector ops.
+        let inset_geom = node_text_geometry(&s, "inset").expect("area richtext");
+        let inset_solid = node_solid_fills(&s, "inset").expect("area richtext");
+        assert_eq!(inset_geom.fills[0].paths, inset_solid[0].paths);
+        assert_ne!(inset_geom.fills[0].paths, geom.fills[0].paths, "area inset moves glyphs");
+
+        // Distinct effect-pass handling: flat outlines decline stroked text, solids skip the stroke pass.
+        assert!(node_text_geometry(&s, "stroked").is_err(), "strict outlines decline stroke pass");
+        let stroked_solid = node_solid_fills(&s, "stroked").expect("solid skips stroke pass");
+        assert_eq!(stroked_solid.len(), 1);
+        assert_eq!(stroked_solid[0].paths, solid[0].paths);
     }
 
 }

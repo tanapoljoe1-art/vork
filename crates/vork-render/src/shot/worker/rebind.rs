@@ -151,12 +151,12 @@ impl Rebind {
         Ok(Some(update))
     }
 
-    pub(super) fn rename_warning(&self, notices: &mut crate::warnings::Notices, next: &Scene) {
+    pub(super) fn rename_warning(&self, notices: &mut crate::warnings::Notices, next: &Scene, is_path: bool) {
         use crate::warnings::WarningSource;
         notices.rebind_warnings(
             &WarningSource::OpenPbr(self.previous.clone()),
             WarningSource::OpenPbr(self.replacement.clone()),
-            || crate::materials::openpbr_warnings(next, &self.replacement, &Default::default()),
+            || crate::materials::openpbr_warnings(next, &self.replacement, &Default::default(), is_path),
         );
     }
 

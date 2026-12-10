@@ -7,7 +7,7 @@ vork take publish SCENE --output FILE.vtake
 vork take export FILE.vtake --output DIRECTORY
 <!-- /help-example -->
 
-Publish evaluates supported compute-driven triangle and point geometry,
+Publish evaluates supported compute-driven triangle, point and instanced geometry,
 volumes and implicit fields over the scene's render clock. Rigid takes keep the solver poses needed for each output frame and its shutter
 endpoints. A frame between ticks keeps both surrounding poses so certified
 interpolation can replay it. Use --ticks to keep every solver step for retiming
@@ -26,20 +26,24 @@ Pass the renderable scene JSON to publish. For a sim builder reply, first save i
 scene member as a separate file beside the reply (vork help sim/rigid).
 If a mesh runs skinning or morphs before compute, the producer must write
 each recorded column that would otherwise come from native deformation.
-Publish prints JSON with generation and, when a rigid island spent its sweep
-budget, rigid_uncertified (ticks, seconds and bodies per solver) on stdout.
+Publish prints JSON with generation and, when a rigid island finished a tick without a
+certificate, rigid_uncertified (ticks, seconds and bodies per solver) on stdout.
 Progress and notices go to stderr.
-The JSON footer index inside the .vtake has a rigid_intervals array for
-uncertified advances. Each entry names the solver and its outputs, the tick at
-the end of the advance, and the affected islands and their member body IDs.
-Islands that spent their sweep budget record uncertified_seconds and limiting_elements. Body IDs follow the
-builder's body list, starting at zero. A limiting element may be a collider
-row beyond that list. Callback notices are in simulation_notices. The archive's last 16 bytes are the little-endian u64
-footer offset and the eight-byte version marker (VTAKE002 for compact rigid takes, VTAKE001 for archives containing only dense columns from the original format).
+The JSON footer index inside the .vtake references compact binary
+rigid_interval_batches in the archive payload for degraded advances (ticks
+where at least one island finished without a certificate; older archives store
+inline rigid_intervals). Each entry names the solver and its outputs, the tick
+at the end of the advance, and the degraded islands with their run-length
+encoded member body IDs, uncertified_seconds and limiting_elements. Body IDs
+follow the builder's body list, starting at zero. A limiting element may be a
+collider row beyond that list. Callback notices are in simulation_notices. The
+archive's last 16 bytes are the little-endian u64 footer offset and the
+eight-byte version marker (VTAKE002 for compact rigid takes, VTAKE001 for
+archives containing only dense columns from the original format).
 At the end, stderr prints one take publish summary line. For each rigid solver
-it gives the degraded seconds (time advanced after an island spent its sweep
-budget), the longest degraded run and its body, the share of uncertified
-advances (ticks that needed more than one sweep and are drawn without
+it gives the degraded seconds (time advanced after sweep exhaustion or a stalled
+refinement), the longest degraded run and its body, the share of uncertified
+advances (ticks that exhausted their sweep budget or failed and are drawn without
 interpolation), the largest speed any body gained above its
 lowest speed so far, and any initial overlaps. Bodies are named by their pieces
 node and instance ID, colliders by their node. The index retains numeric body
@@ -69,6 +73,8 @@ including indices for triangles and grid dimensions for implicit fields.
 Remove the producer's status binding and simulation programs from the
 playback scene. Each output holds its latest sample at the consuming node's
 local time.
+
+For compute-driven instancers (including counted particle instances and custom fixed-count or counted compute instancers), keep the producer mesh, its instances.attributes, and any instances.count or ids buffers. Set instances.take, generation and output as for rigid playback. The archive stores each recorded instance column (clipped to the live prefix when instances.count is present).
 
 For rigid bodies, copy the renderable producer scene to play.json beside the
 original. In each pieces mesh's instances block, set take to the archive path
@@ -115,13 +121,24 @@ check and render the volume.
 <!-- /help-reference -->
 
 Within a shutter, a certified interval interpolates the centre of mass and
-turns the rotation by the recorded turn, so a fast spin keeps its direction. An interval with unresolved penetration, multiple advances, or an
-uncertified contact path holds its preceding tick until the next committed
+turns the rotation by the recorded net turn, so a fast spin keeps its direction
+and multi-sweep collision ticks blur smoothly. An interval with sweep exhaustion
+or an uncertified contact path holds its preceding tick until the next committed
 pose. Live and take rendering use the same rule.
 
-Export writes Alembic Ogawa geometry and OpenVDB fields to a new directory.
+Export writes Alembic Ogawa triangle/point geometry and OpenVDB fields to a new directory.
 Implicit fields also export their zero surface as world-space Alembic meshes.
 Use the directory as geometry.take to play the exported files in vork.
 Sparse volumes export one OpenVDB file per sample. Each named channel retains its scalar or vector type and the recorded index-to-world transform. The exported directory supports the same volume playback binding.
 
-Rigid outputs play from the native .vtake archive. Export requires vork-take-io beside vork or selected with VORK_TAKE_IO.
+`vork take export` refuses archives containing instance outputs (rigid bodies or counted-particle instances) or curve outputs; play those from the native .vtake archive. Export requires vork-take-io beside vork or selected with VORK_TAKE_IO.
+
+Read committed rigid events with `vork take events FILE.vtake --generation GEN --solver NAME`.
+The command emits one JSON object per line. Python reads the same rows with
+`vork.take.events(file, generation=gen, solver=name)`. TypeScript uses
+`for await (const event of vork.take.events(file, {generation, solver}))`.
+A recorded quiet solver yields zero rows. A missing stream or generation mismatch raises an error.
+Each row identifies the two endpoints, tick, offset within the tick and scene time in seconds.
+The world-space point, unit normal and impulse on B locate the effect. Breaks also carry angular impulse.
+The break normal is approximate. It points between the two centres and can differ from the fracture-face normal.
+An unnamed body's `{"id":17}` identifies the stable instance in that solver generation's piece receipt.

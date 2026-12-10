@@ -107,7 +107,7 @@ def samples(name, floor, bodies, seconds, hz, work):
              "nodes": [{"type": "camera", "name": "camera", "translation": [0, 1, 2]},
                        {"type": "mesh", "name": "floor", "geometry": "floor"}],
              "geometry": {"piece": PIECE, "floor": floor}}
-    options = {"name": "rig", "dt": f"1/{hz}", "body": bodies,
+    options = {"name": "rig", "dt": 1 / hz, "body": bodies,
                "collider": [{"node": "floor", "shape": {"type": "triangle_mesh"}}]}
     scene = json.loads(subprocess.check_output([VORK, "sim", "rigid", "-"],
                                                input=json.dumps({"scene": scene, "options": options}).encode(),

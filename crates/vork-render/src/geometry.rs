@@ -69,6 +69,8 @@ pub(crate) struct Geometry {
     #[serde(skip)]
     pub(crate) shared_point_shape: bool,
     #[serde(skip)]
+    pub(crate) adaptive_point_lod: bool,
+    #[serde(skip)]
     pub(crate) refinement: Option<std::sync::Arc<crate::subdivision::Refinement>>,
     pub(crate) vertices: Vec<Vertex>,
     /// Source POSITION accessor/index identity across imported splits; empty means identity indexing.
@@ -85,7 +87,7 @@ impl Geometry {
     /// Replay the material-point splits on each imported primitive. Local
     /// corner IDs keep UV and material seams independent, while vertex_ids
     /// make both sides read the identical deformed position.
-    pub(crate) fn refine_soft_visual(&mut self, edges: &vork_std::sim::SoftEdges) -> Result<()> {
+    pub(crate) fn refine_simulated_visual(&mut self, edges: &vork_std::sim::VisualEdges) -> Result<()> {
         if edges.is_empty() {
             return Ok(());
         }
@@ -188,11 +190,13 @@ pub(crate) fn weld_key(position: [f32; 3]) -> [u32; 3] {
     position.map(|v| if v == 0. { 0 } else { v.to_bits() })
 }
 /// An undirected edge between welded positions, smaller endpoint first.
+#[cfg(any(test, feature = "internal-meshcheck"))]
 pub(crate) type Edge = [[u32; 3]; 2];
 /// Per welded edge of a triangle list: uses, and winding (+1 per use from the
 /// smaller endpoint, -1 per use from the larger). A closed, consistently
 /// oriented manifold uses every edge (2, 0). Triangles that repeat a welded
 /// position bound nothing and are left out; the flag says whether any did.
+#[cfg(any(test, feature = "internal-meshcheck"))]
 pub(crate) fn edge_uses(indices: &[u32], key: impl Fn(u32) -> [u32; 3]) -> (std::collections::HashMap<Edge, (u32, i32)>, bool) {
     triangle_edge_uses(indices.chunks_exact(3).map(|triangle| [0, 1, 2].map(|k| key(triangle[k]))))
 }
@@ -256,6 +260,7 @@ impl Geometry {
             point_widths: self.point_widths.clone(),
             point_normals: self.point_normals.clone(),
             shared_point_shape: self.shared_point_shape,
+            adaptive_point_lod: self.adaptive_point_lod,
             vertices: sources.iter().map(|&i| self.vertices[i]).collect(),
             vertex_ids: sources.iter().filter_map(|&i| self.vertex_ids.get(i).copied()).collect(),
             indices: self.indices.iter().map(|&i| remap[i as usize]).collect(),
@@ -279,6 +284,7 @@ impl Geometry {
             point_widths: Vec::new(),
             point_normals: Vec::new(),
             shared_point_shape: false,
+            adaptive_point_lod: false,
             primitive_ids: (0..(indices.len()/3) as u32).collect(),
             vertex_ids: Vec::new(),
             vertices,

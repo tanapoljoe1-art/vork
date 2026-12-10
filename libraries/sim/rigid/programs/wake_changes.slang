@@ -1,7 +1,7 @@
 // Compare the two canonical pair streams. A support can disappear without
 // moving any surviving fixed collider. Mark both endpoints before building
 // islands, so a connected pile also wakes when another support remains.
-struct Inputs { uint pair_capacity; uint lanes; };
+struct Inputs { uint pair_capacity; uint lanes; uint phase = 0; uint sleep_skip = 0; };
 groupshared uint failed[64];
 // The host allocates from analytic worst-case bounds. A violated bound is
 // a solver failure: retain the last certified pose instead of solving a
@@ -15,11 +15,16 @@ void capacityFailure(uint tick, uint body, uint kind, uint needed) {
 }
 
 struct CurrentPairRows : IPairRows {
-    uint2 loadPair(uint row) { return uint2(pair_a_load(row), pair_b_load(row)); }
+    PairKey loadPair(uint row) {
+#ifdef RIGID_COMPOUND
+        return uint4(pair_a_load(row), pair_b_load(row), shape_a_load(row), shape_b_load(row));
+#else
+        return uint2(pair_a_load(row), pair_b_load(row));
+#endif
+    }
 }
 
-bool containsContact(uint a, uint b, uint count, bool cached) {
-    uint2 key = uint2(a, b);
+bool containsContact(PairKey key, uint count, bool cached) {
     // The comparison already ruled out a match at the same row.
     uint row = cached ? findPair(CachedPairRows(), count, missingPair, key)
                       : findPair(CurrentPairRows(), count, missingPair, key);
@@ -32,10 +37,71 @@ void markChanged(uint a, uint b) {
     if (inverse_mass_load(b) > 0. && local_active_load(b)!=0) changed_atomic_max(b, 1);
 }
 
+bool dormantPair(uint a, uint b) {
+    return (inverse_mass_load(a) == 0. || asleep_load(a) != 0u)
+        && (inverse_mass_load(b) == 0. || asleep_load(b) != 0u);
+}
+
 void compute(ComputeContext tick, Inputs inputs) {
     if (remaining_load(0) <= 0.) return;
     uint lane = tick.id.x, lanes = max(inputs.lanes, 1u);
     uint count = required_load(0), last = cached_count_load(0);
+    if (inputs.phase == 1) {
+        if (lane != 0) return;
+        if (max(count, last) > inputs.pair_capacity) {
+            capacityFailure(tick.frame, 0xffffffff, 0, max(count, last));
+            return;
+        }
+        graph_cache_store(0, count == last ? graph_cache_load(1) : 0u);
+        return;
+    }
+    if (inputs.phase == 2) {
+        if (max(count, last) > inputs.pair_capacity) return;
+        uint limit = max(count, last);
+        bool sameRows = true;
+        for (uint i = lane; i < limit; i += lanes) {
+            if (i < count && witness_kind_load(i) <= 1 && clip_required_load(i) > 0) {
+                ccd_status_atomic_min(RIGID_FAIL_BODY, pair_a_load(i));
+                ccd_status_atomic_exchange(RIGID_FAIL_CODE, 1);
+                ccd_status_atomic_max(RIGID_FAIL_REQUIRED, clip_required_load(i));
+                ccd_status_atomic_compare_exchange(RIGID_FAIL_TICK, 0xffffffff, tick.frame);
+                remaining_store(0, 0.);
+                return;
+            }
+            bool current = i < count && contact_count_load(i) != 0;
+            bool previous = i < last && cached_constraint_count_load(i) != 0;
+            uint a = i < count ? pair_a_load(i) : 0xffffffff;
+            uint b = i < count ? pair_b_load(i) : 0xffffffff;
+            uint c = i < last ? cached_a_load(i) : 0xffffffff;
+            uint d = i < last ? cached_b_load(i) : 0xffffffff;
+#ifdef RIGID_COMPOUND
+            uint sa = i < count ? shape_a_load(i) : 0xffffffff;
+            uint sb = i < count ? shape_b_load(i) : 0xffffffff;
+            uint csa = i < last ? cached_shape_a_load(i) : 0xffffffff;
+            uint csb = i < last ? cached_shape_b_load(i) : 0xffffffff;
+            PairKey curKey = uint4(a, b, sa, sb);
+            PairKey prevKey = uint4(c, d, csa, csb);
+            bool samePair = all(curKey == prevKey);
+#else
+            PairKey curKey = uint2(a, b);
+            PairKey prevKey = uint2(c, d);
+            bool samePair = a == c && b == d;
+#endif
+            if (current != previous || !samePair) sameRows = false;
+            if (tick.frame == 0 && last == 0) continue;
+            if (!current && !previous) continue;
+            if (samePair) {
+                if (current != previous && !(inputs.sleep_skip != 0u && !current && dormantPair(c, d)))
+                    markChanged(a, b);
+            } else {
+                if (current && !containsContact(curKey, last, true)) markChanged(a, b);
+                if (previous && !(inputs.sleep_skip != 0u && dormantPair(c, d))
+                    && !containsContact(prevKey, count, false)) markChanged(c, d);
+            }
+        }
+        if (!sameRows) graph_cache_store(0, 0u);
+        return;
+    }
     if (max(count, last) > inputs.pair_capacity) {
         if (lane == 0) capacityFailure(tick.frame, 0xffffffff, 0, max(count, last));
         return;
@@ -61,13 +127,32 @@ void compute(ComputeContext tick, Inputs inputs) {
         uint b = i < count ? pair_b_load(i) : 0xffffffff;
         uint c = i < last ? cached_a_load(i) : 0xffffffff;
         uint d = i < last ? cached_b_load(i) : 0xffffffff;
-        if (current != previous || a != c || b != d) sameRows = false;
+#ifdef RIGID_COMPOUND
+        uint sa = i < count ? shape_a_load(i) : 0xffffffff;
+        uint sb = i < count ? shape_b_load(i) : 0xffffffff;
+        uint csa = i < last ? cached_shape_a_load(i) : 0xffffffff;
+        uint csb = i < last ? cached_shape_b_load(i) : 0xffffffff;
+        PairKey curKey = uint4(a, b, sa, sb);
+        PairKey prevKey = uint4(c, d, csa, csb);
+        bool samePair = all(curKey == prevKey);
+#else
+        PairKey curKey = uint2(a, b);
+        PairKey prevKey = uint2(c, d);
+        bool samePair = a == c && b == d;
+#endif
+        if (current != previous || !samePair) sameRows = false;
+        // Initial contact discovery establishes the support graph. There is
+        // no earlier contact configuration to wake. The island still checks
+        // support, prescribed motion, changed forces and every member's rest.
+        if (tick.frame==0 && last==0) continue;
         if (!current && !previous) continue;
-        if (a == c && b == d) {
-            if (current != previous) markChanged(a,b);
+        if (samePair) {
+            if (current != previous && !(inputs.sleep_skip != 0u && !current && dormantPair(c, d)))
+                markChanged(a,b);
         } else {
-            if (current && !containsContact(a,b,last,true)) markChanged(a,b);
-            if (previous && !containsContact(c,d,count,false)) markChanged(c,d);
+            if (current && !containsContact(curKey,last,true)) markChanged(a,b);
+            if (previous && !(inputs.sleep_skip != 0u && dormantPair(c, d))
+                && !containsContact(prevKey,count,false)) markChanged(c,d);
         }
     }
     // Colour spans store pair rows. Reuse them only when every live contact

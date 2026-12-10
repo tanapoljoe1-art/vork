@@ -1,14 +1,12 @@
-//! readback.rs — GPU → CPU pixel readback
-//! (`WebGPURenderer.ts:483-500` + `renderers/webgpu/utils/pixelFormat.ts:9-74`).
+//! readback.rs — GPU → CPU pixel readback.
 //!
 //! - `bytes_per_row` is 256-aligned (`ceil(w·4/256)·256`,
 //!   `COPY_BYTES_PER_ROW_ALIGNMENT`).
 //! - The returned bytes are ALWAYS canonical tightly-packed RGBA. The default
-//!   frame format is rgba8unorm (never -srgb), read out verbatim; a
-//!   `Bgra8Unorm` frame texture (a preferred-BGRA live engine) is
+//!   frame format is `Rgba8Unorm` (never `-srgb`), read out verbatim; a
+//!   `Bgra8Unorm` frame texture (e.g. a preferred-BGRA live surface) is
 //!   canonicalized here — B↔R swizzled — BEFORE any un-premultiplication or
-//!   caller exposure, exactly like the TS readback swizzle
-//!   (Chromium-on-macOS prefers bgra8unorm; the CONTENT is identical after).
+//!   caller exposure so the output channel order is identical.
 //! - Un-premultiply ONLY for transparent exports, with round-half-up integer
 //!   math `min(255, floor((c·255 + (a>>1)) / a))`; a==0 → rgb 0. Opaque
 //!   exports keep bytes as-is.
@@ -357,7 +355,8 @@ pub(crate) fn bgra8_to_rgba8_in_place(px: &mut [u8]) {
     }
 }
 
-/// `unpremultiplyChannel` (pixelFormat.ts:9-13): round-half-up integer math.
+/// Un-premultiply a single 8-bit channel using round-half-up integer math.
+#[cfg(test)]
 #[inline]
 fn unpremultiply_channel(premultiplied: u8, alpha: u8) -> u8 {
     if alpha == 0 {
@@ -370,8 +369,8 @@ fn unpremultiply_channel(premultiplied: u8, alpha: u8) -> u8 {
     v.min(255) as u8
 }
 
-/// In-place straight-alpha conversion for transparent exports
-/// (pixelFormat.ts:50-62: a==0 → rgb zeroed).
+/// In-place straight-alpha conversion for transparent exports (`a == 0` zeros RGB).
+#[cfg(test)]
 pub(crate) fn unpremultiply_in_place(rgba: &mut [u8]) {
     for px in rgba.chunks_exact_mut(4) {
         let a = px[3];

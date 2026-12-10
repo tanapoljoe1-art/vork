@@ -41,12 +41,13 @@ fn line(start: Instant) -> String {
 }
 impl Monitor {
     pub fn start(phase: progress::Phase) -> Self {
-        progress::enable(phase);
+        let collection = progress::enable(phase);
         let (stop, receive) = mpsc::channel();
         let start = Instant::now();
         // Print before spawning so even initialization is visibly underway.
         let _ = writeln!(std::io::stderr(), "{}", line(start));
         let worker = thread::spawn(move || {
+            let _collection = collection;
             let interval = Duration::from_secs(5);
             loop {
                 let finished = match receive.recv_timeout(interval) {

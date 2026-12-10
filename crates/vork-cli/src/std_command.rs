@@ -36,8 +36,12 @@ impl Args {
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("environment file path"))?;
             if vork_render::footage::is_media(std::path::Path::new(file)) {
-                let fps: vork_scene::Time =
-                    serde_json::from_value(options.get("fps").cloned().unwrap_or(24.into()))?;
+                let fps: vork_scene::Time = serde_json::from_value(
+                    options
+                        .get("fps")
+                        .cloned()
+                        .unwrap_or(vork_scene::libraries::std_helpers::EnvironmentImageOptions::DEFAULT_FPS.into()),
+                )?;
                 let mut source = vork_render::footage::Source::open(std::path::Path::new(file))
                     .map_err(|error| error.context(format!("open environment footage {file}")))?;
                 let times = source.timeline(fps)?;
@@ -81,7 +85,9 @@ pub(crate) fn geo_document(builder: &str) -> Option<&'static str> {
     }
     Some(match builder {
         "terrain" => document!("terrain"),
+        "ocean" => document!("ocean"),
         "boolean" => document!("boolean"),
+        "fracture" => document!("fracture"),
         "bevel" => document!("bevel"),
         "scatter" => document!("scatter"),
         _ => return None,
@@ -100,12 +106,18 @@ pub struct GeoArgs {
 
 #[derive(clap::Subcommand)]
 enum GeoBuilder {
+    /// Build an animated spectral ocean tile.
+    #[command(after_help = geo_help("ocean"))]
+    Ocean(GeoArgument),
     /// Build a mesh from height samples.
     #[command(after_help = crate::help::terrain_help())]
     Terrain(GeoArgument),
     /// Combine or cut closed solids.
     #[command(after_help = geo_help("boolean"))]
     Boolean(GeoArgument),
+    /// Cut a closed mesh into Voronoi pieces.
+    #[command(after_help = geo_help("fracture"))]
+    Fracture(GeoArgument),
     /// Chamfer or round mesh edges.
     #[command(after_help = geo_help("bevel"))]
     Bevel(GeoArgument),
@@ -137,8 +149,10 @@ enum GeoOutput {
 impl GeoArgs {
     pub fn run(&self) -> Result<()> {
         let (function, argument) = match &self.builder {
+            GeoBuilder::Ocean(args) => ("ocean", args),
             GeoBuilder::Terrain(args) => ("terrain", args),
             GeoBuilder::Boolean(args) => ("boolean", args),
+            GeoBuilder::Fracture(args) => ("fracture", args),
             GeoBuilder::Bevel(args) => ("bevel", args),
             GeoBuilder::Scatter(args) => ("scatter", args),
         };
@@ -169,8 +183,13 @@ impl GeoArgs {
                 );
             }
             match &self.builder {
+                GeoBuilder::Fracture(_) => Ok(GeoOutput::Json(serde_json::to_string(&vork_render::fracture(&scene, options, &base)?)?)),
+                GeoBuilder::Ocean(_) => vork_std::ocean::evaluate(options).map(GeoOutput::Json),
                 GeoBuilder::Terrain(_) => vork_render::bake_terrain(&serde_json::to_string(&options)?).map(GeoOutput::Json),
                 GeoBuilder::Boolean(_) | GeoBuilder::Bevel(_) => model_geometry(function, scene, options, &base, argument),
+                GeoBuilder::Scatter(_) if options.get("volume_count").is_some() => {
+                    Ok(GeoOutput::Json(serde_json::to_string(&vork_render::scatter_volume(&scene, options, &base)?)?))
+                }
                 GeoBuilder::Scatter(_) => vork_std::scatter::evaluate(&scene, options, &base).map(GeoOutput::Scatter),
             }
         })
@@ -254,10 +273,19 @@ pub(crate) fn evaluate_argument<T>(
     argument: &str,
     evaluate: impl Fn(&str) -> Result<T>,
 ) -> Result<T> {
+    evaluate_argument_with_path(library, function, argument, evaluate).map(|(value, _)| value)
+}
+
+pub(crate) fn evaluate_argument_with_path<T>(
+    library: &str,
+    function: &str,
+    argument: &str,
+    evaluate: impl Fn(&str) -> Result<T>,
+) -> Result<(T, Option<std::path::PathBuf>)> {
     if argument == "-" {
         let mut bytes = Vec::new();
         std::io::stdin().read_to_end(&mut bytes)?;
-        return evaluate(decode(&bytes)?);
+        return evaluate(decode(&bytes)?).map(|value| (value, None));
     }
 
     // A valid JSON value wins even if a file has the same name. Successful
@@ -269,7 +297,7 @@ pub(crate) fn evaluate_argument<T>(
         Some(b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n')
     ) {
         match evaluate(argument) {
-            Ok(result) => return Ok(result),
+            Ok(result) => return Ok((result, None)),
             Err(error) => match serde_json::from_str::<serde_json::Value>(argument) {
                 Ok(_) => return Err(error),
                 Err(error) => syntax_error = Some(error),
@@ -284,10 +312,12 @@ pub(crate) fn evaluate_argument<T>(
             let bytes = std::fs::read(path).with_context(context)?;
             let invalid = || format!("invalid JSON in {library} argument file {path:?}");
             let source = decode(&bytes).with_context(invalid)?;
-            evaluate(source).or_else(|error| {
-                serde_json::from_str::<serde_json::Value>(source).with_context(invalid)?;
-                Err(error)
-            })
+            evaluate(source)
+                .map(|value| (value, Some(path.to_owned())))
+                .or_else(|error| {
+                    serde_json::from_str::<serde_json::Value>(source).with_context(invalid)?;
+                    Err(error)
+                })
         }
         Ok(_) => anyhow::bail!("{library} argument path {path:?} is not a regular file"),
         Err(error)

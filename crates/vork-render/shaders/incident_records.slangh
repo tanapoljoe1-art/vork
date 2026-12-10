@@ -1,5 +1,5 @@
 uint incident_address(uint evaluation) {
-    return REG_CAMERA_INDIRECT_HEADER_WORDS+camera_config.indirect_words*evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]+(REG_CAMERA_INCIDENT_WORDS+2u*camera_config.spatial_lights)*evaluation;
+    return REG_CAMERA_INDIRECT_HEADER_WORDS+camera_config.indirect_words*evaluation_allocator[REG_CAMERA_EVALUATION_CAPACITY]+(REG_CAMERA_INCIDENT_WORDS+REG_CAMERA_INCIDENT_LIGHT_WORDS*camera_config.spatial_lights)*evaluation;
 }
 float3 load_incident(uint address) {
     return asfloat(uint3(evaluation_allocator[address],evaluation_allocator[address+1u],evaluation_allocator[address+2u]));

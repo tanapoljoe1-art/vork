@@ -1,11 +1,9 @@
 //! `RichTextNodeSpec` — the rich-text node fields the layout walks consume (the vector lane's
 //! `dump_rich_text_node_vector`, text extraction and text geometry).
 
-/// Rich-text node fields the walk consumes, with the TS coercions applied by
-/// the CALLER's accessor choice preserved here:
-/// `width ?? 400` / `height ?? 200` are nullish (dump-linebox.mjs:156-157),
-/// `paragraphSpacing || 0` is falsy (158),
-/// `verticalAlign || 'top'` is falsy (98).
+/// Rich-text node fields the layout walk consumes:
+/// `width` defaults to 400 when `None`, `height` defaults to 200 when `None`,
+/// `paragraph_spacing` defaults to 0, and `vertical_align` defaults to `"top"`.
 #[derive(Debug, Clone, Default)]
 pub struct RichTextNodeSpec {
     pub node_id: String,

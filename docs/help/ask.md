@@ -3,6 +3,8 @@ vork ask SCENE|- QUESTIONS|- [--set camera=NAME]
 JSON lists in/out (same order). Use '-' for either SCENE or QUESTIONS to read stdin.
 If any question fails, the command reports the failure and writes no answer list.
 at gives scene seconds or a list with one answer per time.
+{"clip":"info"} reads the 3D or canvas clip's duration, fps, resolution, frame_count,
+first_frame, last_frame and exact frame_duration in seconds. See vork help session --all.
 Canvas nodes support transform, bounds and screen in output pixels.
 node + read: transform|bounds|screen|rig. Masks/clips/filters refuse dependent
 canvas bounds/screen. In 3D, instance picks a copy for transform, bounds or screen.

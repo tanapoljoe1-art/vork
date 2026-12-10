@@ -1,20 +1,10 @@
-//! Backdrop orchestration port (plan side): eligibility, target-pixel param
-//! mapping with production clamps, sampling-region math, and coverage
-//! geometry — producing `seams::BackdropSplit` items for the executor.
+//! Backdrop orchestration (plan side): eligibility, target-pixel param
+//! mapping with clamps, sampling-region math, and coverage geometry —
+//! producing `seams::BackdropSplit` items for the executor.
 //!
-//! Normative sources:
-//! - `core/scene/nodes.ts:1938-1962` (`hasActiveBackgroundBlur`)
-//! - `renderers/webgpu/utils/blurEligibility.ts:19-62` (`isNodeBlurEligible`)
-//! - `renderers/webgpu/rendering/pipeline/WebGPURenderOrchestrator.ts:73-110,
-//!   1165-1561` (`getShapeBackdropBlurInfo`, normalize helpers,
-//!   `buildCoverageVerticesTargetPx`, `getNodeLocalExtent`)
-//! - `renderers/webgpu/utils/projectionUtils.ts:9-46`
-//! - `renderers/webgpu/rendering/systems/effects/WebGPUBackdropBlurRenderer.ts:
-//!   460-605, 2191-2223` (sample-region intersect/expand/quantize)
-//!
-//! Clamps (px space, render-semantics §4.7): blur ≤ 200, pixelate ≤ 400,
-//! dither cell ≤ 256. `linear` / `pixelate-linear` are stored-but-inert
-//! (quirks Q-12/Q-31) — they never produce a split.
+//! Clamps (px space): blur ≤ 200 (3σ reach ≤ 300), pixelate ≤ 400,
+//! dither cell ≤ 256. `linear` / `pixelate-linear` are stored-but-inert and
+//! never produce a split.
 
 use moda_scene::types::RawNode;
 use moda_scene::Scene;
@@ -29,8 +19,7 @@ const MAX_BLUR_RADIUS_PX: f64 = 300.0;
 const REACH: f64 = moda_scene::effect::BLUR_REACH_PER_RADIUS;
 const MAX_PIXELATE_SIZE_PX: f64 = 400.0;
 const MAX_DITHER_PIXEL_SIZE_PX: f64 = 256.0;
-/// `device.limits?.maxTextureDimension2D ?? 8192` fallback
-/// (BackdropBlurRenderer:580).
+/// Default maximum 2D texture dimension fallback.
 const MAX_TEXTURE_DIM: f64 = 8192.0;
 
 const BACKDROP_CAPABLE: [&str; 6] = [
@@ -192,9 +181,8 @@ impl<'a> PlanCtx<'a> {
         self
     }
 
-    /// `projectPointToTargetPixels` (projectionUtils.ts:9-25). The production
-    /// matrix is a Float32Array; arithmetic runs in f64 on f32 values —
-    /// mirrored exactly.
+    /// Project a canvas-space point into target pixel coordinates. Arithmetic
+    /// runs in f64 on the f32 view-projection matrix values.
     pub(crate) fn project_point(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         let m = &self.vp;
         let clip_x = m[0] as f64 * x + m[4] as f64 * y + m[12] as f64;
@@ -237,7 +225,7 @@ impl<'a> PlanCtx<'a> {
         })
     }
 
-    /// `computeCanvasTargetScale` (WebGPURenderOrchestrator.ts:83-95).
+    /// Compute the minimum target-pixel scale per unit canvas length.
     pub(crate) fn canvas_target_scale(&self) -> f64 {
         let (Some(o), Some(xa), Some(ya)) = (
             self.project_point(0.0, 0.0),
@@ -264,8 +252,8 @@ impl<'a> PlanCtx<'a> {
 /// The node's backdrop effects: every visible backdrop entry of `effects`, in
 /// list order (`effect::backdrops_json`; a hidden entry renders as if absent).
 /// They stack: each plans its own split, sampling what the one before it
-/// composited. Read as raw JSON: the activity test and the param clamps copy
-/// the TS `??` / NaN quirks of missing params.
+/// composited. Read as raw JSON so missing numeric fields evaluate as NaN
+/// (inactive) where required by the activity test and parameter clamps.
 fn blur_objs(node: &RawNode) -> Vec<&moda_scene::value::Map> {
     moda_scene::effect::backdrops_json(node)
 }
@@ -285,9 +273,9 @@ fn progressive_start_radius(o: &moda_scene::value::Map) -> f64 {
     progressive(o).map_or(f64::NAN, |p| p.start_radius)
 }
 
-/// `hasActiveBackgroundBlur` (`core/scene/nodes.ts:1938-1962`). The cheap
-/// node-level predicate that also drives the page-level MSAA-1 forcing
-/// (quirk Q-02) — a clamped-to-nothing radius still counts as active.
+/// Cheap node-level predicate for whether a node carries any active backdrop
+/// effect. Also drives page-level single-sample (`sample_count = 1`) / opaque
+/// clear forcing — a clamped-to-nothing radius still counts as active.
 pub fn has_active_background_blur(node: &RawNode) -> bool {
     BACKDROP_CAPABLE.contains(&node.node_type()) && blur_objs(node).into_iter().any(backdrop_entry_is_active)
 }
@@ -307,7 +295,7 @@ fn backdrop_entry_is_active(blur: &moda_scene::value::Map) -> bool {
         }
         "pixelate" => obj_f64(blur, "pixelSize").unwrap_or(f64::NAN) > 0.0,
         "dither" => obj_f64(blur, "pixelSize").unwrap_or(1.0) > 0.0,
-        // glass (the TS default arm)
+        // glass (default arm)
         _ => {
             let f = |k: &str| obj_f64(blur, k).unwrap_or(f64::NAN);
             f("frost") > 0.0
@@ -318,78 +306,14 @@ fn backdrop_entry_is_active(blur: &moda_scene::value::Map) -> bool {
     }
 }
 
-/// Does any node on the page carry an active backdrop effect? Drives the
-/// sample_count-1 / opaque-white forcing (`WebGPUExportCoordinator.ts:786-795`,
-/// `WebGPURenderer.ts:2548-2583`).
+/// Does any node on the page carry an active backdrop effect? Drives
+/// `sample_count = 1` / opaque-white clear forcing.
 pub fn page_has_active_backdrop(scene: &Scene, page_id: &str) -> bool {
     scene
         .flattened_z_order_for_page(page_id)
         .iter()
         .filter_map(|id| scene.effective_node(id))
         .any(has_active_background_blur)
-}
-
-/// A layer as an export warning names it: `"Name" (id)`, or the id alone.
-fn layer_label(node: &RawNode) -> String {
-    match node.json_field("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
-        Some(name) => format!("\"{name}\" ({})", node.id()),
-        None => node.id().to_string(),
-    }
-}
-
-/// Code of the [`note_backdrop_aliases_frame`] warning.
-pub const BACKDROP_ALIASES_FRAME: &str = "backdrop_aliases_frame";
-/// Code of the backdrop blur clamp warning ([`backdrop_split_for`]).
-pub const BLUR_RADIUS_CLAMPED: &str = "blur_radius_clamped";
-
-/// Quirk Q-02 made visible: a surface (page, frame, the canvas root) that holds
-/// an active backdrop effect renders at sample_count 1, so every edge on it
-/// loses MSAA. When the caller asked for MSAA (`sample_count > 1`), record a
-/// `backdrop_aliases_frame` render-quality event naming the first such layer
-/// in `z_order` (the resource report's `render_warnings`, an export warning).
-pub(crate) fn note_backdrop_aliases_frame(scene: &Scene, z_order: &[String], sample_count: u32) {
-    if sample_count <= 1 {
-        return;
-    }
-    let Some(node) = z_order
-        .iter()
-        .filter_map(|id| scene.effective_node(id))
-        .find(|n| has_active_background_blur(n))
-    else {
-        return;
-    };
-    let layer = layer_label(node);
-    moda_assets::report::record(moda_assets::report::RuntimeEvent::RenderQuality {
-        code: BACKDROP_ALIASES_FRAME.to_string(),
-        node_id: node.id().to_string(),
-        message: format!(
-            "layer {layer} holds a backdrop effect, so the whole frame it is in renders without anti-aliasing (no MSAA): \
-             every edge in that frame is aliased"
-        ),
-    });
-}
-
-/// A backdrop blur whose 3σ reach (`radius × REACH × scale`) passes
-/// [`MAX_BLUR_RADIUS_PX`] draws at the clamp: record a `blur_radius_clamped`
-/// render-quality event with the asked radius and the one it draws as at this
-/// scale (the clamp is in target px, so that depends on the export scale).
-fn note_blur_radius_clamped(node: &RawNode, what: &str, radius: f64, effective_scale: f64) {
-    if !(radius * REACH * effective_scale > MAX_BLUR_RADIUS_PX) {
-        return;
-    }
-    let effective = MAX_BLUR_RADIUS_PX / (REACH * effective_scale);
-    let layer = layer_label(node);
-    let round = |v: f64| (v * 10.0).round() / 10.0;
-    moda_assets::report::record(moda_assets::report::RuntimeEvent::RenderQuality {
-        code: BLUR_RADIUS_CLAMPED.to_string(),
-        node_id: node.id().to_string(),
-        message: format!(
-            "layer {layer}: {what} {} draws as {} at this scale (a blur's reach is capped at {MAX_BLUR_RADIUS_PX} output px); \
-             any larger radius looks the same",
-            round(radius),
-            round(effective),
-        ),
-    });
 }
 
 /// The camera frame also renders freeform canvas-root (off-page)
@@ -513,7 +437,7 @@ pub(crate) fn region_clear_of_corners(region: &Rect, clip: &ContainerClip) -> bo
     .all(|sq| sq.w <= 0.0 || intersect(sq, region).is_none())
 }
 
-/// `isNodeBlurEligible` (`blurEligibility.ts:19-62`).
+/// Check whether a node is eligible to execute a backdrop effect split.
 fn is_node_blur_eligible(scene: &Scene, node: &RawNode) -> bool {
     if !has_active_background_blur(node) {
         return false;
@@ -550,11 +474,10 @@ fn is_node_blur_eligible(scene: &Scene, node: &RawNode) -> bool {
     // panel. Same decline posture as the SDF silhouette shadow (shadow.rs);
     // warping the coverage silhouette is a polish follow-up. NOTE the
     // page-level flags (`page_has_active_backdrop` → MSAA-1 / opaque-export
-    // forcing, Q-02) deliberately still fire: they run the cheap TS-parity
-    // `hasActiveBackgroundBlur` predicate, exactly as they do for every other
+    // forcing) deliberately still fire: they run the cheap
+    // `has_active_background_blur` predicate, just as they do for every other
     // ineligibility reason here (opacity < 1, ancestor mask, sheared
-    // transform) — do NOT make them distort-aware, that would diverge from
-    // the TS function they mirror.
+    // transform).
     if crate::paint::node_distort(node).is_some() {
         return false;
     }
@@ -567,7 +490,7 @@ fn is_node_blur_eligible(scene: &Scene, node: &RawNode) -> bool {
     let Some(affine) = scene.node_canvas_affine(node.id()) else {
         return false;
     };
-    // Reject sheared absolute transforms (blurEligibility.ts:41-60).
+    // Reject sheared absolute transforms.
     let (a, b, c, d) = (affine.a, affine.b, affine.c, affine.d);
     let col1 = a * a + b * b;
     let col2 = c * c + d * d;
@@ -582,8 +505,7 @@ fn is_node_blur_eligible(scene: &Scene, node: &RawNode) -> bool {
 // Geometry helpers
 // ---------------------------------------------------------------------------
 
-/// `getNodeLocalExtent` (WebGPURenderOrchestrator.ts:1451-1465) and the local
-/// rect the canvas AABB is taken over.
+/// Local-space extent of a node, over which its canvas AABB is computed.
 pub(crate) fn node_local_rect(node: &RawNode) -> Option<Rect> {
     if node.node_type() == "path" {
         // Progressive ramps and glass share the rounded silhouette: the path
@@ -644,8 +566,8 @@ pub(crate) fn local_rect_canvas_aabb(scene: &Scene, node: &RawNode, local: Rect)
     })
 }
 
-/// `getRoundedRectCornerRadii` (`core/scene/nodes.ts:1819-1828`):
-/// scalar-or-array `cornerRadius` → [tl, tr, br, bl].
+/// Extract rounded-rect corner radii from a scalar or 4-element array
+/// `cornerRadius` into `[tl, tr, br, bl]`.
 fn corner_radii(node: &RawNode) -> [f64; 4] {
     match node.json_field("cornerRadius") {
         Some(Value::Array(a)) => {
@@ -660,7 +582,8 @@ fn corner_radii(node: &RawNode) -> [f64; 4] {
     }
 }
 
-/// `normalizePixelatePixelSizeForTarget` (WebGPURenderOrchestrator.ts:96-102).
+/// Normalize target-pixel pixelate cell size: values in `[1 - 1e-3, 1)` snap
+/// to `1.0`, smaller or non-finite values disable the effect.
 fn normalize_pixelate(raw: f64) -> Option<f64> {
     if !raw.is_finite() {
         return None;
@@ -676,7 +599,8 @@ fn normalize_pixelate(raw: f64) -> Option<f64> {
     }
 }
 
-/// `normalizeDitherPixelSizeForTarget` (WebGPURenderOrchestrator.ts:104-110).
+/// Normalize target-pixel dither cell size: non-finite or `<= 0` disables the
+/// effect, and values in `[1 - 1e-3, 1)` snap up to `1.0`.
 fn normalize_dither(raw: f64) -> Option<f64> {
     if !raw.is_finite() || raw <= 0.0 {
         return None;
@@ -688,7 +612,7 @@ fn normalize_dither(raw: f64) -> Option<f64> {
     }
 }
 
-/// `ditherPatternToRendererMode` (WebGPURenderOrchestrator.ts:73-81).
+/// Map a dither pattern name to its shader mode index.
 fn dither_pattern_mode(pattern: Option<&str>) -> u32 {
     match pattern {
         Some("bayer-4x4") => 1,
@@ -894,7 +818,7 @@ fn filter_op(
     Some(BackdropOp::Filter(Box::new(BackdropFilter { kind: id, uniforms: u, reach_px })))
 }
 
-/// moda-paint's parameter quantisation (1/65536; NaN → 0), so the tables built here equal `paint.adjust`'s.
+/// Parameter quantisation (1/65536; NaN → 0) for adjustment tables.
 fn q(v: f64) -> f64 {
     if v.is_finite() {
         (v * 65536.0).round() / 65536.0
@@ -903,9 +827,8 @@ fn q(v: f64) -> f64 {
     }
 }
 
-/// An adjustment kind's op (adjustment-layers.md §3): the `backdrop-adjust.wgsl` uniforms and lookup texture,
-/// built as moda-paint's `Point::new` builds its kernels (`native/crates/moda-paint/src/filter/point.rs`), from the
-/// same moda-color tables, so the separable kinds are byte-identical to `paint.adjust`.
+/// Build the `backdrop-adjust.wgsl` uniforms and lookup texture for an adjustment
+/// kind using `moda-color`'s deterministic tables.
 fn adjust_op(kind: &moda_scene::backdrop_kinds::Kind, entry: &moda_scene::value::Map) -> Option<BackdropOp> {
     use crate::seams::{BackdropAdjust, BACKDROP_ADJUST_UNIFORM_FLOATS};
     use moda_color::tables;
@@ -1094,8 +1017,7 @@ fn backdrop_split_for(
         }
     };
 
-    // Rotation + mirrored-frame sign from the canvas affine
-    // (WebGPURenderOrchestrator.ts:1253-1262).
+    // Rotation + mirrored-frame sign from the canvas affine.
     let affine = scene.node_canvas_affine(node.id())?;
     let mut rotation_rad = 0.0f64;
     if affine.a * affine.a + affine.b * affine.b > 1e-12 {
@@ -1110,8 +1032,7 @@ fn backdrop_split_for(
     let local = node_local_rect(node)?;
     let (local_w, local_h) = (local.w, local.h);
 
-    // Pixel-space axis scales from the projected affine axes
-    // (WebGPURenderOrchestrator.ts:1275-1299).
+    // Pixel-space axis scales from the projected affine axes.
     let center_x = node_bounds.x + node_bounds.w * 0.5;
     let center_y = node_bounds.y + node_bounds.h * 0.5;
     let center_px = ctx.project_point(center_x, center_y)?;
@@ -1130,10 +1051,6 @@ fn backdrop_split_for(
         "background-blur" => {
             let radius = obj_f64(blur, "radius").unwrap_or(f64::NAN);
             let blur_radius_px = js_min(radius * REACH * effective_scale, MAX_BLUR_RADIUS_PX);
-            note_blur_radius_clamped(node, "background blur radius", radius, effective_scale);
-            if let Some(p) = progressive(blur) {
-                note_blur_radius_clamped(node, "background blur start radius", p.start_radius, effective_scale);
-            }
             // Progressive: the ramp's points are fractions of the node's local
             // bounds, through its canvas affine, projected to target px.
             let ramp = progressive(blur).and_then(|p| {
@@ -1200,11 +1117,10 @@ fn backdrop_split_for(
             canvas_target_scale,
             [local_half_w, local_half_h],
         )?,
-        // glass (default arm, WebGPURenderOrchestrator.ts:1366-1400)
+        // glass (default arm)
         _ => {
             let half_min_dimension = local_half_w.min(local_half_h);
             let frost = obj_f64(blur, "frost").unwrap_or(f64::NAN);
-            note_blur_radius_clamped(node, "glass frost", frost, effective_scale);
             let blur_radius_px = js_min(js_max(0.0, frost * REACH * effective_scale), MAX_BLUR_RADIUS_PX);
             let depth = js_max(0.0, obj_f64(blur, "depth").unwrap_or(f64::NAN));
             let depth_px = (depth / 100.0) * js_max(1.0, half_min_dimension);
@@ -1333,8 +1249,7 @@ fn backdrop_split_for(
     let smoothed_rect = (node_type == "rectangle" || node_type == "container")
         && crate::shape_to_path::rect_has_path_corners(node.json_field("cornerRadius"), node.json_field("cornerSmoothing"), node.json_field("cornerStyle"));
     let coverage = if (node_type == "rectangle" || node_type == "container") && !smoothed_rect {
-        // Corner radii × effectiveScale, clamped to the local half-extent
-        // (WebGPURenderOrchestrator.ts:1410-1419).
+        // Corner radii × effective_scale, clamped to the local half-extent.
         let limit = local_half_w.min(local_half_h);
         let radii = corner_radii(node);
         let clamp_radius = |r: f64| (r * effective_scale).max(0.0).min(limit);
@@ -1393,9 +1308,8 @@ fn backdrop_split_for(
     })
 }
 
-/// `buildCoverageVerticesTargetPx` (WebGPURenderOrchestrator.ts:1476-1551):
-/// tessellate the fill (no stroke, shared caps), then map local → canvas →
-/// target px as one affine recovered from three reference points.
+/// Tessellate the fill silhouette (no stroke, shared caps), then map
+/// local → canvas → target px as one affine recovered from three reference points.
 fn build_coverage_vertices_target_px(
     scene: &Scene,
     node: &RawNode,

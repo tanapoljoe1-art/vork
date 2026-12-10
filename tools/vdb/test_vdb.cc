@@ -1,11 +1,13 @@
 // Generates malformed and valid OpenVDB fixtures for CTest regression checks.
 #include <openvdb/openvdb.h>
 #include <openvdb/io/File.h>
+#include <openvdb/io/Stream.h>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -222,6 +224,88 @@ int main(int argc, char** argv) {
                 std::memcpy(m.data() + q, &huge, 4);
             }
             write_bytes(out / "root-children-oom.vdb", m);
+        }
+
+        // 10. Valid non-seekable (has_offsets == 0) multi-grid stream, plus a
+        // malformed second grid that an envelope check of grid 0 alone would miss.
+        {
+            auto other = openvdb::FloatGrid::create(0.0f);
+            other->setName("other");
+            other->setTransform(openvdb::math::Transform::createLinearTransform(0.25));
+            other->tree().setValue(openvdb::Coord(0, 0, 0), 1.0f);
+
+            std::ostringstream oss(std::ios::binary);
+            openvdb::io::Stream(oss).write(openvdb::GridPtrVec{density, other});
+            const std::string s = oss.str();
+            write_bytes(out / "stream-valid.vdb", std::vector<uint8_t>(s.begin(), s.end()));
+
+            std::ostringstream one(std::ios::binary);
+            openvdb::io::Stream(one).write(openvdb::GridPtrVec{density});
+            const std::string one_str = one.str();
+            std::vector<uint8_t> m(one_str.begin(), one_str.end());
+            // Advance past header (57 bytes) and file metadata to gridCount.
+            size_t off = 57;
+            auto rd32m = [&](size_t& cur) {
+                uint32_t x = 0; std::memcpy(&x, m.data() + cur, 4); cur += 4; return x;
+            };
+            const uint32_t meta_n = rd32m(off);
+            for (uint32_t i = 0; i < meta_n; ++i) {
+                off += rd32m(off); off += rd32m(off); off += rd32m(off);
+            }
+            const int32_t two = 2;
+            std::memcpy(m.data() + off, &two, 4);
+            // Append a second grid descriptor + compression + absurd metadata count.
+            push_str(m, "other");
+            push_str(m, "Tree_float_5_4_3");
+            push_str(m, "");
+            push_le<int64_t>(m, 0);
+            push_le<int64_t>(m, 0);
+            push_le<int64_t>(m, 0);
+            push_le<uint32_t>(m, 0);          // grid compression
+            push_le<uint32_t>(m, 0x7fffffffU); // absurd grid metadata count
+            write_bytes(out / "stream-second-grid-oom.vdb", m);
+        }
+
+        // 11. Seekable multi-grid .vdb where an unrequested sibling grid has a
+        // corrupt metadata count: reading "density" must skip the sibling body,
+        // while reading "unused" must reject it cleanly without OOM.
+        {
+            auto unused = openvdb::FloatGrid::create(0.0f);
+            unused->setName("unused");
+            unused->setTransform(openvdb::math::Transform::createLinearTransform(0.25));
+            unused->tree().setValue(openvdb::Coord(1, 2, 3), 0.5f);
+            const auto sib_path = out / "unread-sibling.vdb";
+            {
+                openvdb::io::File f(sib_path.string());
+                f.write(openvdb::GridPtrVec{density, unused});
+                f.close();
+            }
+            auto m = read_bytes(sib_path);
+            size_t off = 57;
+            auto rd32m = [&](size_t& cur) {
+                uint32_t x = 0; std::memcpy(&x, m.data() + cur, 4); cur += 4; return x;
+            };
+            auto rd64m = [&](size_t& cur) {
+                int64_t x = 0; std::memcpy(&x, m.data() + cur, 8); cur += 8; return x;
+            };
+            const uint32_t meta_n = rd32m(off);
+            for (uint32_t i = 0; i < meta_n; ++i) {
+                off += rd32m(off); off += rd32m(off); off += rd32m(off);
+            }
+            (void)rd32m(off); // gridCount
+            // Skip grid 0 descriptor -> seek to grid 0 end_pos.
+            off += rd32m(off); off += rd32m(off); off += rd32m(off);
+            (void)rd64m(off); (void)rd64m(off);
+            off = size_t(rd64m(off));
+            // Parse grid 1 descriptor to find grid 1's grid_pos.
+            off += rd32m(off); off += rd32m(off); off += rd32m(off);
+            const int64_t grid1_pos = rd64m(off);
+            const size_t grid1_meta_off = size_t(grid1_pos) + 4; // after grid compression
+            if (grid1_meta_off + 4 <= m.size()) {
+                const uint32_t huge = 0x7fffffffU;
+                std::memcpy(m.data() + grid1_meta_off, &huge, 4);
+            }
+            write_bytes(sib_path, m);
         }
 
         return 0;

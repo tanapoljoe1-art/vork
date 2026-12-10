@@ -22,9 +22,7 @@
 //!   applies ([`CharacterStyle::glyph_xform`], composed with KineticText and synthetic oblique);
 //! - baseline shift moves the glyphs off the line's baseline; the line box and leading stay.
 //!
-//! A run with the defaults is untouched on every path, so existing text lays out and draws byte-identically.
-//!
-//! Mirrors `utils/richtext/characterStyle.ts` (parse and serialize); keep the two in step.
+//! A run with the defaults is untouched on every path, so existing text lays out and draws identically.
 
 use std::borrow::Cow;
 
@@ -145,7 +143,7 @@ pub fn parse_rotation_deg(value: &str) -> Option<f64> {
     Some(deg % 360.0)
 }
 
-/// Canonical CSS number: no trailing zeros, at most 4 decimals (the TS twin writes the same).
+/// Canonical CSS number: no trailing zeros, at most 4 decimals.
 pub fn css_number(n: f64) -> String {
     let r = (n * 10000.0).round() / 10000.0;
     let r = if r == 0.0 { 0.0 } else { r };
@@ -178,8 +176,8 @@ impl CharacterStyle {
         self.horizontal_scale != 1.0 || self.kerning != Kerning::Metrics
     }
 
-    /// Apply one CSS declaration. `font_size_px` resolves `em`. Returns false when `prop` isn't one of ours; an
-    /// invalid value for one of ours is ignored (the inherited value stays), like the browser does.
+    /// Apply one CSS declaration. `font_size_px` resolves `em`. Returns false when `prop` isn't recognized; an
+    /// invalid value for a recognized property is ignored (the inherited value stays), matching CSS.
     pub fn apply_declaration(&mut self, prop: &str, value: &str, font_size_px: f64) -> bool {
         match prop {
             BASELINE_SHIFT_PROPERTY => {

@@ -1164,6 +1164,7 @@ impl crate::DynComputePipeline for ComputePipeline {}
 #[derive(Debug)]
 pub struct PipelineCache {
     raw: vk::PipelineCache,
+    seeded: bool,
     incremental: RwLock<Option<pipeline_cache::IncrementalCache>>,
 }
 

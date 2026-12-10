@@ -442,6 +442,7 @@ impl Asset {
             Arc::new(self.evaluate_sampled(None, None))
         }
     }
+    #[cfg(test)]
     pub fn pose_sampled(&self, samples: &Samples) -> Arc<Pose> {
         if !self.animated() {
             return Arc::clone(self.bind_pose.as_ref().expect("installed bind pose"));
@@ -1161,105 +1162,209 @@ mod fbx_file_gate {
         Ok(())
     }
 
-    // libtest reports the default skip through #[ignore]. An explicitly
-    // requested gate must fail if it cannot perform the comparison.
-    fn fixture_dir(variable: &str, required: &[&str]) -> Result<PathBuf> {
-        let root = std::env::var_os(variable).map(PathBuf::from)
-            .with_context(|| format!("SKIPPED external FBX comparison: {variable} is unset"))?;
-        for name in required {
-            let path = root.join(name);
-            ensure!(path.is_file(), "SKIPPED external FBX comparison: fixture {} is missing", path.display());
-        }
-        Ok(root)
+    fn skinned_fbx(skinning_type: &str, rig_parent: &str, clip_name: Option<&str>) -> String {
+        let ticks = 46_186_158_000_i64;
+        let blend_weights = if skinning_type == "Blend" {
+            "\n  Indexes: *3 { a: 0,1,2 }\n  BlendWeights: *3 { a: 0,0.5,1 }"
+        } else {
+            ""
+        };
+        let (anim_objects, anim_connections) = match clip_name {
+            Some(name) => (
+                format!(
+                    r#"
+ AnimationStack: 110,"AnimStack::{name}","" {{ Properties70: {{
+  P: "LocalStart","KTime","Time","",0
+  P: "LocalStop","KTime","Time","",{ticks}
+ }} }}
+ AnimationLayer: 111,"AnimLayer::Base","" {{ }}
+ AnimationCurveNode: 112,"AnimCurveNode::T","" {{ Properties70: {{
+  P: "d|X","Number","","A",100
+  P: "d|Y","Number","","A",0
+  P: "d|Z","Number","","A",0
+ }} }}
+ AnimationCurve: 113,"AnimCurve::TY","" {{
+  KeyTime: *2 {{ a: 0,{ticks} }}
+  KeyValueFloat: *2 {{ a: 0,100 }}
+  KeyAttrFlags: *1 {{ a: 4 }}
+  KeyAttrDataFloat: *4 {{ a: 0,0,0,0 }}
+  KeyAttrRefCount: *1 {{ a: 2 }}
+ }}
+ AnimationCurveNode: 114,"AnimCurveNode::R","" {{ Properties70: {{
+  P: "d|X","Number","","A",0
+  P: "d|Y","Number","","A",0
+  P: "d|Z","Number","","A",0
+ }} }}
+ AnimationCurve: 115,"AnimCurve::RZ","" {{
+  KeyTime: *2 {{ a: 0,{ticks} }}
+  KeyValueFloat: *2 {{ a: 0,90 }}
+  KeyAttrFlags: *1 {{ a: 4 }}
+  KeyAttrDataFloat: *4 {{ a: 0,0,0,0 }}
+  KeyAttrRefCount: *1 {{ a: 2 }}
+ }}"#
+                ),
+                r#"
+ C: "OO",111,110
+ C: "OO",112,111
+ C: "OP",112,21,"Lcl Translation"
+ C: "OP",113,112,"d|Y"
+ C: "OO",114,111
+ C: "OP",114,21,"Lcl Rotation"
+ C: "OP",115,114,"d|Z""#,
+            ),
+            None => (String::new(), ""),
+        };
+        format!(
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension: {{ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}}
+GlobalSettings: {{
+ Properties70: {{
+  P: "UpAxis","int","","",1
+  P: "UpAxisSign","int","","",1
+  P: "FrontAxis","int","","",2
+  P: "FrontAxisSign","int","","",1
+  P: "CoordAxis","int","","",0
+  P: "CoordAxisSign","int","","",1
+  P: "UnitScaleFactor","double","","",1
+ }}
+}}
+Objects: {{
+ Model: 10,"Model::{rig_parent}","Null" {{ }}
+ Model: 20,"Model::Root","LimbNode" {{ }}
+ Model: 21,"Model::Arm","LimbNode" {{ Properties70: {{
+  P: "Lcl Translation","Lcl Translation","","A",100,0,0
+ }} }}
+ Model: 30,"Model::Body","Mesh" {{ }}
+ Geometry: 42,"Geometry::Body","Mesh" {{
+  Vertices: *9 {{ a: 0,0,0,100,0,0,200,100,0 }}
+  PolygonVertexIndex: *3 {{ a: 0,1,-3 }}
+ }}
+ Deformer: 104,"Deformer::Skin","Skin" {{
+  SkinningType: "{skinning_type}"{blend_weights}
+ }}
+ Deformer: 105,"SubDeformer::Root","Cluster" {{
+  Indexes: *2 {{ a: 0,1 }}
+  Weights: *2 {{ a: 1,0.5 }}
+  Transform: *16 {{ a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 }}
+  TransformLink: *16 {{ a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 }}
+ }}
+ Deformer: 106,"SubDeformer::Arm","Cluster" {{
+  Indexes: *2 {{ a: 1,2 }}
+  Weights: *2 {{ a: 0.5,1 }}
+  Transform: *16 {{ a: 1,0,0,0,0,1,0,0,0,0,1,0,-100,0,0,1 }}
+  TransformLink: *16 {{ a: 1,0,0,0,0,1,0,0,0,0,1,0,100,0,0,1 }}
+ }}{anim_objects}
+}}
+Connections: {{
+ C: "OO",10,0
+ C: "OO",20,10
+ C: "OO",21,20
+ C: "OO",30,0
+ C: "OO",42,30
+ C: "OO",104,42
+ C: "OO",105,104
+ C: "OO",20,105
+ C: "OO",106,104
+ C: "OO",21,106{anim_connections}
+}}
+"#
+        )
     }
 
-    // Pass the directory containing both CC0 mannequins and walk.{fbx,glb}.
     #[test]
-    #[ignore = "requires VORK_KINEMIQ_DIR with the KinemIQ v1.0 mannequin and walk fixtures"]
-    fn kinemiq_walk_and_seek() -> Result<()> {
-        let root = fixture_dir("VORK_KINEMIQ_DIR", &["KinemIQ_Mannequin.fbx", "KinemIQ_Mannequin.glb", "walk.fbx", "walk.glb"])?;
-        let mut actors = Vec::new();
-        let mut surfaces = Vec::new();
-        for ext in ["fbx", "glb"] {
-            let path = root.join(format!("KinemIQ_Mannequin.{ext}"));
-            let source = crate::import::open(&path)?;
-            let buffers = crate::import::buffers(&source.document, path.parent(), source.blob)?;
-            let scene = serde_json::json!({"animation":[{"clip":{"target":"actor","file":root.join(format!("walk.{ext}")),"name":"Walk_forwards"}}]});
-            let (asset, _) = actor_with_source(
-                &source.document,
-                &buffers,
-                scene,
-                &mut SourceCache::default(),
-                path.to_str().unwrap(),
-            )?;
-            let joints: std::collections::BTreeMap<_, _> = source
-                .document
-                .nodes()
-                .filter_map(|n| Some((n.name()?.rsplit('/').next()?.to_owned(), n.index())))
-                .collect();
-            assert_eq!(
-                source
-                    .document
-                    .nodes()
-                    .filter(|n| n.skin().is_some())
-                    .count(),
-                3
+    fn external_fbx_clip_matches_embedded_skin_and_seek() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let embedded_path = dir.path().join("embedded.fbx");
+        let character_path = dir.path().join("character.fbx");
+        let walk_path = dir.path().join("walk.fbx");
+        std::fs::write(
+            &embedded_path,
+            skinned_fbx("Linear", "Armature", Some("Walk_forwards")),
+        )?;
+        std::fs::write(&character_path, skinned_fbx("Linear", "Armature", None))?;
+        std::fs::write(
+            &walk_path,
+            skinned_fbx("Linear", "WalkRig", Some("Walk_forwards")),
+        )?;
+
+        let embedded_source = crate::import::open(&embedded_path)?;
+        let embedded_buffers = crate::import::buffers(
+            &embedded_source.document,
+            embedded_path.parent(),
+            embedded_source.blob,
+        )?;
+        let (embedded_asset, _) = actor_with_source(
+            &embedded_source.document,
+            &embedded_buffers,
+            serde_json::json!({"animation":[{"clip":{"target":"actor","name":"Walk_forwards"}}]}),
+            &mut SourceCache::default(),
+            embedded_path.to_str().unwrap(),
+        )?;
+
+        let ext_source = crate::import::open(&character_path)?;
+        let ext_buffers = crate::import::buffers(
+            &ext_source.document,
+            character_path.parent(),
+            ext_source.blob,
+        )?;
+        let (ext_asset, _) = actor_with_source(
+            &ext_source.document,
+            &ext_buffers,
+            serde_json::json!({"animation":[{"clip":{"target":"actor","file":walk_path,"name":"Walk_forwards"}}]}),
+            &mut SourceCache::default(),
+            character_path.to_str().unwrap(),
+        )?;
+
+        let mut worst_surface = 0.0_f32;
+        for time in [0.0, 0.2, 0.37, 0.65, 1.0] {
+            let embedded_pts = skinned_points(
+                &embedded_source.document,
+                &embedded_buffers,
+                &embedded_asset,
+                &embedded_asset.pose(time),
             );
-            surfaces.push([
-                skinned_points(&source.document, &buffers, &asset, asset.rest_pose()),
-                skinned_points(&source.document, &buffers, &asset, &asset.pose(0.65)),
-            ]);
-            actors.push((asset, joints));
-        }
-        for (pose, label) in ["bind", "walk 0.65s"].iter().enumerate() {
-            let mut maximum = 0.0_f32;
-            for (from, to) in [
-                (&surfaces[0][pose], &surfaces[1][pose]),
-                (&surfaces[1][pose], &surfaces[0][pose]),
-            ] {
-                assert!(!from.is_empty() && !to.is_empty());
-                for p in from.iter().step_by(97) {
-                    let nearest = to
-                        .iter()
-                        .map(|q| p.distance_squared(*q))
-                        .fold(f32::INFINITY, f32::min);
-                    maximum = maximum.max(nearest.sqrt());
-                }
-            }
-            eprintln!("{label} sampled skin surface maximum distance {maximum} m");
-            assert!(maximum < 0.001, "{label}: {maximum} m");
-        }
-        let mut worst = 0.0_f32;
-        for time in [0., 0.2, 0.65, 1., 1.3, 0.37] {
-            let poses = [actors[0].0.pose(time), actors[1].0.pose(time)];
-            let mut matched = 0;
-            for (name, &a) in &actors[0].1 {
-                if let Some(&b) = actors[1].1.get(name) {
-                    if ["Armature", "Scene", "SuperHero_Male", "Eyes", "Eyebrows"]
-                        .contains(&name.as_str())
-                    {
-                        continue;
-                    }
-                    let error = poses[0].worlds[a]
-                        .transform_point3(Vec3::ZERO)
-                        .distance(poses[1].worlds[b].transform_point3(Vec3::ZERO));
-                    worst = worst.max(error);
-                    matched += 1;
-                }
-            }
-            eprintln!(
-                "walk {time}s matched {matched} joints, cumulative maximum distance {worst} m"
+            let ext_pts = skinned_points(
+                &ext_source.document,
+                &ext_buffers,
+                &ext_asset,
+                &ext_asset.pose(time),
             );
-            assert_eq!(matched, 66);
+            assert_eq!(embedded_pts.len(), 3);
+            assert_eq!(ext_pts.len(), 3);
+            for (a, b) in embedded_pts.iter().zip(&ext_pts) {
+                worst_surface = worst_surface.max(a.distance(*b));
+            }
         }
-        let asset = &actors[0].0;
-        let direct = asset.pose(0.37);
-        let plan = &asset.native.as_ref().unwrap().0;
+        assert!(worst_surface < 1e-5, "external vs embedded drift: {worst_surface} m");
+
+        // Confirm real non-rigid skinning deformation at full animation.
+        let rest_pts = skinned_points(
+            &ext_source.document,
+            &ext_buffers,
+            &ext_asset,
+            &ext_asset.pose(0.0),
+        );
+        let end_pts = skinned_points(
+            &ext_source.document,
+            &ext_buffers,
+            &ext_asset,
+            &ext_asset.pose(1.0),
+        );
+        assert!(rest_pts[0].abs_diff_eq(Vec3::ZERO, 1e-5));
+        assert!(end_pts[0].abs_diff_eq(Vec3::ZERO, 1e-5));
+        assert!(rest_pts[2].abs_diff_eq(Vec3::new(2.0, 1.0, 0.0), 1e-5));
+        assert!(end_pts[2].abs_diff_eq(Vec3::new(0.0, 2.0, 0.0), 1e-5));
+
+        // Direct seek must match incremental frame-by-frame playback.
+        let direct = ext_asset.pose(0.37);
+        let plan = &ext_asset.native.as_ref().unwrap().0;
         let mut samples = plan.samples();
         for i in 0..=37 {
             plan.sample_into(i as f32 / 100., &mut samples);
         }
-        let played = asset.pose_sampled(&samples);
+        let played = ext_asset.pose_sampled(&samples);
         assert!(
             direct
                 .worlds
@@ -1267,87 +1372,159 @@ mod fbx_file_gate {
                 .zip(&played.worlds)
                 .all(|(a, b)| a.abs_diff_eq(*b, 1e-5))
         );
-        assert!(worst < 0.001, "{worst} m");
         Ok(())
     }
+
     #[test]
-    #[ignore = "requires VORK_UFBX_DATA with the Maya DQ weights fixture"]
     fn dual_quaternion_animates_with_linear_weights() -> Result<()> {
-        let root = fixture_dir("VORK_UFBX_DATA", &["maya_dq_weights_7500_ascii.fbx"])?;
-        let fixture = std::fs::read_to_string(root.join("maya_dq_weights_7500_ascii.fbx"))?;
-        // Exercise both Maya skin modes on the same authored joints and motion.
-        assert!(fixture.contains("SkinningType: \"Blend\""));
-        for mode in ["Blend", "DualQuaternion"] {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().join("character.fbx");
-            std::fs::write(
-                &path,
-                fixture.replace(
-                    "SkinningType: \"Blend\"",
-                    &format!("SkinningType: \"{mode}\""),
-                ),
-            )?;
+        let dir = tempfile::tempdir()?;
+        let mut baseline: Option<(Vec<Vec3>, Vec<Vec3>)> = None;
+        for (mode, expects_warning) in [
+            ("Linear", false),
+            ("Blend", true),
+            ("DualQuaternion", true),
+        ] {
+            let path = dir.path().join(format!("character_{mode}.fbx"));
+            std::fs::write(&path, skinned_fbx(mode, "Armature", Some("Take 001")))?;
+            let warnings = crate::warnings::Collector::quiet();
+            let _scope = warnings.enter();
             let source = crate::import::open(&path)?;
             let buffers = crate::import::buffers(&source.document, path.parent(), source.blob)?;
-            let (asset, _) = actor(
+            assert!(
+                source.document.nodes().any(|n| n.skin().is_some()),
+                "{mode} skin was dropped"
+            );
+            let (asset, _) = actor_with_source(
                 &source.document,
                 &buffers,
                 serde_json::json!({"animation":[{"clip":{"target":"actor","name":"Take 001"}}]}),
                 &mut SourceCache::default(),
+                path.to_str().unwrap(),
             )?;
-            let points = |frame: f32| {
-                skinned_points(
-                    &source.document,
-                    &buffers,
-                    &asset,
-                    &asset.pose(frame / 24.0),
-                )
-            };
-            let start = points(10.0);
-            let end = points(18.0);
-            assert!(!start.is_empty());
-            // Changing a distance between vertices proves non-rigid deformation.
+            let start = skinned_points(&source.document, &buffers, &asset, &asset.pose(0.25));
+            let end = skinned_points(&source.document, &buffers, &asset, &asset.pose(0.75));
+            assert_eq!(start.len(), 3);
             let delta = start
                 .iter()
                 .zip(&end)
                 .map(|(a, b)| (a.distance(start[0]) - b.distance(end[0])).abs())
                 .fold(0.0_f32, f32::max);
-            eprintln!("{mode} maximum change in vertex distance: {delta} m");
-            assert!(delta > 1e-4);
+            assert!(delta > 1e-2, "{mode} did not deform non-rigidly: {delta}");
+            if let Some((ref expected_start, ref expected_end)) = baseline {
+                for (a, b) in start.iter().zip(expected_start.iter()) {
+                    assert!(a.abs_diff_eq(*b, 1e-5), "{mode} start {a} != {b}");
+                }
+                for (a, b) in end.iter().zip(expected_end.iter()) {
+                    assert!(a.abs_diff_eq(*b, 1e-5), "{mode} end {a} != {b}");
+                }
+            } else {
+                baseline = Some((start, end));
+            }
+            let saw_dq_warning = warnings.snapshot().iter().any(|w| {
+                w.dropped
+                    .contains("dual-quaternion skinning shown as linear blend")
+            });
+            assert_eq!(
+                saw_dq_warning, expects_warning,
+                "{mode} unexpected DQ fallback warning state"
+            );
         }
         Ok(())
     }
 
     #[test]
-    #[ignore = "requires VORK_UFBX_DATA with the Maya FBX and OBJ morph fixtures"]
     fn progressive_morph_matches_source_poses() -> Result<()> {
-        let root = fixture_dir("VORK_UFBX_DATA", &["maya_blend_inbetween_7500_ascii.fbx", "maya_blend_inbetween_1.obj", "maya_blend_inbetween_30.obj", "maya_blend_inbetween_60.obj", "maya_blend_inbetween_65.obj", "maya_blend_inbetween_71.obj", "maya_blend_inbetween_80.obj", "maya_blend_inbetween_89.obj", "maya_blend_inbetween_120.obj"])?;
-        let path = root.join("maya_blend_inbetween_7500_ascii.fbx");
+        let ticks = 46_186_158_000_i64;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("progressive_morph.fbx");
+        let fbx = format!(
+            r#"; FBX 7.4.0 project file
+FBXHeaderExtension: {{ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}}
+GlobalSettings: {{
+ Properties70: {{
+  P: "UpAxis","int","","",1
+  P: "UpAxisSign","int","","",1
+  P: "FrontAxis","int","","",2
+  P: "FrontAxisSign","int","","",1
+  P: "CoordAxis","int","","",0
+  P: "CoordAxisSign","int","","",1
+  P: "UnitScaleFactor","double","","",1
+ }}
+}}
+Objects: {{
+ Model: 10,"Model::Panel","Mesh" {{ }}
+ Geometry: 42,"Geometry::Panel","Mesh" {{
+  Vertices: *9 {{ a: 0,0,0,100,0,0,100,100,0 }}
+  PolygonVertexIndex: *3 {{ a: 0,1,-3 }}
+ }}
+ Deformer: 101,"Deformer::Shape","BlendShape" {{ }}
+ Deformer: 102,"SubDeformer::Lift","BlendShapeChannel" {{
+  FullWeights: *2 {{ a: 50,100 }}
+ }}
+ Geometry: 103,"Geometry::LiftMid","Shape" {{
+  Indexes: *1 {{ a: 0 }}
+  Vertices: *3 {{ a: 0,50,100 }}
+ }}
+ Geometry: 104,"Geometry::LiftFull","Shape" {{
+  Indexes: *1 {{ a: 0 }}
+  Vertices: *3 {{ a: 0,0,200 }}
+ }}
+ AnimationStack: 110,"AnimStack::Take 001","" {{ Properties70: {{
+  P: "LocalStart","KTime","Time","",0
+  P: "LocalStop","KTime","Time","",{ticks}
+ }} }}
+ AnimationLayer: 111,"AnimLayer::Base","" {{ }}
+ AnimationCurveNode: 112,"AnimCurveNode::DeformPercent","" {{ Properties70: {{
+  P: "d|DeformPercent","Number","","A",0
+ }} }}
+ AnimationCurve: 113,"AnimCurve::","" {{
+  KeyTime: *2 {{ a: 0,{ticks} }}
+  KeyValueFloat: *2 {{ a: 0,100 }}
+  KeyAttrFlags: *1 {{ a: 4 }}
+  KeyAttrDataFloat: *4 {{ a: 0,0,0,0 }}
+  KeyAttrRefCount: *1 {{ a: 2 }}
+ }}
+}}
+Connections: {{
+ C: "OO",10,0
+ C: "OO",42,10
+ C: "OO",101,42
+ C: "OO",102,101
+ C: "OO",103,102
+ C: "OO",104,102
+ C: "OO",111,110
+ C: "OO",112,111
+ C: "OP",112,102,"DeformPercent"
+ C: "OP",113,112,"d|DeformPercent"
+}}
+"#
+        );
+        std::fs::write(&path, fbx)?;
         let source = crate::import::open(&path)?;
         let buffers = crate::import::buffers(&source.document, path.parent(), source.blob)?;
-        let (actor, _) = actor(
+        let (actor, _) = actor_with_source(
             &source.document,
             &buffers,
             serde_json::json!({"animation":[{"clip":{"target":"actor","name":"Take 001"}}]}),
             &mut SourceCache::default(),
+            path.to_str().unwrap(),
         )?;
         let node = source
             .document
             .nodes()
             .find(|n| n.mesh().is_some())
             .unwrap();
-        for frame in [1, 30, 60, 65, 71, 80, 89, 120] {
-            let pose = actor.pose((frame - 1) as f32 / 24.);
-            let file =
-                std::fs::read_to_string(root.join(format!("maya_blend_inbetween_{frame}.obj")))?;
-            let expected: Vec<_> = file
-                .lines()
-                .filter_map(|l| l.strip_prefix("v "))
-                .map(|l| {
-                    let xyz: Vec<f32> = l.split_whitespace().map(|n| n.parse().unwrap()).collect();
-                    Vec3::new(xyz[0], xyz[1], xyz[2]) * 0.01
-                })
-                .collect();
+        let expected_v0 = [
+            (0.00_f32, Vec3::new(0.0, 0.00, 0.0)),
+            (0.25_f32, Vec3::new(0.0, 0.25, 0.5)),
+            (0.50_f32, Vec3::new(0.0, 0.50, 1.0)),
+            (0.75_f32, Vec3::new(0.0, 0.25, 1.5)),
+            (1.00_f32, Vec3::new(0.0, 0.00, 2.0)),
+        ];
+        for (time, expected_tip) in expected_v0 {
+            let pose = actor.pose(time);
             let mut actual = Vec::new();
             for primitive in node.mesh().unwrap().primitives() {
                 let reader = primitive.reader(|b| Some(&buffers[b.index()]));
@@ -1366,19 +1543,69 @@ mod fbx_file_gate {
                         .map(|&p| pose.worlds[node.index()].transform_point3(p)),
                 );
             }
-            for (a, b) in [(&actual, &expected), (&expected, &actual)] {
-                let worst = a
-                    .iter()
-                    .map(|p| {
-                        b.iter()
-                            .map(|q| p.distance(*q))
-                            .fold(f32::INFINITY, f32::min)
-                    })
-                    .fold(0.0_f32, f32::max);
-                eprintln!("frame {frame} maximum point distance {worst} m");
-                assert!(worst < 0.00001, "{worst} m");
+            let expected = [
+                expected_tip,
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            ];
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                let err = a.distance(*b);
+                assert!(err < 1e-4, "time {time}: {a} != {b} (err {err})");
             }
         }
+
+        // Also exercise per-vertex offset_weights scaling from Blender FBX exports.
+        let weighted_path = dir.path().join("weighted_morph.fbx");
+        let weighted_fbx = r#"; FBX 7.4.0 project file
+FBXHeaderExtension: { FBXHeaderVersion: 1003
+ FBXVersion: 7400
+ Creator: "Blender (stable FBX IO) - 4.0.0"
+}
+GlobalSettings: {
+ Properties70: {
+  P: "UpAxis","int","","",1
+  P: "UpAxisSign","int","","",1
+  P: "FrontAxis","int","","",2
+  P: "FrontAxisSign","int","","",1
+  P: "CoordAxis","int","","",0
+  P: "CoordAxisSign","int","","",1
+  P: "UnitScaleFactor","double","","",1
+ }
+}
+Objects: {
+ Model: 10,"Model::Panel","Mesh" { }
+ Geometry: 42,"Geometry::Panel","Mesh" {
+  Vertices: *9 { a: 0,0,0,100,0,0,100,100,0 }
+  PolygonVertexIndex: *3 { a: 0,1,-3 }
+ }
+ Deformer: 101,"Deformer::Shape","BlendShape" { }
+ Deformer: 102,"SubDeformer::Lift","BlendShapeChannel" {
+  DeformPercent: 100
+  FullWeights: *2 { a: 50,25 }
+ }
+ Geometry: 103,"Geometry::Lift","Shape" {
+  Indexes: *2 { a: 0,1 }
+  Vertices: *6 { a: 0,0,100,0,0,200 }
+ }
+}
+Connections: {
+ C: "OO",10,0
+ C: "OO",42,10
+ C: "OO",101,42
+ C: "OO",102,101
+ C: "OO",103,102
+}
+"#;
+        std::fs::write(&weighted_path, weighted_fbx)?;
+        let weighted = crate::import::open(&weighted_path)?;
+        let primitive = weighted.document.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = primitive.reader(|_| weighted.blob.as_deref());
+        let (delta, _, _) = reader.read_morph_targets().next().unwrap();
+        let deltas: Vec<_> = delta.unwrap().map(Vec3::from).collect();
+        assert!(deltas[0].abs_diff_eq(Vec3::new(0.0, 0.0, 0.5), 1e-5), "{deltas:?}");
+        assert!(deltas[1].abs_diff_eq(Vec3::new(0.0, 0.0, 0.5), 1e-5), "{deltas:?}");
+        assert!(deltas[2].abs_diff_eq(Vec3::ZERO, 1e-5), "{deltas:?}");
         Ok(())
     }
 }

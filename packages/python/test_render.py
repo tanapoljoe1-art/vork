@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -181,6 +182,7 @@ class RenderExposure(unittest.TestCase):
             output = os.path.join(directory, 'frame.png')
             def renderer(arguments, **_):
                 Path(arguments[-1]).write_text('{"warnings": []}')
+                return subprocess.CompletedProcess(arguments, 0)
 
             with patch('vork._engine.engine', return_value='vork'), patch('subprocess.run', side_effect=renderer) as run:
                 render('shot.json', output, gpu_memory_mib=768, at=0.5, set={'fps': '30000/1001'})
@@ -205,6 +207,7 @@ class RenderExposure(unittest.TestCase):
                 Path(arguments[-1]).write_text(json.dumps({
                     'exposure': exposures, 'warnings': [warning, degradation, warning],
                 }))
+                return subprocess.CompletedProcess(arguments, 0)
 
             with patch('vork._engine.engine', return_value='vork'), patch('subprocess.run', side_effect=renderer) as run:
                 result = render('shot.json', outputs)

@@ -1,15 +1,5 @@
-//! Scene hydration, indexes, sanitizers, resolved-node computation and
-//! flattened z-order — ports of:
-//! - hydration filter + normalization:  `core/scene/Scene.ts:521-558`
-//! - `normalizePages`:                  Scene.ts:678-694
-//! - `restoreSceneState` config merge:  Scene.ts:2761-2770
-//! - sanitizers:                        `core/scene/scene.sanitizers.ts`
-//! - `sanitizeCanvasRootNodeIds`:       Scene.ts:595-628
-//! - index builders:                    `core/scene/scene.indexes.ts`
-//! - `computeResolvedNodes`:            Scene.ts:3152-3271
-//! - flattened z-order selectors:       `core/scene/scene.selectors.ts:58-124`
-//! - page positions:                    `core/scene/scene.layout.ts:67-130`
-//! - accumulated transforms:            `core/scene/nodeTransformUtils.ts:95-311`
+//! Scene hydration, indexes, sanitizers, resolved-node computation,
+//! flattened z-order, page layout positions, and accumulated transforms.
 
 use crate::value::Error as SceneError;
 use crate::page_background::create_rectangle_from_page;
@@ -297,8 +287,8 @@ fn note_unknown_envelope_keys(doc: &mut SceneDocument, root: &crate::value::Map)
     }
 }
 
-/// Nodes: filter (Scene.ts:529-540). False for a type the scene drops (an
-/// unknown one is recorded).
+/// Filter node types at hydration. Returns `false` for dropped types (recording
+/// unrecognized types in `doc.unknown_node_types`).
 fn admit_node_type(doc: &mut SceneDocument, node: &crate::value::Map) -> bool {
     let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
     if VALID_NODE_TYPES.contains(&node_type) {
@@ -308,10 +298,10 @@ fn admit_node_type(doc: &mut SceneDocument, node: &crate::value::Map) -> bool {
         let id = node.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         doc.unknown_node_types.push((id, node_type.to_string()));
     }
-    false // silently skipped, like the `nodes` setter in Scene.ts
+    false // silently skipped
 }
 
-/// Nodes: normalize (Scene.ts:529-540).
+/// Normalize and append a hydrated node to `doc.nodes`.
 fn push_node(doc: &mut SceneDocument, node: crate::value::Map) {
     push_node_with(doc, node, None)
 }
@@ -369,7 +359,7 @@ pub fn hydrate_document_nodes(
     doc
 }
 
-/// Pages: normalizePages (Scene.ts:678-694).
+/// Normalize a page object's `nodeIds` list and append it to `doc.pages`.
 fn push_page(doc: &mut SceneDocument, obj: crate::value::Map) {
     // nodeIds: keep only strings.
     let ids: Vec<String> = obj
@@ -387,17 +377,10 @@ fn push_page(doc: &mut SceneDocument, obj: crate::value::Map) {
     doc.pages.push(page);
 }
 
-/// Everything but the nodes and pages: brushes, config, the canvas root and the
-/// layout fields (the variable tables are not read: the engine renders literals).
+/// Everything but the nodes and pages: config, the canvas root, and the
+/// layout fields (variable tables are not read: the engine renders literals).
 fn hydrate_envelope(doc: &mut SceneDocument, root: &crate::value::Map) {
-    // Brush table (permissive: objects with a string id; everything else is
-    // dropped, as the TS normaliser does before it ever reaches a feed).
-
-    // Pattern table (E8.5), as permissive as the brush table.
-
-    // Code table (live-nodes.md §3.2): `CodeDef`s by content hash, for generator nodes.
-
-    // Config: renderPageClipping ?? true (DEFAULT_SCENE_CONFIG, scene.config.ts).
+    // Config: `renderPageClipping` defaults to `true`.
     let raw_config = root
         .get("config")
         .and_then(Value::as_object)
@@ -423,9 +406,8 @@ fn hydrate_envelope(doc: &mut SceneDocument, root: &crate::value::Map) {
     };
     doc.canvas_root_node_ids = match root.get("canvasRootNodeIds") {
         Some(list) => ids(list),
-        // A Design document keeps its root lists on its pages (`canvases`,
-        // docs/roadmap/design-pages.md). One scene draws one page: the one
-        // `activeCanvasId` names, else the first.
+        // Multi-canvas documents keep their root lists on `canvases[]`. One
+        // scene draws one canvas: the one `activeCanvasId` names, else the first.
         None => active_canvas(root)
             .and_then(|c| c.get("rootNodeIds"))
             .map(ids)
@@ -455,9 +437,8 @@ pub fn active_canvas(root: &crate::value::Map) -> Option<&crate::value::Map> {
 // Scene
 // ---------------------------------------------------------------------------
 
-/// Hydrated scene with indexes, sanitized page membership, resolved nodes and
-/// transient expansion — the moda-scene equivalent of the TS `Scene` object
-/// in its render-ready state.
+/// Hydrated scene with indexes, sanitized page membership, resolved nodes, and
+/// transient expansion in render-ready state.
 pub struct Scene {
     /// Compiled path bodies supplied by a typed host, keyed by their placement row.
     path_instances: HashMap<NodeId, (std::sync::Arc<crate::path_instances::PathInstances>, u64)>,
@@ -468,25 +449,22 @@ pub struct Scene {
     ///   [`Scene::resolved_mut`], [`Scene::transient_mut`]) mark before they hand anything out.
     pub(crate) stamps: crate::stamps::Stamps,
     pub(crate) doc: SceneDocument,
-    /// Insertion-ordered node ids (mirrors JS `Map` iteration order of
-    /// `nodesById`).
+    /// Insertion-ordered node ids (first insertion position preserved on duplicates).
     pub(crate) node_order: Vec<NodeId>,
     pub(crate) node_index: HashMap<NodeId, usize>,
-    /// group/container parent map (scene.indexes.ts:5-15).
+    /// Child id -> group/container parent id.
     pub(crate) parent_map: HashMap<NodeId, NodeId>,
-    /// pageId/parentId -> ordered children ids (scene.indexes.ts:17-26).
+    /// Page or parent id -> ordered child ids.
     pub(crate) children_by_parent: HashMap<NodeId, Vec<NodeId>>,
-    /// node -> owning page id (scene.indexes.ts:28-42).
+    /// Node id -> owning page id.
     pub(crate) page_id_by_node: HashMap<NodeId, String>,
-    /// Derived records by id: ONLY the nodes whose render record differs from
+    /// Derived records by id: only the nodes whose render record differs from
     /// their canonical node — an HTML variable reference resolved to its
-    /// fallback, a live geometry
-    /// effect applied, a boolean drawn as its result path — plus a transient
-    /// whose id collides with a canonical node (the transient wins, as in the
-    /// TS `resolved` map). Every other node renders straight from `doc.nodes`
+    /// fallback, a live geometry effect applied, or a boolean drawn as its
+    /// result path — plus any transient whose id collides with a canonical node
+    /// (the transient wins). Every other node renders straight from `doc.nodes`
     /// through [`Scene::effective_node`], so a document without variable
-    /// references or effects keeps one copy of each node, not two (this map used to hold a
-    /// full clone of every node: ~47 % of the resident scene at 50k nodes).
+    /// references or effects keeps one copy of each node, not two.
     ///
     /// Invariant, kept by every writer ([`Scene::store_resolved`]): an entry
     /// for a canonical id is present iff it differs from the canonical node,
@@ -919,14 +897,14 @@ impl Scene {
     pub fn from_document(mut doc: SceneDocument) -> Result<Scene, crate::value::Error> {
         validate_hierarchy(doc.nodes.iter()).map_err(<crate::value::Error as serde::de::Error>::custom)?;
         // Flipbook onion skins (a preview aid): copies of the neighbouring drawings, before any index is built.
-        // -- indexes + sanitizers (Scene.ts:2772-2780 order) --
+        // Build indexes and run membership sanitizers in load order.
         let mut node_order: Vec<NodeId> = Vec::with_capacity(doc.nodes.len());
         let mut node_index: HashMap<NodeId, usize> = HashMap::default();
         let mut layouts = crate::value::LayoutPool::default();
         for (i, n) in doc.nodes.iter_mut().enumerate() {
             n.share_layout(&mut layouts);
-            // JS Map.set: later duplicate ids overwrite earlier — keep last,
-            // preserving FIRST insertion position (JS Map semantics).
+            // Later duplicate ids overwrite earlier entries while preserving
+            // the first insertion position in `node_order`.
             if let Some(&existing) = node_index.get(n.id()) {
                 let _ = existing;
             } else {
@@ -1451,7 +1429,7 @@ impl Scene {
         ids
     }
 
-    /// resolved ?? canonical ?? transient (displayList.ts:112).
+    /// Lookup order: resolved, then canonical, then transient.
     pub fn effective_node(&self, id: &str) -> Option<&RawNode> {
         self.resolved_by_id
             .get(id)
@@ -1473,7 +1451,7 @@ impl Scene {
         }
     }
 
-    /// canonical ?? transient (selectors read this — scene.selectors.ts:67).
+    /// Lookup order: canonical, then transient (used by z-order selectors).
     pub fn canonical_or_transient(&self, id: &str) -> Option<&RawNode> {
         self.node(id).or_else(|| self.transient_by_id.get(id))
     }
@@ -1668,10 +1646,10 @@ impl Scene {
             }
             // After the host's own transients, so the host wins an id collision
             // with one of them (and a later canonical node wins over an earlier
-            // host's transient), as in the TS `resolved` map.
+            // host's transient).
             self.store_resolved_unless_regenerated(&id, record);
         }
-        // Page backgrounds (Scene.ts:3247-3264).
+        // Synthesize transient page-background rectangles.
         let bgs: Vec<(String, RawNode)> = self
             .doc
             .pages
@@ -1690,30 +1668,25 @@ impl Scene {
     }
 
     // -----------------------------------------------------------------------
-    // Flattened z-order (scene.selectors.ts:58-90)
+    // Flattened z-order
     // -----------------------------------------------------------------------
 
-    /// `getFlattenedZOrderForPage` with the renderer defaults
-    /// (visibleOnly=true, expandTransientNodes=true — Scene.ts:1968-1971).
+    /// Flattened paint order for `page_id` with default options
+    /// (`visible_only = true`, `expand_transient = true`).
     pub fn flattened_z_order_for_page(&self, page_id: &str) -> Vec<NodeId> {
         self.flattened_z_order_for_page_opts(page_id, true, true)
     }
 
-    /// `getLayoutContext().mode === 'freeform'` (the WASM feed always carries
-    /// the resolved layout mode). Off-page canvas-root nodes are painted only in
-    /// freeform — the render gate, the camera-plan fingerprint fold, and the
-    /// residency cache-bypass must all agree, so they share this predicate;
-    /// Drift here would mean a renderer/cache disagreement.
+    /// True when the document layout mode is `"freeform"`. Off-page canvas-root
+    /// nodes are painted only in freeform — the render gate, camera-plan
+    /// fingerprint fold, and residency cache-bypass share this predicate.
     pub fn is_freeform(&self) -> bool {
         self.doc.layout_mode.as_deref() == Some("freeform")
     }
 
     /// Flattened z-order for the freeform canvas root — the floating
     /// (off-page) nodes that live on the pasteboard, not on any page.
-    /// `getFlattenedZOrderForCanvas` analog (scene.selectors.ts:92-124): visits
-    /// `canvasRootNodeIds` in order with NO page-background prefix. Used by the
-    /// WASM camera frame to render off-page nodes, matching the
-    /// WebGPU orchestrator's freeform pass.
+    /// Visits `canvasRootNodeIds` in order with no page-background prefix.
     pub fn flattened_z_order_for_canvas(&self) -> Vec<NodeId> {
         self.flattened_z_order_for_canvas_opts(true, true)
     }
@@ -1724,9 +1697,8 @@ impl Scene {
         expand_transient: bool,
     ) -> Vec<NodeId> {
         let mut ordered: Vec<NodeId> = Vec::new();
-        // `getChildren(SCENE_ROOT_ID)` (scene.selectors.ts:123): the canvas root
-        // is keyed off the sanitized `canvasRootNodeIds`, not the children index
-        // (`build_children_index` never populates SCENE_ROOT_ID).
+        // The canvas root is keyed off the sanitized `canvasRootNodeIds`, not
+        // the children index (`build_children_index` never populates `SCENE_ROOT_ID`).
         self.visit_z(
             &self.doc.canvas_root_node_ids,
             visible_only,
@@ -1824,7 +1796,7 @@ impl Scene {
             let Some(node) = self.canonical_or_transient(id) else {
                 continue;
             };
-            // `node.hidden || node.opacity === 0` (scene.selectors.ts:69)
+            // Hidden or zero-opacity nodes skip their paint subtree.
             let visible = visible_parent && !Self::hides_paint_subtree(node);
             if visible_only && !visible {
                 continue;
@@ -1873,10 +1845,10 @@ impl Scene {
     }
 
     // -----------------------------------------------------------------------
-    // Transforms (nodeTransformUtils.ts:95-311; transform2d.ts:19-53)
+    // Transforms
     // -----------------------------------------------------------------------
 
-    /// `getNodeGroupId` equivalent.
+    /// Return the direct parent group/container id for `id`, if any.
     pub fn group_parent_of(&self, id: &str) -> Option<&NodeId> {
         self.parent_map.get(id)
     }
@@ -1981,9 +1953,9 @@ impl Scene {
         product
     }
 
-        /// cells. The chain is the same `parent_map ?? transient_parent_of` walk
-    /// [`Self::ancestor_opacity_product`] uses (the TS
-    /// `getNodeGroupId ?? getParentIdForTransientNode`), cycle-guarded.
+    /// Returns `true` if `id` or any ancestor along the `parent_map ?? transient_parent_of`
+    /// chain (the same cycle-guarded walk [`Self::ancestor_opacity_product`] uses)
+    /// is in `isolate`.
     ///
     /// Unlike `collect_parent_group_ids` this checks EVERY id on the chain,
     /// including non-`ParentNode` transient hosts: a table host is exactly the
@@ -2021,10 +1993,8 @@ impl Scene {
         }
     }
 
-    /// `getParentChain` (nodeTransformUtils.ts:130-187): group/container
-    /// ancestors; a transient child of a `native-children` generated host
-    /// treats that host as a transform parent. Returns ancestor ids from
-    /// immediate parent to root.
+    /// Return transform-parent ancestor ids from immediate parent to root.
+    /// Non-parent transient hosts are stepped through rather than pushed.
     pub fn transform_parent_chain(&self, id: &str) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = Vec::new();
         // Ancestor chains are usually a few links long: a list is the cheapest cycle guard there, a set past that
@@ -2034,20 +2004,20 @@ impl Scene {
         loop {
             let pid: &str;
             if let Some(p) = self.parent_map.get(current) {
-                // group/container branch: parent must be a ParentNode
-                // (nodeTransformUtils.ts:154-156) else the chain breaks.
+                // Group/container branch: parent must be a parent node or a
+                // boolean source node; otherwise the transform chain breaks.
                 let Some(parent) = self.effective_node(p) else {
                     break;
                 };
                 // A boolean parent's resolved record is the path it draws; its canonical
-                // node is the group-like transform parent (E7.1).
+                // node is the group-like transform parent.
                 if !is_parent_node(parent) && !self.boolean_source_by_id.contains_key(p) {
                     break;
                 }
                 pid = p.as_str();
             } else if let Some(tp) = self.transient_parent_of.get(current) {
-                // transient branch: only native-children generated hosts act
-                // as transform parents (nodeTransformUtils.ts:157-172).
+                // Transient branch: step through the transient host to find its
+                // enclosing transform parent.
                 if !visited.insert(tp) { break; }
                 current = tp;
                 continue;
@@ -2055,7 +2025,7 @@ impl Scene {
                 break;
             }
             if !visited.insert(pid) {
-                break; // circular dependency guard (:174-179)
+                break; // circular dependency guard
             }
             out.push(pid.to_string());
             current = pid;
@@ -2063,8 +2033,8 @@ impl Scene {
         out
     }
 
-    /// `calculateAccumulatedTransform` (nodeTransformUtils.ts:251-311):
-    /// page-space affine (page offset applied separately).
+    /// Accumulated page-space affine and decomposed TRS for `id` (page offset
+    /// applied separately).
     ///
     /// The transform is composed parent first: the node's local transform under the accumulated transform of
     /// what is above it ([`crate::worlds`]). A canonical node whose row the world columns answer for is read
@@ -2083,8 +2053,7 @@ impl Scene {
         Some(crate::worlds::Placed::own(node).under(above.as_ref()).answer())
     }
 
-    /// Page id owning a node (incl. transients + parent chain —
-    /// nodeTransformUtils.ts:211-226).
+    /// Page id owning a node (including transients and parent-chain fallback).
     pub fn page_of(&self, id: &str) -> Option<String> {
         if let Some(p) = self.page_id_by_node.get(id) {
             return Some(p.clone());
@@ -2110,8 +2079,8 @@ impl Scene {
         }
     }
 
-    /// `computePagePosition` (scene.layout.ts:67-130). Default page spacing
-    /// 100 (canvasDefaults.ts:152); 'pages' mode forces 2500.
+    /// Compute the canvas-space `(x, y)` origin of page `page_index` according
+    /// to `layout_mode`. Default page spacing is 100; `"pages"` mode uses 2500.
     pub fn page_position(&self, page_index: usize) -> (f64, f64) {
         let mode = self.doc.layout_mode.as_deref().unwrap_or("vertical");
         let spacing = if mode == "pages" {
@@ -2129,7 +2098,7 @@ impl Scene {
                 match (fx, fy) {
                     (Some(x), Some(y)) => (x, y),
                     _ => {
-                        // fallback to vertical (scene.layout.ts:81-94)
+                        // Fall back to vertical layout when freeform coordinates are absent.
                         let mut y = 0.0;
                         for i in 0..page_index {
                             y += self.doc.pages[i].height() + crate::defaults::page::PAGE_SPACING;
@@ -2187,12 +2156,12 @@ impl Scene {
         }
     }
 
-    /// Canvas-space affine incl. page offset (transform2d.ts:38-53).
+    /// Canvas-space affine including page offset.
     pub fn node_canvas_affine(&self, id: &str) -> Option<Affine> {
         self.node_canvas_affine_and_transform(id).map(|(a, _)| a)
     }
 
-    /// Canvas-space TRS (transform2d.ts:19-31 / nodeTransformUtils.ts:54-66).
+    /// Canvas-space decomposed TRS including page offset.
     pub fn node_canvas_transform(&self, id: &str) -> Option<Transform2D> {
         self.node_canvas_affine_and_transform(id).map(|(_, t)| t)
     }
@@ -2508,8 +2477,7 @@ impl Scene {
         }
         out.removed = removing;
 
-        // 2. Upserts: replace in place, or append (a JS Map appends a new key,
-        // and the feed serializes nodes in that order).
+        // 2. Upserts: replace existing nodes in place, or append new ones in order.
         let mut written: Vec<NodeId> = Vec::with_capacity(kept.len());
         for n in kept {
             let id = n.id().to_string();
@@ -2662,7 +2630,7 @@ impl Scene {
 }
 
 // ---------------------------------------------------------------------------
-// helpers (ports of scene.indexes.ts / scene.sanitizers.ts / nodes.ts guards)
+// Index builders, membership sanitizers, and node-kind guards
 // ---------------------------------------------------------------------------
 
 /// A group, or a frame with children, whose opacity is between 0 and 1: its layers composite as one unit, faded by
@@ -2684,13 +2652,12 @@ pub fn is_parent_node(node: &RawNode) -> bool {
         && matches!(node.json_field("children"), Some(Value::Array(_)))
 }
 
-/// `_transformSourceId` and resolve their model transform through the SOURCE node's
-/// chain. The proxy's own x/y are ignored on that path (the source transform already
-/// carries them). Critical for `raster-asset` generated hosts nested in containers:
-/// the proxy's own parent chain BREAKS (`nodeTransformUtils.ts:157-172` only treats
-/// `native-children` hosts as transform parents), so without the redirect the proxy
-/// renders at host-LOCAL coordinates in page space (attribution sweep find, canvases
-/// 3d0f70ef page-0 map / d31a991e page-3 latex).
+/// Return `_transformSourceId` if present and non-empty, otherwise `node.id()`.
+///
+/// Proxy nodes resolve their model transform through their source node's chain
+/// (ignoring the proxy's own x/y, which the source transform already carries).
+/// Without this redirect, a nested proxy whose parent chain does not pass through
+/// a parent node would render at host-local coordinates in page space.
 pub fn paint_transform_id<'a>(node: &'a RawNode) -> &'a str {
     node.str("_transformSourceId")
         .filter(|s| !s.is_empty())
@@ -2722,9 +2689,9 @@ pub fn group_appearance_node(
     RawNode::new(m)
 }
 
-/// Figma's canvas stacking "First on top" (`flexLayout.itemReverseZIndex`; `childrenInPaintOrder` in
-/// nodes.ts): an auto-layout frame whose first child paints on top, so its children paint last to first.
-/// Visual only: the children keep their order (and the layers panel its).
+/// Figma's canvas stacking "First on top" (`flexLayout.itemReverseZIndex`): an
+/// auto-layout frame whose first child paints on top, so its children paint last
+/// to first. Visual only: the children keep their stored order.
 pub fn first_child_on_top(node: &RawNode) -> bool {
     node.node_type() == "container"
         && node
@@ -2772,7 +2739,7 @@ fn validate_hierarchy<'a>(nodes: impl IntoIterator<Item = &'a RawNode>) -> Resul
     Ok(())
 }
 
-/// scene.indexes.ts:5-15.
+/// Build child -> parent map for all parent nodes.
 pub fn build_parent_map(nodes: &[RawNode]) -> HashMap<NodeId, NodeId> {
     let mut map = HashMap::default();
     for node in nodes {
@@ -2787,7 +2754,7 @@ pub fn build_parent_map(nodes: &[RawNode]) -> HashMap<NodeId, NodeId> {
     map
 }
 
-/// scene.indexes.ts:17-26.
+/// Build page/parent -> ordered child ids index.
 pub fn build_children_index(pages: &[RawPage], nodes: &[RawNode]) -> HashMap<NodeId, Vec<NodeId>> {
     let mut map = HashMap::default();
     for page in pages {
@@ -2801,7 +2768,7 @@ pub fn build_children_index(pages: &[RawPage], nodes: &[RawNode]) -> HashMap<Nod
     map
 }
 
-/// scene.indexes.ts:28-42 (stack-based walk, duplicate-tolerant).
+/// Build node -> owning page id index (stack-based walk, duplicate-tolerant).
 pub fn build_page_index(
     pages: &[RawPage],
     nodes: &[RawNode],
@@ -2829,8 +2796,8 @@ pub fn build_page_index(
     map
 }
 
-/// `sanitizeUniquePageMembership` (scene.sanitizers.ts:24-40): a node id may
-/// appear in only one page's nodeIds, and only if it has no group parent.
+/// Ensure each node id appears in at most one page's `nodeIds`, and only if it
+/// has no group/container parent.
 pub fn sanitize_unique_page_membership(
     pages: &mut [RawPage],
     parent_map: &HashMap<NodeId, NodeId>,
@@ -2854,9 +2821,8 @@ pub fn sanitize_unique_page_membership(
     }
 }
 
-/// `sanitizeTopLevelLists` (scene.sanitizers.ts:5-22). QUIRK: only
-/// `type === 'group'` children are considered (containers are NOT — copy the
-/// bug; scene.sanitizers.ts:12).
+/// Drop group children from each page's top-level `nodeIds` list. Only
+/// `type == "group"` children are pruned here (containers are not).
 pub fn sanitize_top_level_lists(
     pages: &mut [RawPage],
     nodes: &[RawNode],
@@ -2889,14 +2855,9 @@ pub fn sanitize_top_level_lists(
     }
 }
 
-/// `sanitizeCanvasRootNodeIds` (Scene.ts:617-650), filter half: drop ids that
-/// are missing, grouped, page-owned, or duplicated — preserving order. The
-/// engine now RENDERS canvas-root (off-page) nodes, so — like the
-/// page-membership sanitizers above — it must not trust the feed's exclusivity:
-/// a stray id also parented to a page/group would otherwise render twice (page
-/// loop + canvas-root loop) or surface a grouped child as a phantom top-level
-/// node. (The editor's auto-tracking of untracked floating nodes is an
-/// editor-scene concern; the feed already carries the complete sanitized list.)
+/// Filter `canvas_root_node_ids` by dropping ids that are missing, grouped,
+/// page-owned, or duplicated, preserving order so floating nodes never render
+/// twice or surface grouped children as top-level nodes.
 pub fn sanitize_canvas_root_node_ids(
     canvas_root_node_ids: &mut Vec<NodeId>,
     node_index: &HashMap<NodeId, usize>,
@@ -2921,15 +2882,7 @@ pub fn sanitize_canvas_root_node_ids(
     });
 }
 
-/// Convenience: top-level entry — parse and hydrate, returning a render-ready
-/// scene.
-pub fn load_scene_json(canvas_data_json: &str) -> Result<Scene, crate::value::Error> {
-    let v: Value = crate::value::from_str(canvas_data_json)?;
-    Scene::load_owned(v)
-}
-
-/// Some headless payloads wrap the scene as `{ canvas_data: {...} }`
-/// (`HeadlessCanvasResponse`, scene-schema.md §1.1). Accept both.
+/// Some payloads wrap the scene as `{ canvas_data: {...} }`. Accept both.
 pub fn extract_canvas_data(root: &Value) -> &Value {
     root.get("canvas_data").unwrap_or(root)
 }
@@ -3562,13 +3515,10 @@ mod tests {
         assert_eq!(scene.doc.canvas_root_node_ids, reordered);
     }
 
-    /// `is_node_isolated` is the Rust twin of `isExportNodeIsolated`
-    /// (`renderers/webgpu/exportExclusion.ts:36-47`), the filter per-element
-    /// alpha plates are built on. The three properties that make a plate
-    /// correct: an EMPTY set isolates nothing (so `--isolate` unset leaves the
-    /// plan untouched), isolating a GROUP keeps its descendants (a group plate
-    /// must contain the group's contents, not an empty frame), and a sibling
-    /// outside the set is filtered (a plate must not contain its neighbours).
+    /// `is_node_isolated` is the per-element alpha-plate isolation filter.
+    /// An empty set isolates nothing (leaving the plan untouched), isolating a
+    /// group keeps all its descendants, and siblings outside the set are
+    /// filtered out.
     #[test]
     fn is_node_isolated_matches_the_browser_isolation_filter() {
         let scene = Scene::load(&doc()).unwrap();
@@ -3673,7 +3623,7 @@ mod tests {
 
     #[test]
     fn invalid_node_types_dropped_silently() {
-        // Scene.ts `nodes` setter — legacy 'text' skipped, no unknown verdict.
+        // Legacy 'text' is silently skipped without recording an unknown verdict.
         let s = Scene::load(&doc()).unwrap();
         assert!(s.node("old").is_none());
         assert!(s.doc.unknown_node_types.is_empty());
@@ -3723,11 +3673,10 @@ mod tests {
 
     #[test]
     fn set_node_xy_moves_the_rendered_position() {
-        // The native drag fast-path (moda-desktop NudgeNodes -> set_node_xy) must
-        // move where the node RENDERS, not just its canonical record: the plan and
-        // display list read `effective_node` (resolved ?? canonical ?? transient),
-        // so the resolved cache must update too — otherwise a nudged node would
-        // stay put on screen. Pins the engine half of the fast-path without a GPU.
+        // The drag fast-path (`set_node_xy`) must move where the node renders,
+        // not just its canonical record: the plan and display list read
+        // `effective_node` (resolved ?? canonical ?? transient), so the resolved
+        // cache must update too.
         let mut s = Scene::load(&doc()).unwrap();
         assert_eq!(s.effective_node("r1").unwrap().f64("x"), Some(10.0));
         assert_eq!(s.effective_node("r1").unwrap().f64("y"), Some(10.0));
@@ -3753,8 +3702,7 @@ mod tests {
 
     #[test]
     fn grouped_children_removed_from_top_level() {
-        // sanitizeUniquePageMembership (scene.sanitizers.ts:24-40): r2 has a
-        // group parent → dropped from page.nodeIds.
+        // `r2` has a group parent, so it is dropped from `page.nodeIds`.
         let s = Scene::load(&doc()).unwrap();
         let ids = s.doc.pages[0].node_ids();
         assert!(!ids.contains(&"r2".to_string()));
@@ -3763,7 +3711,6 @@ mod tests {
 
     #[test]
     fn z_order_starts_with_page_bg_and_walks_groups() {
-        // scene.selectors.ts:58-90
         let s = Scene::load(&doc()).unwrap();
         let order = s.flattened_z_order_for_page("p1");
         assert_eq!(
@@ -3773,15 +3720,15 @@ mod tests {
                 "r1".to_string(),
                 "g1".to_string(), // parent pushed before children
                 "r2".to_string(),
-                // hid (hidden) and zer (opacity 0) excluded (selectors.ts:69)
+                // hid (hidden) and zer (opacity 0) excluded
             ]
         );
     }
 
     #[test]
     fn z_order_first_on_top_reverses_an_auto_layout_frames_children() {
-        // Figma's canvas stacking "First on top" (flexLayout.itemReverseZIndex): scene.selectors.ts
-        // childrenInPaintOrder. Only the frame's own children flip; a nested frame keeps its order.
+        // Figma's canvas stacking "First on top" (`flexLayout.itemReverseZIndex`).
+        // Only the frame's own children flip; a nested frame keeps its order.
         let load = |reverse: bool| {
             Scene::load(&json!({
                 "nodes": [
@@ -3865,8 +3812,7 @@ mod tests {
 
     #[test]
     fn group_transform_composes() {
-        // nodeTransformUtils.ts:251-311: child (5,5) in group at (100,100)
-        // scaled 2x1 → world (110, 105).
+        // Child (5, 5) in group at (100, 100) scaled 2x1 -> world (110, 105).
         let s = Scene::load(&doc()).unwrap();
         let t = s.node_canvas_transform("r2").unwrap();
         assert_eq!((t.x, t.y), (110.0, 105.0));
@@ -3875,7 +3821,6 @@ mod tests {
 
     #[test]
     fn page_positions_vertical_default() {
-        // scene.layout.ts:99-106 + canvasDefaults.ts:152.
         let s = Scene::load(&json!({
             "nodes": [],
             "pages": [
@@ -3889,8 +3834,8 @@ mod tests {
 
     #[test]
     fn page_positions_grid_match_browser_layout_for_variable_page_sizes() {
-        // scene.layout.ts grid arm accumulates actual widths within the row
-        // and row-local max heights for prior rows.
+        // Grid layout accumulates actual widths within the row and row-local
+        // max heights for prior rows.
         let s = Scene::load(&json!({
             "nodes": [],
             "layoutMode": "grid",

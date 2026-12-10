@@ -2,9 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use vork_render::sha256::Sha256;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -15,10 +15,33 @@ use vork_std::scatter;
 
 const BUILDER_BUFFERS: &str = "vork-builder-buffers";
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(component),
+            },
+            _ => stack.push(component),
+        }
+    }
+    stack.into_iter().collect()
+}
+
 fn physical(path: &Path) -> Result<PathBuf> {
     match fs::canonicalize(path) {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == ErrorKind::NotFound => {
+            let normalized = lexical_normalize(path);
+            if normalized != path {
+                return physical(&normalized);
+            }
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return Ok(path.to_owned());
             };
@@ -26,6 +49,125 @@ fn physical(path: &Path) -> Result<PathBuf> {
         }
         Err(error) => Err(error).with_context(|| format!("resolve {}", path.display())),
     }
+}
+
+fn resource_exists_under(base: &Path, file: &str) -> bool {
+    let rel = Path::new(file);
+    if rel.file_name().is_none() {
+        return false;
+    }
+    let joined = base.join(rel);
+    let check = |candidate: &Path| {
+        fs::metadata(candidate).is_ok() || vork_render::footage::has_sequence_frame(candidate)
+    };
+    if check(&joined) {
+        return true;
+    }
+    let normalized = lexical_normalize(&joined);
+    normalized != joined && check(&normalized)
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Resolve the known source asset base directory at ingestion.
+///
+/// Named request or scene files resolve relative paths against their parent
+/// folder; stdin (`-`) and inline JSON resolve against `cwd`.
+pub(crate) fn source_base(cwd: &Path, argument_file: Option<&Path>) -> Result<PathBuf> {
+    match argument_file {
+        Some(path) => physical(&cwd.join(parent_dir(path))),
+        None => physical(cwd),
+    }
+}
+
+fn resolve_under(base: &Path, file: &str) -> Result<PathBuf> {
+    let source = base.join(file);
+    match (source.parent(), source.file_name()) {
+        (Some(parent), Some(name)) => Ok(physical(parent)?.join(name)),
+        _ => physical(&source),
+    }
+}
+
+fn format_path_list(paths: &BTreeSet<String>) -> String {
+    const LIMIT: usize = 5;
+    let shown: Vec<String> = paths
+        .iter()
+        .take(LIMIT)
+        .map(|path| format!("{path:?}"))
+        .collect();
+    if paths.len() > LIMIT {
+        format!("{} (+{} more)", shown.join(", "), paths.len() - LIMIT)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Guard non-file inputs (stdin `-` or inline JSON) against silently rebasing a
+/// scene whose relative paths belong to `--output`'s folder instead of `cwd`.
+///
+/// Non-file inputs always use `cwd` as their documented base and never switch
+/// to `--output`'s folder. When a relative path is absent under `cwd` yet
+/// exists under `--output`'s folder, return an actionable error instead of
+/// compounding relative prefixes or substituting a file from `--output`.
+pub(crate) fn check_piped_base_ambiguity(
+    scene: &mut Value,
+    cwd: &Path,
+    output: &Path,
+    guidance: &str,
+) -> Result<()> {
+    let cwd = physical(cwd)?;
+    let out_dir = physical(&cwd.join(parent_dir(output)))?;
+    if cwd == out_dir {
+        return Ok(());
+    }
+    let mut only_in_out = BTreeSet::new();
+    let mut in_both = BTreeSet::new();
+    vork_scene::map_authored_resource_paths(scene, |file| {
+        if !Path::new(file.as_str()).is_relative() {
+            return Ok(());
+        }
+        let in_cwd = resource_exists_under(&cwd, file);
+        let in_out = resource_exists_under(&out_dir, file);
+        if !in_cwd && in_out {
+            only_in_out.insert(file.clone());
+        } else if in_cwd
+            && in_out
+            && resolve_under(&cwd, file)? != resolve_under(&out_dir, file)?
+        {
+            in_both.insert(file.clone());
+        }
+        Ok(())
+    })?;
+    if only_in_out.is_empty() {
+        return Ok(());
+    }
+    let out_list = format_path_list(&only_in_out);
+    if in_both.is_empty() {
+        anyhow::bail!(
+            "relative resource path(s) {out_list} do not exist under the current directory ({}) but exist under --output's directory ({}). {guidance}",
+            cwd.display(),
+            out_dir.display(),
+        );
+    }
+    let both_list = format_path_list(&in_both);
+    anyhow::bail!(
+        "ambiguous relative resource paths for non-file input: {out_list} do not exist under the current directory ({}) but exist under --output's directory ({}), while {both_list} exist in both directories. {guidance}",
+        cwd.display(),
+        out_dir.display(),
+    );
+}
+
+pub(crate) fn relocate_to_cwd(scene: &mut Value, base: &Path, cwd: &Path) -> Result<()> {
+    let base = physical(base)?;
+    let cwd = physical(cwd)?;
+    if base != cwd {
+        relocate(scene, &base, &cwd)?;
+    }
+    Ok(())
 }
 
 fn relative(path: &Path, directory: &Path) -> PathBuf {
@@ -47,11 +189,10 @@ fn relative(path: &Path, directory: &Path) -> PathBuf {
 
 fn relocate(scene: &mut Value, base: &Path, directory: &Path) -> Result<()> {
     vork_scene::map_authored_resource_paths(scene, |file| {
-        let source = base.join(&*file);
-        let relocated = match (source.parent(), source.file_name()) {
-            (Some(parent), Some(name)) => relative(&physical(parent)?.join(name), directory),
-            _ => relative(&physical(&source)?, directory),
-        };
+        if file.is_empty() {
+            return Ok(());
+        }
+        let relocated = relative(&resolve_under(base, file)?, directory);
         *file = relocated
             .to_str()
             .context("scene resource path must be UTF-8")?
@@ -136,13 +277,17 @@ fn buffers<'a>(value: &'a mut Value, path: &str, out: &mut Vec<BufferObject<'a>>
 }
 
 fn staged(directory: &Path) -> Result<tempfile::NamedTempFile> {
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut builder = tempfile::Builder::new();
         builder.permissions(fs::Permissions::from_mode(0o666));
+        Ok(builder.tempfile_in(directory)?)
     }
-    Ok(builder.tempfile_in(directory)?)
+    #[cfg(not(unix))]
+    {
+        Ok(tempfile::Builder::new().tempfile_in(directory)?)
+    }
 }
 
 struct Packed<T = Vec<u8>> {
@@ -189,6 +334,7 @@ fn externalize(
     scene: &mut Value,
     prefix: Option<&str>,
     columns: BTreeMap<String, scatter::Column>,
+    sim_buffers: BTreeMap<String, (vork_std::sim::Buffer, u32, usize, std::sync::Arc<Vec<u32>>)>,
 ) -> Result<Option<Packed>> {
     scene.sort_all_objects();
     let mut packing = Packing::default();
@@ -212,6 +358,23 @@ fn externalize(
         column_buffers.insert(name, buffer);
     }
 
+    let mut sim_references = Vec::new();
+    if !sim_buffers.is_empty()
+        && let Some(table) = scene.get_mut("buffers").and_then(Value::as_object_mut)
+    {
+        for (name, (buffer, count, row_bytes, words)) in sim_buffers {
+            if row_bytes < MIN_SCENE_BUFFER_SIDECAR_BYTES {
+                table.insert(name, buffer.to_json());
+            } else {
+                let mut packed = Vec::with_capacity(words.len() * 4);
+                for &w in words.iter() {
+                    packed.extend_from_slice(&w.to_le_bytes());
+                }
+                sim_references.push((name, packing.append(packed), count));
+            }
+        }
+    }
+
     let mut objects = Vec::new();
     buffers(scene, "scene", &mut objects);
     let mut references = Vec::new();
@@ -227,7 +390,7 @@ fn externalize(
             .context(vork_render::failure::FailureKind::BufferValue)?;
         references.push((object, packing.append(packed), count));
     }
-    if references.is_empty() && column_references.is_empty() {
+    if references.is_empty() && column_references.is_empty() && sim_references.is_empty() {
         if !column_buffers.is_empty() {
             scene["buffers"] = Value::Object(column_buffers);
         }
@@ -247,6 +410,15 @@ fn externalize(
     }
     for (object, offset, count) in references {
         set_file_view(object, &filename, offset, count);
+    }
+    if !sim_references.is_empty()
+        && let Some(table) = scene.get_mut("buffers").and_then(Value::as_object_mut)
+    {
+        for (name, offset, count) in sim_references {
+            if let Some(object) = table.get_mut(&name).and_then(Value::as_object_mut) {
+                set_file_view(object, &filename, offset, count);
+            }
+        }
     }
     if !column_buffers.is_empty() {
         scene["buffers"] = Value::Object(column_buffers);
@@ -270,7 +442,23 @@ pub(crate) fn write(
     base: &Path,
     builder: bool,
 ) -> Result<Option<Vec<u8>>> {
-    write_document(document, destination, base, builder, BTreeMap::new())
+    write_document(document, destination, base, builder, BTreeMap::new(), BTreeMap::new())
+}
+
+pub(crate) fn write_sim(
+    staged: vork_std::sim::StagedReply,
+    mut packed: BTreeMap<String, (u32, usize, std::sync::Arc<Vec<u32>>)>,
+    destination: Option<&Path>,
+    base: &Path,
+) -> Result<Option<Vec<u8>>> {
+    let mut sim_buffers = BTreeMap::new();
+    for (name, buffer) in staged.buffers {
+        let (count, row_bytes, words) = packed
+            .remove(&name)
+            .with_context(|| format!("missing packed words for sim buffer {name}"))?;
+        sim_buffers.insert(name, (buffer, count, row_bytes, words));
+    }
+    write_document(staged.response, destination, base, true, BTreeMap::new(), sim_buffers)
 }
 
 /// Bevel owns its typed mesh through the final write. Its buffers and JSON
@@ -352,7 +540,7 @@ pub(crate) fn write_scatter(
             Value::Array(fragment.nodes),
         )]))
     };
-    write_document(document, destination, base, false, fragment.buffers)
+    write_document(document, destination, base, false, fragment.buffers, BTreeMap::new())
 }
 
 fn write_document(
@@ -361,6 +549,7 @@ fn write_document(
     base: &Path,
     builder: bool,
     columns: BTreeMap<String, scatter::Column>,
+    sim_buffers: BTreeMap<String, (vork_std::sim::Buffer, u32, usize, std::sync::Arc<Vec<u32>>)>,
 ) -> Result<Option<Vec<u8>>> {
     fn scene(document: &mut Value, builder: bool) -> &mut Value {
         if builder {
@@ -370,12 +559,17 @@ fn write_document(
         }
     }
     let Some(destination) = destination else {
-        let packed = externalize(scene(&mut document, builder), None, columns)?;
+        let cwd = physical(&std::env::current_dir()?)?;
+        let base = physical(base)?;
+        let scene = scene(&mut document, builder);
+        if base != cwd {
+            relocate(scene, &base, &cwd)?;
+        }
+        let packed = externalize(scene, None, columns, sim_buffers)?;
         let json = serde_json::value_to_vec(&document)?;
         if let Some(packed) = packed {
-            let directory = fs::canonicalize(base)?;
-            fs::create_dir_all(directory.join(BUILDER_BUFFERS))?;
-            packed.publish(&directory)?;
+            fs::create_dir_all(cwd.join(BUILDER_BUFFERS))?;
+            packed.publish(&cwd)?;
         }
         return Ok(Some(json));
     };
@@ -393,7 +587,7 @@ fn write_document(
     let mode = destination_mode(&destination)?;
     let scene = scene(&mut document, builder);
     relocate(scene, &physical(base)?, &directory)?;
-    if let Some(packed) = externalize(scene, Some(prefix), columns)? {
+    if let Some(packed) = externalize(scene, Some(prefix), columns, sim_buffers)? {
         packed.publish(&directory)?;
     }
     persist_json(
@@ -455,6 +649,89 @@ mod publication_tests {
         assert!(persist_json(root.path(), &destination, None, b"{}").is_err());
         let remaining = fs::read_dir(root.path())?.map(|item| item.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(remaining, [destination]);
+        Ok(())
+    }
+
+    #[test]
+    fn lexical_normalize_resolves_parent_dirs_without_dropping_leading_dotdot() {
+        assert_eq!(
+            lexical_normalize(Path::new("/project/generated/../scene/a.slang")),
+            PathBuf::from("/project/scene/a.slang")
+        );
+        assert_eq!(lexical_normalize(Path::new("/../a")), PathBuf::from("/a"));
+        assert_eq!(lexical_normalize(Path::new("../../a")), PathBuf::from("../../a"));
+        assert_eq!(lexical_normalize(Path::new("a/b/../../..")), PathBuf::from(".."));
+    }
+
+    #[test]
+    fn source_base_and_piped_ambiguity_guard_enforce_known_base() -> Result<()> {
+        let outer = tempfile::tempdir()?;
+        let shared = outer.path().join("shared");
+        let project = outer.path().join("project");
+        let out = project.join("out");
+        let other = project.join("other");
+        let req_dir = project.join("reqs");
+        fs::create_dir_all(&shared)?;
+        fs::create_dir_all(&out)?;
+        fs::create_dir_all(&other)?;
+        fs::create_dir_all(&req_dir)?;
+        fs::write(shared.join("sky.hdr"), b"hdr")?;
+        fs::write(project.join("mesh.bin"), b"cwd")?;
+        fs::write(out.join("mesh.bin"), b"out")?;
+        fs::write(out.join("only-in-out.bin"), b"only-out")?;
+
+        // Named request file resolves against its own parent, never cwd or --output.
+        assert_eq!(
+            source_base(&project, Some(Path::new("reqs/request.json")))?,
+            physical(&req_dir)?,
+        );
+        assert_eq!(source_base(&project, None)?, physical(&project)?);
+
+        // CWD-relative stdin scene with a colliding filename in out/ stays unambiguous on CWD.
+        let mut cwd_scene = serde_json::json!({
+            "version": 2,
+            "nodes": [],
+            "images": {"sky": {"file": "../shared/sky.hdr"}},
+            "buffers": {
+                "mesh": {"type": "f32", "file": "mesh.bin", "count": 1},
+                "missing": {"type": "f32", "file": "does-not-exist.bin", "count": 1},
+            },
+        });
+        check_piped_base_ambiguity(&mut cwd_scene, &project, Path::new("out/reply.json"), "hint")?;
+        assert_eq!(cwd_scene["buffers"]["mesh"]["file"], "mesh.bin");
+
+        // Stdin scene with a colliding filename AND an out/-only file is refused with an
+        // actionable ambiguity error rather than silently switching mesh.bin to out/mesh.bin.
+        let mut ambiguous = serde_json::json!({
+            "version": 2,
+            "nodes": [],
+            "buffers": {
+                "mesh": {"type": "f32", "file": "mesh.bin", "count": 1},
+                "extra": {"type": "f32", "file": "only-in-out.bin", "count": 1},
+            },
+        });
+        let err = check_piped_base_ambiguity(&mut ambiguous, &project, Path::new("out/reply.json"), "hint")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only-in-out.bin"), "{err}");
+        assert!(err.contains("mesh.bin"), "{err}");
+        assert!(err.contains("exist in both directories"), "{err}");
+
+        // Same scene with --output in another folder (where only-in-out.bin does not exist)
+        // keeps CWD as base without switching mesh.bin.
+        check_piped_base_ambiguity(&mut ambiguous, &project, Path::new("other/reply.json"), "hint")?;
+        assert_eq!(ambiguous["buffers"]["mesh"]["file"], "mesh.bin");
+
+        // Piped output-relative scene (even when the output folder does not yet exist) is refused.
+        let mut piped_out = serde_json::json!({
+            "version": 2,
+            "nodes": [],
+            "images": {"sky": {"file": "../../shared/sky.hdr"}},
+        });
+        let err = check_piped_base_ambiguity(&mut piped_out, &project, Path::new("fresh_out/reply.json"), "hint")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("../../shared/sky.hdr"), "{err}");
         Ok(())
     }
 }

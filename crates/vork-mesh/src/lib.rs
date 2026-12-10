@@ -1445,54 +1445,9 @@ mod layout_tests {
         Ok(())
     }
 
-    /// The heap this thread holds, counted by a global allocator that
-    /// otherwise forwards to the system's.
-    mod heap {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        use std::cell::Cell;
-        thread_local! {
-            static LIVE: Cell<u64> = const { Cell::new(0) };
-            static PEAK: Cell<u64> = const { Cell::new(0) };
-        }
-        fn grow(bytes: usize) {
-            let _ = LIVE.try_with(|live| {
-                live.set(live.get() + bytes as u64);
-                let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
-            });
-        }
-        fn shrink(bytes: usize) {
-            let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(bytes as u64)));
-        }
-        struct Counting;
-        unsafe impl GlobalAlloc for Counting {
-            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-                grow(layout.size());
-                unsafe { System.alloc(layout) }
-            }
-            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-                grow(layout.size());
-                unsafe { System.alloc_zeroed(layout) }
-            }
-            unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-                shrink(layout.size());
-                unsafe { System.dealloc(pointer, layout) }
-            }
-            unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-                grow(size);
-                shrink(layout.size());
-                unsafe { System.realloc(pointer, layout, size) }
-            }
-        }
-        #[global_allocator]
-        static COUNTING: Counting = Counting;
-        /// Run `f`; the most heap this thread held above what it held before.
-        pub(super) fn peak<T>(f: impl FnOnce() -> T) -> (T, u64) {
-            let start = LIVE.with(Cell::get);
-            PEAK.with(|peak| peak.set(start));
-            let value = f();
-            (value, PEAK.with(Cell::get) - start)
-        }
-    }
+    use vork_limits::test_heap as heap;
+    #[global_allocator]
+    static COUNTING: vork_limits::test_heap::Counting = vork_limits::test_heap::Counting;
 }
 
 #[cfg(test)]

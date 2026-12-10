@@ -30,10 +30,24 @@ uint sparse_face_index(uint id, uint axis, bool high, uint neighbour) {
     if (neighbour == 0xffffffffu) return neighbour;
     return neighbour * 512u + ((id & 511u) ^ (7u * stride));
 }
+// Three 8x8 face planes per row. A site on the positive tile boundary
+// owns the normal face when the adjacent tile has no resident row.
+uint sparse_tile_face_slot(uint row, uint3 cell, int axis) {
+    uint3 local = cell & 7u;
+    uint uv = axis == 0 ? local.y + 8u*local.z :
+              axis == 1 ? local.x + 8u*local.z : local.x + 8u*local.y;
+    return row*192u + uint(axis)*64u + uv;
+}
 // The last cell on each line owns its exterior positive face.
 uint sparse_exterior_slot(uint3 c, uint3 n, int axis) {
     if (axis == 0) return c.y + n.y * c.z;
     if (axis == 1) return n.y * n.z + c.x + n.x * c.z;
     return (n.y + n.x) * n.z + c.x + n.x * c.y;
+}
+// Pack an 8^3 tile's two checkerboard colours into consecutive 256-cell halves,
+// preserving spatial pair order within each colour.
+uint sparse_packed_colour_slot(uint id) {
+    uint colour = (id ^ (id >> 3) ^ (id >> 6)) & 1u;
+    return (id & ~511u) | (colour << 8) | ((id & 511u) >> 1);
 }
 #endif

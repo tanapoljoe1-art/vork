@@ -76,7 +76,7 @@ pub(super) fn bake(
                 embedded = crate::materials::encoded_image(&image, &src.buffers, Some(parent))?.0;
                 embedded.as_ref()
             };
-            let mime = image::guess_format(bytes).ok().map(|format| format.to_mime_type())
+            let mime = vork_std::hdr::guess_format(bytes).ok().map(|format| format.to_mime_type())
                 .or(mime_type).context("unrecognized glTF image format")?;
             let output = &mut doc["images"][image.index()];
             output.as_object_mut().unwrap().remove("uri");

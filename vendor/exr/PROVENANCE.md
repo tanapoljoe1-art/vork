@@ -16,6 +16,6 @@ before any section buffer is allocated. Upstream sizes the AC Huffman output fro
 and panicked. Remove when upstream bounds these counts.
 
 Local patch: `src/compression/zip.rs` uses libdeflate for ZIPS and ZIP encoding.
-It reuses per-thread compressor state and prepares the standard ZIP predictor input
+It reuses per-thread compressor state and output scratch, and prepares the standard ZIP predictor input
 in scratch while retaining the original scanlines for the raw fallback. Remove
 when upstream offers comparably fast ZIP encoding.

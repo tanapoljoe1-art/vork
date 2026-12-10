@@ -132,6 +132,9 @@ pub(crate) struct Generations {
     emission_proposals: emission::SparseProposals,
     /// Generations whose recorded take channels have been read.
     recorded: std::collections::BTreeSet<crate::compute::ComputeTimeKey>,
+    /// Sparse buffers whose read descriptor was cleared to an empty grid on
+    /// some sample of this exposure (absent channel or unplaced sample).
+    sparse_empty: std::collections::BTreeSet<String>,
     /// The frame table's sparse region, a cache over `sparse`.
     region: SparseRegion,
     /// Dense range readback words of a generation published as the lower
@@ -144,6 +147,8 @@ pub(crate) struct Generations {
     union: BTreeMap<String, [f32; 2]>,
     /// Publications that read back or captured a generation, for tests.
     pub(crate) captures: usize,
+    /// Sparse-channel captures included in `captures`, preserved across a sparse redo.
+    sparse_captures: usize,
 }
 
 /// The sparse region at the end of the frame table. It holds the generations
@@ -299,6 +304,7 @@ impl Generations {
         channels: Vec<(String, crate::sparse_volume::Channel)>) {
         let Some(key) = key else { return; };
         self.captures += 1;
+        self.sparse_captures += 1;
         self.add_channels(&key, channels);
     }
 
@@ -375,10 +381,13 @@ impl Generations {
         // single-endpoint sample after eviction, or an absent channel clears its
         // descriptor back to an empty sparse grid so the GPU never dereferences
         // stale or overwritten payload bytes.
-        let write_descriptors = |targets: &BTreeMap<String, Vec<u32>>, offsets: Option<&BTreeMap<&str, u64>>| -> Result<()> {
+        let mut write_descriptors = |targets: &BTreeMap<String, Vec<u32>>, offsets: Option<&BTreeMap<&str, u64>>, active_read: bool| -> Result<()> {
             let empty = [0u32; abi::SPARSE_GRID_POINTER_WORDS];
             for (buffer, destinations) in targets {
                 let at = offsets.and_then(|map| map.get(buffer.as_str()).copied());
+                if active_read && at.is_none() {
+                    self.sparse_empty.insert(buffer.clone());
+                }
                 for &dst in destinations {
                     let words = match at {
                         Some(at) => sparse_grid_pointer(dst, u32::try_from(at / 4)?),
@@ -389,15 +398,17 @@ impl Generations {
             }
             Ok(())
         };
-        write_descriptors(&dense.sparse_targets, Some(&lower_at))?;
+        write_descriptors(&dense.sparse_targets, Some(&lower_at), true)?;
         if has_endpoints {
-            write_descriptors(&dense.sparse_current, upper.is_some().then_some(&lower_at))?;
-            write_descriptors(&dense.sparse_next, Some(&upper_at))?;
+            write_descriptors(&dense.sparse_current, upper.is_some().then_some(&lower_at), upper.is_some())?;
+            write_descriptors(&dense.sparse_next, Some(&upper_at), upper.is_some())?;
         }
-        Ok(self.sparse_sample_ranges())
+        Ok(self.sparse_sample_ranges(
+            dense.sparse_targets.keys().chain(dense.sparse_current.keys()).chain(dense.sparse_next.keys()).map(String::as_str),
+        ))
     }
 
-    fn sparse_sample_ranges(&self) -> BTreeMap<String, [u32; 2]> {
+    fn sparse_sample_ranges<'a>(&self, descriptors: impl IntoIterator<Item = &'a str>) -> BTreeMap<String, [u32; 2]> {
         let mut ranges = BTreeMap::<String, [u32; 2]>::new();
         for (buffer, channel) in self.sparse.values().flatten() {
             // The sparse shader sums eight rounded contributions without clamping.
@@ -407,12 +418,44 @@ impl Generations {
                 range[1] = f32::from_bits(range[1]).max(hi).to_bits();
             }).or_insert([lo.to_bits(), hi.to_bits()]);
         }
+        // A descriptor cleared to an empty grid samples exact zero. Widen any
+        // already-populated range to include zero, and certify absent buffers
+        // with [0, 0] so emission proposals and extinction certificates match.
+        for name in &self.sparse_empty {
+            ranges.entry(name.clone()).and_modify(|range| {
+                range[0] = f32::from_bits(range[0]).min(0.).to_bits();
+                range[1] = f32::from_bits(range[1]).max(0.).to_bits();
+            }).or_insert([0, 0]);
+        }
+        for name in descriptors {
+            ranges.entry(name.to_owned()).or_insert([0, 0]);
+        }
         ranges
+    }
+
+    /// A sample could not place the sparse generations it reads.
+    pub(crate) fn needs_sparse_redo(&self) -> bool {
+        self.region.largest_failed_pair != 0
     }
 
     /// Region bytes a frame redo needs after publication of the last sample.
     pub(crate) fn sparse_demand(&self) -> u64 {
         self.region.redo_bytes(|| self.sparse.values().flat_map(BTreeMap::values).map(channel_bytes).sum())
+    }
+
+    /// Move already-decoded sparse generations into a clean `Generations` state
+    /// for the immediate replacement frame after a sparse-storage `FrameRedo`,
+    /// avoiding duplicate GPU readbacks and NanoVDB encoding while resetting
+    /// GPU table placement and empty-descriptor tracking.
+    pub(crate) fn take_redo_sparse(&mut self) -> Self {
+        let sparse_captures = std::mem::take(&mut self.sparse_captures);
+        Self {
+            sparse: std::mem::take(&mut self.sparse),
+            recorded: std::mem::take(&mut self.recorded),
+            captures: sparse_captures,
+            sparse_captures,
+            ..Default::default()
+        }
     }
 
     /// Generations written into the sparse region, for tests.
@@ -571,6 +614,25 @@ impl Dense {
         Ok(Some(Self {fields,sparse_targets,sparse_current,sparse_next,pipeline,initial,readback,certificates,emission,motion_params,range_words,endpoint_headers,endpoint_bytes,endpoint_links,sparse_subject,
             #[cfg(test)] sparse_available: None, #[cfg(test)] sparse_unplaced_frames: false}))
     }
+    /// Worst-case frame storage for one generation of every live sparse channel
+    /// a sample reads (`full_bytes` per channel). Returns `None` when any read
+    /// sparse carrier is a recorded take without a fixed tile grid.
+    pub(crate) fn sparse_full_generation_bytes(&self, scene: &Scene, endpoints: bool) -> Result<Option<u64>> {
+        let read = |buffer: &String| self.sparse_targets.contains_key(buffer)
+            || endpoints && (self.sparse_current.contains_key(buffer) || self.sparse_next.contains_key(buffer));
+        let mut bytes = 0u64;
+        for geometry in scene.geometry.values().filter(|g| g.publishes_sparse_grids()) {
+            let mut channels = geometry.attributes.values().filter(|buffer| read(buffer)).peekable();
+            if channels.peek().is_none() { continue; }
+            let Some(grid) = &geometry.tile_grid else { return Ok(None); };
+            for buffer in channels {
+                let width = scene.buffers[buffer].element_type.width();
+                let channel = crate::vdb::tiles::full_bytes(grid.dimensions, width)? + 12;
+                bytes = bytes.checked_add(channel).context("sparse volume storage size")?;
+            }
+        }
+        Ok(Some(bytes))
+    }
     pub(crate) fn has_motion(&self) -> bool {
         !self.motion_params.is_empty()
     }
@@ -712,6 +774,13 @@ impl Dense {
         for &params in &self.motion_params {
             r.queue.write_buffer(table, params, bytemuck::cast_slice(&motion.unwrap_or_default()));
         }
+        // Path dispatches are skipped once sparse storage overflows; defer
+        // emission proposals and majorant certification to the replacement
+        // frame so the discarded exposure neither duplicates tile proofs nor
+        // caches zero-widened ranges from cleared descriptors.
+        if generations.needs_sparse_redo() {
+            return Ok(());
+        }
         self.emission.publish(r,table,&ranges,&values, lower.and_then(|key| generations.sparse.get(key)), &mut generations.emission_proposals);
         for certificate in &self.certificates {
             let mut words=certificate.words.clone();
@@ -784,11 +853,40 @@ mod tests {
             generations.insert_sparse(Some(crate::compute::ComputeTimeKey::nominal(tick, 0)),
                 vec![("density".into(), channel)]);
         }
-        let [lo, hi] = generations.sparse_sample_ranges()["density"].map(f32::from_bits);
+        let ranges = generations.sparse_sample_ranges(["density", "inactive"]);
+        assert_eq!(ranges["inactive"], [0, 0]);
+        let [lo, hi] = ranges["density"].map(f32::from_bits);
         let half = std::hint::black_box(0.5f32);
         let sample: f32 = (0..8).map(|_| voxel * half * half * half).sum();
         assert!(sample > voxel);
         assert!(lo <= -sample && hi >= sample, "range [{lo}, {hi}] misses ±{sample}");
+    }
+
+    #[test]
+    fn sparse_ranges_certify_empty_and_partially_active_descriptors() {
+        let mut generations = Generations::default();
+        let ranges = generations.sparse_sample_ranges(["density", "temperature"]);
+        assert_eq!(ranges["density"], [0, 0]);
+        assert_eq!(ranges["temperature"], [0, 0]);
+
+        let positive = crate::sparse_volume::Channel {
+            live_scalar_dims: None, emission_ranges: Default::default(),
+            name: "temperature".into(), words: Vec::new(), range: (1.0, 2.0),
+        };
+        generations.insert_sparse(
+            Some(crate::compute::ComputeTimeKey::nominal(1, 0)),
+            vec![("temperature".into(), positive)],
+        );
+        let active_only = generations.sparse_sample_ranges(["density", "temperature"]);
+        assert_eq!(active_only["density"], [0, 0]);
+        let [lo, hi] = active_only["temperature"].map(f32::from_bits);
+        assert!(lo > 0.0 && lo < 1.0 && hi > 2.0, "active-only range should stay tight: [{lo}, {hi}]");
+
+        // An empty read on another sample of the exposure widens the range to include 0.
+        generations.sparse_empty.insert("temperature".into());
+        let mixed = generations.sparse_sample_ranges(["density", "temperature"]);
+        let [lo, hi] = mixed["temperature"].map(f32::from_bits);
+        assert!(lo <= 0.0 && hi > 2.0, "mixed empty+active range must include 0: [{lo}, {hi}]");
     }
 
     #[cfg(vork_private_tests)]
@@ -983,8 +1081,8 @@ mod tests {
         dense["simulation"]["dt"] = serde_json::json!("1/96");
         let smoke = vork_std::sim::evaluate("smoke", &serde_json::json!({
             "scene": {"version": 2, "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0, 3]}]},
-            "options": {"name": "gas", "dt": "1/96",
-                "domain": {"origin": [-0.5, -0.5, -0.5], "size": [1, 1, 1], "resolution": [8, 8, 8]}},
+            "options": {"name": "gas", "dt": 1.0 / 96.0,
+                "domain": {"center": [0, 0, 0], "size": [1, 1, 1], "voxel_size": 0.125}},
         }).to_string())?["scene"].clone();
         for (name, mut value) in [("dense", dense), ("sparse", smoke)] {
             value["render"] = serde_json::json!({"resolution": [32, 32], "duration": 2, "fps": 24, "motion_blur": {"shutter": 1}});
@@ -1019,9 +1117,14 @@ mod tests {
     /// source so the frame shows smoke.
     fn sparse_smoke(edit: impl FnOnce(&mut serde_json::Value)) -> Result<serde_json::Value> {
         let mut smoke = vork_std::sim::evaluate("smoke", &serde_json::json!({
-            "scene": {"version": 2, "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0, 3]}]},
-            "options": {"name": "gas", "dt": "1/96", "source": {"rate": [4, 2880, 1]},
-                "domain": {"origin": [-0.5, -0.5, -0.5], "size": [1, 1, 1], "resolution": [8, 8, 8]}},
+            "scene": {"version": 2, "simulation": {"dt": "1/96"}, "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0, 3]}]},
+            "options": {"name": "gas",
+                "sources": [
+                    {"shape": "sphere", "center": [0, -0.25, 0], "radius": 0.25, "field": "density", "operation": "add", "value": 4},
+                    {"shape": "sphere", "center": [0, -0.25, 0], "radius": 0.25, "field": "temperature", "operation": "add", "value": 2880},
+                    {"shape": "sphere", "center": [0, -0.25, 0], "radius": 0.25, "field": "fuel", "operation": "add", "value": 1}
+                ],
+                "domain": {"center": [0, 0, 0], "size": [1, 1, 1], "voxel_size": 0.125}},
         }).to_string())?["scene"].clone();
         smoke["render"] = serde_json::json!({"resolution": [32, 32], "duration": 2, "fps": 24, "motion_blur": {"shutter": 1}});
         edit(&mut smoke);
@@ -1214,9 +1317,14 @@ mod tests {
     #[test]
     fn install_warns_when_full_generations_exceed_the_binding() -> Result<()> {
         let value = vork_std::sim::evaluate("smoke", &serde_json::json!({
-            "scene": {"version": 2, "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0, 3]}]},
-            "options": {"name": "gas", "dt": "1/120", "source": {"rate": [4, 2880, 1]},
-                "domain": {"origin": [-0.5, -0.5, -0.5], "size": [0.98, 1.3, 0.8], "resolution": [245, 325, 200]}},
+            "scene": {"version": 2, "simulation": {"dt": "1/120"}, "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0, 3]}]},
+            "options": {"name": "gas",
+                "sources": [
+                    {"shape": "sphere", "center": [0, 0, 0], "radius": 0.2, "field": "density", "operation": "add", "value": 4},
+                    {"shape": "sphere", "center": [0, 0, 0], "radius": 0.2, "field": "temperature", "operation": "add", "value": 2880},
+                    {"shape": "sphere", "center": [0, 0, 0], "radius": 0.2, "field": "fuel", "operation": "add", "value": 1}
+                ],
+                "domain": {"center": [-0.01, 0.15, -0.1], "size": [0.98, 1.3, 0.8], "voxel_size": 0.004}},
         }).to_string())?["scene"].clone();
         let mut scene: Scene = vork_scene::v2::from_test_value(value)?;
         scene.render.motion_blur = Some(vork_scene::MotionBlur { shutter: 0.5, ..Default::default() });
@@ -1681,6 +1789,257 @@ mod tests {
         let later_rgba = out_later.linear_rgba.context("missing beauty")?;
         assert_eq!(slot.volume_generations.sparse_uploads(), 0, "every bracketed pair must fail admit");
         assert!(later_rgba == smokeless.rgba, "unplaced pass on reused slot must read empty grid, not stale smoke");
+        Ok(())
+    }
+
+    /// Inactive take-backed emissive volumes (`active: false` or outside an
+    /// `active: [t0, t1]` window) clear their sparse descriptors to empty grids
+    /// and must certify `[0, 0]` without panicking, match `visible: false`, and
+    /// transition cleanly across activation boundaries and session seeks.
+    #[test]
+    #[ignore = "requires pinned Slang and a real GPU"]
+    fn inactive_take_backed_emissive_volume_renders_cleanly() -> Result<()> {
+        use vork_take::{Array, Scalar, Topology, Writer};
+        use vork_time::Time;
+
+        let r = crate::test_renderer()?;
+        let dir = tempfile::tempdir()?;
+        let take_path = dir.path().join("fire.vtake");
+        let dims = [8, 8, 8];
+        let topology = Topology::SparseVolume {
+            dimensions: dims,
+            ambient_kelvin: Some(295.),
+            grid_to_world: [0.25, 0., 0., 0., 0., 0.25, 0., 0., 0., 0., 0.25, 0., -1., -1., -1., 1.],
+        };
+        let mut writer = Writer::new(dir.path(), "test-gen".into())?;
+        for tick in [Time::ZERO, Time::new(1, 2)?] {
+            let mut columns = Vec::new();
+            for (name, value) in [("density", 2.5_f32), ("temperature", 1800.0_f32)] {
+                let payload = vec![value.to_bits(); 512];
+                let words = crate::vdb::tiles::encode(
+                    name, dims, 1, &[0], &payload, [-1.; 3], dims.map(|n| 2. / f64::from(n)),
+                )?;
+                let array = Array {
+                    semantic: name.into(),
+                    scalar: Scalar::U32,
+                    components: 1,
+                    count: words.len() as u64,
+                };
+                columns.push((array, words));
+            }
+            let arrays = columns.iter().map(|(a, w)| (a.clone(), bytemuck::cast_slice(w))).collect::<Vec<_>>();
+            writer.append("gas_volume", tick, topology.clone(), &arrays)?;
+        }
+        writer.publish(&take_path)?;
+
+        let make_scene = |node_overrides: serde_json::Value, shutter: f64| -> Result<Scene> {
+            let mut vol = serde_json::json!({
+                "type": "mesh",
+                "name": "gas_volume",
+                "geometry": "gas_volume",
+                "materials": ["fire"]
+            });
+            for (k, v) in node_overrides.as_object().unwrap() {
+                vol[k] = v.clone();
+            }
+            let mut value = serde_json::json!({
+                "version": 2,
+                "composition": { "space": "3d", "view": { "program": "std/standard" } },
+                "render": { "camera": "cam", "resolution": [16, 16], "fps": 24, "duration": 1.0 },
+                "buffers": {
+                    "density": { "type": "f32", "dims": [8, 8, 8] },
+                    "temperature": { "type": "f32", "dims": [8, 8, 8] }
+                },
+                "geometry": {
+                    "gas_volume": {
+                        "topology": "volume",
+                        "attributes": { "density": "density", "temperature": "temperature" },
+                        "take": "fire.vtake",
+                        "generation": "test-gen",
+                        "output": "gas_volume"
+                    }
+                },
+                "programs": {
+                    "fire_medium": {
+                        "source": "import std.grid;\nstruct Inputs { FloatGrid density; FloatGrid temperature; };\nMediumCoefficients medium(MediumContext c, Inputs i) {\n    float d = max(sample_grid(i.density, c.position), 0.);\n    float t = max(sample_grid(i.temperature, c.position), 0.);\n    MediumCoefficients m = {};\n    m.absorption = float3(1.5 * d);\n    m.emission = t > 500. ? float3(45., 18., 4.) : float3(0.);\n    return m;\n}"
+                    }
+                },
+                "materials": {
+                    "fire": {
+                        "program": "fire_medium",
+                        "inputs": {
+                            "density": { "grid": "density" },
+                            "temperature": { "grid": "temperature" }
+                        }
+                    }
+                },
+                "nodes": [
+                    { "type": "camera", "name": "cam", "translation": [0, 0, 4.0], "target": [0, 0, 0] },
+                    vol
+                ]
+            });
+            if shutter > 0.0 {
+                value["render"]["motion_blur"] = serde_json::json!({ "shutter": shutter, "position": "center" });
+            }
+            let mut scene: Scene = v2::from_test_value(value)?;
+            scene.render.settings = v2::Settings::with_integrator(v2::Integrator::Path(Default::default()));
+            scene.render.settings.samples = 4;
+            scene.render.settings.disable_denoiser();
+            Ok(scene)
+        };
+
+        let render_at = |scene: Scene, time: f32| -> Result<Vec<[f32; 4]>> {
+            let mut installed = r.install(scene, dir.path())?;
+            let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+            let out = installed.render_frame_readback(&r, &mut slot, time, crate::ReadbackOutputs {
+                float: crate::FloatOutputs { color: true, ..Default::default() },
+                ..Default::default()
+            })?.unpack()?;
+            out.linear_rgba.context("missing beauty")
+        };
+
+        let hidden = render_at(make_scene(serde_json::json!({ "active": true, "visible": false }), 0.0)?, 0.25)?;
+        let active = render_at(make_scene(serde_json::json!({ "active": true, "visible": true }), 0.0)?, 0.5)?;
+        assert_ne!(active, hidden, "active emissive volume must illuminate the frame");
+        assert!(active.iter().any(|p| p[0] > 0.1), "expected emission in active frame");
+
+        // Static active: false must render without panicking and match visible: false.
+        let inactive = render_at(make_scene(serde_json::json!({ "active": false }), 0.0)?, 0.25)?;
+        crate::test_linear::assert_linear_eq(&inactive, &hidden);
+
+        // Active window [0.5, 1.0] in one kept-alive session: inactive -> active -> inactive.
+        let mut window_installed = r.install(make_scene(serde_json::json!({ "active": [0.5, 1.0] }), 0.0)?, dir.path())?;
+        let mut slot = window_installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        let read_beauty = |installed: &mut InstalledScene, slot: &mut FrameSlot, time: f32| -> Result<Vec<[f32; 4]>> {
+            let out = installed.render_frame_readback(&r, slot, time, crate::ReadbackOutputs {
+                float: crate::FloatOutputs { color: true, ..Default::default() },
+                ..Default::default()
+            })?.unpack()?;
+            out.linear_rgba.context("missing beauty")
+        };
+        let before = read_beauty(&mut window_installed, &mut slot, 0.25)?;
+        crate::test_linear::assert_linear_eq(&before, &hidden);
+        let during = read_beauty(&mut window_installed, &mut slot, 0.5)?;
+        crate::test_linear::assert_linear_eq(&during, &active);
+        let after_seek = read_beauty(&mut window_installed, &mut slot, 0.25)?;
+        crate::test_linear::assert_linear_eq(&after_seek, &hidden);
+
+        // Motion blur straddling the activation window boundary (t=0.5, shutter=1.0).
+        let straddle = render_at(make_scene(serde_json::json!({ "active": [0.5, 1.0] }), 1.0)?, 0.5)?;
+        assert!(straddle.iter().flatten().all(|v| v.is_finite()), "straddle pixels must be finite");
+        Ok(())
+    }
+
+    #[test]
+    fn redo_sparse_carryover_preserves_channels_and_resets_region() {
+        let key = crate::compute::ComputeTimeKey::nominal(12, 0);
+        let channel = crate::sparse_volume::Channel {
+            name: "density".into(),
+            words: vec![1; 22],
+            range: (0.0, 2.0),
+            live_scalar_dims: None,
+            emission_ranges: Default::default(),
+        };
+        let mut generations = Generations::default();
+        generations.insert_sparse(Some(key.clone()), vec![("density".into(), channel)]);
+        generations.recorded.insert(key.clone());
+        generations.sparse_empty.insert("density".into());
+        let bytes = generations.sparse_bytes(&key);
+        assert!(generations.region.admit(&[(&key, bytes)], 0, 1024).is_none());
+        assert!(generations.needs_sparse_redo());
+        assert_eq!(generations.sparse_demand(), bytes);
+        assert_eq!(generations.captures, 1);
+
+        let carried = generations.take_redo_sparse();
+        assert!(!carried.needs_sparse_redo(), "replacement starts with a fresh region");
+        assert_eq!(carried.sparse_demand(), 0);
+        assert!(carried.sparse_empty.is_empty(), "empty-descriptor tracking must reset for the retry");
+        assert_eq!(carried.captures, 1, "carried sparse capture count stays exact");
+        assert!(carried.missing_sparse(Some(&key), [&"density".to_string()]).is_empty(), "decoded channel is reused");
+        assert!(carried.recorded.contains(&key), "recorded-take keys stay deduplicated");
+        assert_eq!(carried.sparse_bytes(&key), bytes);
+    }
+
+    /// A growing multi-frame sparse smoke film holds successors when an
+    /// exposure overflows sparse storage (replaying zero simulation ticks),
+    /// stops non-shutter overflowing exposures after the second sample, and
+    /// carries decoded sparse channels across the redo without recapturing.
+    #[test]
+    #[ignore = "requires pinned Slang and a real GPU"]
+    fn growing_sparse_film_redoes_without_simulation_replay() -> Result<()> {
+        let mut value = vork_std::sim::evaluate("smoke", &serde_json::json!({
+            "scene": {"version": 2, "simulation": {"dt": "1/48"},
+                "nodes": [{"type": "camera", "name": "camera", "translation": [0, 0.5, 2.5]}]},
+            "options": {"name": "gas",
+                "sources": [
+                    {"shape": "sphere", "center": [0, -0.3, 0], "radius": 0.15, "field": "density", "operation": "add", "value": 4},
+                    {"shape": "sphere", "center": [0, -0.3, 0], "radius": 0.15, "field": "temperature", "operation": "add", "value": 2880},
+                    {"shape": "sphere", "center": [0, -0.3, 0], "radius": 0.15, "field": "fuel", "operation": "add", "value": 1}
+                ],
+                "domain": {"center": [0, 0, 0], "size": [0.75, 1.0, 0.75], "voxel_size": 0.03125}},
+        }).to_string())?["scene"].clone();
+        // 12 frames at 12 fps with dt = 1/48: 4 ticks per frame, 44 ticks total
+        // (frames 0..=11). Fewer than one checkpoint interval so any rewind
+        // would visibly inflate `test_simulation_ticks`.
+        value["render"] = serde_json::json!({
+            "resolution": [32, 32], "duration": 1, "fps": 12,
+            "settings": {"integrator": "path", "samples": 4, "denoiser": null}
+        });
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scene.json");
+        let profile = v2::write_authored(&path, &value)?;
+        let shot = crate::shot::Shot {
+            test_techniques: value["render"]["settings"].as_object().unwrap().clone(),
+            profile, scene: path.clone(), out: vec![dir.path().join("frames").into()],
+            outputs: vec![crate::shot::Output::Color], ..Default::default()
+        }.render()?;
+        let report = &shot.report;
+        assert!(report["frame_redos"].as_u64().unwrap() >= 1, "fresh install starts at 0 sparse bytes");
+        assert!(report["frame_redo_reservations"].is_string(), "redos must name grown reservations");
+        assert_eq!(report["test_simulation_ticks"].as_u64(), Some(44),
+            "holding successors on sparse redo must replay zero simulation ticks (report: {report})");
+
+        // Non-shutter overflowing exposure stops at sample 2 and carries its
+        // decoded sparse generation into the retry without recapturing.
+        let r = crate::test_renderer()?;
+        let mut scene_value = value.clone();
+        scene_value["render"].as_object_mut().unwrap().remove("settings");
+        let single_path = dir.path().join("single.json");
+        std::fs::write(&single_path, serde_json::to_vec(&scene_value)?)?;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let mut scene = crate::load_with_settings_in(&single_path, settings, None, &Default::default())?;
+        scene.render.settings.samples = 4;
+        scene.render.settings.disable_denoiser();
+        let mut installed = r.install(scene, dir.path())?;
+        let mut slot = installed.create_frame_slot(&r, crate::ReadbackPrecision::Float)?;
+        let beauty = crate::ReadbackOutputs {
+            float: crate::FloatOutputs { color: true, ..Default::default() },
+            ..Default::default()
+        };
+        slot.submit_outputs(&installed, &r, 0.5, beauty)?;
+        assert!(slot.redo_known(), "zero sparse reservation must overflow on sample 0");
+        assert_eq!(slot.view.sample_count, 2, "non-shutter sparse redo stops after sample 2");
+        assert_eq!(slot.volume_generations.captures, 1);
+        let error = slot.collect(&r).err().context("overflowing exposure must redo")?;
+        let redo = error.downcast_ref::<crate::FrameRedo>().context("expected FrameRedo")?;
+        let expected_bytes = redo.0.sparse_volume_bytes;
+        assert!(expected_bytes > 0);
+        installed.redo_frame(&r, std::slice::from_mut(&mut slot), redo.0, 6)?;
+        assert_eq!(installed.reservations.sparse_volume_bytes, expected_bytes);
+        slot.submit_outputs(&installed, &r, 0.5, beauty)?;
+        let _ = slot.collect_readback(&r)?;
+        assert_eq!(slot.volume_generations.captures, 1, "redo must reuse carried sparse channels without recapturing");
+        assert_eq!(slot.volume_generations.sparse_uploads(), 1);
+
+        // Shutter generation bound check: 4 ticks/frame at shutter 0.5 -> 2 ticks + endpoints.
+        scene_value["render"]["motion_blur"] = serde_json::json!({"shutter": 0.5});
+        std::fs::write(&single_path, serde_json::to_vec(&scene_value)?)?;
+        let settings = vork_scene::Profile::load("std/path")?.resolve(&Default::default())?;
+        let mut scene = crate::load_with_settings_in(&single_path, settings, None, &Default::default())?;
+        scene.render.settings.samples = 16;
+        let installed = r.install(scene, dir.path())?;
+        assert_eq!(installed.exposure_generations(true)?, 4);
+        assert_eq!(installed.exposure_generations(false)?, 3);
         Ok(())
     }
 }

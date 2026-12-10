@@ -1,22 +1,20 @@
-//! Structured VECTOR text-run extraction — the PDF text layer's data source
-//! (flatten=False sandwich, DESIGN-backend.md §12.8).
+//! Structured vector text-run extraction for the PDF text layer.
 //!
-//! Walks the SAME layout the vector render/dump walk draws
+//! Walks the same layout the vector render/dump walk draws
 //! (`vector::node_layout::dump_vector_layout`, `VectorParity` placement:
 //! `layout_paragraphs_to_lines_with_segmenter` → `compute_segment_positions` →
-//! `shape_vector` → `place_glyphs`) but returns structs instead of the
-//! oracle-contract JSON: per segment the placed glyph ids/origins plus the
-//! cluster→byte ranges a PDF ToUnicode CMap needs. Because the positions come
+//! `shape_vector` → `place_glyphs`) and returns structured glyph data: per
+//! segment the placed glyph ids/origins plus the cluster→byte ranges a PDF
+//! ToUnicode CMap needs. Because the positions come
 //! from the same layout the raster was drawn from, an invisible PDF overlay
 //! built from this aligns with the rendered pixels by construction.
 //!
-//! Fallback semantics mirror the render walk: a node the vector lane would not
+//! Fallback semantics match the render walk: a node the vector lane would not
 //! draw (engine choice, complex-script routing, run resolution, shape error)
 //! returns `None` — the
 //! caller simply omits it from the text layer (the raster still shows it),
 //! never a decline. A single segment whose shaped output contains `.notdef`
-//! (gid 0) is dropped per-segment (the per-run mirror of the browser's
-//! `pdfGlyphCoverage` auto-flatten).
+//! (gid 0) is dropped per-segment so missing glyphs stay raster-only.
 
 use std::ops::Range;
 
@@ -348,8 +346,7 @@ pub fn extract_vector_text_runs(
                     return None;
                 };
                 if shaped.is_empty() || shaped.iter().any(|g| g.glyph == 0) {
-                    // Coverage guard: a run with .notdef never enters the text
-                    // layer (per-run mirror of pdfGlyphCoverage auto-flatten).
+                    // Coverage guard: a run with .notdef never enters the text layer.
                     continue;
                 }
                 let normalized = normalize_text_for_shaping(&font, &seg.text);

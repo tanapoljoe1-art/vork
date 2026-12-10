@@ -1,5 +1,4 @@
-//! Paragraph direction — the twin of `utils/richtext/paragraphDirection.ts` (keep them in lockstep; the shared
-//! parity fixture `text-measurement-parity/cases.json` pins both).
+//! Paragraph base direction (`dir="auto" | "ltr" | "rtl"`).
 //!
 //! A paragraph's `dir` attribute (HTML, CSS `direction`) is `auto` (the default: the first strong bidi character of
 //! the paragraph decides, as HTML dir=auto / UAX #9 P2-P3), `ltr` or `rtl`. The resolved direction is the
@@ -62,8 +61,8 @@ pub fn direction_from_style(style_attr: Option<&str>) -> Option<DeclaredDirectio
     None
 }
 
-/// Strong class of one character (`strongClass`): `Some(false)` L, `Some(true)` R / AL, `None` weak or neutral.
-/// Astral code points are classed by block exactly as the TS twin does (bidi-js reads UTF-16 code units).
+/// Strong class of one character: `Some(false)` for L, `Some(true)` for R / AL, `None` for weak or neutral.
+/// Astral code points are classed by block directly from scalar values.
 fn strong_class(c: char) -> Option<bool> {
     let cp = c as u32;
     if cp >= 0x10000 {

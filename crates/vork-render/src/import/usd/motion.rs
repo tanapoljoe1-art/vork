@@ -198,6 +198,13 @@ fn refine(
     let Some((sb, rb, tb)) = trs(right.1) else {
         return Ok(false);
     };
+    let basis_scales = std::array::from_fn(|i| {
+        left.1
+            .col(i)
+            .truncate()
+            .length()
+            .max(right.1.col(i).truncate().length())
+    });
     // Composing USD ops can curve motion between authored keys (for example,
     // rotating around a pivot). Verify the clip interpolation against USD.
     for f in [0.5, 0.25, 0.75] {
@@ -213,7 +220,7 @@ fn refine(
             translation.as_dvec3(),
         );
         let position_tolerance = 1e-4 * f64::from(scale.abs().max_element().max(1.));
-        if !reconstructs_basis(exact, predicted, 1e-4)
+        if !reconstructs_basis(exact, predicted, 1e-4, basis_scales)
             || !exact.w_axis.abs_diff_eq(predicted.w_axis, position_tolerance)
         {
             return Ok(depth < 8
@@ -302,11 +309,16 @@ pub(super) fn singular_pose(matrix: DMat4, node: &mut Value) {
 /// emitted here is single precision too and cannot carry less.
 const SINGLE_PRECISION_ROTATION: f64 = 8. * f32::EPSILON as f64;
 
-fn reconstructs_basis(source: DMat4, rebuilt: DMat4, tolerance: f64) -> bool {
-    source.row(3) == glam::DVec4::W && (0..3).all(|i| {
-        let column = source.col(i).truncate();
-        column.abs_diff_eq(rebuilt.col(i).truncate(), tolerance * column.length())
-    })
+fn reconstructs_basis(source: DMat4, rebuilt: DMat4, tolerance: f64, min_scales: [f64; 3]) -> bool {
+    source.is_finite()
+        && source.row(3) == glam::DVec4::W
+        && (0..3).all(|i| {
+            let column = source.col(i).truncate();
+            column.abs_diff_eq(
+                rebuilt.col(i).truncate(),
+                tolerance * column.length().max(min_scales[i]),
+            )
+        })
 }
 
 fn trs(matrix: DMat4) -> Option<Trs> {
@@ -339,7 +351,7 @@ fn trs(matrix: DMat4) -> Option<Trs> {
         (scale, rotation, matrix.w_axis.truncate())
     };
     let rebuilt = DMat4::from_scale_rotation_translation(scale, rotation, translation);
-    if !reconstructs_basis(matrix, rebuilt, SINGLE_PRECISION_ROTATION) {
+    if !reconstructs_basis(matrix, rebuilt, SINGLE_PRECISION_ROTATION, [0.; 3]) {
         return None;
     }
     let scale = scale.as_vec3();
@@ -386,5 +398,110 @@ mod tests {
         let mut sheared = DMat4::from_quat(glam::DQuat::from_rotation_y(0.3));
         sheared.y_axis.x += 1e-4;
         assert!(trs(sheared).is_none());
+    }
+
+    #[test]
+    fn zero_scale_crossings_preserve_interval_basis_tolerance() {
+        // Linear f64 scale tracks whose exact zero crossing lands on a probe
+        // fraction (f = 0.75) while f32 endpoint lerp rounds to ~1e-7.
+        for (a, b) in [(0.9_f64, -0.3_f64), (3.9_f64, -1.3_f64)] {
+            let eval = |t: f64| {
+                let s = (1. - t) * a + t * b;
+                Ok(DMat4::from_scale(DVec3::new(s, 1., 1.)))
+            };
+            let left = (0., eval(0.).unwrap());
+            let right = (1., eval(1.).unwrap());
+            let mut keys = Vec::new();
+            assert!(refine(left, right, &eval, &mut keys, 0).unwrap());
+            assert_eq!(keys, vec![right]);
+            let mut leaf_keys = Vec::new();
+            assert!(refine(left, right, &eval, &mut leaf_keys, 8).unwrap());
+            assert_eq!(leaf_keys, vec![right]);
+        }
+
+        // Rotated linear TRS track crossing zero at f = 0.75.
+        let r0 = glam::DQuat::from_rotation_y(0.2);
+        let r1 = glam::DQuat::from_rotation_y(0.9);
+        let rotated = |t: f64| {
+            let s = (1. - t) * 0.9 + t * (-0.3);
+            Ok(DMat4::from_scale_rotation_translation(
+                DVec3::new(s, 1., 1.),
+                r0.slerp(r1, t),
+                DVec3::ZERO,
+            ))
+        };
+        let left = (0., rotated(0.).unwrap());
+        let right = (1., rotated(1.).unwrap());
+        let mut keys = Vec::new();
+        assert!(refine(left, right, &rotated, &mut keys, 0).unwrap());
+        assert_eq!(keys, vec![right]);
+        let mut leaf_keys = Vec::new();
+        assert!(refine(left, right, &rotated, &mut leaf_keys, 8).unwrap());
+        assert_eq!(leaf_keys, vec![right]);
+
+        // Curved pivot rotation reaching depth 8 whose linear scale crosses
+        // zero at the depth-8 probe t = 769/1024 (f = 0.25 of [768/1024, 772/1024]).
+        let pivot_curved = |t: f64| {
+            let s = (1. - t) * (769. * 0.3) + t * (-255. * 0.3);
+            let pivot = DMat4::from_translation(DVec3::new(20., 0., 0.));
+            let inv_pivot = DMat4::from_translation(DVec3::new(-20., 0., 0.));
+            let rot = DMat4::from_rotation_y(85.0_f64.to_radians() * t);
+            let scale = DMat4::from_scale(DVec3::new(s, 1., 1.));
+            Ok(pivot * rot * inv_pivot * scale)
+        };
+        let mut curved_keys = Vec::new();
+        assert!(
+            refine(
+                (0., pivot_curved(0.).unwrap()),
+                (1., pivot_curved(1.).unwrap()),
+                &pivot_curved,
+                &mut curved_keys,
+                0,
+            )
+            .unwrap()
+        );
+
+        // Anisotropic scale crossing zero still rejects shear on other axes
+        // and on the zero-crossing axis itself.
+        let aniso_left = DMat4::from_scale(DVec3::new(1e7, 1., 1.));
+        let aniso_right = DMat4::from_scale(DVec3::new(-1e7, 1., 1.));
+        let mut sheared_z = DMat4::from_scale(DVec3::new(0., 1., 1.));
+        sheared_z.z_axis.y = 0.25;
+        assert!(
+            !refine(
+                (0., aniso_left),
+                (1., aniso_right),
+                &|_| Ok(sheared_z),
+                &mut Vec::new(),
+                0,
+            )
+            .unwrap()
+        );
+        let mut sheared_x = DMat4::from_scale(DVec3::new(0., 1., 1.));
+        sheared_x.x_axis.y = 0.01;
+        assert!(
+            !refine(
+                (0., DMat4::from_scale(DVec3::new(0.9, 1., 1.))),
+                (1., DMat4::from_scale(DVec3::new(-0.3, 1., 1.))),
+                &|_| Ok(sheared_x),
+                &mut Vec::new(),
+                0,
+            )
+            .unwrap()
+        );
+
+        // Non-finite interior samples must not pass basis reconstruction via `inf <= inf`.
+        let mut infinite = DMat4::IDENTITY;
+        infinite.x_axis.x = f64::INFINITY;
+        assert!(
+            !refine(
+                (0., DMat4::IDENTITY),
+                (1., DMat4::IDENTITY),
+                &|_| Ok(infinite),
+                &mut Vec::new(),
+                0,
+            )
+            .unwrap()
+        );
     }
 }

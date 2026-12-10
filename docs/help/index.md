@@ -14,13 +14,13 @@ Authoring skill: vork skills add
 
 TOPICS
 Start: init, examples, sdk, contract, check, ask, upgrade
-2D canvas: composition, text, path, paint, images
+2D canvas: 2d, composition, text, path, paint, images
 3D: nodes, mesh, asset, geometry, cameras, lights, materials, curves, buffers
-Shading and effects: programs, std, blender, toon, fog, fluid, cloth
+Shading and effects: programs, std, blender, toon, fog, fluid
 Motion: animation, springs, sequences, captions, sound, audio
 Compositing: compositor, light-paths
-Geometry builders: geo, geo/boolean, geo/bevel, geo/terrain, geo/scatter
-Simulation: sim, sim/rigid, sim/soft, sim/smoke
+Geometry builders: geo, geo/boolean, geo/bevel, geo/fracture, geo/terrain, geo/ocean, geo/scatter
+Simulation: sim, sim/rigid, sim/soft, sim/smoke, sim/particles
 Render: profiles, render, session, outputs, camera-json
 Delivery: parallel-mp4, export, take
 Troubleshooting: limits, diagnostics, errors, build
@@ -37,7 +37,7 @@ or .mov for alpha. Channels: color (default), depth, object_index, view_normal,
 motion, camera, shadow_catcher, aov:NAME; all includes render.aovs. --channels applies to every --out.
 Encoding and sidecars: vork help outputs.
 Profiles: std/previs for framing, std/final
-for delivery (default), std/path for full bounce lighting. See vork help profiles.
+for delivery (default), std/path for full bounce lighting and automatic photon caustics. See vork help profiles.
 Call overrides: vork help render.
 
 COMMANDS
@@ -106,7 +106,7 @@ Node {
   name: string = ""; globally unique, including imported nodes
   opacity: number = 1; 2D; 0..1; the node's picture, children included, placed once
   rig: ordered IK records; target and optional pole are scene nodes
-  rotation: [x,y,z,w] quaternion | {euler:[x,y,z]} (Blender XYZ) = [0,0,0,1]
+  rotation: [x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ) = [0,0,0,1]
   scale: [x,y,z] = [1,1,1]; any zero world-scale component hides geometry, including children
   target: node-name|[x,y,z]|null; aims -Z, world Y up; rotation is an offset on top; camera point targets are animatable in world space; for named targets animate the named node's translation
   time: {start,offset,duration,speed,loop}|null; node-owned animation/media clock; time-reading programs, conflicting movie clocks and scene-time tracks inside retimed compositions refuse; null inherits parent/active-window clock
@@ -138,6 +138,7 @@ Camera (type: camera) {
 Light (type: light) {
   color: RGB
   energy: number|null; sun W/m²; local W; environment multiplier
+  lightgroup: string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); omit for lightgroup:ungrouped
   material: material-name|inline material|null; environment program; omitted = uniform color × energy radiance
   medium: material-name|inline material|null; environment only; authored medium program for world fog
   shape: sun|point|spot|rectangle|ellipse|environment
@@ -162,8 +163,10 @@ Material {
   coverage.object_index: array of object IDs selected before the four-rank cutoff; ID 0 selects background
   double_sided: bool = true
   extinction_majorant: optional finite nonnegative extinction ceiling in inverse world metres; automatic when omitted
+  geometries.geometries: mesh-node names; read-only geometry array at the program's canonical sample time
   geometry.geometry: mesh-node name; read-only geometry at the program's canonical sample time
   inputs: {name: number|vector|bool|enum-token|{image}|{buffer}|{attribute}|{grid}|{aov}|{coverage}|{step}|{channel}|{geometry}} = {}
+  lightgroup: string|null; [A-Za-z_][A-Za-z0-9_]* (not ungrouped); emitting surface/hair/medium materials; omit for lightgroup:ungrouped
   opacity: coverage|transmittance|null = null; null = coverage, transmittance for transmitting surfaces; coverage = occupied area fraction; transmittance = continuous attenuation by 1 - geometry_opacity; renderer chooses integration
   priority: integer = 0; highest owns overlapping solid media; equal priorities: last entered wins, simultaneous entries: later solid order wins; lower-priority boundaries change membership only
   program: program-name|inline program|<library>/<module> = std/openpbr
@@ -183,6 +186,7 @@ Image {
 Render {
   background: environment|transparent|RGB|CSS colour = environment; RGB and transparent apply to camera escapes and opacity passthrough; path glass transmission sees the World; a 2D canvas takes transparent or a CSS colour
   camera: camera-node-name|null = null; null = the only authored camera, else first imported; a camera cut track may select
+  cryptomatte_levels: even integer 2..=16 = 6; Cryptomatte rank count per pixel (default 6, three RGBA EXR layers per matte type)
   duration: number|rational string = 125/12; seconds
   fps: number|rational string = 24; positive output frames/second
   motion_blur: MotionBlur|null = null; non-null enables; shutter in frames
@@ -201,7 +205,7 @@ Scene geometry: {std: NAME, ...options}; omit name: the table key or inline posi
 
 <!-- generated-shapes:end -->
 <!-- member scene.$schema -->
-Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.1/packages/ts/scene.schema.json"
+Editor schema: "$schema": "https://raw.githubusercontent.com/voyager-so/vork/v0.9.2/packages/ts/scene.schema.json"
 The init command adds it. SDK writers preserve an explicit value. vork never fetches it; it does not affect rendering.
 <!-- /member -->
 

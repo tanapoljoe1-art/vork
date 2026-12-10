@@ -1,5 +1,4 @@
-//! Rectangle corner styles (Illustrator audit §4, live corners) — a line-for-line port of
-//! `packages/editor/src/core/geometry/rectCorners.ts`; both are pinned to `fixtures/rect-corners/cases.json`.
+//! Rectangle corner styles (live corners: `inverted` and `chamfer`).
 //!
 //! A rectangle's `cornerStyle` (`inverted`, `chamfer`) cuts its corners the way a path's live corners do
 //! (`path_geom::round_corners`), at the radii a round rectangle has (`normalize_rounded_rect_radii`): a 90° corner of

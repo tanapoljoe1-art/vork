@@ -46,3 +46,4 @@ export {exportAsset, exportTake, publishTake} from './lib/export.js';
 export type {ExportOptions, ExportReport, ExportIssue} from './lib/export.js';
 export * as geo from './geo/index.js';
 export * as sim from './sim/index.js';
+export * as take from './lib/take.js';

@@ -1102,11 +1102,14 @@ impl super::Installed {
                     }
                     self.native.spatial_majorants |= table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK] != 0;
                 }
-                if declared.is_some() {continue;}
+                let cells = self.instances.spatial_reservations.get(&base)
+                    .filter(|_| table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK] != 0)
+                    .map(|&dir| &table[dir..dir + spatial::TABLE_WORDS]);
+                if declared.is_some() {
+                    bound::warn_if_high_optical_depth(name, shader, bounds, world, majorant, cells);
+                    continue;
+                }
                 if grids.is_empty() {
-                    let cells = self.instances.spatial_reservations.get(&base)
-                        .filter(|_| table[base as usize - MEDIUM_SPATIAL_DIRECTORY_BACK] != 0)
-                        .map(|&dir| &table[dir..dir + spatial::TABLE_WORDS]);
                     bound::warn_if_loose(name, shader, program, &proof, &ranges, bounds, world, times, majorant, cells);
                 }
                 if !grids.is_empty() {

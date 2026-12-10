@@ -2,6 +2,7 @@
 from ._call_keys import CALL_KEYS as _CALL_KEYS
 import json
 import os
+import subprocess
 from ._engine import run_engine as _run_engine
 import tempfile
 from typing import Any, Optional, Sequence, Union, TypedDict
@@ -9,6 +10,7 @@ from .types import Scene
 from ._validate import helper_options as _helper_options
 from .session import Session, SessionError
 from .ask import ask
+from . import take
 
 def write_scene(scene: Scene, path: str, base_dir: Optional[str] = None) -> str:
     """Write scene JSON and binary buffers using the installed renderer's scene writer."""
@@ -39,7 +41,7 @@ def std(function: str, argument: Any = None, **options: Any) -> Any:
 
 
 @_helper_options
-def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[float] = None,
+def _render_arguments(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[Union[float, str]] = None,
                      frame_start: Optional[int] = None, frame_end: Optional[int] = None, gpu_memory_mib: Optional[int] = None,
                      profile: Optional[str] = None,
                      set: Optional[dict] = None,
@@ -100,16 +102,24 @@ class RenderResult(TypedDict):
     exposure: list[ExposureOutput]
 
 
-def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], **options: Any) -> RenderResult:
+@_helper_options
+def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], *, at: Optional[Union[float, str]] = None,
+           frame_start: Optional[int] = None, frame_end: Optional[int] = None, gpu_memory_mib: Optional[int] = None,
+           profile: Optional[str] = None, set: Optional[dict] = None,
+           channels: Optional[Sequence[str]] = None) -> RenderResult:
     """Render, print the CLI exposure report, and return full-precision statistics per output.
 
-    Options are render-time choices (at, frame_start, frame_end, profile,
-    set, channels). EXR and control-only outputs have no exposure entry.
+    Options are render-time choices (at, frame_start, frame_end, gpu_memory_mib,
+    profile, set, channels). EXR and control-only outputs have no exposure entry.
     VORK_BIN selects the executable; the scene file is unchanged.
     """
+    arguments = _render_arguments(
+        scene, out, at=at, frame_start=frame_start, frame_end=frame_end,
+        gpu_memory_mib=gpu_memory_mib, profile=profile, set=set, channels=channels,
+    )
     with tempfile.TemporaryDirectory(prefix='vork-render-') as directory:
         path = os.path.join(directory, 'report.json')
-        _run_engine([*_render_arguments(scene, out, **options), '--report-file', path], check=True)
+        _run_engine([*arguments, '--report-file', path], check=True)
         with open(path, encoding='utf-8') as stream:
             report = json.load(stream)
     warnings = []
@@ -119,27 +129,7 @@ def render(scene: str, out: Union[str, dict, Sequence[Union[str, dict]]], **opti
     return {'exposure': report.get('exposure', []), 'warnings': warnings}
 
 
-@_helper_options
-def environment_image(file: str, output: str, *, name: str = 'environment', threshold: float = 10,
-                      color_space: Optional[str] = None, fps: float = 24,
-                      scene_dir: Optional[str] = None) -> dict:
-    """Preprocess HDR lighting. Image references are relative to scene_dir or the working directory."""
-    options = dict(file=file, output=output, name=name, threshold=threshold, fps=fps)
-    if color_space is not None:
-        options['color_space'] = color_space
-    if scene_dir is not None:
-        options['scene_dir'] = scene_dir
-    return std('environment', options)
-
-
-@_helper_options
-def sky(*, name: str = 'sky', sun_elevation: float = 0.261799, sun_rotation: float = 0,
-        altitude: float = 100, air_density: float = 1, aerosol_density: float = 1,
-        ozone_density: float = 1, sun_size: float = 0.00951204, sun_intensity: float = 1) -> dict:
-    """Nishita atmosphere and an ordinary solar emitter."""
-    return std('sky', dict(name=name, sun_elevation=sun_elevation, sun_rotation=sun_rotation,
-                          altitude=altitude, air_density=air_density, aerosol_density=aerosol_density,
-                          ozone_density=ozone_density, sun_size=sun_size, sun_intensity=sun_intensity))
+from ._std_helpers import environment_image, sky
 
 
 def export_asset(scene: str, out: str, *, root: Optional[str] = None,
@@ -169,7 +159,7 @@ def export_asset(scene: str, out: str, *, root: Optional[str] = None,
 def publish_take(scene: str, output: str) -> str:
     """Publish the scene's simulated outputs and return the immutable generation."""
     result = _run_engine(['take', 'publish', str(scene), '--output', str(output)],
-                         check=True, stdout=-1, text=True)
+                         check=True, stdout=subprocess.PIPE, text=True)
     return json.loads(result.stdout)['generation']
 
 

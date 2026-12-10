@@ -1,9 +1,8 @@
 //! opentype.js-faithful font model for the vector text engine.
 //!
-//! The browser's vector engine shapes and kerns through **opentype.js 1.3.4**
-//! (`VectorFontCache` → `opentype.parse`; `VectorGlyphShaper.shape` →
-//! `Font.stringToGlyphs`; `placeGlyphs` → `Font.getKerningValue`). That
-//! library has load-bearing quirks that real font crates (read-fonts/skrifa,
+//! Models opentype.js 1.3.4 shaping and kerning (`parse`, `stringToGlyphs`,
+//! `getKerningValue`), including its load-bearing quirks that real font crates
+//! (read-fonts/skrifa,
 //! rustybuzz) deliberately do NOT reproduce, so — like `ttf.rs` for the
 //! baseline metrics — this module hand-ports the exact opentype.js behavior,
 //! citing its source per function. The quirks copied on purpose:
@@ -22,10 +21,9 @@
 //!    ranges (`/[A-z]/` — including `[\]^_`` between 'Z' and 'a', char.js:33),
 //!    via `FeatureQuery.lookupFeature`. `getLookupMethod`
 //!    (featureQuery.js:296-318) **throws** for any lookup type+format outside
-//!    {1/1, 1/2, 2/1, 4/1, 6/3} — including type-7 extension wrappers (gsub.js
-//!    parses them as `substFormat: 1` with the inner table never consulted,
-//!    gsub.js:163-174), which is why Lato (liga → type 7) throws on every
-//!    shape and the browser falls back to MSDF via `renderWithVector`'s catch.
+//!    {1/1, 1/2, 2/1, 4/1, 6/3} — including type-7 extension wrappers (parsed
+//!    as `substFormat: 1` with the inner table never consulted), which is why
+//!    Lato (`liga` → type 7) errors on this path and routes through HarfBuzz.
 //!  - GSUB feature resolution (featureQuery.js:207-244): 'latn' missing (or
 //!    present without a defaultLangSys) falls back to the DFLT script's
 //!    default-lang-sys feature indexes; the **last** 'liga' feature wins
@@ -42,13 +40,6 @@
 //!    `charToGlyphIndex` = `glyphIndexMap[cp] || 0` (encoding.js:165-167).
 //!  - kern table (tables/kern.js): version 0 → first Windows subtable only;
 //!    version 1 → first Mac subtable; anything else fails the font.
-//!
-//! MIRRORED IN PYTHON: `backend/app/services/pptx/font_metrics.py` reproduces
-//! these quirks — the default-script `kern` walk, direct-type-2-only lookups,
-//! the PairPos format-2 early return, last-`liga`-wins, and
-//! `has_unsupported_required_feature`'s reroute — so the PDF importer can
-//! predict this lane's widths. Change one of them here and that module is
-//! silently wrong until someone renders a page.
 
 use std::collections::HashMap;
 
@@ -58,10 +49,8 @@ use crate::ttf::{choose_baseline_metrics, parse_ttf_for_metrics, TtfMetrics};
 
 // ───────────────────────────── errors ─────────────────────────────
 
-/// A throw inside the shaping/kerning path. In the browser these unwind to
-/// `WebGPUTextSystem.renderWithVector`'s catch (WebGPUTextSystem.ts:758-761)
-/// → the node falls back to MSDF. `message()` must match the JS error text
-/// byte-for-byte where the oracle records it.
+/// An error inside the shaping/kerning path; callers treat this as a vector
+/// shaping failure and fall back to the Degraded lane.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShapeError {
     /// `getLookupMethod`'s throw (featureQuery.js:296-318).
@@ -319,8 +308,7 @@ pub enum GposSubtable {
 
 /// The opentype.js-visible surface of one parsed font.
 pub struct OtjsFont {
-    /// head.unitsPerEm; consumed as `font.unitsPerEm || 1000`
-    /// (glyphPlacement.ts:27).
+    /// `head.unitsPerEm`; consumed as `units_per_em || 1000`.
     pub units_per_em: u16,
     /// cmap `glyphIndexMap` (only the selected format-4/12 subtable).
     cmap: FxHashMap<u32, u32>,
@@ -337,21 +325,16 @@ pub struct OtjsFont {
     gpos_kern_lookups: Option<Vec<u16>>,
     /// `font.kerningPairs` from the legacy kern table (tables/kern.js).
     kerning_pairs: FxHashMap<(u32, u32), i16>,
-    /// `chooseBaselineMetrics(parseTtfForMetrics(...))` — the same pair
-    /// `VectorFontCache.loadFont` computes (VectorFontCache.ts:149-153).
+    /// Baseline metrics computed via `choose_baseline_metrics(parse_ttf_for_metrics(...))`.
     pub metrics: Option<TtfMetrics>,
     /// glyf/loca outline reader (Track C — the analytic fill's curve source,
     /// tables/glyf.js + tables/loca.js). `None` for CFF fonts: none in the
     /// catalog upstream; the desktop fork reads CFF outlines through `var`).
     glyf: Option<crate::vector::curves::GlyfOutlines>,
-    /// `CURVE_CACHE` (glyphCurves.ts:200-201): one em-normalized entry per
-    /// glyph. The browser keys `${fontKey}|${glyphIndex}` in one global map;
-    /// a per-font map is the identical partition.
+    /// Cached em-normalized quadratic curves per glyph (resolution-independent).
     curve_cache:
         std::cell::RefCell<FxHashMap<u32, std::rc::Rc<crate::vector::curves::GlyphQuadratics>>>,
-    /// `CONTOUR_CACHE` (vectorTextExtrude.ts:41-42): em-normalized flattened
-    /// contours for the extrude wall sweep, one entry per glyph — the same
-    /// per-font partition of the browser's `${fontKey}|${glyphIndex}` map.
+    /// Cached em-normalized flattened contours per glyph for extrude wall sweeps.
     contour_cache: std::cell::RefCell<FxHashMap<u32, std::rc::Rc<Vec<crate::vector::extrude::Ring>>>>,
     /// Desktop fork: the ttf-parser face that supplies outlines when the otjs
     /// glyf reader cannot (CFF/CFF2), and outlines + advances + metrics when
@@ -385,10 +368,8 @@ fn parse_table_directory(data: &[u8]) -> Result<TableDir, String> {
 }
 
 impl OtjsFont {
-    /// `opentype.parse` for the tables the vector engine consumes. Any parse
-    /// failure here corresponds to an `opentype.parse` throw in the browser —
-    /// `VectorFontCache.loadFont` catches it, marks the URL failed, and the
-    /// node falls back (font-unavailable class).
+    /// Parse the font tables consumed by the vector engine. Any parse failure
+    /// marks the font unavailable so the node falls back cleanly.
     pub fn parse(data: &[u8]) -> Result<OtjsFont, String> {
         let font = Self::parse_tables(data)?;
         if font.glyf.is_some() {
@@ -539,10 +520,8 @@ impl OtjsFont {
         })
     }
 
-    /// `getGlyphQuadratics(fontKey, glyph)` (glyphCurves.ts:207-223): the
-    /// glyph's quadratic segments in em-normalized, y-down, baseline-origin
-    /// space — `quadraticsFromCommands(glyph.getPath(0, 0, 1).commands)`,
-    /// cached per glyph (resolution-independent, exactly one entry).
+    /// Return the glyph's quadratic segments in em-normalized, y-down,
+    /// baseline-origin space, cached per glyph (resolution-independent).
     pub fn glyph_quadratics(
         &self,
         gid: u32,
@@ -557,12 +536,10 @@ impl OtjsFont {
         Ok(q)
     }
 
-    /// `getGlyphEmContours` (vectorTextExtrude.ts:49-65): flatten the glyph
-    /// outline into closed contours in em-normalized, pen-relative space
-    /// (y-down), cached per glyph. The browser reads `glyph.getPath(0, 0,
-    /// 256)` (the same glyf path commands at 256 px); we read the same glyf
-    /// commands, em-normalize, and let `em_contours_from_commands` apply the
-    /// exact ×256 flatten / ÷256 round-trip.
+    /// Flatten the glyph outline into closed contours in em-normalized,
+    /// pen-relative space (y-down), cached per glyph. Reads the glyf commands,
+    /// em-normalizes, and lets `em_contours_from_commands` apply the ×256
+    /// flatten / ÷256 round-trip.
     pub fn glyph_em_contours(
         &self,
         gid: u32,
@@ -588,13 +565,11 @@ impl OtjsFont {
         self.cmap.get(&(ch as u32)).copied().unwrap_or(0)
     }
 
-    /// True when GSUB carries a REQUIRED feature this otjs walk never applies:
+    /// True when GSUB carries a required feature this otjs walk never applies:
     /// `rvrn` (Required Variation Alternates) or `rclt` (Required Contextual
-    /// Alternates). The mirror of TS `fontHasUnsupportedRequiredFeature`
-    /// (fontShapingCapability.ts): HarfBuzz and browsers always apply these, so
-    /// a font carrying one renders different glyphs under the otjs path than in
-    /// the browser/DOM (e.g. Fraunces italic `l` → `l.alt` via `rvrn`). Such
-    /// fonts must reroute through rustybuzz to match.
+    /// Alternates). HarfBuzz always applies these, so a font carrying one
+    /// (e.g. Fraunces italic `l` → `l.alt` via `rvrn`) must reroute through
+    /// rustybuzz.
     pub fn has_unsupported_required_feature(&self) -> bool {
         let Some(gsub) = &self.gsub else {
             return false;
@@ -604,8 +579,7 @@ impl OtjsFont {
             .any(|f| &f.tag == b"rvrn" || &f.tag == b"rclt")
     }
 
-    /// `glyph.advanceWidth` (hmtx), consumed as `(advanceWidth || 0)`
-    /// (glyphPlacement.ts:34).
+    /// Advance width from `hmtx` (or instanced variation table), 0 if absent.
     pub fn advance_width(&self, gid: u32) -> f64 {
         if let Some(var) = self.var.as_ref().filter(|v| v.instanced) {
             if let Some(a) = var.advance(gid) {
@@ -727,10 +701,9 @@ impl OtjsFont {
     /// substitutions this is just `0, 1, 2, …`. Used to map each laid-out glyph to
     /// `unitTransforms[index]`; `string_to_glyphs` is the glyph-only wrapper.
     pub fn string_to_glyphs_clustered(&self, text: &str) -> Result<Vec<(u32, usize)>, ShapeError> {
-        // Arabic shaping (init/medi/fina/rlig + sentence reversal) is NOT
-        // ported (Phase 3 in the browser too). The corpus can't reach it:
-        // Arabic text only shapes if the run's font covers it, and coverage
-        // fallback rejects it first. Scream loudly if that ever changes.
+        // Arabic shaping (init/medi/fina/rlig + sentence reversal) is not
+        // implemented in the otjs path: Arabic text routes to the Degraded
+        // tier upstream via complex-script/coverage guards.
         if text
             .chars()
             .any(|c| matches!(c as u32, 0x0600..=0x065F | 0x066A..=0x06D2 | 0x06FA..=0x06FF))

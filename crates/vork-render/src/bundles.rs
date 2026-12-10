@@ -144,12 +144,12 @@ impl Recorder<'_> {
             if caster_filter.is_none() && flags.transparent != matches!(kind, Kind::TransparentControls | Kind::TransparentFragments(_)) {
                 continue;
             }
-            b.set_pipeline(
-                &s.geometry_pipelines[&crate::pipelines::Role::geometry_key(
-                    kind, flags, &s.materials[draw.material], draw.layout,
-                    s.pipelines.field_controls || s.pipelines.software_raster,
-                )],
+            let mut geometry_key = crate::pipelines::Role::geometry_key(
+                kind, flags, &s.materials[draw.material], draw.layout,
+                s.pipelines.field_controls || s.pipelines.software_raster,
             );
+            geometry_key.1 = geometry_key.1.remap_control_program(&s.control_groups);
+            b.set_pipeline(s.geometry_pipelines[&geometry_key].current(true));
             b.set_vertex_buffer(
                 0,
                 self.deforms[i].as_ref().map_or_else(
@@ -175,11 +175,13 @@ impl Recorder<'_> {
             // Every vertex stage reads its object through the camera-instance
             // stream. Pulled point draws bind it per object below.
             let camera=matches!(kind,Kind::Depth|Kind::Visibility(_)|Kind::TransparentFragments(_)|Kind::Controls);
+            let computed_transparent = kind == Kind::TransparentControls
+                && s.compute.as_ref().is_some_and(|c| c.computed_draw(i));
             let point_draws = draw.pulled_points.then(|| self.point_commands.expect("playback point draws"));
             if point_draws.is_none() {
                 b.set_vertex_buffer(3, if camera {
                     self.camera_instances.unwrap_or(&s.direct_instances).slice(..)
-                } else if kind == Kind::TransparentControls {
+                } else if kind == Kind::TransparentControls && !computed_transparent {
                     self.transparent_instances.expect("transparent instance mapping").slice(..)
                 } else {s.direct_instances.slice(..)});
             }
@@ -209,7 +211,12 @@ impl Recorder<'_> {
                 draw.indices.slice(draw.index_offset..),
                 wgpu::IndexFormat::Uint32,
             );
-            if let Some(args) = indirect {
+            if let Some(args) = self.compute.filter(|_| computed_transparent) {
+                b.draw_indexed_indirect(
+                    args,
+                    (i * std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>()) as u64,
+                );
+            } else if let Some(args) = indirect {
                 b.draw_indexed_indirect(
                     args,
                     (command * std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>()) as u64,

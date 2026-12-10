@@ -6,8 +6,10 @@ endpoints. Numbers and interpolable CSS/SVG properties default to LINEAR. Boolea
 resources default to STEP. Literal strings such as text content always use STEP,
 switching at the key time for every authored interpolation mode.
 CUBICSPLINE uses [time,value] (zero tangents) or [time,value,in_tangent,out_tangent];
-tangents are value units per second, scaled by segment duration. Euler keys interpolate angles; quaternions
-take the short arc. A loop repeats the layer span; combine composes rotations.
+tangents are value units per second, scaled by segment duration. Euler keys interpolate angles in radians; quaternions
+take the short arc. Example rotation track:
+  {"path":["nodes","turntable","rotation"],"keys":[[0,{"euler":[0,0,0]}],[4,{"euler":[0,6.283185,0]}]]}
+See vork help field animation for all track paths and key shapes. A loop repeats the layer span; combine composes rotations.
 For reverse clip playback, set a negative speed and an offset that reaches
 the part of the clip that moves. A node-owned layer reads source time as
 offset + speed * owner time. For example, with speed -1 and an owner clock

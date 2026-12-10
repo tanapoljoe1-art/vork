@@ -13,6 +13,35 @@ pub struct RenderWarning {
     pub dropped: String,
 }
 
+/// Warnings delivered while processing one session request, in emission order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct SessionWarning {
+    pub code: &'static str,
+    pub message: String,
+    pub subject: serde_json::Value,
+}
+
+pub fn session_warnings<T>(request: impl FnOnce() -> T) -> (T, Vec<SessionWarning>) {
+    let collector = Collector::for_receipt();
+    let _scope = collector.enter();
+    let result = request();
+    let notices = collector.recorded.notices.lock().unwrap();
+    let mut seen = HashSet::new();
+    let mut warnings = Vec::new();
+    for notice in &notices.ordered {
+        let mut append = |warning: SessionWarning| {
+            if seen.insert(warning.clone()) { warnings.push(warning); }
+        };
+        if let Notice::Diagnostic(message) = notice {
+            append(message.clone());
+        }
+        for warning in notice.warnings() {
+            append(SessionWarning { code: warning.code, message: warning.dropped.clone(), subject: warning.requested.clone() });
+        }
+    }
+    (result, warnings)
+}
+
 /// Capture the render warnings belonging to one developer-worker request.
 #[cfg(feature = "test-support")]
 pub fn capture_render_warnings<T>(render: impl FnOnce() -> T) -> (T, Vec<RenderWarning>) {
@@ -25,7 +54,7 @@ enum Notice {
     Warning(Arc<RenderWarning>),
     FirstWarning(Arc<RenderWarning>),
     WarningOnce(Arc<RenderWarning>),
-    Diagnostic(String),
+    Diagnostic(SessionWarning),
     Refreshable(WarningSource, Vec<Arc<RenderWarning>>),
 }
 
@@ -121,7 +150,7 @@ impl Collector {
     /// CPU read-back and candidate checks collect notices without printing them.
     pub(crate) fn quiet() -> Self { Self { quiet: true, ..Default::default() } }
     /// The caller presents receipt-line warnings from the returned report.
-    pub(crate) fn for_receipt() -> Self { Self { defer_receipt_lines: true, ..Default::default() } }
+    pub(crate) fn for_receipt() -> Self { Self { defer_receipt_lines: true, parent: Self::current().map(Arc::new), ..Default::default() } }
     pub(crate) fn with_sources(&self, sources: &crate::asset_revision::SourceFiles) -> Self {
         Self { sources: Some(sources.clone()), ..self.clone() }
     }
@@ -177,14 +206,15 @@ impl Collector {
 
         let print = self.parent.is_none() && !self.quiet;
         if print && let Notice::Diagnostic(message) = &notice {
-            let _ = writeln!(std::io::stderr(), "{message}");
+            let _ = writeln!(std::io::stderr(), "{}", message.message);
         }
         for warning in notice.warnings() {
             let first_full = notices.full.insert(warning.clone());
             if first_full {
-                notices.codes.insert(warning.code);
+                let first_code = notices.codes.insert(warning.code);
                 notices.requests.insert(WarningRequest(warning.clone()));
-                if print && !(self.defer_receipt_lines && warning_receipt_line(warning.code)) {
+                let repeat_frame = !first_code && warning_frame(&warning.requested).is_some();
+                if print && !repeat_frame && !(self.defer_receipt_lines && warning_receipt_line(warning.code)) {
                     print_warning(warning);
                 }
             }
@@ -288,7 +318,11 @@ pub(crate) fn source_name(path: &Path) -> PathBuf {
 /// Plain diagnostics go to stderr verbatim and retain their position among
 /// other notices. They are not structured render warnings.
 pub(crate) fn diagnostic(message: &str) {
-    emit(Notice::Diagnostic(message.to_owned()));
+    scoped_diagnostic("diagnostic", serde_json::Value::Null, message.to_owned());
+}
+
+pub(crate) fn scoped_diagnostic(code: &'static str, subject: serde_json::Value, message: String) {
+    emit(Notice::Diagnostic(SessionWarning { code, message, subject }));
 }
 
 pub(crate) fn dropped(code: &'static str, requested: serde_json::Value, dropped: String) {
@@ -314,7 +348,7 @@ fn emit(notice: Notice) {
     if let Some(collector) = Collector::current() { collector.record(notice); }
     else {
         match &notice {
-            Notice::Diagnostic(message) => { let _ = writeln!(std::io::stderr(), "{message}"); },
+            Notice::Diagnostic(message) => { let _ = writeln!(std::io::stderr(), "{}", message.message); },
             _ => notice.warnings().iter().for_each(|warning| print_warning(warning)),
         }
     }
@@ -328,6 +362,9 @@ enum Presentation {
 }
 
 fn presentation(code: &str) -> Presentation {
+    if vork_scene::v2::SimReceipt::is_line_only_code(code) {
+        return Presentation::LineOnly;
+    }
     match code {
         "photon_caustics_unavailable" => Presentation::ReceiptLine,
         "nonfinite_samples"
@@ -346,7 +383,6 @@ fn presentation(code: &str) -> Presentation {
         | "font_collection_face_unavailable"
         | "rig_weight_in_gated_layer"
         | "motion_blur_unavailable"
-        | "smoke_fire_at_open_floor"
         | "motion_blur_copies"
         | "previs_motion_blur"
         | "clay_custom_materials"
@@ -355,6 +391,7 @@ fn presentation(code: &str) -> Presentation {
         "raster_approximation"
         | "openpbr_approximation"
         | "medium_majorant_loose"
+        | "medium_tracking_work"
         | "incomplete_picture_coverage"
         | "sparse_volume_binding" => Presentation::LineAndSummary,
         _ => Presentation::DetailAndSummary,
@@ -367,6 +404,147 @@ pub fn warning_in_summary(code: &str) -> bool {
 
 pub fn warning_receipt_line(code: &str) -> bool {
     matches!(presentation(code), Presentation::ReceiptLine)
+}
+
+fn warning_frame(requested: &serde_json::Value) -> Option<u64> {
+    requested.get("frame").and_then(serde_json::Value::as_u64)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum FrameSubject {
+    Node(String),
+    UnresolvedObjectRow(u64),
+    None,
+}
+
+impl FrameSubject {
+    fn from_requested(requested: &serde_json::Value) -> Self {
+        if let Some(node) = requested.get("node").and_then(serde_json::Value::as_str) {
+            Self::Node(node.to_owned())
+        } else if requested.get("node").is_some_and(serde_json::Value::is_null)
+            && let Some(row) = requested.get("object_row").and_then(serde_json::Value::as_u64)
+        {
+            Self::UnresolvedObjectRow(row)
+        } else {
+            Self::None
+        }
+    }
+
+    fn describe(&self) -> Option<String> {
+        match self {
+            Self::Node(name) => Some(format!("node {name:?}")),
+            Self::UnresolvedObjectRow(row) => Some(format!("unresolved object row {row}")),
+            Self::None => None,
+        }
+    }
+}
+
+fn format_frame_ranges(frames: &std::collections::BTreeSet<u64>) -> String {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &frame in frames {
+        match ranges.last_mut() {
+            Some((_, end)) if frame == *end + 1 => *end = frame,
+            _ => ranges.push((frame, frame)),
+        }
+    }
+    let format_range = |(start, end): (u64, u64)| {
+        if start == end { start.to_string() } else { format!("{start}-{end}") }
+    };
+    const MAX_RANGES: usize = 6;
+    if ranges.len() <= MAX_RANGES {
+        ranges.into_iter().map(format_range).collect::<Vec<_>>().join(", ")
+    } else {
+        let mut parts: Vec<String> = ranges[..4].iter().copied().map(format_range).collect();
+        parts.push("...".into());
+        parts.push(format_range(*ranges.last().unwrap()));
+        parts.join(", ")
+    }
+}
+
+fn format_frame_span(frames: &std::collections::BTreeSet<u64>) -> String {
+    if frames.len() == 1 {
+        format!("frame {}", frames.iter().next().unwrap())
+    } else {
+        format!("{} frames: {}", frames.len(), format_frame_ranges(frames))
+    }
+}
+
+/// Format the deduplicated CLI warning summary line from structured report warnings.
+pub fn warning_summary_line(warnings: &[serde_json::Value]) -> Option<String> {
+    let mut order: Vec<&str> = Vec::new();
+    let mut by_code: std::collections::HashMap<&str, Vec<&serde_json::Value>> = std::collections::HashMap::new();
+    for warning in warnings {
+        let Some(code) = warning.get("code").and_then(serde_json::Value::as_str) else { continue };
+        if !warning_in_summary(code) { continue; }
+        let entries = by_code.entry(code).or_insert_with(|| {
+            order.push(code);
+            Vec::new()
+        });
+        entries.push(warning);
+    }
+    if order.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = order.into_iter().map(|code| {
+        let entries = &by_code[code];
+        let mut subject_order: Vec<FrameSubject> = Vec::new();
+        let mut subject_frames: std::collections::HashMap<FrameSubject, std::collections::BTreeSet<u64>> = std::collections::HashMap::new();
+        let mut all_frames = std::collections::BTreeSet::new();
+        let mut unframed = 0usize;
+        for entry in entries {
+            let requested = entry.get("requested").unwrap_or(&serde_json::Value::Null);
+            if let Some(frame) = warning_frame(requested) {
+                all_frames.insert(frame);
+                let subject = FrameSubject::from_requested(requested);
+                subject_frames.entry(subject.clone()).or_insert_with(|| {
+                    subject_order.push(subject);
+                    std::collections::BTreeSet::new()
+                }).insert(frame);
+            } else {
+                unframed += 1;
+            }
+        }
+        if all_frames.is_empty() {
+            return if entries.len() == 1 {
+                code.to_owned()
+            } else {
+                format!("{code} ({} occurrences)", entries.len())
+            };
+        }
+        let mut detail = if subject_order.len() <= 3 {
+            subject_order.iter().map(|subject| {
+                let span = format_frame_span(&subject_frames[subject]);
+                match subject.describe() {
+                    Some(desc) => format!("{span} at {desc}"),
+                    None => span,
+                }
+            }).collect::<Vec<_>>().join("; ")
+        } else {
+            let span = format_frame_span(&all_frames);
+            let described: Vec<String> = subject_order.iter().filter_map(FrameSubject::describe).collect();
+            if described.is_empty() {
+                span
+            } else {
+                let shown = described.len().min(3);
+                let listed = described[..shown].join(", ");
+                let extra = described.len() - shown;
+                if extra > 0 {
+                    format!("{span} at {listed} and {extra} more")
+                } else {
+                    format!("{span} at {listed}")
+                }
+            }
+        };
+        if unframed > 0 {
+            detail.push_str(&format!("; {unframed} non-frame"));
+        }
+        format!("{code} ({detail})")
+    }).collect();
+    Some(format!(
+        "WARNING: {} RENDER WARNING(S): {}. Review the detailed warnings above and in render metadata before accepting this render.",
+        items.len(),
+        items.join(", "),
+    ))
 }
 
 fn print_warning(warning: &RenderWarning) {
@@ -383,6 +561,19 @@ fn print_warning(warning: &RenderWarning) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_collects_diagnostics_and_render_losses_once_in_order() {
+        let (_, warnings) = session_warnings(|| {
+            let shot = Collector::for_receipt();
+            let _scope = shot.enter();
+            scoped_diagnostic("test_detail", serde_json::json!("lens"), "first".into());
+            for _ in 0..2 { dropped("test_loss", serde_json::json!("fog"), "second".into()); }
+        });
+        assert_eq!(warnings.iter().map(|w| (w.code, w.message.as_str(), w.subject.as_str())).collect::<Vec<_>>(),
+            [("test_detail", "first", Some("lens")), ("test_loss", "second", Some("fog"))]);
+        assert!(session_warnings(|| ()).1.is_empty());
+    }
+
     #[test]
     fn direct_collector_prints_photon_unavailable_once() -> anyhow::Result<()> {
         const CHILD: &str = "VORK_TEST_PHOTON_WARNING_CHILD";
@@ -513,5 +704,86 @@ mod tests {
         assert_eq!(second.snapshot().len(), 1);
         assert_eq!(first.snapshot()[0].requested["stage"], "lit");
         assert_eq!(serde_json::to_value(first.snapshot()).unwrap()[0]["code"], "test");
+    }
+
+    #[test]
+    fn per_frame_warnings_print_once_to_stderr_while_retaining_all_frame_records() -> anyhow::Result<()> {
+        const CHILD: &str = "VORK_TEST_FRAME_WARNING_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let collector = Collector::default();
+            let _scope = collector.enter();
+            for frame in 0..10u32 {
+                dropped(
+                    "transparent_crossing_limit",
+                    serde_json::json!({"node": "wine_liquid", "frame": frame}),
+                    format!("warning: frame {frame}"),
+                );
+            }
+            // Non-frame warnings with the same code still print each distinct subject.
+            dropped("missing_image", serde_json::json!({"file": "a.png"}), "missing a".into());
+            dropped("missing_image", serde_json::json!({"file": "b.png"}), "missing b".into());
+            assert_eq!(collector.snapshot().len(), 12);
+        } else {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "warnings::tests::per_frame_warnings_print_once_to_stderr_while_retaining_all_frame_records", "--nocapture"])
+                .env(CHILD, "1").output()?;
+            assert!(output.status.success(), "{output:?}");
+            let stderr = String::from_utf8(output.stderr)?;
+            assert_eq!(stderr.matches("REQUESTED EFFECT DROPPED [transparent_crossing_limit]").count(), 1, "{stderr}");
+            assert_eq!(stderr.matches("REQUESTED EFFECT DROPPED [missing_image]").count(), 2, "{stderr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn summary_line_deduplicates_per_frame_codes_and_preserves_ranges_and_nodes() {
+        use serde_json::json;
+        assert!(warning_summary_line(&[]).is_none());
+        assert!(warning_summary_line(&[
+            json!({"code": "near_black_frame", "requested": {"frame": 0}}),
+            json!({"code": "photon_caustics_unavailable", "requested": null}),
+        ]).is_none());
+
+        let wine: Vec<_> = (0..108u64).map(|frame| {
+            json!({"code": "transparent_crossing_limit", "requested": {"node": "wine_liquid", "frame": frame}})
+        }).collect();
+        assert_eq!(
+            warning_summary_line(&wine).as_deref(),
+            Some("WARNING: 1 RENDER WARNING(S): transparent_crossing_limit (108 frames: 0-107 at node \"wine_liquid\"). Review the detailed warnings above and in render metadata before accepting this render.")
+        );
+
+        let mixed = vec![
+            json!({"code": "openpbr_approximation", "requested": {"material": "paint"}}),
+            json!({"code": "transparent_crossing_limit", "requested": {"node": "wine_liquid", "frame": 0}}),
+            json!({"code": "transparent_crossing_limit", "requested": {"node": "wine_liquid", "frame": 1}}),
+            json!({"code": "transparent_crossing_limit", "requested": {"node": "wine_liquid", "frame": 2}}),
+            json!({"code": "transparent_crossing_limit", "requested": {"node": "wine_bottle", "frame": 5}}),
+            json!({"code": "transparent_crossing_limit", "requested": {"node": "wine_liquid", "frame": 8}}),
+            json!({"code": "transparent_crossing_limit", "requested": {"node": null, "frame": 9, "object_row": 80}}),
+            json!({"code": "cryptomatte_rank_truncation", "requested": {"frame": 0, "levels": 6}}),
+            json!({"code": "cryptomatte_rank_truncation", "requested": {"frame": 1, "levels": 6}}),
+            json!({"code": "missing_image", "requested": {"file": "a.png"}}),
+            json!({"code": "missing_image", "requested": {"file": "b.png"}}),
+        ];
+        assert_eq!(
+            warning_summary_line(&mixed).as_deref(),
+            Some("WARNING: 4 RENDER WARNING(S): openpbr_approximation, transparent_crossing_limit (4 frames: 0-2, 8 at node \"wine_liquid\"; frame 5 at node \"wine_bottle\"; frame 9 at unresolved object row 80), cryptomatte_rank_truncation (2 frames: 0-1), missing_image (2 occurrences). Review the detailed warnings above and in render metadata before accepting this render.")
+        );
+
+        let many_shards: Vec<_> = (0..45u64).map(|frame| {
+            json!({"code": "transparent_crossing_limit", "requested": {"node": format!("shard_{}", frame % 10), "frame": frame}})
+        }).collect();
+        assert_eq!(
+            warning_summary_line(&many_shards).as_deref(),
+            Some("WARNING: 1 RENDER WARNING(S): transparent_crossing_limit (45 frames: 0-44 at node \"shard_0\", node \"shard_1\", node \"shard_2\" and 7 more). Review the detailed warnings above and in render metadata before accepting this render.")
+        );
+
+        let sparse: Vec<_> = (0..10u64).map(|i| {
+            json!({"code": "cryptomatte_rank_truncation", "requested": {"frame": i * 2}})
+        }).collect();
+        assert_eq!(
+            warning_summary_line(&sparse).as_deref(),
+            Some("WARNING: 1 RENDER WARNING(S): cryptomatte_rank_truncation (10 frames: 0, 2, 4, 6, ..., 18). Review the detailed warnings above and in render metadata before accepting this render.")
+        );
     }
 }

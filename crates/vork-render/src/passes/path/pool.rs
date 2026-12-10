@@ -16,9 +16,11 @@ impl StateLayout {
     }
 
     pub fn header_offset(&self, slots: u32) -> u64 {
+        let region_words =
+            u64::from(super::layout::REGION_TABLES) * u64::from(self.buckets);
         u64::from(super::layout::FIXED_HEADER_WORDS)
             + u64::from(slots) * self.planes
-            + u64::from(super::layout::REGION_TABLES) * u64::from(self.region_count(slots)) * u64::from(self.buckets)
+            + u64::from(self.region_count(slots)) * region_words
     }
 
     pub fn output_start(&self, slots: u32) -> u64 {
@@ -27,6 +29,7 @@ impl StateLayout {
 
     // One sample publishes directly to film. Only multi-sample batches
     // allocate deferred outputs, with the shader's per-pixel channel stride.
+    #[cfg(test)]
     pub fn batch_size(&self, slots: u32, pixels: u64, stride: u64, budget: u64, limit: u32) -> u32 {
         let available = budget - self.output_start(slots);
         (available / pixels / stride)
@@ -99,10 +102,10 @@ mod tests {
                         buckets,
                         header_words: (12 * phases + 1) * round_words,
                     };
-                    let regions = slots.div_ceil(4096u32.max(2 * buckets));
+                    let regions = slots.div_ceil(4096u32.max(3 * buckets));
                     let end = 48
                         + planes * u64::from(slots)
-                        + u64::from(regions * buckets) * 2
+                        + u64::from(regions) * u64::from(buckets) * 3
                         + layout.header_words;
                     assert_eq!(layout.output_start(slots), end);
                     for budget in [end - 1, end, end + 1, u64::from(slots) * 360] {

@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Install the complete pinned Apache-2.0 OIDN runtime, including CPU/GPU backends and notices."""
 import argparse
-import hashlib
 import json
 from pathlib import Path
-import platform
 import shutil
 import tarfile
 import tempfile
 import urllib.request
 import zipfile
+
+from release_platforms import host_target, sha256_file
 
 ROOT = Path(__file__).resolve().parents[1]
 pin = json.loads((ROOT / 'dist/oidn.json').read_text())
@@ -17,7 +17,7 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('destination', type=Path)
 p.add_argument('--platform', choices=list(pin['archives']))
 a = p.parse_args()
-key = a.platform or {('Darwin','arm64'): 'darwin-arm64', ('Linux','x86_64'): 'linux-x64', ('Windows','AMD64'): 'windows-x64'}.get((platform.system(), platform.machine()))
+key = a.platform or host_target(strict=False)
 if key not in pin['archives']:
     p.error('unsupported host; specify --platform')
 if a.destination.exists():
@@ -28,7 +28,7 @@ with tempfile.TemporaryDirectory(dir=a.destination.parent) as temporary:
     directory = Path(temporary)
     archive = directory / archive_pin['name']
     urllib.request.urlretrieve(f"https://github.com/RenderKit/oidn/releases/download/v{pin['version']}/{archive.name}", archive)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != archive_pin['sha256']:
+    if sha256_file(archive) != archive_pin['sha256']:
         raise SystemExit('OIDN archive SHA256 mismatch')
     extracted = directory / 'extracted'
     extracted.mkdir()

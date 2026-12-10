@@ -100,7 +100,18 @@ pub(crate) fn resolve<'a>(scene: &'a v2::Scene, node: &v2::Node, name: &str) -> 
     let vertex = (instance_name == name).then(|| scene.geometry[geometry].attributes.get(name)).flatten();
     let instance = instances.as_ref().and_then(|i| i.attributes.get(instance_name));
     ensure!(vertex.is_none() || instance.is_none(), "attribute {name:?} exists on both geometry and instances");
-    let buffer = vertex.or(instance).with_context(|| format!("missing attribute {name:?}"))?;
+    let buffer = vertex.or(instance).with_context(|| {
+        let mut available: Vec<_> = scene.geometry[geometry].attributes.keys()
+            .chain(instances.iter().flat_map(|i| i.attributes.keys()))
+            .map(String::as_str)
+            .collect();
+        available.sort();
+        available.dedup();
+        format!(
+            "missing attribute {name:?}; available: {}",
+            if available.is_empty() { "none".to_owned() } else { available.join(", ") }
+        )
+    })?;
     Ok(scene.buffers.get_key_value(buffer).context("unknown attribute buffer")?.0)
 }
 

@@ -2471,6 +2471,7 @@ impl Device {
                     hal::ShaderInput::Msl {
                         shader: msl,
                         num_workgroups: descriptor.num_workgroups,
+                        math_mode: descriptor.math_mode,
                     }
                 } else {
                     return Err(pipeline::CreateShaderModuleError::NotCompiledForBackend);
@@ -2489,7 +2490,11 @@ impl Device {
                 if let Some(spirv) = &descriptor.spirv {
                     hal::ShaderInput::SpirV(spirv)
                 } else if let Some(msl) = &descriptor.msl {
-                    hal::ShaderInput::Msl { shader: msl, num_workgroups: descriptor.num_workgroups }
+                    hal::ShaderInput::Msl {
+                        shader: msl,
+                        num_workgroups: descriptor.num_workgroups,
+                        math_mode: descriptor.math_mode,
+                    }
                 } else {
                     return Err(pipeline::CreateShaderModuleError::NotCompiledForBackend);
                 }

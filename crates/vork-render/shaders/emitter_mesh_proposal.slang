@@ -8,7 +8,7 @@ import frame;
 import vork_constants;
 import stream;
 
-public struct EmitterTriangle { public uint instance; public uint object; public uint primitive; public float2 barycentrics; public float probability; };
+public struct EmitterTriangle { public uint instance; public uint object; public uint primitive; public float2 barycentrics; public float probability; public float unguided_probability; };
 public uint emitter_mesh_source<G:IHitGeometry>(G g,uint base, uint source) {
     return base+3u+(g.word(base+2u)&0x7fffffffu)+source*3u;
 }
@@ -70,15 +70,22 @@ public MeshPlacement mesh_top_placement<G:IHitGeometry>(G g,uint base,uint leaf)
 }
 // Sibling means cover equal leaf counts. Form their ratio without adding
 // potentially large finite masses; both sampling and PDF reconstruction use it.
-float emitter_mesh_left_probability(float left,float right) {
+// Handle zero endpoints explicitly and saturate the quotient so Vulkan's
+// 2.5-ULP division never maps left/(left+0) below 1 (which would descend into
+// a zero-weight or padded subtree) or any positive ratio above 1.
+public float emitter_mesh_left_probability(float left,float right) {
+    if(!(left>0.)) return 0.;
+    if(!(right>0.)) return 1.;
+    let sum=left+right;
+    if(sum>1e-30 && sum<1e30) return saturate(left/sum);
     // Native division can form a reciprocal that flushes to zero for large
     // finite denominators. A shared power-of-two scale preserves the ratio
     // while keeping both reciprocals and products in the normal range.
     let exponent=int((asuint(max(left,right))>>23u)&255u)-127;
     let scale=asfloat(uint(127-exponent/2)<<23u);
     left*=scale;right*=scale;
-    if(left>=right) {return left>0. ? 1./(1.+right/left) : 0.;}
-    let ratio=left/right;return ratio/(1.+ratio);
+    if(left>=right) {return left>0. ? saturate(1./(1.+right/left)) : 0.;}
+    let ratio=left/right;return saturate(ratio/(1.+ratio));
 }
 // Caller supplies the current world-space triangle area, never rest-pose area.
 public float emitter_mesh_pdf<G:IHitGeometry>(G g,uint base, uint instance, float area, float3 from, float3 point, float3 face) {
@@ -144,14 +151,31 @@ float mesh_branch(StructuredBuffer<float> weights,uint offset,uint leaves,uint n
     if(guided) return mesh_split(weights,offset,leaves,node,receiver);
     return emitter_mesh_left_probability(weights[offset+2u*node],weights[offset+2u*node+1u]);
 }
-uint mesh_descend(StructuredBuffer<float> weights,uint offset,uint leaves,bool guided,float3 receiver,inout float choice) {
+uint mesh_descend(StructuredBuffer<float> weights,uint offset,uint leaves,bool guided,float3 receiver,inout float choice,out float probability,out float unguided_probability) {
     uint node=1u;
+    probability=1.;
+    unguided_probability=1.;
     let depth=uint(firstbithigh(leaves));
     for(uint level=0u;;level++) {
         if(node>=leaves) break;
-        if(loop_exhausted(level,depth,REG_LOOP_SITE_MESH_TREE_DESCENT)) return 0u;
-        let p=mesh_branch(weights,offset,leaves,node,guided,receiver);
-        if(choice<p) {choice/=p;node*=2u;}
+        if(loop_exhausted(level,depth,REG_LOOP_SITE_MESH_TREE_DESCENT)) { probability=0.; unguided_probability=0.; return 0u; }
+        let wl=weights[offset+2u*node];
+        let wr=weights[offset+2u*node+1u];
+        let p=guided ? mesh_split(weights,offset,leaves,node,receiver) : emitter_mesh_left_probability(wl,wr);
+        bool left=choice<p;
+        if(!guided) {
+            if(max(wl,wr)<=0.) probability=0.;
+            else probability*=(left ? p : 1.-p);
+            unguided_probability=probability;
+        } else {
+            probability*=(left ? p : 1.-p);
+            if(max(wl,wr)<=0.) unguided_probability=0.;
+            else {
+                let pu=emitter_mesh_left_probability(wl,wr);
+                unguided_probability*=(left ? pu : 1.-pu);
+            }
+        }
+        if(left) {choice/=p;node*=2u;}
         else {choice=(choice-p)/(1.-p);node=2u*node+1u;}
         choice=min(choice,asfloat(0x3f7fffffu));
     }
@@ -167,6 +191,7 @@ float mesh_replay(StructuredBuffer<float> weights,uint offset,uint leaves,uint l
     }
     return probability;
 }
+[noinline]
 public float mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitive,StructuredBuffer<float> weights,bool guided,float3 receiver) {
     if(g.word(base)==0u || g.word(base+3u+instance)==0xffffffffu || weights[1]<=0.) return 0.;
     let p=mesh_placement<G>(g,base,g.word(base+3u+instance));
@@ -188,6 +213,13 @@ public float mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint p
 public float emitter_mesh_probability<G:IHitGeometry>(G g,uint base,uint instance,uint primitive,StructuredBuffer<float> weights) {
     return mesh_probability<G>(g,base,instance,primitive,weights,false,float3(0.));
 }
+public float mesh_emitter_hit_pdf<G:IHitGeometry>(G g,uint base,StructuredBuffer<float> weights,uint instance,uint primitive,uint object,float2 barycentrics,float3x4 inverse,float3 from,bool guided=false) {
+    if(g.word(base)==0u || g.word(base+1u)==0u || g.word(base+3u+instance)==0xffffffffu) {return 0.;}
+    let probability=mesh_probability<G>(g,base,instance,primitive,weights,guided,from);
+    if(probability<=0.) {return 0.;}
+    let geometry=hit_emitter<G>(g,instance,primitive,object,inverse,barycentrics);
+    return probability*emitter_mesh_pdf<G>(g,base,instance,geometry.area,from,geometry.point,geometry.face);
+}
 // High half of bits * count, using 16-bit limbs to keep shader arithmetic
 // at 32 bits. The full-width draw can address triangles between lattice taps.
 uint point_primitive(uint bits,uint count) {
@@ -207,36 +239,48 @@ public EmitterTriangle mesh_select<G:IHitGeometry>(G g,uint base,float3 u,uint p
     let point=(u.z-(uniform ? 0. : mixture))/(uniform ? mixture : 1.-mixture);
     EmitterTriangle result={};
     var radial=u.y;
-    if(uniform && mesh_shared<G>(g,base)) {
-        let sources=g.word(base);
-        let coordinate=choice*float(sources);
-        let source=min(uint(coordinate),sources-1u);
-        let p=mesh_placement<G>(g,base,source);
-        result.instance=g.word(p.record);result.object=g.word(p.record+1u);
-        if(p.point_source()) {
-            result.primitive=point_primitive(primitiveBits,p.count);
+    if(uniform) {
+        if(mesh_shared<G>(g,base)) {
+            let sources=g.word(base);
+            let coordinate=choice*float(sources);
+            let source=min(uint(coordinate),sources-1u);
+            let p=mesh_placement<G>(g,base,source);
+            result.instance=g.word(p.record);result.object=g.word(p.record+1u);
+            if(p.point_source()) {
+                result.primitive=point_primitive(primitiveBits,p.count);
+            } else {
+                result.primitive=min(uint(u.y*float(p.count)),p.count-1u);
+                radial=frac(frac(coordinate)+frac(u.y*float(p.count)));
+            }
         } else {
-            result.primitive=min(uint(u.y*float(p.count)),p.count-1u);
-            radial=frac(frac(coordinate)+frac(u.y*float(p.count)));
+            let count=g.word(base+1u);
+            result=emitter_mesh_triangle<G>(g,base,min(uint(choice*float(count)),count-1u));
         }
-    } else if(uniform) {
-        let count=g.word(base+1u);
-        result=emitter_mesh_triangle<G>(g,base,min(uint(choice*float(count)),count-1u));
+        result.probability=mesh_probability<G>(g,base,result.instance,result.primitive,weights,guided,receiver);
+        result.unguided_probability=guided ? emitter_mesh_probability<G>(g,base,result.instance,result.primitive,weights) : result.probability;
     } else {
-        let leaf=mesh_descend(weights,0u,leaves,guided,receiver,choice);
+        float weighted,unguided_weighted;
+        let leaf=mesh_descend(weights,0u,leaves,guided,receiver,choice,weighted,unguided_weighted);
         let p=mesh_top_placement<G>(g,base,leaf);
         result.instance=g.word(p.record); result.object=g.word(p.record+1u);
         result.primitive=leaf-p.topStart;
         if(p.point_source()) {
             result.primitive=point_primitive(primitiveBits,p.count);
+            weighted/=float(p.count);
+            unguided_weighted/=float(p.count);
         } else if(p.shared_guide()) {
             var primitiveChoice=min(u.y,asfloat(0x3f7fffffu));
             let local=guided ? mul(object_normal(result.object),float4(receiver,1.)).xyz : float3(0.);
-            result.primitive=mesh_descend(weights,p.subtree,emitter_mesh_leaves(p.count),guided,local,primitiveChoice);
+            float sub_weighted,sub_unguided;
+            result.primitive=mesh_descend(weights,p.subtree,emitter_mesh_leaves(p.count),guided,local,primitiveChoice,sub_weighted,sub_unguided);
+            weighted*=sub_weighted;
+            unguided_weighted*=sub_unguided;
             radial=frac(choice+primitiveChoice);
         }
+        let uniformPdf=mesh_shared<G>(g,base) ? (1./float(g.word(base)))/float(p.count) : 1./float(g.word(base+1u));
+        result.probability=mixture*uniformPdf+(1.-mixture)*weighted;
+        result.unguided_probability=guided ? (REG_MESH_SOURCE_UNIFORM_MIX*uniformPdf+(1.-REG_MESH_SOURCE_UNIFORM_MIX)*unguided_weighted) : result.probability;
     }
-    result.probability=mesh_probability<G>(g,base,result.instance,result.primitive,weights,guided,receiver);
     square=float2(radial,point);
     return result;
 }
@@ -250,4 +294,110 @@ public EmitterTriangle emitter_mesh_sample<G:IHitGeometry>(G g,uint base,float3 
     var result=mesh_select<G>(g,base,u,primitiveBits,distribution,false,float3(0.),square);
     result.barycentrics=emitter_area_barycentrics(square);
     return result;
+}
+// Uniform solid angle on close triangles. The area swept around b fixes
+// the sampled meridian; uniform height on that meridian fixes the point.
+public struct AngularTriangle { public float3 a,b,c,delta,e1,e2; public float omega; };
+public float triangle_angle(float3 a,float3 b,float3 c) {
+    return 2.*atan2(abs(dot(a,cross(b,c))),1.+dot(a,b)+dot(b,c)+dot(c,a));
+}
+public AngularTriangle angular_triangle_world(TriangleWorldEdges triangle,float3 from) {
+    AngularTriangle shape={};
+    shape.delta=from-triangle.origin;
+    shape.e1=triangle.edge1;
+    shape.e2=triangle.edge2;
+    shape.a=normalize(-shape.delta);
+    shape.b=normalize(shape.e1-shape.delta);
+    shape.c=normalize(shape.e2-shape.delta);
+    // Ray-plane intersection amplifies direction error by the reciprocal
+    // cosine. Choose the fallback for the whole triangle, before drawing.
+    let face=normalize(cross(shape.e1,shape.e2));
+    if(min(abs(dot(face,shape.a)),min(abs(dot(face,shape.b)),abs(dot(face,shape.c))))<=1./2048.) return shape;
+    // The angular inverse and solid-angle determinant lose precision when a
+    // pair of corner rays nearly cancels. Use the area proposal (and its hit
+    // PDF) there. Keep at least twelve mantissa bits in 1 + dot(i,j).
+    let closest_to_opposite=min(dot(shape.a,shape.b),min(dot(shape.b,shape.c),dot(shape.c,shape.a)));
+    if(1.+closest_to_opposite<=1./2048.) return shape;
+    shape.omega=triangle_angle(shape.a,shape.b,shape.c);
+    if(!(shape.omega>.02 && shape.omega<5.5)) shape.omega=0.;
+    return shape;
+}
+public AngularTriangle angular_triangle(HitTriangle t,float3 from) {
+    return angular_triangle_world(
+        triangle_world_edges(t.c[0].POSITION,t.c[1].POSITION,t.c[2].POSITION,object_model(t.object)),
+        from);
+}
+public float2 angular_barycentrics(AngularTriangle shape,float2 sample) {
+    let normal=normalize(cross(shape.a,shape.c));
+    let tangent=cross(normal,shape.a);
+    // For corner = a cos(phi) + tangent sin(phi), the solid-angle
+    // determinant gives cot(phi/2) = (k cot(omega/2) - b.t)/(1+a.b).
+    // Recover the corner from half-angle coordinates without a search.
+    float sine,cosine_half;
+    sincos(.5*sample.x*shape.omega,sine,cosine_half);
+    let y=(1.+dot(shape.a,shape.b))*sine;
+    let x=abs(dot(shape.b,normal))*cosine_half-dot(shape.b,tangent)*sine;
+    let corner=((x*x-y*y)*shape.a+(2.*x*y)*tangent)/(x*x+y*y);
+    let cosine=dot(corner,shape.b);
+    let z=1.-sample.y*(1.-cosine);
+    let axis=z*shape.b+sqrt(max(0.,1.-z*z))*normalize(corner-cosine*shape.b);
+    let h=cross(axis,shape.e2);
+    return float2(dot(shape.delta,h),dot(axis,cross(shape.delta,shape.e1)))/dot(shape.e1,h);
+}
+public HitEmitterGeometry emitter_triangle_sample<G:IHitGeometry>(
+    G g,
+    uint instance,
+    uint primitive,
+    uint object,
+    float3x4 inverse,
+    float3 world,
+    float2 square,
+    bool allow_angular,
+    out float2 barycentrics,
+    out float omega,
+) {
+    float3 face;
+    let triangle=hit_triangle_world_edges<G>(g,instance,primitive,object,inverse,face);
+    omega=0.;
+    if(allow_angular) {
+        let shape=angular_triangle_world(triangle,world);
+        omega=shape.omega;
+        if(omega>0.) barycentrics=angular_barycentrics(shape,square);
+    }
+    if(omega<=0.) barycentrics=emitter_area_barycentrics(square);
+    return HitEmitterGeometry(triangle.point(barycentrics),face,triangle.area());
+}
+public float emitter_mesh_surface_pdf<G:IHitGeometry>(
+    G g,
+    uint base,
+    StructuredBuffer<float> weights,
+    uint instance,
+    uint primitive,
+    uint object,
+    float3x4 world_to_object,
+    float3 from,
+    float3 point,
+    float3 face,
+    bool unclamped,
+) {
+    if (g.word(base)==0u || g.word(base+3u+instance)==0xffffffffu) {return 0.;}
+    let record=instance_hit_record(g,instance);
+    float area;
+    let kind=hit_geometry_kind(g,record);
+    if(kind==REG_HIT_KIND_SPHERE) {
+        let pose=point_pose<G>(g,record,primitive);
+        let local=mul(world_to_object,float4(point,1.));
+        area=sphere_emitter_area(pose.w,normalize(local-pose.xyz),(float3x3)object_model(object),(float3x3)world_to_object);
+    } else if(kind==REG_HIT_KIND_DISC) {
+        area=disc_emitter_area(point_pose<G>(g,record,primitive).w,point_disc_normal<G>(g,record,primitive),
+            (float3x3)object_model(object),(float3x3)world_to_object);
+    } else {
+        let triangle=hit_triangle_world_edges<G>(g,instance,primitive,object,world_to_object);
+        if(unclamped) {
+            let shape=angular_triangle_world(triangle,from);
+            if(shape.omega>0.) return emitter_mesh_probability<G>(g,base,instance,primitive,weights)/shape.omega;
+        }
+        area=triangle.area();
+    }
+    return emitter_mesh_pdf<G>(g,base,instance,area,from,point,face)*emitter_mesh_probability<G>(g,base,instance,primitive,weights);
 }

@@ -1,8 +1,6 @@
-//! JS number-semantics helpers shared by the parser/measurer ports.
-//!
-//! These mirror the exact JS coercions the TS sources rely on:
-//! `parseFloat`, `parseInt(s, 10)`, and the `formatNumber` used by
-//! `utils/richtext/typographyNormalizer.ts:42-45`.
+//! ECMAScript-style number parsing and rounding helpers shared by the parser
+//! and measurer (`parseFloat`, `parseInt(s, 10)`, `Math.round`, and
+//! 6-decimal rounding).
 
 /// JS `parseFloat(s)`: skip leading whitespace, parse the longest valid
 /// decimal-literal prefix (sign, digits, '.', exponent). Returns None for NaN.
@@ -75,10 +73,8 @@ pub fn js_math_round(v: f64) -> f64 {
     (v + 0.5).floor()
 }
 
-/// `formatNumber` (`utils/richtext/typographyNormalizer.ts:42-45`):
-/// `Number(value.toFixed(6)).toString()` — i.e. round to 6 decimals.
-/// We only need the numeric value (callers re-parse with parseFloat), so we
-/// return the rounded f64. toFixed rounds half away from zero.
+/// Round to 6 decimal places (half away from zero, matching `toFixed(6)`).
+/// Callers only need the numeric value, so this returns the rounded `f64`.
 pub fn js_to_fixed6_value(value: f64) -> f64 {
     if value == 0.0 {
         return 0.0; // Object.is(value, -0) → '0'
@@ -98,7 +94,7 @@ mod tests {
 
     #[test]
     fn parse_float_prefixes() {
-        // cited: parseFloat semantics used by parser.ts:17/36 regex captures
+        // Prefix float parsing stops at trailing units or garbage.
         assert_eq!(js_parse_float("1.5px"), Some(1.5));
         assert_eq!(js_parse_float("  -2.25"), Some(-2.25));
         assert_eq!(js_parse_float(".5"), Some(0.5));

@@ -1,10 +1,8 @@
-//! TTF baseline metrics — byte-for-byte port of the production hand-rolled
-//! parser `utils/msdf/ttfMetrics.ts` (NOT read-fonts/skrifa: the TS truth is
-//! this exact parser, including its length guards — `length < 74` skips OS/2
-//! entirely, `length >= 90` gates sxHeight/sCapHeight, zero-means-undefined —
-//! and the `USE_TYPO_METRICS → sTypo else hhea else OS/2` choice rule at
-//! ttfMetrics.ts:113-164. Matching the TS truth exactly is the DECISION §1.4
-//! requirement; a real font library could disagree on malformed tables).
+//! Hand-rolled TTF/OTF baseline metrics parser (`head`, `OS/2`, `hhea`).
+//!
+//! Enforces strict table length guards (`length < 74` skips `OS/2` entirely,
+//! `length >= 90` gates `sxHeight`/`sCapHeight`, zero means undefined) and the
+//! `USE_TYPO_METRICS → sTypo else hhea else OS/2` selection rule.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Os2 {
@@ -30,7 +28,7 @@ pub struct ParsedTtfTables {
     pub hhea: Option<Hhea>,
 }
 
-/// `TtfMetrics` (ttfMetrics.ts:21-29).
+/// Resolved font baseline metrics in font units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TtfMetrics {
     pub units_per_em: f64,
@@ -58,7 +56,7 @@ fn u32be(data: &[u8], off: usize) -> Option<u32> {
     ]))
 }
 
-/// `parseTtfForMetrics` (ttfMetrics.ts:91-111).
+/// Parse `head`, `OS/2`, and `hhea` tables from raw TTF/OTF bytes.
 pub fn parse_ttf_for_metrics(data: &[u8]) -> ParsedTtfTables {
     let mut out = ParsedTtfTables::default();
     let Some(num_tables) = u16be(data, 4) else {
@@ -82,7 +80,7 @@ pub fn parse_ttf_for_metrics(data: &[u8]) -> ParsedTtfTables {
         p += 16;
     }
     if let Some((off, _)) = head {
-        // parseHead (ttfMetrics.ts:50-56): unitsPerEm at +18, needs offset+20 bytes
+        // `head`: unitsPerEm at +18, needs offset+20 bytes.
         if data.len() >= off + 20 {
             if let Some(upm) = u16be(data, off + 18) {
                 if upm > 0 {
@@ -92,7 +90,7 @@ pub fn parse_ttf_for_metrics(data: &[u8]) -> ParsedTtfTables {
         }
     }
     if let Some((off, len)) = os2 {
-        // parseOS2 (ttfMetrics.ts:58-80): requires table length >= 74
+        // `OS/2`: requires table length >= 74.
         if len >= 74 {
             if let (Some(fs_selection), Some(asc), Some(desc), Some(gap)) = (
                 u16be(data, off + 62),
@@ -126,7 +124,7 @@ pub fn parse_ttf_for_metrics(data: &[u8]) -> ParsedTtfTables {
         }
     }
     if let Some((off, len)) = hhea {
-        // parseHhea (ttfMetrics.ts:82-89): requires length >= 10
+        // `hhea`: requires table length >= 10.
         if len >= 10 {
             if let (Some(ascent), Some(descent), Some(line_gap)) = (
                 i16be(data, off + 4),
@@ -144,7 +142,8 @@ pub fn parse_ttf_for_metrics(data: &[u8]) -> ParsedTtfTables {
     out
 }
 
-/// `chooseBaselineMetrics` (ttfMetrics.ts:113-164).
+/// Choose baseline metrics from parsed font tables (`USE_TYPO_METRICS` → `sTypo`,
+/// else `hhea`, else `OS/2`).
 pub fn choose_baseline_metrics(parsed: &ParsedTtfTables) -> Option<TtfMetrics> {
     let units_per_em = parsed.units_per_em? as f64;
     if units_per_em <= 0.0 {
@@ -243,11 +242,8 @@ mod tests {
         data
     }
 
-    /// Pins the `USE_TYPO_METRICS → sTypo else hhea` rule
-    /// (ttfMetrics.ts:113-148) with DIVERGENT table values — the vendored
-    /// corpus cannot distinguish the branch (all 19 TTFs have hhea == sTypo;
-    /// verified against the production parser 2026-06-10), so the oracle gate
-    /// alone would let a branch regression through.
+    /// Pins the `USE_TYPO_METRICS → sTypo else hhea` rule with divergent table
+    /// values, since fonts where `hhea == sTypo` do not exercise the branch.
     #[test]
     fn use_typo_metrics_bit_selects_os2_else_hhea() {
         let with_bit = synth_ttf(1 << 7, (1984, -494, 0), (2728, -680, 0));
@@ -260,12 +256,11 @@ mod tests {
         let parsed = parse_ttf_for_metrics(&without_bit);
         let m = choose_baseline_metrics(&parsed).unwrap();
         assert_eq!((m.source, m.ascent, m.descent), ("hhea", 2728.0, -680.0));
-        // xHeight still flows from OS/2 even on the hhea branch (ttfMetrics.ts:120-122)
+        // xHeight still flows from OS/2 even on the hhea branch.
         assert_eq!(m.x_height, Some(1000.0));
     }
 
-    /// OS/2 table shorter than 74 bytes is ignored entirely
-    /// (ttfMetrics.ts:61) — falls to hhea.
+    /// OS/2 table shorter than 74 bytes is ignored entirely and falls back to `hhea`.
     #[test]
     fn short_os2_table_is_skipped() {
         let mut data = synth_ttf(1 << 7, (1984, -494, 0), (2728, -680, 0));

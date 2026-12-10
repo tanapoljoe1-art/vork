@@ -34,16 +34,6 @@ const GROSS: usize = 2;
 
 const LANES: [Lane; 3] = [Lane::Exact, Lane::Polygon, Lane::Checked];
 
-/// The Pathfinder ops whose pieces are closed and cover a region (outline's
-/// open runs have no area; its faces are divide's).
-const AREA_PATHFINDER_OPS: [PathfinderOp; 5] = [
-    PathfinderOp::Divide,
-    PathfinderOp::Trim,
-    PathfinderOp::Merge,
-    PathfinderOp::Crop,
-    PathfinderOp::MinusBack,
-];
-
 fn flatten_fine(points: &[PathPoint]) -> Vec<Poly> {
     points_to_subpaths(points, 1e-9)
         .iter()
@@ -239,36 +229,6 @@ fn boolean_truth(op: BooleanOp) -> impl Fn(&[bool]) -> bool {
     }
 }
 
-/// Every operand filled.
-fn pathfinder_truth(op: PathfinderOp) -> impl Fn(&[bool]) -> bool {
-    move |m: &[bool]| {
-        let top = m.len() - 1;
-        match op {
-            PathfinderOp::Divide
-            | PathfinderOp::Outline
-            | PathfinderOp::Trim
-            | PathfinderOp::Merge => m.iter().any(|x| *x),
-            PathfinderOp::Crop => m[top] && m[..top].iter().any(|x| *x),
-            PathfinderOp::MinusBack => m[top] && !m[..top].iter().any(|x| *x),
-        }
-    }
-}
-
-fn filled(operands: &[BooleanOperand]) -> PathfinderRequest {
-    PathfinderRequest {
-        op: PathfinderOp::Divide,
-        operands: operands.to_vec(),
-        paint: operands
-            .iter()
-            .map(|_| OperandPaint {
-                painted: true,
-                key: Some("a".into()),
-            })
-            .collect(),
-        accuracy: None,
-    }
-}
-
 /// `((distance, gross samples), points, time, the answer as JSON)` for one
 /// lane, or `None` if it errored.
 type Scored = Option<((f64, usize), usize, Duration, String)>;
@@ -298,27 +258,6 @@ fn score_boolean(case: &Case, op: BooleanOp, operands: &[BooleanOperand], lane: 
         Err(_) => return None,
     };
     scored(case, &case.truth(boolean_truth(op)), pieces, time)
-}
-
-fn score_pathfinder(
-    case: &Case,
-    op: PathfinderOp,
-    operands: &[BooleanOperand],
-    lane: Lane,
-) -> Scored {
-    let request = PathfinderRequest {
-        op,
-        ..filled(operands)
-    };
-    let t = Instant::now();
-    let outcome = super::pathfinder::solve_on(&request, lane);
-    let time = t.elapsed();
-    let pieces: Vec<Vec<PathPoint>> = match outcome {
-        Ok(PathfinderOutcome::Pieces(p)) => p.into_iter().map(|p| p.points).collect(),
-        Ok(PathfinderOutcome::Empty) => Vec::new(),
-        Err(_) => return None,
-    };
-    scored(case, &case.truth(pathfinder_truth(op)), pieces, time)
 }
 
 #[derive(Default)]
@@ -385,43 +324,29 @@ fn measure_lane_quality() {
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     let mut wrong_seeds = Vec::new();
     for family in FAMILIES {
-        let mut stats: Vec<[LaneStats; 3]> = vec![Default::default(), Default::default()];
+        let mut stats: [LaneStats; 3] = Default::default();
         // Checked answers that are not the exact lane's (so the polygon lane's).
-        let mut fallbacks = [0usize; 2];
+        let mut fallbacks = 0usize;
         for case in 0..50u64 {
             let seed = case_seed(QUALITY_SEED, case);
             let mut rng = Rng::new(seed);
             let two = case_operands(&mut rng, family, 2);
-            let three = case_operands(&mut rng, family, 3);
-            let (c2, c3) = (Case::new(&two, 800), Case::new(&three, 800));
-            let mut record = |kind: usize, op: String, by_lane: [Scored; 3]| {
+            let c2 = Case::new(&two, 800);
+            for op in BOOLEAN_OPS {
+                let by_lane = LANES.map(|lane| score_boolean(&c2, op, &two, lane));
                 for (l, s) in by_lane.iter().enumerate() {
-                    stats[kind][l].add(s, || format!("{family:?} {seed:#x} {op}"));
+                    stats[l].add(s, || format!("{family:?} {seed:#x} {op:?}"));
                 }
                 let json = |s: &Scored| s.as_ref().map(|s| s.3.clone());
                 if json(&by_lane[2]) != json(&by_lane[0]) {
-                    fallbacks[kind] += 1;
+                    fallbacks += 1;
                 }
-            };
-            for op in BOOLEAN_OPS {
-                let by_lane = LANES.map(|lane| score_boolean(&c2, op, &two, lane));
-                record(0, format!("{op:?}"), by_lane);
-            }
-            for op in AREA_PATHFINDER_OPS {
-                let by_lane = LANES.map(|lane| score_pathfinder(&c3, op, &three, lane));
-                record(1, format!("{op:?}"), by_lane);
             }
         }
-        for (k, (kind, lanes)) in ["boolean", "pathfinder"]
-            .iter()
-            .zip(stats.iter_mut())
-            .enumerate()
-        {
-            for (lane, s) in LANES.iter().zip(lanes.iter_mut()) {
-                let fallbacks = (*lane == Lane::Checked).then_some(fallbacks[k]);
-                println!("| {family:?} | {kind} | {lane:?} | {} |", s.row(fallbacks));
-                wrong_seeds.extend(s.wrong.iter().map(|w| format!("{lane:?}: {w}")));
-            }
+        for (lane, s) in LANES.iter().zip(stats.iter_mut()) {
+            let fallbacks = (*lane == Lane::Checked).then_some(fallbacks);
+            println!("| {family:?} | boolean | {lane:?} | {} |", s.row(fallbacks));
+            wrong_seeds.extend(s.wrong.iter().map(|w| format!("{lane:?}: {w}")));
         }
     }
     for w in &wrong_seeds {
@@ -439,37 +364,23 @@ fn measure_lane_quality() {
 #[test]
 fn checked_lane_fixes_the_exact_lanes_wrong_answers() {
     use super::panic_fuzz_tests::Family;
-    enum Op {
-        Boolean(BooleanOp),
-        Pathfinder(PathfinderOp),
-    }
     let cases = [
         (
             Family::RandomCurved,
             0x22ba_7aac_e3a3_6349,
-            Op::Boolean(BooleanOp::Exclude),
+            BooleanOp::Exclude,
         ),
         (
             Family::NearCopy,
             0xf7e6_a103_df62_4bc7,
-            Op::Boolean(BooleanOp::Intersect),
-        ),
-        (
-            Family::RandomCurved,
-            0x8d04_1ec8_7c74_6c68,
-            Op::Pathfinder(PathfinderOp::Trim),
+            BooleanOp::Intersect,
         ),
     ];
     for (family, seed, op) in cases {
         let mut rng = Rng::new(seed);
         let two = case_operands(&mut rng, family, 2);
-        let three = case_operands(&mut rng, family, 3);
         let gross = |lane: Lane| {
-            match &op {
-                Op::Boolean(op) => score_boolean(&Case::new(&two, 400), *op, &two, lane),
-                Op::Pathfinder(op) => score_pathfinder(&Case::new(&three, 400), *op, &three, lane),
-            }
-            .map(|((_, gross), ..)| gross)
+            score_boolean(&Case::new(&two, 400), op, &two, lane).map(|((_, gross), ..)| gross)
         };
         let what = format!("{family:?} {seed:#x}");
         assert!(

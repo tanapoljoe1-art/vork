@@ -133,22 +133,14 @@ fn emoji_module(b: &TextQuadBatch, emoji: u32) -> String {
     }
 }
 
-/// Vector lane for one planned text node (`--text-engine vector`): the
-/// browser's default `renderText` engine routing with vector text enabled
-/// (`WebGPUTextSystem.ts:385-399`) — try the vector path, and on ANY of its
-/// per-node fallbacks (selectTextEngine ≠ vector, emoji runs, unresolved
-/// variants, missing TTFs, uncovered chunks, shaping/outline throws) return
-/// `None` so the caller re-plans through the MSDF lane, exactly like
-/// `renderWithVector` returning false → `renderWithMsdf`.
+/// Vector lane for one planned text node: try the vector path, and on any
+/// per-node fallback (emoji runs, unresolved variants, missing TTFs, uncovered
+/// chunks, shaping/outline errors) return `None` so the caller falls back to
+/// the secondary lane.
 ///
-/// `render_scale` feeds `analyticPadScale` (WebGPUTextSystem.ts:712-715):
-/// min real local→screen axis scale — min(model sx, sy) × export scale
-/// (viewZoom = 1, DPR = export pixelRatio on this path).
-/// `fall_label` names the lane the caller falls back to on a vector decline,
-/// for the resource-report event: `"vector→msdf"` on the page-global vector
-/// lane (`renderWithVector` → false → `renderWithMsdf`), `"hybrid→degraded"`
-/// on the hybrid fallback arm (task #128 — the decline lands on the cosmic
-/// Degraded tier, exactly as without the hybrid flag).
+/// `render_scale` feeds `analytic_pad_scale`: the minimum local→screen axis
+/// scale (`min(model sx, sy) × export scale`). `fall_label` names the fallback
+/// path for diagnostics (e.g. `"vector→msdf"` or `"hybrid→degraded"`).
 ///
 /// `placement` (FIX r2, Q-120): the page-global vector lane keeps
 /// `VectorParity` (browser vector-text truth); the hybrid arm passes
@@ -252,9 +244,9 @@ pub fn vector_or_degraded(
     })
 }
 
-/// Build the raster batch for fallback text. Placement mirrors the Canvas2D display quad
-/// (`richtext/transforms.ts:77-117`): quad = texture logical size, alignment
-/// offsets against the node box, and node opacity applied once to the raster.
+/// Build the raster batch for fallback text: quad = texture logical size,
+/// alignment offsets against the node box, and node opacity applied once to
+/// the raster.
 ///
 /// The raster is as fine as the output ([`moda_text::degraded::output_raster_scale`]): `render_scale` px per
 /// canvas unit × the model's MIN axis scale.
@@ -268,9 +260,7 @@ pub fn build_degraded_batch(
     working: Option<moda_shaders::working_color::Conversion>,
 ) -> Result<TextBuildOutcome> {
     // Both native ink and program-painted ink are filtered as associated RGBA16F.
-    let conversion = working.unwrap_or(moda_shaders::working_color::Conversion {
-        decode: false, matrix: None, encode: false,
-    });
+    let conversion = working.unwrap_or(moda_shaders::working_color::Conversion::IDENTITY);
     let raster = engine
         .render_node_at_in(spec, render_scale * model_axis_scales(&model_matrix)[0], Some(conversion))
         .map_err(|e| anyhow!("degraded raster: {e}"))?;
@@ -590,10 +580,9 @@ impl TextDraw {
         }
     }
 
-    /// T9 cache gate: enable/disable the content-addressed node-local text arena
-    /// cache. Driven by the engine's `set_retained` (ON with retained mode — the
-    /// wasm editor lane; OFF in CLI/export). Disabling drops cached buffers and
-    /// forces the legacy create-and-upload-every-`prepare` path.
+    /// Enable/disable the content-addressed node-local text arena cache. Driven
+    /// by the engine's `set_retained` (OFF by default). Disabling drops cached
+    /// buffers and recreates/uploads per `prepare`.
     pub fn set_vec_arena_cache_enabled(&self, on: bool) {
         self.vec_arena_cache.borrow_mut().set_enabled(on);
         if !on { self.publications.borrow_mut().retain(|_| false); }
@@ -606,17 +595,6 @@ impl TextDraw {
     pub fn clear_vec_arena_cache(&self) {
         self.vec_arena_cache.borrow_mut().clear();
         self.publications.borrow_mut().retain(|_| false);
-    }
-
-    /// T9: snapshot of the vector-text arena cache counters, surfaced in the
-    /// residency stats JSON as `vec_arena_*`.
-    pub fn vec_arena_stats(&self) -> crate::vec_arena_cache::VecArenaStats {
-        self.vec_arena_cache.borrow().stats()
-    }
-
-    /// Bytes charged to the resident emoji texture cache (`gpu_profile` memory report).
-    pub fn emoji_texture_bytes(&self) -> u64 {
-        self.emoji_bind_groups.borrow().current_bytes()
     }
 
     /// T9: get-or-create a content-addressed GPU buffer for a node-local text
@@ -766,12 +744,10 @@ impl TextDraw {
         } else { match module_id {
             "text-emoji" | "text-emoji-additive" => &self.layouts.layout_textured,
             "text-decoration" => &self.layouts.layout_solid,
-            // Track C — vector text engine modules (manifest pipeline
-            // layouts 313/317/321; vectorTextShaders.ts factories).
+            // Vector text engine modules.
             "vector-text-tess" => &self.layouts.layout_vec_tess,
-            // The additive (glow) variant shares the analytic BGL — only the
-            // blend state differs, and that comes from its manifest
-            // descriptor (TEXT_ADDITIVE_BLEND, vectorTextShaders.ts:92-95).
+            // The additive (glow) variant shares the analytic BGL; only the
+            // blend state differs (from its manifest descriptor).
             "vector-text-analytic" | "vector-text-analytic-additive" => &self.layouts.layout_vec_analytic,
             "vector-text-analytic-gradient" => &self.layouts.layout_vec_gradient,
             other => bail!("unknown text module '{other}'"),
@@ -1184,10 +1160,8 @@ impl TextDraw {
 
             let mut draws: Vec<PreparedDraw> = Vec::new();
 
-            // M4d: one textured quad per Degraded-tier batch — the Canvas2D
-            // display-quad stand-in (`richtext/transforms.ts` placement; the
-            // 2x raster minifies through the linear sampler like the
-            // production qualityScale-2 texture).
+            // One textured quad per Degraded-tier batch (2x raster minifies
+            // through the linear sampler).
             if let Some(dq) = &b.degraded {
                 let r = &dq.raster;
                 let step = [r.logical_w as f32 / r.width as f32, r.logical_h as f32 / r.height as f32];
@@ -1426,12 +1400,9 @@ impl TextDraw {
                                 instance_count: op.records.len() as u32,
                             };
                             match op.pipeline {
-                                // Glow passes ride the additive (emitted-
-                                // light) blend variant of the same analytic
-                                // module — createVectorAnalyticAdditive-
-                                // Pipeline (vectorTextShaders.ts:886-906);
-                                // identical BGL, so the group-0 flavor is
-                                // shared.
+                                // Glow passes use the additive blend variant of
+                                // the same analytic module; identical BGL, so
+                                // the group-0 layout is shared.
                                 VP::Analytic => vector_draws.push(PreparedVectorDraw {
                                     module: vector_module(v, op),
                                     kind,

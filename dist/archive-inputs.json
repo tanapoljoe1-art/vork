@@ -30,14 +30,6 @@
     "destination": "benchmarks/vs-eevee/measurements"
   },
   {
-    "source": "benchmarks/vs-remotion/README.md",
-    "destination": "benchmarks/vs-remotion/README.md"
-  },
-  {
-    "source": "benchmarks/vs-remotion/measurements",
-    "destination": "benchmarks/vs-remotion/measurements"
-  },
-  {
     "source": "dist/licenses",
     "destination": "licenses",
     "registry_runtime": true

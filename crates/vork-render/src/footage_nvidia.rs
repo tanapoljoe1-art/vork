@@ -3,10 +3,10 @@
 //! copy before returning ownership to CUDA, never for a retained canvas draw.
 use super::footage::Video;
 use anyhow::{Context, Result, ensure};
-use ash::{khr::external_memory_fd, vk};
+use ash::vk;
 use std::{
     ffi::{CString, c_char, c_void},
-    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{IntoRawFd, OwnedFd},
     ptr::NonNull,
 };
 use wgpu::hal::{api::Vulkan, vulkan};
@@ -37,20 +37,6 @@ pub(super) struct Session {
     pending: Option<wgpu::SubmissionIndex>,
     pitch: u32,
 }
-struct Allocation {
-    device: ash::Device,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-}
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
-        }
-    }
-}
-
 pub(super) fn device_uuid(hal: &vulkan::Device) -> Result<[u8; 16]> {
     let instance = hal.shared_instance().raw_instance();
     let physical = hal.raw_physical_device();
@@ -156,14 +142,7 @@ impl Session {
     pub(super) fn open(gpu: &wgpu::Device, queue: &wgpu::Queue, video: &Video) -> Result<Self> {
         let [width, height] = video.size;
         let hal = unsafe { gpu.as_hal::<Vulkan>() }.context("NVDEC requires Vulkan")?;
-        ensure!(
-            hal.enabled_device_extensions()
-                .contains(&external_memory_fd::NAME),
-            "VK_KHR_external_memory_fd unavailable"
-        );
-        let device = hal.raw_device();
-        let instance = hal.shared_instance().raw_instance();
-        let physical = hal.raw_physical_device();
+        let uuid = device_uuid(&hal)?;
         let pitch = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let bytes = u64::from(pitch) * u64::from(height);
@@ -171,89 +150,38 @@ impl Session {
             bytes <= gpu.limits().max_buffer_size,
             "footage exceeds transfer buffer limit"
         );
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let info = vk::BufferCreateInfo::default()
-            .size(bytes)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
-            .push_next(&mut external);
-        let raw_buffer = unsafe { device.create_buffer(&info, None) }?;
-        let mut allocation = Allocation {
-            device: device.clone(),
-            buffer: raw_buffer,
-            memory: vk::DeviceMemory::null(),
-        };
-        let requirements = unsafe { device.get_buffer_memory_requirements(raw_buffer) };
-        let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let memory_type = memory_properties
-            .memory_types_as_slice()
-            .iter()
-            .enumerate()
-            .find(|(i, m)| {
-                requirements.memory_type_bits & (1 << i) != 0
-                    && m.property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .context("no device-local external memory type")?
-            .0 as u32;
-        let mut export = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw_buffer);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type)
-            .push_next(&mut export)
-            .push_next(&mut dedicated);
-        let charge = hal.reserve_external("NVDEC converted pixels", requirements.size)?;
-        allocation.memory = unsafe { device.allocate_memory(&allocate, None) }?;
-        unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) }?;
-        let export_api = external_memory_fd::Device::new(instance, device);
-        let fd = unsafe {
-            export_api.get_memory_fd(
-                &vk::MemoryGetFdInfoKHR::default()
-                    .memory(allocation.memory)
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
-            )
-        }?;
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let health = crate::gpu_memory::device_health(gpu);
+        // Declare before `native` so early-return teardown drops CUDA import before Vulkan memory.
+        let allocation = vork_encode::gpu_memory::ExternalVulkanBuffer::allocate_opaque_fd(
+            &hal,
+            &health,
+            "NVDEC converted pixels",
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let raw_buffer = allocation.raw_buffer();
+        let fd = allocation.export_opaque_fd(&hal, &health)?;
 
-        let loss = crate::gpu_memory::session_loss(gpu);
         let native = open_native(
             video,
-            loss.clone(),
-            device_uuid(&hal)?,
+            health.session.clone(),
+            uuid,
             Some(fd),
-            requirements.size,
+            allocation.allocation_size(),
             pitch,
         )?;
-        loss.check()?;
-        let buffer = unsafe {
-            gpu.create_buffer_from_hal::<Vulkan>(
-                vulkan::Buffer::from_raw_managed(
-                    raw_buffer,
-                    allocation.memory,
-                    0,
-                    requirements.size,
-                    charge,
-                ),
-                &wgpu::BufferDescriptor {
-                    label: Some("NVDEC converted pixels"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
-        };
-        // wgpu now owns both handles.
-        allocation.buffer = vk::Buffer::null();
-        allocation.memory = vk::DeviceMemory::null();
+        health.check()?;
+        let buffer = allocation.into_wgpu(
+            gpu,
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        );
 
         let mut session = Self {
             size: video.size,
             native,
             buffer,
             raw_buffer,
-            raw_device: device.clone(),
+            raw_device: hal.raw_device().clone(),
             family: hal.queue_family_index(),
             gpu: gpu.clone(),
             queue: queue.clone(),
@@ -263,7 +191,7 @@ impl Session {
         let mut init = gpu.create_command_encoder(&Default::default());
         init.clear_buffer(&session.buffer, 0, None);
         let commands = [init.finish(), session.ownership(true)];
-        loss.check()?;
+        health.check()?;
         session.pending = Some(queue.submit(commands));
         Ok(session)
     }

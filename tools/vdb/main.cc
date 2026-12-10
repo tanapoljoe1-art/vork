@@ -10,156 +10,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
 #endif
-
-namespace {
-
-struct VdbCursor {
-    std::ifstream& in;
-    uint64_t pos = 0;
-    uint64_t limit = 0;
-
-    void require(uint64_t n) const {
-        if (pos > limit || n > limit - pos)
-            throw std::runtime_error("truncated or corrupt OpenVDB file");
-    }
-    void read_bytes(void* dst, size_t n) {
-        require(n);
-        if (n == 0) return;
-        in.read(reinterpret_cast<char*>(dst), std::streamsize(n));
-        if (!in || size_t(in.gcount()) != n)
-            throw std::runtime_error("unexpected end of OpenVDB file");
-        pos += n;
-    }
-    template<typename T>
-    T read_le() {
-        T v{};
-        read_bytes(&v, sizeof(T));
-        return v;
-    }
-    void skip(uint64_t n) {
-        require(n);
-        pos += n;
-        in.seekg(std::streamoff(pos), std::ios::beg);
-        if (!in) throw std::runtime_error("OpenVDB seek failed");
-    }
-    void seek(uint64_t target) {
-        if (target > limit) throw std::runtime_error("OpenVDB offset exceeds file size");
-        pos = target;
-        in.seekg(std::streamoff(pos), std::ios::beg);
-        if (!in) throw std::runtime_error("OpenVDB seek failed");
-    }
-    void skip_string() {
-        const uint32_t len = read_le<uint32_t>();
-        skip(len);
-    }
-    std::string read_short_string(size_t max_keep) {
-        const uint32_t len = read_le<uint32_t>();
-        require(len);
-        if (len <= max_keep) {
-            std::string s(len, '\0');
-            if (len > 0) read_bytes(&s[0], len);
-            return s;
-        }
-        skip(len);
-        return {};
-    }
-};
-
-static void validate_metamap(VdbCursor& c, uint64_t file_size) {
-    const uint32_t count = c.read_le<uint32_t>();
-    if (uint64_t(count) > (c.limit - c.pos) / 12)
-        throw std::runtime_error("OpenVDB metadata count exceeds file size");
-    for (uint32_t i = 0; i < count; ++i) {
-        c.skip_string();
-        const std::string type_name = c.read_short_string(32);
-        const uint32_t val_bytes = c.read_le<uint32_t>();
-        c.require(val_bytes);
-        if (type_name == "__delayedload" && val_bytes > 0) {
-            if (val_bytes < 12)
-                throw std::runtime_error("truncated OpenVDB DelayedLoadMetadata");
-            const uint64_t end = c.pos + val_bytes;
-            const uint32_t leaf_count = c.read_le<uint32_t>();
-            if (uint64_t(leaf_count) > file_size / 64)
-                throw std::runtime_error("OpenVDB DelayedLoadMetadata leaf count exceeds file size");
-            c.seek(end);
-        } else {
-            c.skip(val_bytes);
-        }
-    }
-}
-
-// Pre-validate OpenVDB header, metadata, and grid descriptor bounds before
-// passing an untrusted file to openvdb::io::File::open(), even when linked
-// against an unpatched system OpenVDB library.
-static void validate_vdb_envelope(const char* path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) throw std::runtime_error("cannot open OpenVDB file");
-    const std::streampos end_pos = in.tellg();
-    if (end_pos < std::streampos(0)) throw std::runtime_error("cannot determine OpenVDB file size");
-    const uint64_t file_size = uint64_t(end_pos);
-    in.seekg(0, std::ios::beg);
-
-    VdbCursor c{in, 0, file_size};
-    const int64_t magic = c.read_le<int64_t>();
-    if (magic != 0x56444220LL) throw std::runtime_error("not a VDB file");
-    const uint32_t file_version = c.read_le<uint32_t>();
-    if (file_version < 221) throw std::runtime_error("unsupported VDB file version");
-    (void)c.read_le<uint32_t>(); // library major
-    (void)c.read_le<uint32_t>(); // library minor
-    const uint8_t has_offsets = c.read_le<uint8_t>();
-    if (file_version < 222) (void)c.read_le<uint8_t>(); // legacy compression flag
-    c.skip(36); // UUID
-
-    validate_metamap(c, file_size);
-
-    const int32_t grid_count = c.read_le<int32_t>();
-    if (grid_count < 0 || uint64_t(grid_count) > (file_size - c.pos) / 36)
-        throw std::runtime_error("OpenVDB grid count exceeds file size");
-
-    if (has_offsets != 0) {
-        for (int32_t i = 0; i < grid_count; ++i) {
-            const uint64_t desc_start = c.pos;
-            c.skip_string(); // unique name
-            c.skip_string(); // grid type
-            const uint32_t parent_len = c.read_le<uint32_t>();
-            c.skip(parent_len);
-            const int64_t grid_pos = c.read_le<int64_t>();
-            const int64_t block_pos = c.read_le<int64_t>();
-            const int64_t grid_end = c.read_le<int64_t>();
-            const uint64_t desc_end = c.pos;
-            if (desc_end <= desc_start || grid_pos < int64_t(desc_end) ||
-                grid_end < grid_pos || uint64_t(grid_end) > file_size)
-                throw std::runtime_error("corrupt OpenVDB grid offsets");
-            if (parent_len == 0 && (block_pos < grid_pos || block_pos > grid_end))
-                throw std::runtime_error("corrupt OpenVDB grid block offset");
-
-            VdbCursor grid_cur{in, uint64_t(grid_pos), uint64_t(grid_end)};
-            grid_cur.seek(uint64_t(grid_pos));
-            if (file_version >= 222) (void)grid_cur.read_le<uint32_t>();
-            validate_metamap(grid_cur, file_size);
-            grid_cur.skip_string(); // transform map type
-
-            c.seek(uint64_t(grid_end));
-        }
-    } else if (grid_count > 0) {
-        c.skip_string(); // unique name
-        c.skip_string(); // grid type
-        c.skip_string(); // instance parent name
-        c.skip(24);      // 3 int64 offsets
-        if (file_version >= 222) (void)c.read_le<uint32_t>();
-        validate_metamap(c, file_size);
-        c.skip_string(); // transform map type
-    }
-}
-
-} // namespace
 
 static void word(uint32_t v) {
     const char b[] = {char(v), char(v >> 8), char(v >> 16), char(v >> 24)};
@@ -201,7 +57,6 @@ int main(int argc, char** argv) {
         nanovdb::GridHandle<nanovdb::HostBuffer> handle;
         const auto ext = std::filesystem::path(argv[1]).extension();
         if (ext == ".vdb") {
-            validate_vdb_envelope(argv[1]);
             openvdb::initialize();
             openvdb::io::File file(argv[1]);
             file.open(/*delayLoad=*/false);

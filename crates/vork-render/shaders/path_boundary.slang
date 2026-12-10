@@ -31,6 +31,25 @@ PathBoundary path_air() {PathBoundary air={};air.object=0xffffffffu;air.medium=0
     air.reference_ior=1.;air.specular_weight=1.;
 #endif
     air.attenuation.color=float3(1.);return air;}
+PathBoundary path_boundary_optical(uint object, uint medium, float specular_ior, float specular_weight,
+    float dispersion_scale, float dispersion_abbe, float3 transmission_color, float transmission_depth, uint gltf_flags) {
+    PathBoundary b;b.object=object;b.medium=medium;
+#ifdef VORK_UNIT_BOUNDARY_IOR
+    b.ior=specular_ior;
+#else
+#if !defined(VORK_NO_GLTF_TINT) && !defined(VORK_OPENPBR_SPECULAR)
+    let weight=(gltf_flags&REG_FLAG_GLTF_DIELECTRIC_SPECULAR)!=0u ? 1. : specular_weight;
+#else
+    let weight=specular_weight;
+#endif
+    b.specular_weight=weight;
+    b.reference_ior=specular_ior;b.ior=dielectric_bulk_ior(b.reference_ior,b.specular_weight,1.);
+#endif
+    b.dispersion_scale=dispersion_scale;b.dispersion_abbe=dispersion_abbe;
+    RgbMedium rgb={transmission_color,transmission_depth};
+    b.attenuation=rgb;
+    return b;
+}
 PathBoundary path_boundary(uint object, Closure c, uint medium=0xffffffffu) {
     PathBoundary b;b.object=object;b.medium=medium;
 #ifdef VORK_UNIT_BOUNDARY_IOR
@@ -93,6 +112,18 @@ void boundary_memory_fence() {
 }
 uint boundary_heap_groups() {return shader_errors[REG_SHADER_DIAGNOSTICS_WORDS];}
 uint boundary_node_at(uint node) {return REG_PATH_BOUNDARY_HEADER_WORDS+boundary_heap_groups()+(node-1u)*boundary_node_words;}
+#ifdef VORK_QUEUED_PATH
+// Staged path stores sparse per-path interior stacks in SoA layout across live
+// slots so consecutive threads coalesce 4-byte reads/writes into 128-byte lines
+// instead of striding by `interior_row * boundary_node_words` (up to 448+ bytes).
+// 13 planes <= REG_PATH_BOUNDARY_NODE_WORDS (14), so every allocation fits in
+// the existing interior arena with no extra memory.
+static const uint sparse_entry_words = 13u;
+uint sparse_boundary_base(uint copy, uint row, uint stride) {
+    return REG_SHADER_DIAGNOSTICS_WORDS + REG_PATH_BOUNDARY_HEADER_WORDS + boundary_heap_groups()
+        + copy * row * sparse_entry_words * stride;
+}
+#endif
 // Raster interior lists claim individual bitmap bits.
 uint boundary_allocate() {
     let groups=boundary_heap_groups();if(groups==0u) return 0u;
@@ -132,8 +163,91 @@ struct PathOccupancy<let overlap:uint> {
     static const bool can_spill=overlap>REG_PATH_BOUNDED_BOUNDARIES;
     static const uint capacity=overlap==sparse_path_boundaries ? overlap : (can_spill ? REG_PATH_REGISTER_BOUNDARIES : overlap);
     static const uint inline_count = capacity == sparse_path_boundaries ? 0u : capacity;
+#ifndef VORK_QUEUED_PATH
     BoundaryEntry active[inline_count>0u ? inline_count : 1u];
+#endif
     uint count;uint spill;uint limit;
+#ifdef VORK_QUEUED_PATH
+    uint stride;
+    uint path_slot;
+    uint sparse_row(uint index) { return spill + index * sparse_entry_words * stride; }
+    BoundaryEntry entry(uint index) {
+        let row = sparse_row(index);
+        let m = row + path_slot * 2u;
+        let p = row + 3u * stride + path_slot * 10u;
+        BoundaryEntry e;
+        e.boundary.object = shader_errors[m];
+        e.boundary.medium = shader_errors[m + 1u];
+        e.boundary.ior = asfloat(shader_errors[p]);
+        e.boundary.dispersion_scale = asfloat(shader_errors[p + 1u]);
+        e.boundary.dispersion_abbe = asfloat(shader_errors[p + 2u]);
+        e.boundary.attenuation.color = asfloat(uint3(
+            shader_errors[p + 3u],
+            shader_errors[p + 4u],
+            shader_errors[p + 5u]));
+        e.boundary.attenuation.depth = asfloat(shader_errors[p + 6u]);
+        e.tag = shader_errors[row + 2u * stride + path_slot];
+        e.exit_distance = asfloat(shader_errors[p + 7u]);
+#ifndef VORK_UNIT_BOUNDARY_IOR
+        e.boundary.reference_ior = asfloat(shader_errors[p + 8u]);
+        e.boundary.specular_weight = asfloat(shader_errors[p + 9u]);
+#endif
+        return e;
+    }
+    [mutating] void set_entry(uint index, BoundaryEntry e) {
+        let row = sparse_row(index);
+        let m = row + path_slot * 2u;
+        let p = row + 3u * stride + path_slot * 10u;
+        shader_errors[m] = e.boundary.object;
+        shader_errors[m + 1u] = e.boundary.medium;
+        shader_errors[row + 2u * stride + path_slot] = e.tag;
+        shader_errors[p] = asuint(e.boundary.ior);
+        shader_errors[p + 1u] = asuint(e.boundary.dispersion_scale);
+        shader_errors[p + 2u] = asuint(e.boundary.dispersion_abbe);
+        shader_errors[p + 3u] = asuint(e.boundary.attenuation.color.x);
+        shader_errors[p + 4u] = asuint(e.boundary.attenuation.color.y);
+        shader_errors[p + 5u] = asuint(e.boundary.attenuation.color.z);
+        shader_errors[p + 6u] = asuint(e.boundary.attenuation.depth);
+        shader_errors[p + 7u] = asuint(e.exit_distance);
+#ifndef VORK_UNIT_BOUNDARY_IOR
+        shader_errors[p + 8u] = asuint(e.boundary.reference_ior);
+        shader_errors[p + 9u] = asuint(e.boundary.specular_weight);
+#endif
+    }
+    PathBoundary at(uint index) {
+        let row = sparse_row(index);
+        let m = row + path_slot * 2u;
+        let p = row + 3u * stride + path_slot * 10u;
+        PathBoundary b;
+        b.object = shader_errors[m];
+        b.medium = shader_errors[m + 1u];
+        b.ior = asfloat(shader_errors[p]);
+        b.dispersion_scale = asfloat(shader_errors[p + 1u]);
+        b.dispersion_abbe = asfloat(shader_errors[p + 2u]);
+        b.attenuation.color = asfloat(uint3(
+            shader_errors[p + 3u],
+            shader_errors[p + 4u],
+            shader_errors[p + 5u]));
+        b.attenuation.depth = asfloat(shader_errors[p + 6u]);
+#ifndef VORK_UNIT_BOUNDARY_IOR
+        b.reference_ior = asfloat(shader_errors[p + 8u]);
+        b.specular_weight = asfloat(shader_errors[p + 9u]);
+#endif
+        return b;
+    }
+    uint object_at(uint index) { return shader_errors[sparse_row(index) + path_slot * 2u]; }
+    uint medium_at(uint index) { return shader_errors[sparse_row(index) + path_slot * 2u + 1u]; }
+    [mutating] void set(uint index, PathBoundary b) { var e = entry(index); e.boundary = b; set_entry(index, e); }
+    uint tag(uint index) { return shader_errors[sparse_row(index) + 2u * stride + path_slot]; }
+    [mutating] void set_tag(uint index, uint value) {
+        let address = sparse_row(index) + 2u * stride + path_slot;
+        let previous = shader_errors[address];
+        shader_errors[address] = value;
+        let was_owner = previous != 1u && previous != 3u;
+        let is_owner = value != 1u && value != 3u;
+        if (was_owner != is_owner) resolve_iors_from(index);
+    }
+#else
     uint node(uint index) {
         if(capacity==sparse_path_boundaries) return spill+index;
         var result=spill;
@@ -172,8 +286,19 @@ struct PathOccupancy<let overlap:uint> {
 #endif
     }
     PathBoundary at(uint index) {return entry(index).boundary;}
+    uint object_at(uint index) {
+        if(capacity==sparse_path_boundaries) return shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(index))+1u];
+        return at(index).object;
+    }
+    uint medium_at(uint index) {
+        if(capacity==sparse_path_boundaries) return shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(index))+2u];
+        return at(index).medium;
+    }
     [mutating] void set(uint index,PathBoundary b) {var e=entry(index);e.boundary=b;set_entry(index,e);}
-    uint tag(uint index) {return entry(index).tag;}
+    uint tag(uint index) {
+        if(capacity==sparse_path_boundaries) return shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(index))+10u];
+        return entry(index).tag;
+    }
     [mutating] void set_tag(uint index,uint value) {
         uint previous;
         if(capacity==sparse_path_boundaries) {
@@ -190,6 +315,7 @@ struct PathOccupancy<let overlap:uint> {
         let is_owner=value!=1u && value!=3u;
         if(was_owner!=is_owner) resolve_iors_from(index);
     }
+#endif
     // Existing priority/entry order is authoritative. Cache each bulk d-line
     // index before dispersion; provisional exits cannot surround the next owner.
     [mutating] void resolve_iors() {resolve_iors_from(0u);}
@@ -209,6 +335,14 @@ struct PathOccupancy<let overlap:uint> {
                 e.boundary.dispersion_abbe=surrounding.dispersion_abbe;
             }
             surrounding=e.boundary;
+#ifdef VORK_QUEUED_PATH
+            let p = sparse_row(i) + 3u * stride + path_slot * 10u;
+            shader_errors[p] = asuint(e.boundary.ior);
+            if(e.boundary.specular_weight==0.) {
+                shader_errors[p + 1u] = asuint(e.boundary.dispersion_scale);
+                shader_errors[p + 2u] = asuint(e.boundary.dispersion_abbe);
+            }
+#else
             if(capacity==sparse_path_boundaries) {
                 let address=REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(i));
                 shader_errors[address+3u]=asuint(e.boundary.ior);
@@ -217,6 +351,7 @@ struct PathOccupancy<let overlap:uint> {
                     shader_errors[address+5u]=asuint(e.boundary.dispersion_abbe);
                 }
             } else set_entry(i,e);
+#endif
         }
 #endif
     }
@@ -227,15 +362,17 @@ struct PathOccupancy<let overlap:uint> {
             InterlockedMax(shader_errors[REG_PATH_INTERIOR_ROW_FULL_WORD],limit);
             return false;
         }
+#ifndef VORK_QUEUED_PATH
         if(capacity!=sparse_path_boundaries && count>=inline_count) {
             if(!can_spill) return false;
             let allocated=boundary_allocate();if(allocated==0u) return false;
             shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(allocated)]=spill;spill=allocated;
         }
+#endif
         count++;set_entry(count-1u,e);return true;
     }
     uint find(uint object) {
-        for(uint i=0u;i<count;i++) {if(at(i).object==object) return i;}
+        for(uint i=0u;i<count;i++) {if(object_at(i)==object) return i;}
         return count;
     }
     PathBoundary current() {if(count>0u) return at(count-1u);return path_air();}
@@ -267,19 +404,27 @@ struct PathOccupancy<let overlap:uint> {
         return true;
     }
     // The caller has already established that this solid is absent.
-    [mutating] uint insert_boundary<P:IBoundaryPriority>(PathBoundary b) {
+    [mutating] uint insert_boundary<P:IBoundaryPriority>(inout PathBoundary b) {
         BoundaryEntry e={};e.boundary=b;
         if(!append(e)) return count;
         var insert=count-1u;
+        let priority=P.priority(b.medium);
         for(uint moves=0u;;moves++) {
             if(insert==0u) break;
             if(loop_exhausted(moves,count-1u,REG_LOOP_SITE_BOUNDARY_INSERT)) return count;
+            if(P.priority(medium_at(insert-1u))<=priority) break;
             let previous=entry(insert-1u);
-            if(P.priority(previous.boundary.medium)<=P.priority(b.medium)) break;
             set_entry(insert,previous);insert--;
         }
         if(insert!=count-1u) set_entry(insert,e);
-        resolve_iors_from(insert);
+#ifndef VORK_UNIT_BOUNDARY_IOR
+        // Appending a unit-weight solid at the top already has b.ior == b.reference_ior
+        // and does not inherit surrounding dispersion.
+        if(insert+1u<count || e.boundary.specular_weight!=1.) {
+            resolve_iors_from(insert);
+            if(insert+1u==count) b=at(insert);
+        }
+#endif
         return insert;
     }
     [mutating] void remove(uint slot) {
@@ -291,9 +436,11 @@ struct PathOccupancy<let overlap:uint> {
         pop();
     }
     [mutating] void pop() {
+#ifndef VORK_QUEUED_PATH
         if(capacity!=sparse_path_boundaries && can_spill && count>inline_count) {
             let released=spill;spill=shader_errors[REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(released)];boundary_free(released);
         }
+#endif
         count--;
     }
     // Prepared IORs describe the transmitted set. Committing only unlinks
@@ -302,16 +449,26 @@ struct PathOccupancy<let overlap:uint> {
         bool restore=false;
         for(uint i=count;i>0u;i--) {
             let slot=i-1u;
+#ifdef VORK_QUEUED_PATH
+            let tag_at=sparse_row(slot)+2u*stride+path_slot;
+            let kind=shader_errors[tag_at];
+            if(kind==0u) continue;
+            restore=restore || kind==1u || kind==2u;
+            if(kind==3u || kind==(transmitted ? 1u : 2u)) erase(slot);
+            else shader_errors[tag_at]=0u;
+#else
             let at=REG_SHADER_DIAGNOSTICS_WORDS+boundary_node_at(node(slot));
             let kind=shader_errors[at+10u];
             if(kind==0u) continue;
             restore=restore || kind==1u || kind==2u;
             if(kind==3u || kind==(transmitted ? 1u : 2u)) erase(slot);
             else shader_errors[at+10u]=0u;
+#endif
         }
         if(!transmitted && restore) resolve_iors();
     }
     [mutating] void clear() {
+#ifndef VORK_QUEUED_PATH
         if(capacity!=sparse_path_boundaries && can_spill && spill!=0u) {
             let entries=count-min(count,inline_count);
             for(uint visits=0u;;visits++) {
@@ -322,6 +479,7 @@ struct PathOccupancy<let overlap:uint> {
                 boundary_free(released);
             }
         }
+#endif
         count=0u;
     }
 };

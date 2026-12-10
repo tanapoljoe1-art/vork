@@ -84,3 +84,19 @@ bool pane_disk_hit(float3 world,float3 direction) {
     }
     return false;
 }
+bool pane_sun_direction_match(float3 direction) {
+    for(uint i=0u;i<uint(frame_light_count(frame));i++) {
+        if(!pane_sun(i)) continue;
+        let l=light_values<Unspecialized>(i);
+        let axis=normalize(-l.direction.xyz);
+        if(dot(axis,direction)<=0.) continue;
+        if(emitter_delta(l)) {
+            if(dot(axis,direction)>=1.-1e-4) return true;
+        } else {
+            let sine=sin(l.params.y);
+            let perp=cross(axis,direction);
+            if(dot(perp,perp)<=sine*sine+1e-6) return true;
+        }
+    }
+    return false;
+}

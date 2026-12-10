@@ -1,0 +1,9 @@
+fracture(scene, name, input, sites, seed=0, materials=None, interior_material=None, noise=None)
+Cut a closed mesh into Voronoi pieces. Give mesh-space cut sites in metres (use geo.scatter with volume_count to sample uniform interior points). Optional materials names each exterior slot and interior_material names the cut surface. Optional noise ({amplitude, wavelength=0.05, detail=None, octaves=4}) adds shared non-planar 3D interior fracture relief with triplanar interior UVs and unwarped convex collision vertices.
+Each piece gets a geometry and mesh node at its centre of mass. pieces contains name, center, volume and local vertices. adjacency gives a, b, area (m²), centroid (mesh space) and normal (from a to b).
+
+<!-- help-example builder -->
+<!-- geo-example -->
+<!-- /help-example -->
+
+Pass - as the argument to read JSON from stdin.

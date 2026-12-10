@@ -1,8 +1,7 @@
 //! Owns the libav demux cursor from stream discovery through the last indexed picture.
-use crate::{MediaRevision, NativeMatrix, Picture, Streams, revision::pixel_tool};
+use crate::{AudioStream, MediaRevision, NativeMatrix, Picture, Streams, VideoStream, revision::pixel_tool};
 use vork_limits::media::{INCOMPLETE_SCAN_LIMIT, PICTURE_READ_AHEAD};
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
 use std::{
     ffi::{CStr, c_char, c_void},
     os::fd::{AsFd, AsRawFd},
@@ -154,8 +153,8 @@ impl Inspection {
         let name = unsafe { string(vork_inspection_format(self.0.as_ptr(), &mut duration)) };
         revision.check_format(&name.unwrap_or_default())?;
         let mut streams = Streams::new(
-            self.stream(true),
-            self.stream(false),
+            self.video_stream(),
+            self.audio_stream(),
             time(duration, 1, 1_000_000),
         );
         let params = unsafe { vork_inspection_video_parameters(self.0.as_ptr()) };
@@ -163,43 +162,40 @@ impl Inspection {
         Ok(streams)
     }
 
-    fn stream(&mut self, video: bool) -> Option<Value> {
+    fn video_stream(&mut self) -> Option<VideoStream> {
         let mut facts = StreamFacts::default();
-        if unsafe { vork_inspection_stream(self.0.as_ptr(), i32::from(video), &mut facts) } == 0 {
+        if unsafe { vork_inspection_stream(self.0.as_ptr(), 1, &mut facts) } == 0 {
             return None;
         }
-        let base = format!("{}/{}", facts.time_num, facts.time_den);
-        let mut stream = json!({
-            "codec_name": unsafe { string(facts.codec) },
-            "time_base": base,
-            "duration": time(facts.duration, facts.time_num, facts.time_den),
-        });
-        if video {
-            stream["codec_type"] = json!("video");
-            stream["pix_fmt"] = json!(unsafe { string(facts.pixel_format) });
-            stream["color_space"] = json!(unsafe { string(facts.space) });
-            stream["color_transfer"] = json!(unsafe { string(facts.transfer) });
-            stream["color_primaries"] = json!(unsafe { string(facts.primaries) });
-            stream["width"] = json!(facts.width.max(0));
-            stream["height"] = json!(facts.height.max(0));
-            stream["avg_frame_rate"] = json!(format!("{}/{}", facts.rate_num, facts.rate_den));
-            stream["disposition"] = json!({"attached_pic": facts.attached});
-            if let Some(alpha) = unsafe { string(facts.alpha) } {
-                stream["tags"] = json!({"alpha_mode": alpha});
-            }
-            let mut side = Vec::new();
-            if facts.has_rotation != 0 {
-                side.push(json!({"side_data_type": "Display Matrix", "rotation": facts.rotation}));
-            }
-            if facts.frame_cropping != 0 {
-                side.push(json!({"side_data_type": "Frame Cropping"}));
-            }
-            stream["side_data_list"] = json!(side);
-        } else {
-            stream["codec_type"] = json!("audio");
-            stream["channels"] = json!(facts.channels.max(0));
+        let color = |ptr: *const c_char| unsafe { string(ptr) }.filter(|s| s != "unknown");
+        Some(VideoStream {
+            codec_name: unsafe { string(facts.codec) },
+            pix_fmt: unsafe { string(facts.pixel_format) },
+            width: Some(facts.width.max(0) as u32),
+            height: Some(facts.height.max(0) as u32),
+            time_base: Some(format!("{}/{}", facts.time_num, facts.time_den)),
+            duration: time(facts.duration, facts.time_num, facts.time_den),
+            avg_frame_rate: Some(format!("{}/{}", facts.rate_num, facts.rate_den)),
+            color_space: color(facts.space),
+            color_transfer: color(facts.transfer),
+            color_primaries: color(facts.primaries),
+            attached_pic: facts.attached != 0,
+            alpha_mode: unsafe { string(facts.alpha) }.as_deref() == Some("1"),
+            rotation: (facts.has_rotation != 0).then_some(i64::from(facts.rotation)),
+            frame_cropping: facts.frame_cropping != 0,
+        })
+    }
+
+    fn audio_stream(&mut self) -> Option<AudioStream> {
+        let mut facts = StreamFacts::default();
+        if unsafe { vork_inspection_stream(self.0.as_ptr(), 0, &mut facts) } == 0 {
+            return None;
         }
-        Some(stream)
+        Some(AudioStream {
+            codec_name: unsafe { string(facts.codec) },
+            time_base: Some(format!("{}/{}", facts.time_num, facts.time_den)),
+            channels: Some(facts.channels.max(0) as u32),
+        })
     }
 
     pub(crate) fn pictures(self, source_raster: Option<[u32; 2]>) -> Result<PictureCursor> {

@@ -20,14 +20,11 @@ import tomllib
 import zipfile
 
 from release_inventory import registry_runtime, registry_sdk
-from npm_platform import pack_platform
+from npm_platform import REPOSITORY, pack_platform
 from release_platforms import NPM_NATIVE, TARGETS
 from runtime_platform import check_runtime_platform, verify_macos_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
-# npm provenance (trusted publishing) requires the package's repository metadata
-# to name the public repository that publishes it, case-sensitively.
-REPOSITORY = {'type': 'git', 'url': 'git+https://github.com/voyager-so/vork.git'}
 # What the npm and PyPI pages show beside the package: where to go, and what it is.
 HOMEPAGE = 'https://vork.world'
 SOURCE = 'https://github.com/voyager-so/vork'
@@ -47,25 +44,24 @@ def update_advice(policy):
     return advice
 
 
-def sdk_wheel_members():
-    package = ROOT / 'packages/python/vork'
+def sdk_wheel_members(source_root=ROOT):
+    package = source_root / 'packages/python/vork'
     files = {f'vork/{path.relative_to(package).as_posix()}': path
             for path in package.rglob('*')
             if path.is_file() and '__pycache__' not in path.parts}
     for installer in WHEEL_INSTALLERS:
-        files[f'vork/{installer}'] = ROOT / installer
+        files[f'vork/{installer}'] = source_root / installer
     return files
 
 
-def wheel(output, name, version, tag, files):
+def wheel(output, name, version, tag, files, *, source_root=ROOT):
     normalized = name.replace('-', '_')
     info = f'{normalized}-{version}.dist-info'
     files = dict(files)
-    files[f'{info}/METADATA'] = (f'Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nSummary: {PITCH}: {"the Python SDK" if name == "vork" else "the native renderer"}\nKeywords: {",".join(KEYWORDS)}\nProject-URL: Homepage, {HOMEPAGE}\nProject-URL: Repository, {SOURCE}\nRequires-Python: >=3.11\nLicense-Expression: LicenseRef-vork-Preview\nLicense-File: LICENSE\nDescription-Content-Type: text/markdown\n' + '\n' + ((ROOT / 'packages/python/README.md').read_text() if name == 'vork' else 'Native vork engine for internal qualification.\n')).encode()
-    files[f'{info}/licenses/LICENSE'] = (ROOT / 'LICENSE').read_bytes()
-    files[f'{info}/WHEEL'] = f'Wheel-Version: 1.0\nGenerator: vork\nRoot-Is-Purelib: {str(tag == "any").lower()}\nTag: py3-none-{tag}\n'.encode()
-    if name == 'vork':
-        files[f'{info}/entry_points.txt'] = b'[console_scripts]\nvork = vork._cli:main\n'
+    files[f'{info}/METADATA'] = (f'Metadata-Version: 2.4\nName: {name}\nVersion: {version}\nSummary: {PITCH}: the Python SDK\nKeywords: {",".join(KEYWORDS)}\nProject-URL: Homepage, {HOMEPAGE}\nProject-URL: Repository, {SOURCE}\nRequires-Python: >=3.11\nLicense-Expression: LicenseRef-vork-Preview\nLicense-File: LICENSE\nDescription-Content-Type: text/markdown\n' + '\n' + (source_root / 'packages/python/README.md').read_text()).encode()
+    files[f'{info}/licenses/LICENSE'] = (source_root / 'LICENSE').read_bytes()
+    files[f'{info}/WHEEL'] = f'Wheel-Version: 1.0\nGenerator: vork\nRoot-Is-Purelib: true\nTag: py3-none-{tag}\n'.encode()
+    files[f'{info}/entry_points.txt'] = b'[console_scripts]\nvork = vork._cli:main\n'
     records = []
     path = output / f'{normalized}-{version}-py3-none-{tag}.whl'
     with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as archive:
@@ -91,21 +87,32 @@ def main():
     p.add_argument('--platform', choices=TARGETS, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--native-npm-only', action='store_true')
-    p.add_argument('--qualification-wheel', action='store_true')
+    p.add_argument('--source', type=Path, default=None,
+                   help='product source checkout (defaults to this repository)')
     a = p.parse_args()
-    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--',
-                                'packages/ts', 'packages/python', 'packages/create-vork', 'Cargo.toml', 'LICENSE', *WHEEL_INSTALLERS,
-                                'scripts/package-registries', 'scripts/npm_platform.py', 'scripts/npm-runtime.cjs', 'scripts/registry-cli.cjs', 'scripts/release_inventory.py',
-                                'scripts/release_platforms.py', 'scripts/example_inventory.py', 'scripts/runtime_platform.py', 'scripts/package_native.py', 'dist/release.json', 'dist/archive-inputs.json', 'dist/example-payload.txt'], cwd=ROOT, text=True).strip():
+    source_root = a.source.resolve() if a.source is not None else ROOT
+    product_paths = [
+        'packages/ts', 'packages/python', 'packages/create-vork', 'Cargo.toml', 'LICENSE', *WHEEL_INSTALLERS,
+        'dist/release.json', 'dist/archive-inputs.json', 'dist/example-payload.txt',
+    ]
+    tool_paths = [
+        'scripts/package-registries', 'scripts/npm_platform.py', 'scripts/npm-runtime.cjs',
+        'scripts/registry-cli.cjs', 'scripts/release_inventory.py', 'scripts/release_platforms.py',
+        'scripts/example_inventory.py', 'scripts/runtime_platform.py', 'scripts/package_native.py',
+    ]
+    checked_paths = product_paths + (tool_paths if a.source is None else [])
+    if subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no', '--', *checked_paths],
+                               cwd=source_root, text=True).strip():
         p.error('registry packaging requires committed SDK and packaging sources')
-    version = tomllib.loads((ROOT / 'Cargo.toml').read_text())['workspace']['package']['version']
+    version = tomllib.loads((source_root / 'Cargo.toml').read_text())['workspace']['package']['version']
     if '-' in version:
         p.error('registry candidate must use a final numeric version; private registries isolate rehearsals')
     tree = a.tree.resolve()
     binary = 'vork.exe' if a.platform == 'windows-x64' else 'vork'
-    meta = json.loads((ROOT / 'packages/ts/package.json').read_text())
+    meta = json.loads((source_root / 'packages/ts/package.json').read_text())
     try:
-        runtime = registry_runtime(tree, a.platform)
+        dist_kwargs = {'dist_dir': source_root / 'dist'} if (source_root / 'dist' / 'archive-inputs.json').is_file() else {}
+        runtime = registry_runtime(tree, a.platform, **dist_kwargs)
         sdk_manifest, sdk = registry_sdk(tree, meta['exports'])
     except (ValueError, OSError) as error:
         p.error(str(error))
@@ -114,7 +121,7 @@ def main():
     # The native executable owns immutable build identity; a version alone can
     # describe many different SDK revisions. Require the full source commit
     # before combining their bytes.
-    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source_root, text=True).strip()
     try:
         reported = subprocess.check_output([str(tree / binary), '--version'], text=True)
         match = re.fullmatch(r'vork ([^ ]+) \(commit ([0-9a-f]{40}); API v2\)\s*', reported)
@@ -135,28 +142,15 @@ def main():
         if header[:2] != b'MZ' or header[pe:pe+6] != b'PE\0\0\x64\x86':
             p.error('expected an x86-64 PE engine')
     a.output.mkdir(parents=True, exist_ok=True)
-    os_name, cpu, tag = TARGETS[a.platform]
     try:
-        minimum = check_runtime_platform(runtime.values(), a.platform)
+        check_runtime_platform(runtime.values(), a.platform)
         if a.platform == 'darwin-arm64':
             verify_macos_manifest(tree)
     except (ValueError, OSError) as error:
         p.error(str(error))
-    if a.platform == 'darwin-arm64':
-        tag = f'macosx_{minimum[0]}_{minimum[1]}_arm64'
     with tempfile.TemporaryDirectory() as tmp:
         stage = Path(tmp)
-        native = stage / 'native'
-        native.mkdir()
-        # Materialize internal links with identical target bytes for npm and wheels.
-        for name, source in runtime.items():
-            dest = native / 'runtime' / name
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, dest)
-        native_meta = dict(name=NPM_NATIVE[a.platform], version=version, os=[os_name], cpu=[cpu], license='SEE LICENSE IN runtime/LICENSE', repository=REPOSITORY)
-        if a.platform == 'linux-x64':
-            native_meta['libc'] = ['glibc']
-        pack_platform(native, native_meta, a.output)
+        pack_platform(runtime, a.platform, version, stage, a.output, source_root=source_root)
         if a.native_npm_only:
             return
         main = stage / 'main'
@@ -169,22 +163,18 @@ def main():
             meta.pop(key, None)
         (main / 'README.md').write_text(f'# vork\n\n**vork is the {PITCH}.** Your agent writes a scene as code, renders it on your GPU, looks at the frame and fixes it. [vork.world]({HOMEPAGE}) · [GitHub]({SOURCE})\n\n' + 'Native renderer and TypeScript SDK. Install with `npm install @voyager-so/vork`, then run `npx vork init my-shot`. Follow init\'s printed next steps in my-shot. The default `std/final` first render is warmed by setup; use `--profile std/previs` for quicker previews. Run `npx vork setup` explicitly after upgrades or driver changes; setup can take minutes and prints progress. Import the SDK from `@voyager-so/vork`. Keep optional dependencies enabled; reinstall dependencies on each machine. Requires Node 22.18+ (older Node emits EBADENGINE warnings; upgrade, or run TypeScript source with node --experimental-strip-types scene.ts where supported), a supported GPU and its drivers; Linux/Windows video also needs ffmpeg. See https://github.com/voyager-so/vork for platform requirements and examples.\n')
         meta.update(description='Native vork renderer, TypeScript SDK and scene schema', version=version, bin={'vork': 'cli.cjs'}, files=['dist', 'cli.cjs', 'LICENSE', 'README.md', 'scene.schema.json'], optionalDependencies=dict.fromkeys(NPM_NATIVE.values(), version), repository=REPOSITORY, homepage=HOMEPAGE, keywords=KEYWORDS)
-        meta['vorkUpdate'] = update_advice(json.loads((ROOT / 'dist/release.json').read_text()))
+        meta['vorkUpdate'] = update_advice(json.loads((source_root / 'dist/release.json').read_text()))
         meta['exports']['./package.json'] = './package.json'
         (main / 'package.json').write_text(json.dumps(meta, indent=2) + '\n')
         subprocess.run([shutil.which('npm'), 'pack', '--ignore-scripts', '--pack-destination', str(a.output.resolve())], cwd=main, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         creator = stage / 'creator'
         creator.mkdir()
-        shutil.copy2(ROOT / 'packages/create-vork/cli.cjs', creator / 'cli.cjs')
-        shutil.copy2(ROOT / 'packages/create-vork/README.md', creator / 'README.md')
-        shutil.copy2(ROOT / 'LICENSE', creator / 'LICENSE')
+        shutil.copy2(source_root / 'packages/create-vork/cli.cjs', creator / 'cli.cjs')
+        shutil.copy2(source_root / 'packages/create-vork/README.md', creator / 'README.md')
+        shutil.copy2(source_root / 'LICENSE', creator / 'LICENSE')
         (creator / 'package.json').write_text(json.dumps(dict(name='create-vork', version=version, description='Create an offline vork rendering project', bin={'create-vork': 'cli.cjs'}, engines={'node': '>=22.18'}, license='SEE LICENSE IN LICENSE', dependencies={'@voyager-so/vork': version}, repository=REPOSITORY, homepage=HOMEPAGE, keywords=KEYWORDS), indent=2) + '\n')
         subprocess.run([shutil.which('npm'), 'pack', '--ignore-scripts', '--pack-destination', str(a.output.resolve())], cwd=creator, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if a.qualification_wheel:
-        module = 'vork_native_' + a.platform.replace('-', '_')
-        wheel(a.output, 'vork-native-' + a.platform, version, tag,
-          {f'{module}/__init__.py': b''} | {f'{module}/runtime/{n}': f for n, f in runtime.items()})
-    wheel(a.output, 'vork', version, 'any', sdk_wheel_members())
+    wheel(a.output, 'vork', version, 'any', sdk_wheel_members(source_root), source_root=source_root)
 
 
 if __name__ == '__main__':

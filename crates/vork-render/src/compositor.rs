@@ -36,11 +36,21 @@ pub(crate) struct Dependencies {
     pub motion: bool,
     pub aovs: bool,
     pub aov_output: bool,
+    pub light_groups: bool,
+    pub noisy_image: bool,
+    pub crypto: bool,
+    pub lighting_layers: bool,
+    pub variance: bool,
+    pub denoise_guides: bool,
+    pub extra_guides: bool,
     pub coverage: bool,
     pub catcher: bool,
     pub images: bool,
 }
 impl Dependencies {
+    pub fn path_passes(self) -> bool {
+        self.lighting_layers || self.variance || self.denoise_guides || self.extra_guides
+    }
     /// Clay keeps its centre-lighting policy. Four subpixel visibility rays
     /// are the minimum for the opt-in matte, independently of the light budget.
     pub fn visibility_samples(self, settings: &vork_scene::v2::Settings, samples: u32) -> u32 {
@@ -50,7 +60,7 @@ impl Dependencies {
     pub fn controls(self) -> bool {self.depth || self.ids || self.normals || self.motion}
     pub fn resources(self) -> Vec<&'static str> {
         let mut reads=Vec::new();
-        for (enabled,name) in [(self.beauty,"linear sample accumulation"),(self.depth,"resolved depth"),(self.ids,"resolved IDs"),(self.normals,"resolved normals"),(self.motion,"resolved motion"),(self.aovs,"AOV resolved"),(self.coverage,"raster coverage"),(self.catcher,"catcher radiance sums"),(self.images,"render images")] {
+        for (enabled,name) in [(self.beauty,"linear sample accumulation"),(self.depth,"resolved depth"),(self.ids,"resolved IDs"),(self.normals,"resolved normals"),(self.motion,"resolved motion"),(self.aovs,"AOV resolved"),(self.light_groups,"light groups"),(self.coverage,"raster coverage"),(self.catcher,"catcher radiance sums"),(self.images,"render images")] {
             if enabled {reads.push(name);}
         }
         reads
@@ -73,6 +83,10 @@ fn dependencies_from<'a>(
     let (last_reader, previous) = vork_scene::v2::trace_compositor(names, reads, |channel| {
         match channel {
             "color" => result.beauty = true,
+            "noisy_image" => {
+                result.beauty = true;
+                result.noisy_image = true;
+            }
             "depth" => result.depth = true,
             "object_index" => result.ids = true,
             "object_index_coverage" => result.coverage = true,
@@ -85,6 +99,7 @@ fn dependencies_from<'a>(
             "motion" => result.motion = true,
             "shadow_catcher" => result.catcher = true,
             c if c.starts_with("aov:") => result.aovs = true,
+            c if c.starts_with("lightgroup:") => result.light_groups = true,
             c if c.starts_with("image:") => result.images = true,
             _ => (),
         }
@@ -103,6 +118,16 @@ pub(crate) fn coverage_reads(programs: &std::collections::HashMap<String,Program
     channels
 }
 
+pub(crate) fn light_group_reads(programs: &std::collections::HashMap<String, Program>, names: &[CompositeEntry]) -> std::collections::BTreeSet<String> {
+    let mut groups = std::collections::BTreeSet::new();
+    vork_scene::v2::trace_compositor(names, |name| &programs[name].reads, |channel| {
+        if let Some(group) = channel.strip_prefix("lightgroup:") {
+            groups.insert(group.to_owned());
+        }
+    });
+    groups
+}
+
 pub(crate) fn image_reads(programs:&std::collections::HashMap<String,Program>, names:&[vork_scene::v2::CompositeEntry]) -> std::collections::BTreeSet<String> {
     vork_scene::v2::sampled_compositor_images(names, |name| &programs[name].reads)
 }
@@ -115,8 +140,8 @@ fn image_plan<'a>(
         let mut reads = if d.color { vork_scene::v2::sampled_compositor_images(names, proof) } else { Default::default() };
         // Transport can read off-subtree surfaces through seed publications.
         // Keep their bound captures whenever a view consumes scene radiance.
-        if d.beauty || d.controls() || d.coverage || d.aovs || d.catcher {
-            reads.extend(scene.image_reads(if d.beauty || d.aovs || d.catcher {None} else {root}));
+        if d.beauty || d.controls() || d.coverage || d.aovs || d.catcher || d.light_groups || d.noisy_image || d.path_passes() {
+            reads.extend(scene.image_reads(if d.beauty || d.aovs || d.catcher || d.light_groups || d.noisy_image || d.path_passes() {None} else {root}));
         }
         reads
     };
@@ -130,7 +155,7 @@ fn image_plan<'a>(
         d.images=input_reads.iter().any(|name|scene.images.get(name).is_some_and(|i|i.render.is_some()));
         needed.extend(input_reads);
         main.color |= d.color;main.beauty |= d.beauty;main.depth |= d.depth;main.ids |= d.ids;
-        main.normals |= d.normals;main.motion |= d.motion;main.aovs |= d.aovs;main.coverage |= d.coverage;main.catcher |= d.catcher;
+        main.normals |= d.normals;main.motion |= d.motion;main.aovs |= d.aovs;main.light_groups |= d.light_groups;main.noisy_image |= d.noisy_image;main.coverage |= d.coverage;main.catcher |= d.catcher;
     }
     let order:Vec<_>=scene.image_order(None)?.into_iter().filter(|name|needed.contains(name)).collect();
     main.images=!order.is_empty();
@@ -149,6 +174,7 @@ pub(crate) fn output_plan(r: &Renderer, scene: &Scene, base: &Path, options: &In
     let (output_dependencies, allocation_dependencies, image_order) =
         output_dependencies(scene, options, |name| &programs[name].reads)?;
     ensure!(!scene.render.settings.integrator.is_path() || !allocation_dependencies.coverage, "compositor coverage requires raster camera visibility; select std/final or std/previs");
+    ensure!(scene.render.settings.integrator.is_path() || !allocation_dependencies.light_groups, "light groups require std/path; the selected profile cannot attribute light to sources yet");
     Ok(OutputPlan { programs, output_dependencies, allocation_dependencies, image_order })
 }
 
@@ -164,6 +190,14 @@ fn output_dependencies<'a>(
     output_dependencies.motion |= readback.motion || readback.float.motion;
     output_dependencies.aov_output = readback.aovs && !scene.render.aovs.is_empty();
     output_dependencies.aovs |= output_dependencies.aov_output;
+    output_dependencies.light_groups |= readback.light_groups && !options.light_groups.is_empty();
+    output_dependencies.crypto |= readback.cryptomatte && !options.cryptomatte.is_empty();
+    output_dependencies.lighting_layers |= readback.path_passes.lighting;
+    output_dependencies.variance |= readback.path_passes.variance;
+    output_dependencies.denoise_guides |= readback.path_passes.denoise_guides;
+    output_dependencies.extra_guides |= readback.path_passes.extra_guides;
+    output_dependencies.noisy_image |= readback.float.noisy_image;
+    output_dependencies.beauty |= readback.float.noisy_image;
     output_dependencies.catcher |= readback.aovs && crate::catcher::has_catchers(scene);
     // Captures retain their own scene producers. File images need no scene passes.
     output_dependencies.images &= scene.images.values().any(|i|i.render.is_some());
@@ -211,6 +245,253 @@ pub(crate) fn channel_flags(s: &InstalledScene, names: &[vork_scene::v2::Composi
     (u32::from(reads.depth || reads.normals) * COMPOSITOR_SURFACE)
         | (u32::from(reads.ids) * COMPOSITOR_IDS)
         | (u32::from(reads.motion) * COMPOSITOR_MOTION)
+}
+
+struct BufferSlice {
+    buffer: wgpu::Buffer,
+    offset: u64,
+    size: u64,
+}
+
+/// Live GPU targets read by the main compositor (and shadow catchers) that must
+/// be preserved across the sequence denoiser's sliding window.
+pub(crate) struct SequenceTargets {
+    textures: Vec<wgpu::Texture>,
+    capture_ids: Vec<usize>,
+    buffers: Vec<BufferSlice>,
+}
+
+impl SequenceTargets {
+    pub(crate) fn new(
+        s: &InstalledScene,
+        deps: Dependencies,
+        targets: &crate::view::Targets,
+        post: &crate::passes::resolve::Resources,
+        size: [u32; 2],
+    ) -> Option<Self> {
+        let mut textures = Vec::new();
+        let mut capture_ids = Vec::new();
+        let mut buffers = Vec::new();
+
+        if deps.depth {
+            textures.push(targets.post_depth.texture().clone());
+        }
+        if deps.ids {
+            textures.push(targets.post_ids.texture().clone());
+        }
+        if deps.normals {
+            textures.push(targets.post_normals.texture().clone());
+        }
+        if deps.motion {
+            textures.push(targets.post_motion.texture().clone());
+        }
+        if deps.images {
+            let reads = image_reads(&s.compositor, &s.render.compositor);
+            for (id, entry) in s.graph.views.entries.iter().enumerate() {
+                if let crate::views::ViewKind::Image { name, render } = &entry.kind
+                    && reads.contains(name)
+                {
+                    textures.push(render.texture().clone());
+                    capture_ids.push(id);
+                }
+            }
+        }
+        if deps.aovs {
+            buffers.push(BufferSlice {
+                buffer: targets.aov_values.clone(),
+                offset: 0,
+                size: targets.aov_values.size(),
+            });
+        }
+        if deps.catcher || (s.has_catchers && deps.beauty) {
+            buffers.push(BufferSlice {
+                buffer: targets.catcher.clone(),
+                offset: 0,
+                size: targets.catcher.size(),
+            });
+        }
+        if deps.noisy_image
+            && let Some(noisy) = &post.noisy_accumulation
+        {
+            buffers.push(BufferSlice {
+                buffer: noisy.clone(),
+                offset: 0,
+                size: noisy.size(),
+            });
+        }
+        if deps.light_groups
+            && let Some(base) = post.planes.light_group_base
+            && post.planes.light_group_count > 0
+        {
+            let pixels = u64::from(size[0]) * u64::from(size[1]);
+            buffers.push(BufferSlice {
+                buffer: post.pixels.clone(),
+                offset: u64::from(base) * pixels * 4,
+                size: u64::from(post.planes.light_group_count) * 3 * pixels * 4,
+            });
+        }
+        if deps.coverage
+            && let Some(coverage) = &targets.coverage
+        {
+            use vork_slang::registry::{COV_HEADER_SCALE, COV_PAIR_WORDS, COV_RANKS};
+            let pixels = u64::from(size[0]) * u64::from(size[1]);
+            buffers.push(BufferSlice {
+                buffer: coverage.buffer.clone(),
+                offset: u64::from(coverage.header + COV_HEADER_SCALE as u32) * 4,
+                size: 4,
+            });
+            if let Some(ranks) = coverage.ranks {
+                buffers.push(BufferSlice {
+                    buffer: coverage.buffer.clone(),
+                    offset: u64::from(ranks) * 4,
+                    size: pixels * (COV_RANKS * COV_PAIR_WORDS) as u64 * 4,
+                });
+            }
+            for &mask_base in coverage.masks.values() {
+                buffers.push(BufferSlice {
+                    buffer: coverage.buffer.clone(),
+                    offset: u64::from(mask_base) * 4,
+                    size: pixels * 4,
+                });
+            }
+        }
+
+        if textures.is_empty() && buffers.is_empty() {
+            None
+        } else {
+            Some(Self {
+                textures,
+                capture_ids,
+                buffers,
+            })
+        }
+    }
+}
+
+/// GPU snapshot of one pending frame's compositor targets for sequence denoising.
+pub(crate) struct SequenceSnapshot {
+    textures: Vec<wgpu::Texture>,
+    buffers: Vec<wgpu::Buffer>,
+}
+
+impl SequenceSnapshot {
+    fn matches(&self, targets: &SequenceTargets) -> bool {
+        self.textures.len() == targets.textures.len()
+            && self.buffers.len() == targets.buffers.len()
+            && self
+                .textures
+                .iter()
+                .zip(&targets.textures)
+                .all(|(saved, live)| {
+                    saved.width() == live.width()
+                        && saved.height() == live.height()
+                        && saved.format() == live.format()
+                })
+            && self
+                .buffers
+                .iter()
+                .zip(&targets.buffers)
+                .all(|(saved, live)| saved.size() == live.size)
+    }
+
+    pub(crate) fn capture(
+        r: &Renderer,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &SequenceTargets,
+        pool: &mut Vec<Self>,
+    ) -> Self {
+        let snapshot = if let Some(index) = pool.iter().position(|entry| entry.matches(targets)) {
+            pool.swap_remove(index)
+        } else {
+            let textures = targets
+                .textures
+                .iter()
+                .map(|live| {
+                    crate::gpu_memory::texture(
+                        &r.device,
+                        &wgpu::TextureDescriptor {
+                            label: Some("sequence compositor target snapshot"),
+                            size: wgpu::Extent3d {
+                                width: live.width(),
+                                height: live.height(),
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: live.format(),
+                            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        },
+                    )
+                })
+                .collect();
+            let buffers = targets
+                .buffers
+                .iter()
+                .map(|live| {
+                    crate::gpu_memory::buffer(
+                        &r.device,
+                        &wgpu::BufferDescriptor {
+                            label: Some("sequence compositor buffer snapshot"),
+                            size: live.size,
+                            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        },
+                    )
+                })
+                .collect();
+            Self { textures, buffers }
+        };
+        for (live, saved) in targets.textures.iter().zip(&snapshot.textures) {
+            encoder.copy_texture_to_texture(
+                live.as_image_copy(),
+                saved.as_image_copy(),
+                wgpu::Extent3d {
+                    width: saved.width(),
+                    height: saved.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        for (live, saved) in targets.buffers.iter().zip(&snapshot.buffers) {
+            encoder.copy_buffer_to_buffer(&live.buffer, live.offset, saved, 0, live.size);
+        }
+        snapshot
+    }
+
+    pub(crate) fn restore(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &SequenceTargets,
+        s: &InstalledScene,
+    ) -> Result<()> {
+        ensure!(
+            self.matches(targets),
+            "sequence compositor snapshot does not match live targets"
+        );
+        for (live, saved) in targets.textures.iter().zip(&self.textures) {
+            encoder.copy_texture_to_texture(
+                saved.as_image_copy(),
+                live.as_image_copy(),
+                wgpu::Extent3d {
+                    width: saved.width(),
+                    height: saved.height(),
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        for (live, saved) in targets.buffers.iter().zip(&self.buffers) {
+            encoder.copy_buffer_to_buffer(saved, 0, &live.buffer, live.offset, live.size);
+        }
+        if !targets.capture_ids.is_empty() {
+            let mut image_changes = s.transients.submit.lock().unwrap();
+            for &id in &targets.capture_ids {
+                image_changes.changed(crate::values::ChangeKey::Capture(id), &[]);
+            }
+        }
+        Ok(())
+    }
 }
 /// A graph's entries as (authored path, material) instances.
 fn instances<'a>(instances: &mut Vec<(String, &'a String)>, path: String, chain: &'a [vork_scene::v2::CompositeEntry]) {
@@ -311,21 +592,7 @@ fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, pa
         .materials
         .get(name)
         .context("unknown compositor material")?;
-    let (source, origin) = if let Some(source) = vork_slang::module_source(&material.program) {
-        (
-            source.to_owned(),
-            PathBuf::from(format!("{}.slang", material.program)),
-        )
-    } else {
-        programs::program_source(
-            base,
-            &material.program,
-            scene
-                .programs
-                .get(&material.program)
-                .context("unknown compositor program")?,
-        )?
-    };
+    let (source, origin, _) = programs::resolve_program_source(scene, base, &material.program, "compositor")?;
     let mut inputs = std::collections::BTreeMap::new();
     inputs.extend(
         material
@@ -335,9 +602,7 @@ fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, pa
             .collect::<Result<std::collections::BTreeMap<_, _>>>()?,
     );
     let abi = programs::abi();
-    let mut hash = blake3::Hasher::new();
     // Explicit beauty bindings have their own slot; zero is implicit previous.
-    hash.update(b"composite-graph-4");
     // Compilation needs slot aliases, not the names bound to those slots.
     // Rebinding the same program to another graph image reuses its code.
     let mut resources = std::collections::BTreeMap::new();
@@ -347,20 +612,22 @@ fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, pa
         let identity = match serde_json::from_value::<Input>(value.clone())? {
             Input::Texture(v) => format!("image:{}", v.image),
             Input::Step(v) => format!("step:{}", v.step),
-            Input::Aov(v) => v.image_key(),
+            Input::Aov(v) => anyhow::bail!("{path}: input {name}: {{\"aov\": {:?}}} was retired in compositor programs; use {{\"channel\": \"aov:{}\"}}", v.aov, v.aov),
             Input::Coverage(v) => v.image_key(),
-            Input::Channel(v) => v.channel.token().to_owned(),
+            Input::Channel(v) => v.image_key(),
             _ => anyhow::bail!("{path}: input {name} must bind an image"),
         };
         let next = resources.len() as u32 + 1;
         let slot = *resources.entry(identity).or_insert(next);
         aliases.insert(name, slot);
     }
-    hash.update(&serde_json::to_vec(&aliases)?);
-    hash.update(abi.cache_identity()?.as_bytes());
-    hash.update(source.as_bytes());
-    hash.update(origin.to_string_lossy().as_bytes());
-    let key = hash.finalize();
+    let key = programs::stage_key(
+        b"composite-graph-4",
+        &serde_json::to_vec(&aliases)?,
+        &abi,
+        &source,
+        &origin,
+    )?;
     let tag = key.to_hex();
     let compiler = Compiler::discover();
     let install_identity = programs::program_identity(store, &compiler, &abi, &source, &origin)
@@ -387,10 +654,10 @@ fn reflect(store: &disk_cache::Store, scene: &Scene, base: &Path, name: &str, pa
         let channel = match serde_json::from_value::<vork_scene::v2::Input>(value.clone()) {
             Ok(vork_scene::v2::Input::Texture(t)) if scene.images.contains_key(&t.image) => format!("image:{}", t.image),
             Ok(vork_scene::v2::Input::Step(n)) => format!("step:{}", n.step),
-            Ok(vork_scene::v2::Input::Channel(c)) => c.channel.token().to_owned(),
-            Ok(vork_scene::v2::Input::Aov(a)) if scene.render.aovs.iter().any(|d| d.name == a.aov) => a.image_key(),
+            Ok(vork_scene::v2::Input::Channel(c)) => c.image_key(),
+            Ok(vork_scene::v2::Input::Aov(a)) => anyhow::bail!("compositor input {name}: {{\"aov\": {:?}}} was retired in compositor programs; use {{\"channel\": \"aov:{}\"}}", a.aov, a.aov),
             Ok(vork_scene::v2::Input::Coverage(c)) => c.image_key(),
-            _ => anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"image\": images name}}, {{\"channel\": ...}}, {{\"aov\": render.aovs name}}; got {value}"),
+            _ => anyhow::bail!("compositor input {name}: expected {{\"step\": earlier name}}, {{\"image\": images name}}, {{\"channel\": ...}} or {{\"coverage\": ...}}; got {value}"),
         };
         let channel = channel.as_str();
         let slot = if let Some(index) = channels.iter().position(|c| c == channel) {
@@ -444,12 +711,17 @@ pub(crate) fn resolve_media_reads(scene: &mut Scene, base: &Path) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     s: &InstalledScene,
     r: &Renderer,
     uniform: &wgpu::Buffer,
     targets: &crate::view::Targets,
+    pixels: &wgpu::Buffer,
+    light_group_base: Option<u32>,
+    light_groups: &[String],
     source: &wgpu::Buffer,
+    noisy_source: &wgpu::Buffer,
     names: &[vork_scene::v2::CompositeEntry],
     inputs: &FrameInputs,
     size: [u32; 2],
@@ -483,7 +755,7 @@ pub(crate) fn record(
         slots.insert((last_reader, index), image.clone());
         images::Storage::Bound(image)
     };
-    let (finished, images) = record_images(images::Sources::World(s, targets), &s.compositor, r, uniform, &images::Storage::Bound(source), names,
+    let (finished, images) = record_images(images::Sources::World(s, targets, pixels, light_group_base, light_groups, noisy_source), &s.compositor, r, uniform, &images::Storage::Bound(source), names,
         &inputs.buffers, size, accumulated, working_image)?;
     let images::Storage::Bound(source) = finished else { unreachable!("world storage") };
     dispatches.extend(images.iter().map(|pass| pass.bind(&r.device, &[])));

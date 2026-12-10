@@ -38,10 +38,13 @@ bool thickness_active(Closure c) {
     return c.subsurface_weight>0. && !c.geometry_thin_walled && c.base_metalness<1. && c.transmission_weight<1. && any(c.subsurface_radius*c.subsurface_radius_scale>float3(0.));
 }
 // Diffuse throughput shared by raster light integration and path next events.
-float3 subsurface_transmission(Closure c,float3 normal,float3 view,float3 incident,float thickness) {
+float3 subsurface_transmission(Closure c,float3 normal,float3 view,float3 incident,float thickness,float ior) {
     let ni=max(-dot(normal,incident),0.);let nv=max(dot(normal,view),0.);
-    let entry=1.-fresnel(ni,dielectric_ior(c));let exit=1.-fresnel(nv,dielectric_ior(c));
+    let entry=1.-fresnel(ni,ior);let exit=1.-fresnel(nv,ior);
     return subsurface_slab(c,thickness).transmission*(entry*exit*c.base_weight*c.subsurface_weight*(1.-c.base_metalness)*(1.-c.transmission_weight));
+}
+float3 subsurface_transmission(Closure c,float3 normal,float3 view,float3 incident,float thickness) {
+    return subsurface_transmission(c,normal,view,incident,thickness,dielectric_ior(c));
 }
 // Query only outward crossings of the receiver's own mesh. Do not let another
 // object become its thickness, or invent an exit for an open mesh. World rays

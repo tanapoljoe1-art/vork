@@ -142,12 +142,6 @@ fn upgrade_command(exe: Option<&Path>) -> &'static str {
                     "npm install @voyager-so/vork@latest"
                 };
             }
-            if ancestor
-                .file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("vork_native_"))
-            {
-                return "python -m pip install --upgrade vork";
-            }
         }
     }
     #[cfg(windows)]
@@ -537,17 +531,25 @@ mod tests {
     }
     #[test]
     fn development_builds_follow_semver_precedence() {
-        for (version, shows_notice) in [("0.7.0", false), ("0.8.0", true), ("0.8.1", true)] {
+        for (installed, latest, shows_notice) in [
+            ("0.8.0-dev", "0.7.0", false),
+            ("0.8.0-dev", "0.8.0", true),
+            ("0.8.0-dev", "0.8.1", true),
+            ("0.9.2-dev", "0.9.1", false),
+            ("0.9.2-dev", "0.9.2", true),
+            ("0.9.2-dev", "0.10.0", true),
+        ] {
             let cache = Cache {
                 checked: REFRESH_SECONDS,
                 release: Some(Release {
-                    version: version.into(),
+                    version: latest.into(),
                     advice: Advice::default(),
                 }),
             };
             assert_eq!(
-                notice(&cache, "0.8.0-dev", "upgrade").is_some(),
-                shows_notice
+                notice(&cache, installed, "upgrade").is_some(),
+                shows_notice,
+                "installed={installed}, latest={latest}"
             );
         }
     }
@@ -646,12 +648,6 @@ mod tests {
                 "/prefix/lib/node_modules/@voyager-so/vork-linux-x64/runtime/vork"
             ))),
             "npm install -g @voyager-so/vork@latest"
-        );
-        assert_eq!(
-            upgrade_command(Some(Path::new(
-                "/venv/site-packages/vork_native_linux_x64/runtime/vork"
-            ))),
-            "python -m pip install --upgrade vork"
         );
         for directory in ["npm", "nodejs"] {
             let exe = PathBuf::from(format!(

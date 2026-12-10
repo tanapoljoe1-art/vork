@@ -1029,14 +1029,20 @@ impl MeshColumns for MeshWriter<'_> {
         semantic: &'static str,
         values: impl Iterator<Item = T>,
     ) -> Result<()> {
-        use serde::{Serialize, Serializer};
+        use serde::{Serialize, Serializer, ser::SerializeSeq};
         let key = format!("{}_{semantic}", self.name);
         if semantic != "indices" {
             self.attributes[semantic] = json!(key);
         }
         key.serialize(&mut serde_json::Serializer::new(&mut self.bytes))?;
         self.bytes.extend_from_slice(br#":{"data":"#);
-        serde_json::Serializer::new(&mut self.bytes).collect_seq(values)?;
+        let mut serializer = serde_json::Serializer::new(&mut self.bytes);
+        let mut seq = serializer.serialize_seq(None)?;
+        for value in values {
+            ensure!(value.valid(), "terrain {semantic}: invalid scalar");
+            seq.serialize_element(&value)?;
+        }
+        seq.end()?;
         self.bytes.extend_from_slice(br#","type":"#);
         T::KIND.serialize(&mut serde_json::Serializer::new(&mut self.bytes))?;
         self.bytes.extend_from_slice(b"},");
@@ -1046,11 +1052,15 @@ impl MeshColumns for MeshWriter<'_> {
 
 trait MeshRow: serde::Serialize {
     const KIND: BufferType;
+    fn valid(&self) -> bool;
     fn append(self, words: &mut Vec<u32>) -> Result<()>;
 }
 
 impl MeshRow for f32 {
     const KIND: BufferType = BufferType::F32;
+    fn valid(&self) -> bool {
+        self.is_finite()
+    }
     fn append(self, words: &mut Vec<u32>) -> Result<()> {
         words.push(self.to_bits());
         Ok(())
@@ -1059,6 +1069,9 @@ impl MeshRow for f32 {
 
 impl MeshRow for [f32; 3] {
     const KIND: BufferType = BufferType::Vec3;
+    fn valid(&self) -> bool {
+        self.iter().all(|value| value.is_finite())
+    }
     fn append(self, words: &mut Vec<u32>) -> Result<()> {
         words.extend(self.map(f32::to_bits));
         Ok(())
@@ -1067,6 +1080,9 @@ impl MeshRow for [f32; 3] {
 
 impl MeshRow for [f64; 3] {
     const KIND: BufferType = BufferType::Vec3;
+    fn valid(&self) -> bool {
+        self.iter().all(|&value| (value as f32).is_finite())
+    }
     fn append(self, words: &mut Vec<u32>) -> Result<()> {
         self.map(|value| value as f32).append(words)
     }
@@ -1074,6 +1090,9 @@ impl MeshRow for [f64; 3] {
 
 impl MeshRow for usize {
     const KIND: BufferType = BufferType::U32;
+    fn valid(&self) -> bool {
+        u32::try_from(*self).is_ok()
+    }
     fn append(self, words: &mut Vec<u32>) -> Result<()> {
         words.push(u32::try_from(self)?);
         Ok(())
@@ -1085,10 +1104,9 @@ impl MeshColumns for PackedMesh {
         let count = if semantic == "indices" { self.index_count } else { values.size_hint().0 };
         let mut words = Vec::with_capacity(count * T::KIND.width());
         for value in values {
+            ensure!(value.valid(), "terrain {semantic}: invalid scalar");
             value.append(&mut words)?;
         }
-        ensure!(!T::KIND.is_float() || words.iter().all(|&word| f32::from_bits(word).is_finite()),
-            "terrain {semantic}: invalid scalar");
         self.columns.push((semantic, T::KIND, words));
         Ok(())
     }
@@ -1108,6 +1126,59 @@ mod tests {
         assert!(terrain(MAX_EROSION_STEPS).is_ok());
         let error = terrain(MAX_EROSION_STEPS + 1).err().expect("excessive steps accepted");
         assert!(error.to_string().contains("erode.steps"));
+    }
+
+    #[test]
+    fn terrain_rejects_non_finite_f32_scalars_without_cliffs() {
+        for (options, expected_column) in [
+            (
+                json!({"name": "h", "height": [[0, 1e308], [1, 2]], "spacing": 1,
+                    "erode": {"steps": 1, "rain": 1}}),
+                "_TALUS",
+            ),
+            (
+                json!({"name": "h", "height": [[0, 1], [1, 2]], "spacing": 1,
+                    "noise": {"amplitude": 1e308, "wavelength": 1}}),
+                "POSITION",
+            ),
+            (
+                json!({"name": "h", "height": [[0, 1e100], [1, 2]], "spacing": 1}),
+                "POSITION",
+            ),
+            (
+                json!({"name": "h", "height": [[0, 1], [1, 2]], "spacing": 1,
+                    "strata": {"beds": [{"thickness": 1, "erodibility": 1}], "datum": 1e100}}),
+                "_BED",
+            ),
+            (
+                json!({"name": "h", "height": [[0, 10], [10, 20]], "spacing": 1e-308}),
+                "NORMAL",
+            ),
+            (
+                json!({"name": "h", "height": [[0, 1, 0], [0, 1, 0]], "spacing": 1e-40}),
+                "_CURVATURE",
+            ),
+        ] {
+            let expected = format!("terrain {expected_column}: invalid scalar");
+            let argument = options.to_string();
+            let direct = evaluate(&argument).expect_err(&argument);
+            assert_eq!(direct.to_string(), expected, "{argument}");
+            let packed_error = packed(Terrain::parse(&argument).unwrap(), erode_on_cpu)
+                .err()
+                .expect(&argument);
+            assert_eq!(packed_error.to_string(), expected, "{argument}");
+
+            let mut definition = options.as_object().unwrap().clone();
+            definition.remove("name");
+            definition.insert("geo".into(), json!("terrain"));
+            let mut scene = json!({"version": 2, "geometry": {"h": definition}});
+            let expand_error = crate::expand_scene(&mut scene, std::path::Path::new("."))
+                .expect_err(&argument);
+            assert!(
+                format!("{expand_error:#}").contains(&expected),
+                "{argument}: {expand_error:#}"
+            );
+        }
     }
 
     #[test]

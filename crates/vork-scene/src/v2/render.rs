@@ -90,6 +90,9 @@ pub struct Render {
     pub motion_blur: Option<MotionBlur>,
     #[schemars(extend("x-source" = "vork (Blender RenderSettings.film_transparent plus a constant RGB)", "x-help-path" = "render.background", "x-help" = "environment|transparent|RGB|CSS colour; RGB and transparent apply to camera escapes and opacity passthrough; path glass transmission sees the World; a 2D canvas takes transparent or a CSS colour"))]
     pub background: Background,
+    /// Cryptomatte rank count per pixel for `crypto_object`, `crypto_material` and `crypto_asset` on `std/path`.
+    #[schemars(extend("x-source" = "Blender 5.2.1 ViewLayer.pass_cryptomatte_depth", "x-help-path" = "render.cryptomatte_levels", "x-help" = "even integer 2..=16; Cryptomatte rank count per pixel (default 6, three RGBA EXR layers per matte type)"))]
+    pub cryptomatte_levels: u32,
     /// The image graph this render runs, resolved from its composition (`Scene::main_render`,
     /// `Image::resolved_render`). Authored as `composition.compositor`; empty in a decoded scene.
     #[serde(skip)]
@@ -122,6 +125,7 @@ impl Default for Render {
             duration: constants::DURATION_SECONDS.parse().expect("default duration"),
             motion_blur: None,
             background: Background::Mode(BackgroundMode::Environment),
+            cryptomatte_levels: constants::CRYPTOMATTE_LEVELS,
             compositor: Vec::new(),
             settings: Settings::default(),
             dither: true,
@@ -472,6 +476,13 @@ impl Integrator {
             None
         }
     }
+    pub fn path_mut(&mut self) -> Option<&mut PathIntegrator> {
+        if let Self::Path(p) = self {
+            Some(p)
+        } else {
+            None
+        }
+    }
     pub fn raster(&self) -> Option<&RasterIntegrator> {
         if let Self::Raster(r) = self {
             Some(r)
@@ -614,10 +625,15 @@ impl MotionBlurPosition {
 }
 
 /// OIDN uses high quality, prefiltered albedo and shading-normal guides.
+/// `sequence` enables cross-frame temporal filtering across neighbouring frames
+/// after per-frame OIDN on multi-frame renders.
 #[cfg_attr(any(test, feature="test-support"), derive(Deserialize))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Denoiser {}
+#[serde(default, deny_unknown_fields)]
+pub struct Denoiser {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sequence: bool,
+}
 
 #[cfg(test)]
 mod compositor_tests {

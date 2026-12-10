@@ -116,24 +116,25 @@ fn result_to_destination(target: crate::output_device::Target) -> String {
                 REC2020.replace("PEAK", &wgsl(target.peak)), peak = wgsl(target.peak),
                 floor = wgsl(crate::output_device::hlg_floor(target.peak)), exponent = wgsl((1. - gamma) / gamma))
         }
-        v2::OutputDisplay::Srgb => "let c=result.rgb/100.;
+        v2::OutputDisplay::Srgb => format!(
+            "let c=result.rgb/100.;
     let linear=vec3(dot(c,vec3(3.24096994,-1.53738318,-.49861076)),dot(c,vec3(-.96924364,1.8759675,.04155506)),dot(c,vec3(.05563008,-.20397696,1.05697151)));
-    let encoded=select(select(12.92*linear,1.055*pow(max(linear,vec3(0.)),vec3(1./2.4))-.055,linear>vec3(.0031308)),result.rgb,result.w>0.);".to_owned(),
+    let encoded=select({},result.rgb,result.w>0.);",
+            v2::ColorConversion::wgsl_encode_srgb("linear")
+        ),
         // Display P3: P3 primaries at D65 with the sRGB transfer.
-        v2::OutputDisplay::DisplayP3 => "let c=result.rgb/100.;
+        v2::OutputDisplay::DisplayP3 => format!(
+            "let c=result.rgb/100.;
     let linear=vec3(dot(c,vec3(2.49349691,-.93138362,-.40271078)),dot(c,vec3(-.82948897,1.76266406,.02362469)),dot(c,vec3(.03584583,-.07617239,.95688452)));
-    let encoded=select(select(12.92*linear,1.055*pow(max(linear,vec3(0.)),vec3(1./2.4))-.055,linear>vec3(.0031308)),result.rgb,result.w>0.);".to_owned(),
+    let encoded=select({},result.rgb,result.w>0.);",
+            v2::ColorConversion::wgsl_encode_srgb("linear")
+        ),
     }
 }
 
 /// The cache identity of a view program's compiled form.
 pub(crate) fn program_key(abi: &vork_slang::Abi, source: &str, origin: &Path) -> Result<blake3::Hash> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"view-stage-context-v4");
-    hash.update(abi.cache_identity()?.as_bytes());
-    hash.update(source.as_bytes());
-    hash.update(origin.to_string_lossy().as_bytes());
-    Ok(hash.finalize())
+    programs::stage_key(b"view-stage-context-v4", &[], abi, source, origin)
 }
 
 /// `target` is the display this stage encodes for: the render call's `output.display` and its luminances at
@@ -157,14 +158,8 @@ pub(crate) fn prepare(
 pub(crate) const DISCRETE_INPUTS: bool = true;
 
 pub(crate) fn source(scene: &v2::Scene, base: &Path, program: &str) -> Result<(String, PathBuf)> {
-    match vork_scene::libraries::module(program) {
-        Some(module) => Ok((module.source.to_owned(), PathBuf::from(format!("{program}.slang")))),
-        None => programs::program_source(
-            base,
-            program,
-            scene.programs.get(program).with_context(|| format!("composition.view: unknown program {program}"))?,
-        ),
-    }
+    let (source, origin, _) = programs::resolve_program_source(scene, base, program, "composition.view")?;
+    Ok((source, origin))
 }
 
 /// Resolve bundled data before opening companion files or decoding pixels. With
@@ -778,7 +773,8 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
 }}
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) gid:vec3<u32>) {{
     let temporal=display_frame.words[{temporal}];
-    if(temporal.x+1.<min(temporal.y,temporal.z)) {{return;}}
+    let batch_samples=max(display_frame.words[{composite_optics}].y,1.);
+    if(temporal.x+batch_samples<min(temporal.y,temporal.z)) {{return;}}
     let flags=u32(display_frame.words[{projection}].w);
     if((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE))==0u) {{return;}}
     let settings=display_frame.words[{display}];let size=vec2<u32>(settings.yz);
@@ -799,6 +795,7 @@ fn encode_view(result:vec4<f32>,pixel:vec2<u32>,depth:f32,dither:f32)->vec3<f32>
             frame_words = std::mem::size_of::<Uniform>() / 16,
             projection = std::mem::offset_of!(Uniform, projection) / 16,
             temporal = std::mem::offset_of!(Uniform, temporal) / 16,
+            composite_optics = std::mem::offset_of!(Uniform, composite_optics) / 16,
             display = std::mem::offset_of!(Uniform, display) / 16,
             word = vork_slang::MATERIAL_WORD,
             sample = vork_slang::SAMPLE_IMAGE,

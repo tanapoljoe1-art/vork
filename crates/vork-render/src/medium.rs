@@ -99,18 +99,13 @@ pub(crate) fn install(
 /// A medium program's compiled module (cached by source).
 pub(crate) fn compiled(r: &Renderer, source: &str, origin: &Path) -> Result<MediumProgram> {
     let abi = programs::abi();
-    let mut hash = blake3::Hasher::new();
-    hash.update(abi.cache_identity()?.as_bytes());
-    hash.update(b"native-medium-7");
-    hash.update(source.as_bytes());
-    hash.update(origin.to_string_lossy().as_bytes());
-    let key = hash.finalize();
+    let key = programs::stage_key(b"native-medium-7", &[], &abi, source, origin)?;
     let tag = key.to_hex();
     programs::cached(
         r,
         key,
         &Compiler::discover(),
-        &abi, &source, &origin,
+        &abi, source, origin,
         |compiler| compiler.compile_medium(&abi, source, origin, &tag[..12]),
     )
 }
@@ -132,17 +127,9 @@ pub(crate) fn compile(
         let source = include_str!("../shaders/openpbr_medium.slang").replace(
             r#"#include "vork_spectral_basis.slang""#, include_str!("../shaders/vork_spectral_basis.slang"));
         (source, PathBuf::from("openpbr_medium.slang"))
-    } else if let Some(source) = vork_slang::module_source(&material.program) {
-        (
-            source.to_owned(),
-            PathBuf::from(format!("{}.slang", material.program)),
-        )
     } else {
-        let program = scene
-            .programs
-            .get(&material.program)
-            .with_context(|| format!("unknown medium program {}", material.program))?;
-        programs::program_source(base, &material.program, program)?
+        let (source, origin, _) = programs::resolve_program_source(scene, base, &material.program, "medium")?;
+        (source, origin)
     };
     let abi = programs::abi();
     let mut program = compiled(r, &source, &origin)?;
@@ -366,7 +353,8 @@ pub(crate) fn test_pipeline_defines(r: &Renderer, source: &str, native: &Native,
     for path in &include {args.extend(["-I",path]);}
     let code = Compiler::discover().compile_modules(&modules, "medium_test", &[("numerical_test","compute")], &args)?;
     let msl = metal.then(|| std::str::from_utf8(&code)).transpose()?;
-    let shader = crate::native::module(&r.device, "native medium numerical test", (!metal).then_some(code.as_slice()), msl, threads);
+    let math_mode = wgpu::ShaderMathMode::from_safe(vork_slang::metal_source::requests_safe_math(&args));
+    let shader = crate::native::module(&r.device, "native medium numerical test", (!metal).then_some(code.as_slice()), msl, threads, math_mode);
     let bind = r.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {label: None, entries});
     let layout = r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {label: None, bind_group_layouts: &[Some(&bind)], immediate_size: 0});
     let pipeline = r.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label: None, layout: Some(&layout), module: &shader, entry_point: Some("numerical_test"), compilation_options: Default::default(), cache: None});

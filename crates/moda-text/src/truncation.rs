@@ -1,6 +1,5 @@
-//! E6.3 text truncation, like Figma's "Truncate text": when a text box's
-//! content overflows, the lines that don't fit are hidden and the last shown
-//! line ends in an ellipsis. Mirrored by `utils/richtext/truncation.ts`.
+//! Text truncation: when a text box's content overflows, the lines that don't
+//! fit are hidden and the last shown line ends in an ellipsis.
 //!
 //! A line is shown while it is within `max_lines` (Figma's Max lines) and its
 //! bottom fits the box height (`max_height`, `None` for no height limit). The

@@ -127,13 +127,6 @@ pub fn filter_composite_fixed_blend(
     Some(blend)
 }
 
-/// [`composite_blend_split`] of the node `id`, on a target that may be `transparent`: `None` too when its
-/// composite blends with a fixed-function state ([`filter_composite_fixed_blend`]).
-pub fn composite_blend_split_in(scene: &Scene, id: &str, transparent: bool) -> Option<u32> {
-    let node = scene.effective_node(id)?;
-    composite_split_for_node(scene, node, transparent)
-}
-
 fn composite_split_for_node(scene: &Scene, node: &RawNode, transparent: bool) -> Option<u32> {
     let id = node.id();
     let split = composite_blend_split(node)?;
@@ -406,7 +399,7 @@ pub(crate) fn isolation_rect(bounds: Option<Rect>, region_canvas: [f64; 4], widt
 // Exec
 // ---------------------------------------------------------------------------
 
-/// Engine-owned (hand-authored) WGSL: no TS renderer counterpart to extract from.
+/// Hand-authored WGSL for backdrop blend compositing.
 pub(super) const BLEND_WGSL: &str = r#"
 struct BlendUniforms {
   // Region origin in target px, blend mode, the source's opacity (a paint-stack group's; 1 otherwise).

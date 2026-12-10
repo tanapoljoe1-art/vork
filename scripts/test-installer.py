@@ -120,7 +120,7 @@ class InstallerTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def fixture(self, member='vork', binary=b'#!/bin/sh\necho fixture "$@"\n', *, extra=None, notice=b'notices'):
+    def fixture(self, member='vork', binary=b'#!/bin/sh\necho fixture "$@"\n', *, extra=None, notice=b'notices', symlinks=()):
         with tarfile.open(self.archive, 'w:gz') as tar:
             for name, data, mode in [(member, binary, 0o755),
                                      ('examples/scene.json', b'{}', 0o644), # export-example-generated: synthetic tar member
@@ -132,6 +132,11 @@ class InstallerTests(unittest.TestCase):
                                      ('NOTICE', notice, 0o644)]:
                 info = tarfile.TarInfo(name); info.size = len(data); info.mode = mode
                 tar.addfile(info, io.BytesIO(data))
+            for link_name, link_target in symlinks:
+                info = tarfile.TarInfo(link_name)
+                info.type = tarfile.SYMTYPE
+                info.linkname = link_target
+                tar.addfile(info)
             if extra:
                 data = b'old'
                 info = tarfile.TarInfo(extra)
@@ -460,7 +465,8 @@ exec "{shutil.which('mv')}" "$@"
     def test_fresh_install_and_two_upgrades(self):
         prefix = self.root / 'prefix'
         prefix.mkdir()
-        self.fixture(extra='dropped-by-new-release')
+        self.fixture(extra='dropped-by-new-release',
+                     symlinks=[('oidn/lib/liboidn.so', 'model')])
         self.assertEqual(self.run_installer().returncode, 0)
         stale = prefix / 'lib/vork/dropped-by-new-release'
         self.assertTrue(stale.exists())
@@ -469,11 +475,15 @@ exec "{shutil.which('mv')}" "$@"
                 self.archive = self.archive.with_name(self.archive.name.replace(
                     '-' + self.env['VERSION'] + '-', '-' + version + '-'))
                 self.env['VERSION'] = version
-                self.fixture(notice=version.encode())
+                self.fixture(notice=version.encode(),
+                             symlinks=[('oidn/lib/liboidn.so', 'model')])
                 result = self.run_installer()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertFalse(stale.exists())
                 self.assertEqual((prefix / 'lib/vork/NOTICE').read_text(), version)
+                self.assertEqual(list((prefix / 'lib').rglob('NOTICE')), [prefix / 'lib/vork/NOTICE'])
+                self.assertEqual([p.name for p in (prefix / 'lib').iterdir()], ['vork'])
+                self.assertNotIn('Previous vork installation kept at', result.stdout)
                 self.assertTrue((prefix / 'bin/vork').resolve().is_file())
 
     def test_upgrade_keeps_files_added_to_the_installed_tree(self):
@@ -486,15 +496,314 @@ exec "{shutil.which('mv')}" "$@"
         component_file = runtime / 'usd/test/my layer.usda'
         component_file.parent.mkdir(parents=True)
         component_file.write_text('my layer')
-        for release in (b'next', b'latest'):
+        for index, release in enumerate((b'next', b'latest')):
             self.fixture(notice=release)
             result = self.run_installer()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((runtime / 'NOTICE').read_bytes(), release)
-            self.assertIn('Previous vork installation kept at', result.stdout)
-        saved = list(library.glob('.vork-saved.*/.vork-previous/vork/my scene.vork'))
-        self.assertEqual([p.read_text() for p in saved], ['my scene'])
-        self.assertEqual((saved[0].parent / 'usd/test/my layer.usda').read_text(), 'my layer')
+            if index == 0:
+                self.assertIn('Previous vork installation kept at', result.stdout)
+            else:
+                self.assertNotIn('Previous vork installation kept at', result.stdout)
+        saved_roots = list(library.glob('.vork-saved.*'))
+        self.assertEqual(len(saved_roots), 1, saved_roots)
+        saved = saved_roots[0] / '.vork-previous/vork'
+        self.assertEqual((saved / 'my scene.vork').read_text(), 'my scene')
+        self.assertEqual((saved / 'usd/test/my layer.usda').read_text(), 'my layer')
+        # Unmodified shipped files were reclaimed rather than copied into the backup.
+        self.assertFalse((saved / 'NOTICE').exists())
+        self.assertFalse((saved / 'vork').exists())
+        self.assertFalse((saved / 'slang').exists())
+        self.assertFalse((saved / 'oidn').exists())
+        self.assertFalse((saved / '.vork-installed').exists())
+
+    def test_upgrade_preserves_modified_shipped_files_and_retargeted_symlinks(self):
+        self.fixture(symlinks=[('oidn/lib/libkeep.so', 'model'), ('oidn/lib/libedit.so', 'model')])
+        self.assertEqual(self.run_installer().returncode, 0)
+        library = self.root / 'prefix/lib'
+        runtime = library / 'vork'
+        (runtime / 'examples/scene.json').write_text('{"edited": true}')  # export-example-generated: synthetic tar member
+        (runtime / 'oidn/lib/libedit.so').unlink()
+        (runtime / 'oidn/lib/libedit.so').symlink_to('custom-target')
+        self.fixture(notice=b'next')
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved_roots = list(library.glob('.vork-saved.*'))
+        self.assertEqual(len(saved_roots), 1, saved_roots)
+        saved = saved_roots[0] / '.vork-previous/vork'
+        self.assertEqual((saved / 'examples/scene.json').read_text(), '{"edited": true}')  # export-example-generated: synthetic tar member
+        self.assertEqual(os.readlink(saved / 'oidn/lib/libedit.so'), 'custom-target')
+        self.assertFalse((saved / 'oidn/lib/libkeep.so').exists())
+        self.assertFalse((saved / 'NOTICE').exists())
+        self.assertFalse((saved / 'vork').exists())
+
+    def test_upgrade_does_not_follow_symlink_ancestor_during_retirement(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        library = self.root / 'prefix/lib'
+        runtime = library / 'vork'
+        outside = self.root / 'outside'
+        outside.mkdir()
+        outside_file = outside / 'scene.json'
+        outside_file.write_bytes(b'{}')
+        shutil.rmtree(runtime / 'examples')
+        (runtime / 'examples').symlink_to(outside, target_is_directory=True)
+        self.fixture(notice=b'next')
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outside_file.read_bytes(), b'{}')
+        saved_roots = list(library.glob('.vork-saved.*'))
+        self.assertEqual(len(saved_roots), 1, saved_roots)
+        self.assertTrue((saved_roots[0] / '.vork-previous/vork/examples').is_symlink())
+
+    def test_upgrade_reclaims_manifested_setup_components_and_preserves_additions(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        library = self.root / 'prefix/lib'
+        runtime = library / 'vork'
+        vdb = runtime / 'vdb'
+        (vdb / '0.9.0/key').mkdir(parents=True)
+        lock = vdb / '0.9.0.setup-lock'
+        state = vdb / '0.9.0.setup-state'
+        helper = vdb / '0.9.0/key/vork-vdb'
+        state_bytes = b'{"ready":"key"}'
+        lock.write_bytes(b'')
+        state.write_bytes(state_bytes)
+        helper.write_bytes(b'helper')
+        manifest_lines = [
+            'vork',
+            'vork-manifest 1',
+            f'F {hashlib.sha256(b"").hexdigest()} 0.9.0.setup-lock',
+            f'F {hashlib.sha256(state_bytes).hexdigest()} 0.9.0.setup-state',
+            f'F {hashlib.sha256(b"helper").hexdigest()} 0.9.0/key/vork-vdb',
+            'D - 0.9.0/key',
+            'D - 0.9.0',
+        ]
+        (vdb / '.vork-installed').write_text('\n'.join(manifest_lines) + '\n', encoding='utf-8')
+        self.fixture(notice=b'next')
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([p.name for p in library.iterdir()], ['vork'])
+
+        # A user file inside a manifested component directory is kept while the component files are reclaimed.
+        vdb = runtime / 'vdb'
+        (vdb / '0.9.0/key').mkdir(parents=True)
+        (vdb / '0.9.0.setup-lock').write_bytes(b'')
+        (vdb / '0.9.0.setup-state').write_bytes(b'{"ready":"key"}')
+        (vdb / '0.9.0/key/vork-vdb').write_bytes(b'helper')
+        (vdb / 'my scene.vork').write_text('keep me')
+        (vdb / '.vork-installed').write_text('\n'.join(manifest_lines) + '\n', encoding='utf-8')
+        self.fixture(notice=b'latest')
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved_roots = list(library.glob('.vork-saved.*'))
+        self.assertEqual(len(saved_roots), 1, saved_roots)
+        saved = saved_roots[0] / '.vork-previous/vork'
+        self.assertEqual((saved / 'vdb/my scene.vork').read_text(), 'keep me')
+        self.assertFalse((saved / 'vdb/0.9.0').exists())
+        self.assertFalse((saved / 'vdb/.vork-installed').exists())
+
+    def test_resumes_interrupted_manifest_retirement_and_preserves_unmanifested_legacy(self):
+        self.assertEqual(self.run_installer().returncode, 0)
+        library = self.root / 'prefix/lib'
+        runtime = library / 'vork'
+        # Simulate a crash mid-reclamation after publication: vork is already removed from .vork-previous/vork.
+        pending = library / '.vork-previous'
+        pending.mkdir()
+        (pending / 'owner').write_text('vork\n', encoding='utf-8')
+        shutil.copytree(runtime, pending / 'vork')
+        (pending / 'vork/vork').unlink()
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0)
+        self.assertIn('Could not download', offline.stderr)
+        self.assertEqual([p.name for p in library.iterdir()], ['vork'])
+
+        # Unmanifested legacy trees without a digest manifest are kept safely, and the next upgrade reclaims.
+        self.env['VORK_DOWNLOAD_BASE'] = self.root.as_uri()
+        (runtime / '.vork-installed').write_text('vork\n', encoding='utf-8')
+        self.fixture(notice=b'next')
+        first = self.run_installer()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertIn('Previous vork installation kept at', first.stdout)
+        self.assertEqual(len(list(library.glob('.vork-saved.*'))), 1)
+        self.fixture(notice=b'latest')
+        second = self.run_installer()
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertNotIn('Previous vork installation kept at', second.stdout)
+        self.assertEqual(len(list(library.glob('.vork-saved.*'))), 1)
+
+    def test_upgrades_legacy_manifest_variants_and_equivalent_launcher_links(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        home = self.root / 'home'
+        home.mkdir()
+        for name in ('python', 'python3'):
+            write_executable(tools / name, '#!/bin/sh\ntouch "$HOME/python-attempted"\nexit 1\n')
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        self.env['VORK_SKIP_SETUP'] = '1'
+
+        cases = [
+            ('minified-relative', '{"name":"@voyager-so/vork","version":"0.8.0"}', 'relative'),
+            ('multiline-normalized', '{\n  "version": "0.8.0",\n  "name"\n  :\n  "@voyager-so/vork"\n}\n', 'relative-dot'),
+            ('escaped-alias', r'{"\u006eame":"\u0040voyager-so\/vork","meta":{"n":-1.5e+2,"ok":true,"arr":[false,null,"caf\u00e9"]}}', 'alias'),
+            ('symlinked-lib', '{"name":"@voyager-so/vork"}', 'symlinked-lib'),
+        ]
+        for label, manifest_text, link_mode in cases:
+            with self.subTest(case=label):
+                prefix = self.root / f'prefix-{label}'
+                bin_dir = prefix / 'bin'
+                bin_dir.mkdir(parents=True)
+                if link_mode == 'symlinked-lib':
+                    real_lib = self.root / f'real-lib-{label}'
+                    real_lib.mkdir()
+                    (prefix / 'lib').symlink_to(real_lib, target_is_directory=True)
+                    library = real_lib
+                else:
+                    library = prefix / 'lib'
+                    library.mkdir()
+                runtime = library / 'vork'
+                (runtime / 'sdk').mkdir(parents=True)
+                write_executable(runtime / 'vork', '#!/bin/sh\necho old-vork "$@"\n')
+                (runtime / 'sdk/package.json').write_text(manifest_text, encoding='utf-8')
+                (runtime / 'my scene.vork').write_text('keep me', encoding='utf-8')
+                sibling = bin_dir / 'my-tool'
+                sibling.write_text('my tool', encoding='utf-8')
+                launcher = bin_dir / 'vork'
+                if link_mode in ('relative', 'symlinked-lib'):
+                    launcher.symlink_to('../lib/vork/vork')
+                elif link_mode == 'relative-dot':
+                    launcher.symlink_to('./../lib//vork/./vork')
+                else:
+                    alias = self.root / f'alias-{label}'
+                    alias.symlink_to(prefix, target_is_directory=True)
+                    launcher.symlink_to(alias / 'lib/vork/vork')
+
+                self.env['PREFIX'] = str(prefix)
+                result = self.run_installer()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('fixture --version', result.stdout)
+                self.assertEqual((runtime / 'NOTICE').read_bytes(), b'notices')
+                self.assertEqual(sibling.read_text(encoding='utf-8'), 'my tool')
+                self.assertFalse((home / 'python-attempted').exists())
+                saved = list(library.glob('.vork-saved.*/.vork-previous/vork/my scene.vork'))
+                self.assertEqual([p.read_text(encoding='utf-8') for p in saved], ['keep me'])
+
+    def test_recovers_interrupted_legacy_install_with_reformatted_manifest_and_equivalent_links(self):
+        self.env['VORK_SKIP_SETUP'] = '1'
+        cases = [
+            ('pending-relative', '.vork-previous', True, 'relative'),
+            ('old-alias', '.vork-old.123', False, 'alias'),
+        ]
+        for label, slot_name, with_owner, link_mode in cases:
+            with self.subTest(case=label):
+                prefix = self.root / f'recover-{label}'
+                bin_dir = prefix / 'bin'
+                library = prefix / 'lib'
+                slot = library / slot_name
+                legacy = slot / 'vork'
+                (legacy / 'sdk').mkdir(parents=True)
+                bin_dir.mkdir(parents=True)
+                if with_owner:
+                    (slot / 'owner').write_text('vork\n', encoding='utf-8')
+                write_executable(legacy / 'vork', '#!/bin/sh\necho old-vork "$@"\n')
+                (legacy / 'NOTICE').write_bytes(b'old notice')
+                (legacy / 'sdk/package.json').write_text('{"name":"@voyager-so/vork","version":"0.8.0"}', encoding='utf-8')
+                (legacy / 'my scene.vork').write_text('keep me', encoding='utf-8')
+                sibling = bin_dir / 'my-tool'
+                sibling.write_text('my tool', encoding='utf-8')
+                launcher = bin_dir / 'vork'
+                if link_mode == 'relative':
+                    launcher.symlink_to('../lib/vork/vork')
+                else:
+                    alias = self.root / f'recover-alias-{label}'
+                    alias.symlink_to(prefix, target_is_directory=True)
+                    launcher.symlink_to(alias / 'lib/vork/vork')
+
+                self.env['PREFIX'] = str(prefix)
+                self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+                offline = self.run_installer()
+                self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+                self.assertIn('Could not download', offline.stderr)
+                self.assertEqual((library / 'vork/NOTICE').read_bytes(), b'old notice')
+                self.assertEqual((library / 'vork/my scene.vork').read_text(encoding='utf-8'), 'keep me')
+                self.assertEqual(sibling.read_text(encoding='utf-8'), 'my tool')
+                self.assertFalse(slot.exists())
+
+                self.env['VORK_DOWNLOAD_BASE'] = self.root.as_uri()
+                upgraded = self.run_installer()
+                self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+                self.assertEqual((library / 'vork/NOTICE').read_bytes(), b'notices')
+                self.assertEqual(sibling.read_text(encoding='utf-8'), 'my tool')
+                saved = list(library.glob('.vork-saved.*/.vork-previous/vork/my scene.vork'))
+                self.assertEqual([p.read_text(encoding='utf-8') for p in saved], ['keep me'])
+
+    def test_refuses_non_top_level_or_invalid_manifests_and_non_matching_launcher_links(self):
+        attempted = self.refuse_downloads()
+        bad_manifests = [
+            ('nested-object', '{\n  "name": "other",\n  "dependencies": {\n    "name": "@voyager-so/vork"\n  }\n}\n'),
+            ('nested-array', '{"items": [{"name": "@voyager-so/vork"}]}'),
+            ('string-body', '{"desc": "example\\n  \\"name\\": \\"@voyager-so/vork\\"\\n"}'),
+            ('non-string-name', '{"name": ["@voyager-so/vork"]}'),
+            ('overwritten-name', '{"name": "@voyager-so/vork", "name": "other"}'),
+            ('trailing-comma', '{"name": "@voyager-so/vork",}'),
+            ('trailing-garbage', '{"name": "@voyager-so/vork"} extra'),
+        ]
+        for label, text in bad_manifests:
+            with self.subTest(manifest=label):
+                prefix = self.root / f'bad-manifest-{label}'
+                runtime = prefix / 'lib/vork'
+                (runtime / 'sdk').mkdir(parents=True)
+                write_executable(runtime / 'vork', '#!/bin/sh\necho unrelated\n')
+                (runtime / 'sdk/package.json').write_text(text, encoding='utf-8')
+                keep = runtime / 'my scene.vork'
+                keep.write_text('keep me', encoding='utf-8')
+                self.env['PREFIX'] = str(prefix)
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(str(runtime), result.stderr)
+                self.assertFalse(attempted.exists())
+                self.assertEqual(keep.read_text(encoding='utf-8'), 'keep me')
+
+        with self.subTest(marker='extra-line'):
+            prefix = self.root / 'bad-marker'
+            runtime = prefix / 'lib/vork'
+            runtime.mkdir(parents=True)
+            write_executable(runtime / 'vork', '#!/bin/sh\necho unrelated\n')
+            (runtime / '.vork-installed').write_text('vork\nunrelated\n', encoding='utf-8')
+            keep = runtime / 'my scene.vork'
+            keep.write_text('keep me', encoding='utf-8')
+            self.env['PREFIX'] = str(prefix)
+            result = self.run_installer()
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(str(runtime), result.stderr)
+            self.assertFalse(attempted.exists())
+            self.assertEqual(keep.read_text(encoding='utf-8'), 'keep me')
+
+        bad_links = [
+            ('other-dir', '../lib/other/vork'),
+            ('wrong-basename', '../lib/vork/other'),
+            ('directory-target', '../lib/vork'),
+            ('trailing-slash', '../lib/vork/vork/'),
+            ('missing-dotdot', '../missing/../lib/vork/vork'),
+            ('indirect-link', 'other-vork'),
+        ]
+        for label, target in bad_links:
+            with self.subTest(link=label):
+                prefix = self.root / f'bad-link-{label}'
+                (prefix / 'bin').mkdir(parents=True)
+                runtime = prefix / 'lib/vork'
+                runtime.mkdir(parents=True)
+                write_executable(runtime / 'vork', '#!/bin/sh\necho old\n')
+                (runtime / '.vork-installed').write_text('vork\n', encoding='utf-8')
+                if label == 'indirect-link':
+                    (prefix / 'bin/other-vork').symlink_to('../lib/vork/vork')
+                launcher = prefix / 'bin/vork'
+                launcher.symlink_to(target)
+                self.env['PREFIX'] = str(prefix)
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(str(launcher), result.stderr)
+                self.assertFalse(attempted.exists())
+                self.assertEqual(os.readlink(launcher), target)
 
     @unittest.skipUnless(os.environ.get('VORK_TEST_080_RELEASE'), 'needs published v0.8.0 assets')
     def test_upgrade_from_shipped_080(self):
@@ -1061,6 +1370,11 @@ class PowerShellArchiveFixture(unittest.TestCase):
             "      System.IO.File.WriteAllText(\"usd/test/lib/reader.dll\", \"reader\");\n"
             "    }\n"
             "    System.Console.WriteLine(\"fixture version\");\n"
+            "    var stageReady = System.Environment.GetEnvironmentVariable(\"VORK_TEST_STAGE_READY\");\n"
+            "    if (args[0] == \"--version\" && stageReady != null) {\n"
+            "      System.IO.File.WriteAllText(stageReady, \"ready\");\n"
+            "      System.Threading.Thread.Sleep(30000);\n"
+            "    }\n"
             "    var probeExit = System.Environment.GetEnvironmentVariable(\"VORK_TEST_PROBE_EXIT\");\n"
             "    if (args[0] == \"--version\" && probeExit != null) System.Environment.Exit(int.Parse(probeExit));\n"
             "} }\n"
@@ -1216,7 +1530,9 @@ class PowerShellInstallerTests(PowerShellArchiveFixture):
         self.assertFalse(prefix.with_name('prefix.vork-stage').exists())
         self.assertEqual(list(self.root.glob('prefix.vork-stage-*')), [])
         self.assertEqual(list(self.root.glob('prefix.vork-abandoned-*')), [])
+        self.assertEqual(list(self.root.glob('prefix.vork-saved-*')), [])
         self.assertNotIn('Abandoned vork staging tree', result.stdout)
+        self.assertNotIn('Previous PREFIX directory kept at', result.stdout)
         for version in ('next', 'latest'):
             with self.subTest(version=version):
                 self.env['VERSION'] = version
@@ -1224,6 +1540,10 @@ class PowerShellInstallerTests(PowerShellArchiveFixture):
                 result = self.install_fixture(notice=version)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((prefix / 'NOTICE').read_text(), version)
+                notices = [path for tree in self.root.glob('prefix*') for path in tree.rglob('NOTICE')]
+                self.assertEqual(notices, [prefix / 'NOTICE'])
+                self.assertEqual(list(self.root.glob('prefix.vork-saved-*')), [])
+                self.assertNotIn('Previous vork installation kept at', result.stdout)
                 self.assertFalse((prefix / retired_example).exists())
                 self.assertIn('fixture version', result.stdout)
 
@@ -1249,14 +1569,70 @@ class PowerShellInstallerTests(PowerShellArchiveFixture):
         component_file = prefix / 'usd/test/my layer.usda'
         component_file.parent.mkdir(parents=True)
         component_file.write_text('my layer')
-        for release in ('next', 'latest'):
+        for index, release in enumerate(('next', 'latest')):
             result = self.install_fixture(notice=release)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((prefix / 'NOTICE').read_text(), release)
-            self.assertIn('Previous vork installation kept at', result.stdout)
-        saved = list(self.root.glob('prefix.vork-saved-*/my scene.vork'))
-        self.assertEqual([p.read_text() for p in saved], ['my scene'])
-        self.assertEqual((saved[0].parent / 'usd/test/my layer.usda').read_text(), 'my layer')
+            if index == 0:
+                self.assertIn('Previous vork installation kept at', result.stdout)
+            else:
+                self.assertNotIn('Previous vork installation kept at', result.stdout)
+        saved_roots = list(self.root.glob('prefix.vork-saved-*'))
+        self.assertEqual(len(saved_roots), 1, saved_roots)
+        saved = saved_roots[0]
+        self.assertEqual((saved / 'my scene.vork').read_text(), 'my scene')
+        self.assertEqual((saved / 'usd/test/my layer.usda').read_text(), 'my layer')
+        self.assertFalse((saved / 'NOTICE').exists())
+        self.assertFalse((saved / 'vork.exe').exists())
+        self.assertFalse((saved / '.vork-installed').exists())
+
+    def test_upgrade_preserves_modified_shipped_file_and_stream(self):
+        result = self.install_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = self.root / 'prefix'
+        (prefix / 'examples/scene.json').write_text('{"edited": true}')  # export-example-generated: synthetic zip member
+        document = b'my stream\x00\r\n'
+        Path(f'{prefix / "NOTICE"}:scene').write_bytes(document)
+        result = self.install_fixture(notice='next')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved_roots = list(self.root.glob('prefix.vork-saved-*'))
+        self.assertEqual(len(saved_roots), 1, saved_roots)
+        saved = saved_roots[0]
+        self.assertEqual((saved / 'examples/scene.json').read_text(), '{"edited": true}')  # export-example-generated: synthetic zip member
+        self.assertEqual(Path(f'{saved / "NOTICE"}:scene').read_bytes(), document)
+        self.assertFalse((saved / 'vork.exe').exists())
+        self.assertFalse((saved / 'sdk').exists())
+
+    def test_resumes_interrupted_manifest_retirement_and_reclaims_components(self):
+        result = self.install_fixture()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        prefix = self.root / 'prefix'
+        vdb = prefix / 'vdb'
+        (vdb / '0.9.0/key').mkdir(parents=True)
+        (vdb / '0.9.0.setup-lock').write_bytes(b'')
+        (vdb / '0.9.0/key/vork-vdb.exe').write_bytes(b'helper')
+        manifest_lines = [
+            'vork',
+            'vork-manifest 1',
+            f'F {hashlib.sha256(b"").hexdigest()} 0.9.0.setup-lock',
+            f'F {hashlib.sha256(b"helper").hexdigest()} 0.9.0/key/vork-vdb.exe',
+            'D - 0.9.0/key',
+            'D - 0.9.0',
+        ]
+        (vdb / '.vork-installed').write_text('\n'.join(manifest_lines) + '\n', encoding='utf-8')
+        result = self.install_fixture(notice='next')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(list(self.root.glob('prefix.vork-saved-*')), [])
+
+        # Resume a partial retirement after publication where vork.exe was already deleted.
+        retired = self.root / 'prefix.vork-previous'
+        shutil.copytree(prefix, retired)
+        (retired / 'vork.exe').unlink()
+        self.archive.unlink()
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0)
+        self.assertFalse(retired.exists())
+        self.assertEqual(list(self.root.glob('prefix.vork-saved-*')), [])
 
     def test_staged_version_is_silent_and_failures_keep_output(self):
         result = self.install_fixture(notice='old release')
@@ -1323,6 +1699,177 @@ class PowerShellInstallerTests(PowerShellArchiveFixture):
         saved = list(self.root.glob('prefix.vork-abandoned-*/owner'))
         self.assertEqual(len(saved), 1, offline.stdout + offline.stderr)
         self.assertEqual(Path(f'{saved[0]}:scene').read_bytes(), document)
+
+    def test_preserves_stream_on_stage_directory(self):
+        self.env['VORK_DOWNLOAD_BASE'] = (self.root / 'absent').as_uri()
+        staging = self.root / 'prefix.vork-stage'
+        staging.mkdir()
+        (staging / 'owner').write_text(self.env['PREFIX'], encoding='utf-8')
+        document = b'dir stream\x00\r\n'
+        Path(f'{staging}:scene').write_bytes(document)
+
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertIn('Could not copy', offline.stderr)
+        self.assertFalse(staging.exists())
+        saved = list(self.root.glob('prefix.vork-abandoned-*'))
+        self.assertEqual(len(saved), 1, offline.stdout + offline.stderr)
+        self.assertEqual(Path(f'{saved[0]}:scene').read_bytes(), document)
+
+    def test_recovers_interrupted_upgrade_across_parent_junction_aliases(self):
+        parent = self.root / 'parent'
+        alias = self.root / 'alias'
+        other = self.root / 'other'
+        other_alias = self.root / 'other-alias'
+        parent.mkdir()
+        other.mkdir()
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(parent)],
+                       capture_output=True, text=True, check=True)
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(other_alias), str(other)],
+                       capture_output=True, text=True, check=True)
+        self.addCleanup(lambda: alias.rmdir() if alias.exists() else None)
+        self.addCleanup(lambda: other_alias.rmdir() if other_alias.exists() else None)
+
+        physical_prefix = parent / 'prefix'
+        alias_prefix = alias / 'prefix'
+        self.env.update(PREFIX=str(physical_prefix), VORK_SKIP_SETUP='1', VORK_NO_MODIFY_PATH='1')
+        result = self.install_fixture(notice='v1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Interrupt a real upgrade started through the parent junction after the
+        # stage directory and owner receipt are published, before swap/finally.
+        self.fixture('vork.exe', self.fixture_binary, notice='v2')
+        ready = self.root / 'stage-ready'
+        shell = shutil.which('pwsh') or 'powershell'
+        interrupted_env = dict(self.env, PREFIX=str(alias_prefix), VORK_TEST_STAGE_READY=str(ready))
+        with subprocess.Popen([shell, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(PS_INSTALLER)],
+                              cwd=self.root, env=interrupted_env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                deadline = time.monotonic() + 30
+                while not ready.exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), 'interrupted upgrade never reached staged vork --version')
+            finally:
+                subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                               capture_output=True, text=True)
+                proc.communicate(timeout=15)
+
+        staging = parent / 'prefix.vork-stage'
+        self.assertTrue(staging.is_dir())
+        # Stage receipt records the resolved physical parent + leaf, not the junction spelling.
+        recorded_owner = (staging / 'owner').read_text(encoding='utf-8')
+        self.assertEqual(recorded_owner.casefold(), str(physical_prefix.resolve()).casefold())
+        # Remove the junction before recovery to verify the canonical receipt is self-sufficient.
+        alias.rmdir()
+
+        # Recover through the physical path and finish the upgrade.
+        self.env['PREFIX'] = str(physical_prefix)
+        recovered = self.install_fixture(notice='v2')
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertFalse(staging.exists())
+        self.assertEqual((physical_prefix / 'NOTICE').read_text(), 'v2')
+        self.assertEqual(len(list(parent.glob('prefix.vork-abandoned-*'))), 1)
+        for abandoned in parent.glob('prefix.vork-abandoned-*'):
+            shutil.rmtree(abandoned)
+
+        # Recreate the junction and verify legacy lexical junction receipts in both
+        # .vork-stage\owner and .vork-transaction\owner recover through the physical path.
+        subprocess.run(['cmd', '/c', 'mklink', '/J', str(alias), str(parent)],
+                       capture_output=True, text=True, check=True)
+        staging.mkdir()
+        (staging / 'owner').write_text(str(alias_prefix), encoding='utf-8')
+        legacy_stage = self.install_fixture(notice='v3')
+        self.assertEqual(legacy_stage.returncode, 0, legacy_stage.stdout + legacy_stage.stderr)
+        self.assertFalse(staging.exists())
+        self.assertEqual(list(parent.glob('prefix.vork-abandoned-*')), [])
+        self.assertEqual((physical_prefix / 'NOTICE').read_text(), 'v3')
+
+        transaction = parent / 'prefix.vork-transaction'
+        transaction.mkdir()
+        (transaction / 'owner').write_text(str(alias_prefix), encoding='utf-8')
+        physical_prefix.rename(transaction / 'previous')
+        self.archive.unlink()
+        offline = self.run_installer()
+        self.assertNotEqual(offline.returncode, 0, offline.stdout + offline.stderr)
+        self.assertEqual((physical_prefix / 'NOTICE').read_text(), 'v3')
+        shutil.rmtree(transaction)
+
+        # Refuse stages owned by a different installation (different parent, leaf, or junction target).
+        for foreign_owner in (
+            str(other / 'prefix'),
+            str(parent / 'other-prefix'),
+            str(other_alias / 'prefix'),
+        ):
+            with self.subTest(foreign_owner=foreign_owner):
+                staging.mkdir()
+                (staging / 'owner').write_text(foreign_owner, encoding='utf-8')
+                refused = self.install_fixture(notice='v4')
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn('Unrecognized installer staging directory', refused.stderr)
+                self.assertTrue(staging.is_dir())
+                self.assertEqual((staging / 'owner').read_text(encoding='utf-8'), foreign_owner)
+                shutil.rmtree(staging)
+
+        # Do not restore a legacy .vork-transaction owned by a different installation.
+        transaction.mkdir()
+        (transaction / 'owner').write_text(str(other / 'prefix'), encoding='utf-8')
+        physical_prefix.rename(transaction / 'previous')
+        self.archive.unlink()
+        foreign_tx = self.run_installer()
+        self.assertNotEqual(foreign_tx.returncode, 0, foreign_tx.stdout + foreign_tx.stderr)
+        self.assertFalse(physical_prefix.exists())
+        self.assertTrue((transaction / 'previous' / 'vork.exe').is_file())
+        shutil.rmtree(transaction)
+
+    def test_non_ntfs_volume_clears_stage_without_abandoned_leak(self):
+        import ctypes
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            self.skipTest('needs Administrator rights to mount a temporary FAT32/exFAT VHD')
+        for fs in ('fat32', 'exfat'):
+            with self.subTest(fs=fs):
+                vhd = self.root / f'{fs}.vhd'
+                used = {f'{letter}:' for letter in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+                        if Path(f'{letter}:\\').exists()}
+                letter = next((c for c in 'VWXYZTU' if f'{c}:' not in used), None)
+                if letter is None:
+                    self.skipTest('no free drive letter for temporary VHD')
+                attach_script = self.root / f'attach-{fs}.txt'
+                detach_script = self.root / f'detach-{fs}.txt'
+                attach_script.write_text(
+                    f'create vdisk file="{vhd}" maximum=64 type=expandable\n'
+                    f'select vdisk file="{vhd}"\n'
+                    f'attach vdisk\n'
+                    f'create partition primary\n'
+                    f'format fs={fs} quick\n'
+                    f'assign letter={letter}\n',
+                    encoding='ascii',
+                )
+                detach_script.write_text(
+                    f'select vdisk file="{vhd}"\n'
+                    f'detach vdisk\n',
+                    encoding='ascii',
+                )
+                try:
+                    dp = subprocess.run(['diskpart', '/s', str(attach_script)],
+                                        capture_output=True, text=True, timeout=60)
+                    self.assertEqual(dp.returncode, 0, dp.stdout + dp.stderr)
+                    drive = Path(f'{letter}:\\')
+                    prefix = drive / 'vork'
+                    self.env['PREFIX'] = str(prefix)
+                    for release in ('v1', 'v2'):
+                        result = self.install_fixture(notice=release)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertNotIn('WARNING:', result.stdout + result.stderr)
+                        self.assertNotIn('Abandoned vork staging tree', result.stdout + result.stderr)
+                        self.assertEqual((prefix / 'NOTICE').read_text(), release)
+                        self.assertFalse((drive / 'vork.vork-stage').exists())
+                        self.assertEqual(list(drive.glob('vork.vork-abandoned-*')), [])
+                        self.assertEqual(list(drive.glob('vork.vork-saved-*')), [])
+                finally:
+                    subprocess.run(['diskpart', '/s', str(detach_script)],
+                                   capture_output=True, text=True, timeout=60)
+                    vhd.unlink(missing_ok=True)
 
     def test_recovers_previous_installers_retired_prefix(self):
         prefix = self.root / 'prefix'

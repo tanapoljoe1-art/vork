@@ -24,6 +24,12 @@ to build up. Use `std/path` to see the volume.
 
 Edit the inlet rates, domain and medium settings in [generate.py](generate.py),
 then regenerate the scenes. Density controls absorption and scattering.
+For a rolling smoke-only plume using `region: "surface"` shell emission, run:
+
+```sh
+python examples/smoke-fire/surface_plume.py > /tmp/surface-plume.json
+vork render /tmp/surface-plume.json --profile std/path --at 2 --out /tmp/surface-plume.png
+```
 Temperature drives an artistic emission ramp in the three hot looks. The
 explosion puff models buoyant motion in an incompressible gas. Use a larger
 domain if the plume reaches the walls during a longer render.

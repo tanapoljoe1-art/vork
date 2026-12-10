@@ -108,3 +108,46 @@
         assert!(cache.changed(0, &[0, 0, 0, 0]));
         assert!(!cache.changed(0, &[0, 0, 0, 0, 1, 2, 3, 4]));
     }
+
+    #[test]
+    fn aborted_invalidation_clears_speculative_keys_and_preserves_monotonic_stamps() {
+        use super::{ChangeKey, ChangeTracker, LightingKey, LightingTracker};
+        let (device, _) = wgpu::Device::noop(&Default::default());
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 16, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let mut changes = ChangeTracker::default();
+        changes.sample = 5;
+        changes.image_revision = 3;
+        changes.placement_revision = 9;
+        assert!(!changes.has_ray_structures());
+        assert!(changes.changed(ChangeKey::RayStructures, &[1]));
+        assert!(changes.has_ray_structures());
+        changes.upload(&buffer, 0, &[4; 16]);
+        assert!(!changes.uploads.is_empty());
+
+        changes.invalidate_all();
+        assert!(!changes.has_ray_structures());
+        assert!(changes.uploads.is_empty() && changes.bytes.is_empty());
+        assert_eq!(changes.placement_revision, 0);
+        assert_eq!(changes.sample, 5);
+        assert_eq!(changes.image_revision, 3);
+        changes.sample += 1;
+        assert!(changes.changed(ChangeKey::RayStructures, &[1]));
+        changes.upload(&buffer, 0, &[4; 16]);
+        assert_eq!(changes.uploads.len(), 1, "re-uploading identical bytes after abort must republish");
+
+        let mut lighting = LightingTracker::default();
+        lighting.sample = 4;
+        assert!(lighting.changed(LightingKey::Probes, b"p"));
+        assert!(lighting.changed(LightingKey::ProbeGeometry, b"g"));
+        assert!(lighting.changed(LightingKey::Fibre, b"f"));
+        assert!(lighting.changed(LightingKey::EnvironmentRadiance, b"e"));
+        lighting.invalidate_probes();
+        lighting.invalidate_fibre();
+        lighting.sample += 1;
+        assert!(lighting.changed(LightingKey::Probes, b"p"));
+        assert!(lighting.changed(LightingKey::ProbeGeometry, b"g"));
+        assert!(lighting.changed(LightingKey::Fibre, b"f"));
+        assert!(!lighting.changed(LightingKey::EnvironmentRadiance, b"e"));
+    }

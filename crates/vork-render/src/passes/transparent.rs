@@ -55,6 +55,11 @@ pub(crate) fn sort(
         let group = &s.draw_groups[id];
         let slot = group.start + next[group.start];
         next[group.start] += 1;
+        if s.compute.as_ref().is_some_and(|c| c.computed_draw(id)) {
+            runs.push(slot);
+            last_group = None;
+            continue;
+        }
         values.push((
             s.draws[slot].object as usize,
             s.draws[id].object + 1,

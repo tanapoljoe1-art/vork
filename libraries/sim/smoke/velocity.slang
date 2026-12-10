@@ -26,6 +26,14 @@ float smoke_face_global(int3 p,int a) {
     if (p[a] <= 0 || p[a] >= SMOKE_DIMS[a]) return 0.;
 #endif
     uint id = smoke_index(p);
+#ifdef SMOKE_AMBIENT_EDGE
+    if (id == 0xffffffffu && p[a] > 0 && (p[a] & 7) == 0 && all(p >= 0) && all(p < SMOKE_DIMS)) {
+        int3 lower = p;
+        lower[a]--;
+        uint owner = smoke_index(lower);
+        if (owner != 0xffffffffu) return edge_load(sparse_tile_face_slot(owner>>9,uint3(lower),a));
+    }
+#endif
     return id == 0xffffffffu ? 0. : v_load(id)[a];
 #else
     return smoke_wall(p,a)?0.:v_load(smoke_index(p))[a];
@@ -37,14 +45,30 @@ float smoke_face(int3 p,int a) {
 #endif
     return smoke_face_global(p,a);
 }
-float smoke_sample_face(float3 q,int a) {
-    q[a]+=.5;
-    int3 lo=int3(floor(q));float3 f=q-float3(lo);float value=0.;
+float smoke_trilinear_face<let sharedStencil:bool>(int3 lo,float3 f,int a) {
+    float value=0.;
+#ifdef SMOKE_COMMITTED_VELOCITY
+    uint start=sharedStencil ? halo_index(lo) : 0u;
+#endif
     for(int z=0;z<2;z++) for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
         int3 b=int3(x,y,z);float3 w=lerp(1.-f,f,float3(b));
-        value+=w.x*w.y*w.z*smoke_face(lo+b,a);
+        float face;
+#ifdef SMOKE_COMMITTED_VELOCITY
+        if (sharedStencil) face=velocityHalo[start+uint(x)+8u*uint(y)+64u*uint(z)][a];
+        else
+#endif
+            face=smoke_face(lo+b,a);
+        value+=w.x*w.y*w.z*face;
     }
     return value;
+}
+float smoke_sample_face(float3 q,int a) {
+    q[a]+=.5;
+    int3 lo=int3(floor(q));float3 f=q-float3(lo);
+#ifdef SMOKE_COMMITTED_VELOCITY
+    if (in_halo(lo) && in_halo(lo+1)) return smoke_trilinear_face<true>(lo,f,a);
+#endif
+    return smoke_trilinear_face<false>(lo,f,a);
 }
 float3 smoke_velocity(float3 q) {
     return float3(smoke_sample_face(q,0),smoke_sample_face(q,1),smoke_sample_face(q,2));

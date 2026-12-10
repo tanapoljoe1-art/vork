@@ -29,13 +29,15 @@ public float3 bump<T:BumpHeight>(T height, float3 normal, float3 pixel_x, float3
     float strength=1., float distance=.001, float filter_width=.1, bool invert=false) {
     float width=max(filter_width,0.);
     if(width==0.) return normal;
-    // Keep one copy of the authored height graph when the compiler inlines evaluate.
-    float samples[3];
-    const float2 offsets[3]={float2(0.),float2(width,0.),float2(0.,width)};
-    [loop] for(uint i=0u;i<3u;i++) {
+    // Evaluate center at exact offset 0 so shared subgraphs CSE with albedo/roughness,
+    // while keeping one loop copy for the two finite-difference offsets.
+    float h0=height.evaluate(float2(0.));
+    float samples[2];
+    const float2 offsets[2]={float2(width,0.),float2(0.,width)};
+    [loop] for(uint i=0u;i<2u;i++) {
         samples[i]=height.evaluate(offsets[i]);
     }
     return bump(normal,pixel_x*width,pixel_y*width,
-        samples[1]-samples[0],
-        samples[2]-samples[0],strength,distance,invert);
+        samples[0]-h0,
+        samples[1]-h0,strength,distance,invert);
 }

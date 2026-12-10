@@ -18,3 +18,8 @@ public float opaque_shadow_distance(RaytracingAccelerationStructure scene,float3
 public bool opaque_shadow_hit(RaytracingAccelerationStructure scene,float3 origin,float3 direction,float distance,uint mask) {
     return opaque_shadow_distance(scene,origin,direction,distance,mask)>=0.;
 }
+#ifdef VORK_METAL
+public uint4 opaque_shadow_probe(RaytracingAccelerationStructure scene,float3 origin,float3 direction,float distance,uint mask) {
+    __intrinsic_asm "([](raytracing::instance_acceleration_structure s,float3 o,float3 d,float t,uint m) { raytracing::intersector<raytracing::instancing,raytracing::triangle_data> i; i.assume_geometry_type(raytracing::geometry_type::triangle); i.accept_any_intersection(true); i.force_opacity(raytracing::forced_opacity::opaque); auto h=i.intersect(raytracing::ray(o,d,0.0f,t),s,m); if(h.type==raytracing::intersection_type::none) return uint4(~0u,~0u,0u,0u); auto uv=h.triangle_barycentric_coord; bool interior=uv.x!=0.0f && uv.y!=0.0f && (1.0f-uv.x-uv.y)!=0.0f; return uint4(h.user_instance_id,h.instance_id,uint(h.triangle_front_facing)|(uint(interior)<<1),as_type<uint>(h.distance)); }($0,$1,$2,$3,$4))";
+}
+#endif

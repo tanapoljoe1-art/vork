@@ -14,10 +14,8 @@ const MAX_TEXTURE_RADIUS_PX: f64 = 300.0;
 /// How close to a whole target pixel a capture edge must be to count as on
 /// it (the f32 view-projection's rounding).
 const SNAP_PX: f64 = 1e-3;
-/// Node kinds that can carry a layer filter — mirrors
-/// `LAYER_BLUR_CAPABLE_NODE_TYPES` (`core/scene/nodes.ts`). Text captures its
-/// glyphs: its capture region covers what they draw
-/// ([`compute_layer_blur_params_over`]).
+/// Node kinds that can carry a layer filter. Text captures its glyphs: its
+/// capture region covers what they draw ([`compute_layer_blur_params_over`]).
 fn is_layer_blur_capable(node_type: &str) -> bool {
     matches!(
         node_type,
@@ -25,8 +23,8 @@ fn is_layer_blur_capable(node_type: &str) -> bool {
     )
 }
 
-/// `hasActiveLayerFilter` (`core/scene/nodes.ts`): a capable node with an
-/// active layer blur (uniform or progressive), noise, texture or feather
+/// Returns true for a layer-filter-capable node with an active layer blur
+/// (uniform or progressive), noise, texture, or feather
 /// (`effect::has_active_layer_filter`). A zero radius / density is a valid
 /// stored-but-inert state; a hidden entry (`visible: false`) renders as if
 /// absent.
@@ -186,17 +184,6 @@ pub fn page_has_active_layer_filter(scene: &Scene, page_id: &str) -> bool {
         .any(|n| needs_layer_capture_in(scene, n))
 }
 
-/// Whether the page has an active layer FILTER (blur, noise, texture) — what a
-/// tiled region render refuses. Capture shadows tile fine: they read only
-/// their own capture.
-pub fn page_has_layer_filter_effect(scene: &Scene, page_id: &str) -> bool {
-    scene
-        .flattened_z_order_for_page(page_id)
-        .iter()
-        .filter_map(|id| scene.effective_node(id))
-        .any(has_active_layer_filter)
-}
-
 /// Twin of `backdrop::canvas_root_has_active_backdrop` (freeform floating
 /// nodes).
 pub fn canvas_root_has_active_layer_filter(scene: &Scene) -> bool {
@@ -207,10 +194,7 @@ pub fn canvas_root_has_active_layer_filter(scene: &Scene) -> bool {
         .any(|n| needs_layer_capture_in(scene, n))
 }
 
-/// Node-level eligibility for the MVP isolation path. Mirrors the TS export
-/// gate `isNodeLayerFilterRenderable` (`utils/export/layerBlurEligibility.ts`)
-/// — keep the two in lockstep or export gating trips on nodes the engine
-/// renders plainly (or vice versa).
+/// Node-level eligibility for the layer-filter isolation path.
 ///
 /// Unlike backdrop blur there are NO rotation/shear/partial-ellipse/opacity
 /// rejections: the isolation capture renders the node's own draw items under
@@ -241,10 +225,10 @@ fn is_node_layer_blur_eligible(node: &RawNode) -> bool {
     // padded capture region in `compute_layer_blur_params`: when the region
     // lies inside the container's clip, the clip changes nothing and the
     // composite needs no mask.
-    // Distort-warped nodes decline (mirrors backdrop's distort posture):
+    // Distort-warped nodes decline (matching backdrop's distort posture):
     // `node_canvas_aabb` measures the UNWARPED geometry, so a corner-pin warp
     // could extend past the padded capture and come back hard-clipped-then-
-    // blurred. Mirrored in the TS gate (`isNodeLayerFilterRenderable`).
+    // blurred.
     if crate::paint::node_distort(node).is_some() {
         return false;
     }
@@ -1066,8 +1050,8 @@ mod tests {
     #[test]
     fn distorted_nodes_decline() {
         // A corner-pin warp would escape the unwarped capture AABB — the
-        // eligibility gate declines it (renders un-blurred), mirroring the
-        // backdrop distort posture and the TS export gate.
+        // eligibility gate declines it (renders un-blurred), matching the
+        // backdrop distort posture.
         let doc = moda_scene::value::json!({
             "nodes": [{
                 "id": "d1", "type": "rectangle", "x": 10, "y": 10,

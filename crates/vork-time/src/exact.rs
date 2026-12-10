@@ -85,7 +85,7 @@ pub fn ieee(value: f32) -> Result<Rational> {
 /// constant coefficient; an incoming left limit starts as t - epsilon. Keeping
 /// coefficients through composition handles reversal, extrema and cancellation.
 /// There is no expression tree and no chosen numerical epsilon.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Germ {
     coefficients: Vec<Rational>,
 }

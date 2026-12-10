@@ -27,9 +27,13 @@ void compute(ComputeContext tick, Inputs i) {
     if (i.join == 0u) {
         bool exterior = false;
 #ifdef SMOKE_OPEN
+#ifndef SMOKE_CLOSED_FACES
+#define SMOKE_CLOSED_FACES 0u
+#endif
         for (uint axis=0;axis<3;++axis) {
-            exterior = exterior || (cell[axis]==0u && (flags&(1u<<axis))==0u)
-                || (cell[axis]+1u==dims[axis] && (flags&(16u<<axis))==0u);
+            uint walls = SMOKE_CLOSED_FACES >> (2u*axis);
+            exterior = exterior || ((walls&1u)==0u && cell[axis]==0u && (flags&(1u<<axis))==0u)
+                || ((walls&2u)==0u && cell[axis]+1u==dims[axis] && (flags&(16u<<axis))==0u);
         }
 #endif
         region_store(id,exterior ? 0u : id+1u);

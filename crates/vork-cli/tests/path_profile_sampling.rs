@@ -29,8 +29,8 @@ fn animated_shutter_preserves_edge_stratification() {
     profile["reconstruct"] = json!("none");
     profile["sampling"]["noise_target"] = Value::Null;
 
-    let mut render = |animated: bool, time: &str| {
-        profile["sampling"]["seed"] = json!(u32::from(animated));
+    let mut render = |seed: u32, time: &str| {
+        profile["sampling"]["seed"] = json!(seed);
         fs::write(dir.path().join("profile.json"), profile.to_string()).unwrap();
         let binary = std::env::var_os("VORK_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_vork").into());
         let result = Command::new(binary).current_dir(dir.path())
@@ -58,12 +58,17 @@ fn animated_shutter_preserves_edge_stratification() {
         assert!((mean - 0.5).abs() < 0.05, "edge coverage {mean}");
         edge.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (edge.len() - 1) as f64
     };
-    let fixed = render(false, "0.25");
-    let animated = render(true, "0.25");
+    let fixed = render(0, "0.25");
+    let rescrambled = render(1, "0.25");
     // Allow one hit per pixel of RMS error, in units of full edge contrast.
-    assert!(variance(&animated) <= variance(&fixed) + 1. / 64_f64.powi(2));
-    let next = render(true, "0.30");
-    assert_ne!(animated[32 * 97..65 * 97], next[32 * 97..65 * 97], "successive nominal frames repeated a scramble");
+    assert!(variance(&rescrambled) <= variance(&fixed) + 1. / 64_f64.powi(2));
+    // `path.animated_seed` is retired; deliberate per-frame scrambles use `sampling.seed`.
+    let next = render(2, "0.30");
+    assert_ne!(
+        rescrambled[32 * 97..65 * 97],
+        next[32 * 97..65 * 97],
+        "distinct sampling.seed values repeated a scramble"
+    );
 }
 
 #[test]

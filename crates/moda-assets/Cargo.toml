@@ -15,9 +15,7 @@ wgpu = { version = "29", default-features = false }
 # vork reads PNG and JPEG into a canvas; the image crate's other default formats (AVIF and its encoder among them) are
 # left out.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-moxcms = "0.8"
 fast_image_resize = "6"
-resvg = "0.47"
 bytemuck = { version = "1", features = ["derive"] }
 base64 = "0.22"
 anyhow = "1"
@@ -29,6 +27,3 @@ blake3 = { version = "1", optional = true }
 default = ["native-io"]
 # Native local-source prefetch (files / data: URIs, decoded on a thread pool).
 native-io = ["dep:blake3"]
-
-[dev-dependencies]
-png = "0.18"

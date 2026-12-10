@@ -45,40 +45,46 @@ static const uint FILM_HARMONICS=3u;
 // conductor interfaces share it. A reversed round trip adds pi per bounce,
 // which only changes the sign of odd harmonics.
 struct FilmSpectrum {float3 harmonic[FILM_HARMONICS];};
-// Slang drops the ordinary unroll hint in generated Metal. Expand these
-// fixed sums before emission so Path's per-angle observer has no indexed
-// thread arrays. Other stages keep their existing loop lowering.
-#if defined(VORK_METAL) && defined(VORK_QUEUED_PATH)
-#define VORK_FILM_OBSERVER_UNROLL ForceUnroll
-#else
-#define VORK_FILM_OBSERVER_UNROLL unroll
-#endif
+float3 film_observer_harmonics(float w,float v,float amplitude,float opd) {
+    let g=exp(-v*opd*opd);
+    // A vanished envelope contributes nothing, whatever a large-argument
+    // cosine returns.
+    let c1=g>0. ? cos(w*opd) : 1.;
+    // cos(m x) by the Chebyshev recurrence and exp(-v m² x²) = g^(m²) by
+    // multiplying in g^(2m-1).
+    let g2=g*g;
+    let c2=2.*c1*c1-1.;
+    let c3=2.*c1*c2-c1;
+    let e1=g*amplitude;
+    let step2=g*g2;
+    let e2=e1*step2;
+    let e3=e2*(step2*g2);
+    return float3(c1*e1,c2*e2,c3*e3);
+}
+float3 film_observer_rgb(float3 xyz) {
+    return float3(dot(film_observer_red,xyz),dot(film_observer_green,xyz),dot(film_observer_blue,xyz));
+}
+// Keep the unrolled 9-term observer sum in one callable body so raster and
+// secondary-ray shaders do not duplicate it across every lighting call site.
+[noinline]
 FilmSpectrum film_spectrum_at(float opd) {
-    float3 xyz[FILM_HARMONICS];
-    [VORK_FILM_OBSERVER_UNROLL] for(uint m=0u;m<FILM_HARMONICS;m++) xyz[m]=float3(0.);
+    var x=float3(0.);var y=float3(0.);var z=float3(0.);
     // Unrolled, every term's constants are immediates.
-    [VORK_FILM_OBSERVER_UNROLL] for(uint k=0u;k<9u;k++) {
-        let term=film_observer_terms[k];
-        let g=exp(-term.v*opd*opd);
-        // A vanished envelope contributes nothing, whatever a large-argument
-        // cosine returns.
-        let c1=g>0. ? cos(term.w*opd) : 1.;
-        // cos(m x) by the Chebyshev recurrence and exp(-v m² x²) = g^(m²) by
-        // multiplying in g^(2m-1).
-        var previous=1.;var current=c1;var envelope=g*term.amplitude;var step=g;
-        let g2=g*g;
-        [VORK_FILM_OBSERVER_UNROLL] for(uint m=0u;m<FILM_HARMONICS;m++) {
-            xyz[m][k/3u]+=current*envelope;
-            let next=2.*c1*current-previous;previous=current;current=next;
-            step*=g2;envelope*=step;
-        }
+    [ForceUnroll] for(uint j=0u;j<3u;j++) {
+        let tx=film_observer_terms[j];
+        let ty=film_observer_terms[3u+j];
+        let tz=film_observer_terms[6u+j];
+        x+=film_observer_harmonics(tx.w,tx.v,tx.amplitude,opd);
+        y+=film_observer_harmonics(ty.w,ty.v,ty.amplitude,opd);
+        z+=film_observer_harmonics(tz.w,tz.v,tz.amplitude,opd);
     }
-    FilmSpectrum spectrum={};
-    [VORK_FILM_OBSERVER_UNROLL] for(uint m=0u;m<FILM_HARMONICS;m++)
-        spectrum.harmonic[m]=float3(dot(film_observer_red,xyz[m]),dot(film_observer_green,xyz[m]),dot(film_observer_blue,xyz[m]));
+    FilmSpectrum spectrum={{
+        film_observer_rgb(float3(x.x,y.x,z.x)),
+        film_observer_rgb(float3(x.y,y.y,z.y)),
+        film_observer_rgb(float3(x.z,y.z,z.z)),
+    }};
     return spectrum;
 }
-#undef VORK_FILM_OBSERVER_UNROLL
 FilmSpectrum film_spectrum(float cosine,float film_ior,float thickness) {
     let c=clamp(cosine,0.,1.);let s2=max(1.-c*c,0.);
     let cf2=1.-s2/(film_ior*film_ior);
@@ -128,7 +134,7 @@ float3 film_series<let cached:bool>(FilmInterface f,float opd,FilmSpectrum spect
     if(!cached) observers=film_spectrum_at(opd);
     var s=float3(f.intensity.x);var p=float3(f.intensity.y);
     var coefficient=f.coefficient;
-    [unroll] for(uint i=0u;i<FILM_HARMONICS;i++) {
+    [ForceUnroll] for(uint i=0u;i<FILM_HARMONICS;i++) {
         let odd=i%2u==0u;
         let observer=observers.harmonic[i];
         coefficient*=f.attenuation;
@@ -386,7 +392,8 @@ float3 sheet_film_reflectance(Closure c,float3 film) {
 // Fresnel endpoints for the glTF dielectric. Total internal reflection still
 // owns the full energy of a ray that cannot refract into the next medium.
 float3 gltf_dielectric_f0(Closure c,float eta) {
-    return saturate(fresnel(1.,eta)*c.specular_color)*c.specular_weight;
+    let contrast=(eta-1.)/(eta+1.);
+    return saturate(contrast*contrast*c.specular_color)*c.specular_weight;
 }
 float gltf_dielectric_grazing(Closure c,float eta) {
     return eta==1. ? 0. : c.specular_weight;
@@ -423,18 +430,46 @@ float3 coated_dielectric_reflectance(Closure c,float cosine,bool sheet,float3 fi
     return uncoated;
 }
 
-float3 dielectric_reflectance(Closure c,float cosine,bool sheet,out float3 single) {
+float3 dielectric_reflectance_core<let inline_film:bool>(Closure c,float cosine,bool sheet,out float3 single) {
     float3 film=float3(0.);
 #ifndef VORK_NO_FILM
-    if (film_coverage(c)>0.) film=film_dielectric(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness);
+    if (film_coverage(c)>0.) {
+        if (inline_film) {
+            FilmSpectrum unused={};
+            film=film_layer<false>(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness,unused,true);
+        } else {
+            film=film_dielectric(cosine,dielectric_ior(c),c.thin_film_ior,c.thin_film_thickness);
+        }
+    }
 #endif
     return coated_dielectric_reflectance(c,cosine,sheet,film,single);
+}
+
+float3 dielectric_reflectance(Closure c,float cosine,bool sheet,out float3 single) {
+    return dielectric_reflectance_core<false>(c,cosine,sheet,single);
+}
+
+float3 dielectric_reflectance_inline(Closure c,float cosine,bool sheet,out float3 single) {
+    return dielectric_reflectance_core<true>(c,cosine,sheet,single);
 }
 
 float3 dielectric_reflectance(Closure c,float cosine,bool sheet) {
     float3 single;
     return dielectric_reflectance(c,cosine,sheet,single);
 }
+
+#ifndef VORK_NO_FILM
+FilmReflectance coated_conductor_film(Closure c,float cosine,float eta,float3 tint) {
+    let base=c.base_weight*c.base_color;
+    let root=sqrt(clamp(base,float3(0.),float3(.9999)));
+    var film=film_metal_interfaces(cosine,eta,c.thin_film_ior,c.thin_film_thickness,(1.+root)/(1.-root));
+    let mu=1.-cosine;
+    let schlick=base+(1.-base)*pow(mu,5.);
+    let tinted=max(schlick-metal_edge_correction(base,tint)*cosine*pow(mu,6.),float3(0.));
+    film.metal*=tinted/max(schlick,float3(1e-20));
+    return film;
+}
+#endif
 
 // VORK_NO_FILM: the kernel's installed key proves no material has a thin film
 // (variant.slang has_film), so every closure here has zero film weight and
@@ -448,19 +483,14 @@ float3 film_reflection(Closure c,float cosine,float3 original,out float3 dielect
 #else
     if(c.thin_film_weight<=0. || c.thin_film_thickness<=0.) return original;
     let eta=dielectric_ior(c);
-    if(c.base_metalness==0.) {
+    if(c.base_metalness<=0.) {
         dielectric_film=film_dielectric(cosine,eta,c.thin_film_ior,c.thin_film_thickness);
         return lerp(original,dielectric_film*c.specular_color,c.thin_film_weight);
     }
-    let base=c.base_weight*c.base_color;
-    let root=sqrt(clamp(base,float3(0.),float3(.9999)));
-    let response=film_metal_interfaces(cosine,eta,c.thin_film_ior,c.thin_film_thickness,(1.+root)/(1.-root));
+    let response=coated_conductor_film(c,cosine,eta,c.specular_color);
     dielectric_film=response.dielectric;
     let dielectric=dielectric_film*c.specular_color;
-    let mu=1.-cosine;let schlick=base+(1.-base)*pow(mu,5.);
-    let tinted=max(schlick-metal_edge_correction(base,c.specular_color)*cosine*pow(mu,6.),float3(0.));
-    let metal=response.metal*(tinted/max(schlick,float3(1e-20)));
-    return lerp(original,lerp(dielectric,c.specular_weight*metal,c.base_metalness),c.thin_film_weight);
+    return lerp(original,lerp(dielectric,c.specular_weight*response.metal,c.base_metalness),c.thin_film_weight);
 #endif
 }
 
@@ -478,30 +508,33 @@ float3 metal_specular_color(Closure c) {
 
 // The opaque dielectric and metal lobes keep their single-interface responses.
 // Only the transmitting fraction needs the additional sheet response.
-float3 surface_reflection(Closure c, float cosine) {
-    let eta=dielectric_ior(c);
-    let gltf=dielectric_specular_only(c);
-    var substrate=c;
-    if (gltf) {
-        // glTF specular factors affect only the dielectric. Keep the dielectric
-        // interface from the same film evaluation used for the metallic lobe.
-        substrate.base_metalness=c.base_metalness>0. ? 1. : 0.;
-        substrate.specular_weight=1.;
-        substrate.specular_color=float3(1.);
-    }
-    let original=reflection_fresnel_at_ior(c.base_color,c.base_weight,substrate.base_metalness,substrate.specular_weight,substrate.specular_color,cosine,eta);
-    float3 dielectric_film;
-    var reflected=film_reflection(substrate,cosine,original,dielectric_film);
-    if (gltf) {
+float3 surface_reflection(Closure c, float cosine, float3 metal_compensation=float3(0.)) {
+    if (c.base_metalness<=0.) {
         float3 single;
-        let sheet=coated_dielectric_reflectance(c,cosine,c.geometry_thin_walled,dielectric_film,single);
-        return lerp(lerp(single,sheet,c.transmission_weight),reflected,c.base_metalness);
+        let sheet=dielectric_reflectance(c,cosine,c.geometry_thin_walled,single);
+        return dielectric_reflection_tint(c)*lerp(single,sheet,c.transmission_weight);
     }
-    if(c.geometry_thin_walled && c.transmission_weight>0.) {
-        let bare=fresnel(cosine,dielectric_ior(c));
-        let film_extra=sheet_film_reflectance(c,dielectric_film)-dielectric_film;
-        let extra=lerp(float3(sheet_reflectance(bare)-bare),film_extra,film_coverage(c));
-        reflected+=c.specular_color*c.transmission_weight*(1.-c.base_metalness)*extra;
+    let gltf=dielectric_specular_only(c);
+    let tint=gltf ? float3(1.) : c.specular_color;
+    let weight=gltf ? 1. : c.specular_weight;
+    float3 dielectric_film=float3(0.);
+    // A pure conductor has no dielectric contribution. Unit interface IOR
+    // folds that unused part of the shared F82 evaluation to zero.
+    var metal=reflection_fresnel_at_ior(c.base_color,c.base_weight,1.,1.,tint,cosine,1.);
+#ifndef VORK_NO_FILM
+    let coverage=film_coverage(c);
+    if (coverage>0.) {
+        let film=coated_conductor_film(c,cosine,dielectric_ior(c),tint);
+        dielectric_film=film.dielectric;
+        metal=lerp(metal,film.metal,coverage);
     }
+#endif
+    float3 single;
+    let sheet=coated_dielectric_reflectance(c,cosine,c.geometry_thin_walled,dielectric_film,single);
+    let conductor=weight*metal;
+    var reflected=lerp(tint*lerp(single,sheet,c.transmission_weight),conductor,c.base_metalness);
+    // Multiscattering scales the conductor lobe already evaluated here,
+    // including its coating. The dielectric contribution stays independent.
+    if (any(metal_compensation>float3(0.))) reflected+=c.base_metalness*metal_compensation*conductor;
     return reflected;
 }

@@ -8,7 +8,9 @@ use std::{
 
 mod support;
 
-const CRASH_STAGE: &str = "path stage 0 path raygen library";
+fn crash_stage() -> String {
+    vork_render::vulkan_surface_stage_pipeline_label()
+}
 
 fn scene(dir: &Path) -> PathBuf {
     let source = dir.join("scene.json");
@@ -55,14 +57,15 @@ fn first_render_signal_names_the_pipeline_and_clean_retry_succeeds() {
             "--set",
             "denoise=false",
         ]);
+    let crash_stage = crash_stage();
     let crash = render
-        .env("VORK_TEST_KILL_PIPELINE", CRASH_STAGE)
+        .env("VORK_TEST_KILL_PIPELINE", &crash_stage)
         .output()
         .unwrap();
     let message = diagnostic(&crash.stderr);
     assert_eq!(crash.status.code(), Some(4), "{message}");
     assert!(
-        message.contains(CRASH_STAGE)
+        message.contains(&crash_stage)
             && message.contains("(Vulkan, vendor")
             && message.contains("driver "),
         "{message}"
@@ -86,9 +89,10 @@ fn first_render_signal_names_the_pipeline_and_clean_retry_succeeds() {
 #[ignore = "requires a Vulkan ray-tracing adapter (including lavapipe) and pinned Slang"]
 fn kept_session_returns_a_typed_compile_error_and_accepts_more_requests() {
     let root = tempfile::tempdir().unwrap();
+    let crash_stage = crash_stage();
     let mut worker = command(root.path())
         .arg("session")
-        .env("VORK_TEST_KILL_PIPELINE", CRASH_STAGE)
+        .env("VORK_TEST_KILL_PIPELINE", &crash_stage)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -116,7 +120,7 @@ fn kept_session_returns_a_typed_compile_error_and_accepts_more_requests() {
     assert_eq!(failure["kind"], "device", "{failure}");
     let message = failure["error"].as_str().unwrap();
     assert!(
-        message.contains(CRASH_STAGE)
+        message.contains(&crash_stage)
             && message.contains("(Vulkan, vendor")
             && message.contains("driver "),
         "{failure}"

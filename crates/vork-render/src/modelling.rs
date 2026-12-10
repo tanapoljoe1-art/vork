@@ -709,3 +709,32 @@ pub(crate) fn box_columns(size: [f32; 3]) -> (Vec<[f32; 3]>, Vec<u32>) {
 #[cfg(all(test, vork_private_tests))]
 #[path = "modelling_tests.rs"]
 mod tests;
+
+pub fn fracture(scene: &Value, options: Value, base: &Path) -> Result<Value> {
+    let options: vork_std::modelling::fracture::Options = serde_json::from_value(options)?;
+    ensure!(!options.name.trim().is_empty() && !options.name.contains(['.', '/']), "give a nonempty name without . or /");
+    let input = options.input.clone();
+    with_closed_mesh(scene, &input, base, |mesh| vork_std::modelling::fracture::build(mesh, options))
+}
+
+pub fn scatter_volume(scene: &Value, options: Value, base: &Path) -> Result<Value> {
+    let options: vork_scene::libraries::geo::ScatterVolumeOptions = serde_json::from_value(options)?;
+    ensure!(!options.name.trim().is_empty(), "give a nonempty scatter name");
+    with_closed_mesh(scene, &options.geometry, base, |mesh| {
+        let points: Vec<[f64; 3]> = vork_std::scatter::volume_points(mesh, options.volume_count, options.seed)?
+            .into_iter()
+            .map(|p| p.to_array())
+            .collect();
+        Ok(serde_json::json!({"points": points}))
+    })
+}
+
+fn with_closed_mesh(scene: &Value, input: &str, base: &Path, f: impl FnOnce(&vork_std::modelling::Mesh) -> Result<Value>) -> Result<Value> {
+    let mut doc = vork_std::operation_graph::operand_scene(scene, input);
+    crate::expand_standard_geometry(&mut doc, base)?;
+    let scene = Scene::parse_value_with_source(doc.clone(), &[], None, || Ok(doc))?;
+    let budget = Budget::new(usize::try_from(subdivision::host_budget()).unwrap_or(usize::MAX));
+    let operand = load(&scene, input, base, &budget)?;
+    let (mesh, _charge) = resolve(&scene, input, &operand, &budget)?;
+    f(&mesh)
+}

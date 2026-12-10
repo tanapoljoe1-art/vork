@@ -34,8 +34,12 @@ fn refusal(library: &str, problem: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{problem}; the expanded solver is read-only. Make request.json with this scene as `scene` and the solver's recorded `options` from `simulation.solvers` (or new options) as `options`. Run `vork {command} request.json --output reply.json` to regenerate the solver, then use `scene` from reply.json")
 }
 
-fn smoke_look_hint(name: &str) -> String {
-    format!(". To change the look, bind your own medium material to node {name}_volume's `materials`")
+fn look_hint(library: &str, name: &str) -> Option<String> {
+    let look = vork_std::sim::library_by_id(library)?.look_override?;
+    Some(format!(
+        ". To change the look, bind your own {} to node {name}{}'s `materials`",
+        look.material_kind, look.node_suffix
+    ))
 }
 
 fn show(value: Option<&Value>) -> String {
@@ -148,14 +152,40 @@ fn words_difference(kind: v2::BufferType, found: &[u32], expected: &vork_std::si
     if rows != count || found.len() % width != 0 {
         return Some((String::new(), format!("{rows} entries"), format!("{count} entries")));
     }
-    let word = |i: usize| match rebuilt {
-        Some(rebuilt) => kind.word(match rebuilt.number(i) {
-            Number::Whole(x) => v2::RowNumber::Unsigned(x),
-            Number::Float(x) => v2::RowNumber::Float(x),
-        }).ok(),
-        None => Some(0),
+    let first_diff = match rebuilt {
+        None => found.iter().position(|&w| w != 0),
+        Some(rebuilt) => match (kind, &rebuilt.values) {
+            (k, vork_std::sim::Values::Float(vals)) if k.is_float() => found
+                .iter()
+                .zip(vals.iter())
+                .position(|(&w, &x)| {
+                    let f = x as f32;
+                    !f.is_finite() || f.to_bits() != w
+                }),
+            (k, vork_std::sim::Values::Whole(vals)) if k.is_float() => found
+                .iter()
+                .zip(vals.iter())
+                .position(|(&w, &x)| {
+                    let f = x as f64 as f32;
+                    !f.is_finite() || f.to_bits() != w
+                }),
+            (
+                v2::BufferType::U32 | v2::BufferType::Uvec2 | v2::BufferType::Uvec3 | v2::BufferType::Uvec4,
+                vork_std::sim::Values::Whole(vals),
+            ) => found
+                .iter()
+                .zip(vals.iter())
+                .position(|(&w, &x)| x > u64::from(u32::MAX) || (x as u32) != w),
+            _ => (0..found.len()).find(|&i| {
+                let expected = kind.word(match rebuilt.number(i) {
+                    Number::Whole(x) => v2::RowNumber::Unsigned(x),
+                    Number::Float(x) => v2::RowNumber::Float(x),
+                }).ok();
+                Some(found[i]) != expected
+            }),
+        },
     };
-    let row = (0..rows).find(|row| (row * width..(row + 1) * width).any(|i| Some(found[i]) != word(i)))?;
+    let row = first_diff? / width;
     let number = |word: u32| match kind {
         kind if kind.is_float() => f32::from_bits(word).to_string(),
         v2::BufferType::I32 | v2::BufferType::Ivec2 | v2::BufferType::Ivec3 | v2::BufferType::Ivec4 => (word as i32).to_string(),
@@ -260,18 +290,17 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
             return Err(refusal(&record.library, format!("simulation.solvers records solver {name} more than once; keep one record per solver")));
         }
     }
-    let soft_bodies = records.iter()
-        .filter(|record| record.library == "sim/soft")
-        .map(|record| format!("{} ({})", record.options.get("body").and_then(Value::as_str).unwrap_or("<unnamed body>"), solver_name(record)))
-        .collect::<Vec<_>>();
-    if soft_bodies.len() > 1 {
-        return Err(refusal("sim/soft", format!(
-            "soft-to-soft contact is unsupported for nodes {}; simulate one soft body per scene",
-            soft_bodies.join(", ")
-        )));
+    for lib in vork_std::sim::LIBRARIES {
+        let matching: Vec<&v2::SolverRecord> = records
+            .iter()
+            .filter(|record| record.library == lib.library)
+            .collect();
+        if !matching.is_empty() {
+            (lib.validate_records)(&matching).map_err(|error| refusal(lib.library, error))?;
+        }
     }
     let read = std::cell::RefCell::new(BTreeMap::<String,Arc<Vec<u32>>>::new());
-    let mut soft_visuals=BTreeMap::<String,BTreeMap<String,vork_std::sim::SoftVisual>>::new();
+    let mut simulated_visuals = BTreeMap::<String, BTreeMap<String, vork_std::sim::SimulatedVisual>>::new();
     let words = |name: &str| -> Result<Arc<Vec<u32>>> {
         if let Some(words) = read.borrow().get(name) {
             return Ok(words.clone());
@@ -281,22 +310,24 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
         Ok(words)
     };
     let mut nodes = Vec::new();
-    let mut smoke_column_candidates = BTreeMap::new();
+    let mut collider_column_budgets = BTreeMap::new();
     for record in records {
         let library = record.library.as_str();
         let label = format!("solver {} ({library})", solver_name(record));
         let part = vork_std::sim::regenerate(record, scene, &words, base)
             .map_err(|error| refusal(library, format!("{label}: its record no longer builds: {error:#}")))?;
-        if let Some((buffer, count)) = &part.smoke_column_candidates {
-            smoke_column_candidates.insert(buffer.clone(), *count);
+        if let Some((buffer, budget)) = &part.collider_column_budget {
+            collider_column_budgets.insert(buffer.clone(), *budget);
         }
-        if let Some((asset,_))=&part.soft_body { soft_visuals.entry(asset.clone()).or_default().extend(part.soft_visuals.clone()); }
-        if library == "sim/smoke"
-            && let Some(geometry) = part.tables.get("geometry").into_iter().flatten().find_map(|(key, _)| {
-                scene.geometry.get(key).filter(|shape| shape.take.is_some()).map(|_| key)
-            })
-        {
-            return Err(anyhow!("{label}: geometry {geometry}.take binds playback while the live smoke solver still owns it. In the playback copy, remove simulation and its scheduled programs and materials, and remove geometry {geometry}.tile_grid. Keep the volume take binding. See `vork help take`"));
+        if let Some((asset, _)) = &part.simulated_asset {
+            simulated_visuals.entry(asset.clone()).or_default().extend(part.simulated_visuals.clone());
+        }
+        if let Some(geometry) = part.tables.get("geometry").into_iter().flatten().find_map(|(key, value)| {
+            (value.get("tile_grid").is_some()
+                && scene.geometry.get(key).is_some_and(|shape| shape.take.is_some()))
+                .then_some(key)
+        }) {
+            return Err(anyhow!("{label}: geometry {geometry}.take binds playback while the live solver still owns it. In the playback copy, remove simulation and its scheduled programs and materials, and remove geometry {geometry}.tile_grid. Keep the volume take binding. See `vork help take`"));
         }
         let repeats = compare(scene, &part, &words, library).map_err(|problem| refusal(library, format!(
             "{label}: {problem}. The scene may have been saved by an older vork build or the generated solver may have been edited"
@@ -313,21 +344,9 @@ pub(crate) fn admit(scene: &v2::Scene, base: &Path) -> Result<Admitted> {
     }
     compare_nodes(scene, &nodes)?;
     let mut ownership = ownership(&owned);
-    ownership.smoke_column_candidates = smoke_column_candidates;
+    ownership.collider_column_budgets = collider_column_budgets;
     used_read_only(scene, &owned, &ownership)?;
-    let rigid_receipts = scene.compute_materials()
-        .filter(|(_, material, program)| {
-            program.bundled_compute.as_deref() == Some("sim/rigid_clock")
-                && matches!(material.inputs.get("operation"), Some(v2::Input::Number(1.)))
-        })
-        .filter_map(|(occurrence, material, _)| {
-            let record = owned.materials.get(occurrence.as_str())?;
-            let (_, status) = material.buffer_inputs().find(|(alias, _)| *alias == "ccd_status")?;
-            let bodies = u32::try_from(record.options.get("body")?.as_array()?.len()).ok()?;
-            Some((status.clone(), RigidReceiptOwner { name: solver_name(record).to_owned(), bodies }))
-        })
-        .collect();
-    Ok(Admitted { words: read.into_inner(), soft_visuals, rigid_receipts, ownership })
+    Ok(Admitted { words: read.into_inner(), simulated_visuals, ownership })
 }
 
 /// Buffer words admission resolved, by buffer name.
@@ -336,14 +355,7 @@ pub(crate) struct Admitted {
     pub(crate) words:BTreeMap<String,Arc<Vec<u32>>>,
     /// What the recorded solvers own; the scene that installs carries it.
     pub(crate) ownership: v2::SolverOwnership,
-    pub(crate) soft_visuals:BTreeMap<String,BTreeMap<String,vork_std::sim::SoftVisual>>,
-    pub(crate) rigid_receipts: BTreeMap<String, RigidReceiptOwner>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct RigidReceiptOwner {
-    pub(crate) name: String,
-    pub(crate) bodies: u32,
+    pub(crate) simulated_visuals: BTreeMap<String, BTreeMap<String, vork_std::sim::SimulatedVisual>>,
 }
 
 /// Record what a solver owns. Two solvers never build the same resource.
@@ -382,10 +394,12 @@ fn compare(scene: &v2::Scene, part: &vork_std::sim::Part, words: vork_std::sim::
         } else {
             format!("{kind} {key}{path} is {found} where the record builds {expected}")
         };
-        if library == "sim/smoke" && matches!(kind, "materials" | "programs")
-            && key.strip_prefix(&part.name) == Some("_medium")
-        {
-            problem.push_str(&smoke_look_hint(&part.name));
+        let look_resource = matches!(kind, "materials" | "programs")
+            && vork_std::sim::library_by_id(library)
+                .and_then(|lib| lib.look_override)
+                .is_some_and(|look| key.strip_prefix(&part.name) == Some(look.resource_suffix));
+        if look_resource && let Some(hint) = look_hint(library, &part.name) {
+            problem.push_str(&hint);
         }
         problem
     };
@@ -493,10 +507,20 @@ fn compare_nodes(scene: &v2::Scene, nodes: &[(Value, &v2::SolverRecord)]) -> Res
                 let node = node.unwrap();
                 let found = serde_json::to_value(node)?;
                 let mut rebuilt = serde_json::from_value::<v2::Node>(expected.clone()).and_then(serde_json::to_value)?;
-                // Shading a published volume is independent of its simulated
-                // fields. Keep the carrier geometry and its transform owned.
-                if record.library == "sim/smoke" {
-                    rebuilt["materials"] = found["materials"].clone();
+                // Pure render-side look metadata (light linking, visibility,
+                // object ID, mattes) is independent of simulated state,
+                // geometry, instances and transforms; libraries may also opt in
+                // to additional authored fields (such as materials or placement).
+                if let (Some(rebuilt_obj), Some(found_obj)) = (rebuilt.as_object_mut(), found.as_object()) {
+                    let extra = vork_std::sim::library_by_id(&record.library)
+                        .and_then(|lib| lib.look_override)
+                        .map_or(&[][..], |look| look.authored_node_fields);
+                    for &field in vork_std::sim::NODE_LOOK_FIELDS.iter().chain(extra) {
+                        match found_obj.get(field) {
+                            Some(value) => { rebuilt_obj.insert(field.into(), value.clone()); }
+                            None => { rebuilt_obj.remove(field); }
+                        }
+                    }
                 }
                 match difference(&found, &rebuilt) {
                     None => continue,
@@ -506,8 +530,8 @@ fn compare_nodes(scene: &v2::Scene, nodes: &[(Value, &v2::SolverRecord)]) -> Res
             _ => format!("node {key} must be one top-level node"),
         };
         let mut error = refusal(&record.library, format!("{label}: {problem}"));
-        if record.library == "sim/smoke" {
-            error = anyhow!("{error}{}", smoke_look_hint(solver_name(record)));
+        if let Some(hint) = look_hint(&record.library, solver_name(record)) {
+            error = anyhow!("{error}{hint}");
         }
         return Err(error);
     }
@@ -518,9 +542,9 @@ fn compare_nodes(scene: &v2::Scene, nodes: &[(Value, &v2::SolverRecord)]) -> Res
 fn unrecorded_kernels(scene: &v2::Scene, owned: &Owned) -> Result<()> {
     for (name, program) in &scene.programs {
         let Some(unit) = program.bundled_compute.as_deref() else { continue };
-        // Smoke's pre-record ordinary scenes use these same bundled templates.
-        // A new tiled solver emits its generated cell passes inside its record.
-        let library = vork_std::sim::RECORDED.into_iter().filter(|library| *library != "sim/smoke")
+        let library = vork_std::sim::LIBRARIES.iter()
+            .filter(|lib| !lib.allow_unrecorded_kernels)
+            .map(|lib| lib.library)
             .find(|library| unit.strip_prefix(library).is_some_and(|rest| rest.starts_with('_')));
         if let Some(library) = library.filter(|_| !owned.programs.contains_key(name.as_str())) {
             return Err(refusal(library, format!("program {name} runs {unit}, which no solver record in simulation.solvers builds")));
@@ -534,9 +558,8 @@ fn ownership(owned: &Owned) -> v2::SolverOwnership {
     v2::SolverOwnership {
         buffers: owned.buffers.keys().map(|name| name.to_string()).collect(),
         programs: owned.programs.keys().map(|name| name.to_string()).collect(),
-        smoke_column_candidates: BTreeMap::new(),
-        rigid_materials: owned.materials.iter()
-            .filter(|(_, record)| record.library == "sim/rigid")
+        collider_column_budgets: BTreeMap::new(),
+        solver_materials: owned.materials.iter()
             .map(|(&name, record)| (name.to_owned(), solver_name(record).to_owned()))
             .collect(),
     }
@@ -668,7 +691,7 @@ mod tests {
         let mut scene = typed(&solver());
         let keys = "rig_patch_kind".to_owned();
         let count = "rig_deferred".to_owned();
-        let scratch = scene.rigid_attempt_scratch().unwrap();
+        let scratch = scene.attempt_scratch().unwrap();
         assert!(scratch.contains(&keys) && scratch.contains(&count));
 
         scene.geometry.insert("volume".into(), v2::Geometry {
@@ -685,7 +708,7 @@ mod tests {
         let mut expected = scratch;
         expected.remove(&keys);
         expected.remove(&count);
-        assert_eq!(scene.rigid_attempt_scratch().unwrap(), expected);
+        assert_eq!(scene.attempt_scratch().unwrap(), expected);
     }
 
     /// Audit 207 item 1: a track on a query input changed what admission checked.
@@ -909,7 +932,7 @@ mod tests {
                 "import sim; public struct Inputs {{}}; public float3 force(Cell c, Inputs i) {{ {call} return swirl_load(0); }}"
             )}});
             let request = json!({"scene":scene,"options":{"name":"gas","force":{"program":"lift"},
-                "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[8,8,8]}}});
+                "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.125}}});
             let mut expanded = vork_std::sim::evaluate("smoke", &request.to_string())?["scene"].take();
             expanded["materials"]["gas_forces"]["inputs"]["swirl"] = json!({"buffer":"swirl"});
             expanded["materials"]["gas_forces"]["inputs"]["flags"] = json!({"buffer":"flags"});
@@ -931,7 +954,7 @@ mod tests {
         let mut scene = floor_scene();
         scene["programs"] = json!({"lift":{"source":"import sim; public struct Inputs { float strength; }; public float3 force(Cell c, Inputs i) { return float3(0, i.strength, 0); }"}});
         let request = json!({"scene":scene,"options":{"name":"gas","force":{"program":"lift"},
-            "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[8,8,8]}}});
+            "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.125}}});
         let mut scene = vork_std::sim::evaluate("smoke", &request.to_string()).unwrap()["scene"].take();
         scene["buffers"]["swirl"] = json!({"type":"vec3","dims":[8,8,8]});
         scene["programs"]["curl"] = json!({"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { swirl_store(c.id.x, velocity_load(c.id.x) * float(page_count)); }",
@@ -981,8 +1004,8 @@ mod tests {
     /// runs and repeat move with it.
     #[test]
     fn solvers_compose_with_other_simulation_passes() {
-        let smoke = json!({"scene":floor_scene(),"options":{"name":"gas","dt":"1/240",
-            "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[2,2,2]}}});
+        let smoke = json!({"scene":floor_scene(),"options":{"name":"gas","dt":1.0/240.0,
+            "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.5}}});
         let mut scene = vork_std::sim::evaluate("smoke", &smoke.to_string()).unwrap()["scene"].take();
         scene["nodes"].as_array_mut().unwrap().push(json!({"type":"camera","name":"camera"}));
         let first_rigid_repeat = scene["simulation"]["repeats"].as_array().unwrap().len();
@@ -995,19 +1018,19 @@ mod tests {
     #[test]
     fn smoke_volume_refusals_explain_how_to_bind_a_custom_medium() {
         let request = json!({"scene":floor_scene(),"options":{"name":"gas",
-            "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[2,2,2]}}});
+            "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.5}}});
         let scene = vork_std::sim::evaluate("smoke", &request.to_string()).unwrap()["scene"].take();
         let volume = scene["nodes"].as_array().unwrap().iter()
             .position(|node| node["name"] == "gas_volume").unwrap();
-        let mut hidden = scene.clone();
-        hidden["nodes"][volume]["visible"] = json!(false);
+        let mut moved = scene.clone();
+        moved["nodes"][volume]["translation"] = json!([1, 2, 3]);
         let mut material_edit = scene.clone();
         material_edit["materials"]["gas_medium"]["inputs"]["extinction"] = json!(2);
         let mut source_edit = scene.clone();
         let source = scene["programs"]["gas_medium"]["source"].as_str().unwrap();
         source_edit["programs"]["gas_medium"]["source"] = json!(format!("{source}\n// authored medium"));
         for (edited, field) in [
-            (hidden, "node gas_volume.visible"),
+            (moved, "node gas_volume.translation"),
             (material_edit, "materials gas_medium.inputs.extinction"),
             (source_edit.clone(), "programs gas_medium.source"),
         ] {
@@ -1026,8 +1049,58 @@ mod tests {
     }
 
     #[test]
+    fn particle_points_allow_material_override_and_refusals_explain_how() {
+        let request = json!({"scene":floor_scene(),"options":{"name":"embers","rate":120,"lifetime":1.5,"size":0.008}});
+        let scene = vork_std::sim::evaluate("particles", &request.to_string()).unwrap()["scene"].take();
+        let points = scene["nodes"].as_array().unwrap().iter()
+            .position(|node| node["name"] == "embers_points").unwrap();
+        let mut wrong_geometry = scene.clone();
+        wrong_geometry["nodes"][points]["geometry"] = json!("box");
+        let mut material_edit = scene.clone();
+        material_edit["materials"]["embers_surface"]["inputs"]["tint"] = json!([1, 0.35, 0.04]);
+        let mut source_edit = scene.clone();
+        let source = scene["programs"]["embers_surface"]["source"].as_str().unwrap();
+        source_edit["programs"]["embers_surface"]["source"] = json!(format!("{source}\n// authored surface"));
+        for (edited, field) in [
+            (wrong_geometry, "node embers_points.geometry"),
+            (material_edit, "materials embers_surface.inputs.tint"),
+            (source_edit, "programs embers_surface.source"),
+        ] {
+            let error = format!("{:#}", admit(&edited).unwrap_err());
+            for expected in [field, "read-only", "bind your own material to node embers_points's `materials`"] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
+
+        // Named std/openpbr override (including animating the user's own material).
+        let mut rebound = scene.clone();
+        rebound["materials"]["ember"] = json!({"inputs": {
+            "base_color": [1.0, 0.35, 0.04],
+            "emission_color": [1.0, 0.35, 0.04],
+            "emission_luminance": 6.0
+        }});
+        rebound["nodes"][points]["materials"] = json!(["ember"]);
+        rebound["animation"] = json!([{"tracks": [{"path": ["materials", "ember", "inputs", "emission_luminance"], "keys": [[0, 4.0], [1, 8.0]]}]}]);
+        admit(&rebound).unwrap();
+
+        // Inline material override on <name>_points.
+        let mut inline = scene;
+        inline["nodes"][points]["materials"] = json!([{"inputs": {"base_color": [1.0, 0.35, 0.04], "emission_luminance": 6.0}}]);
+        admit(&inline).unwrap();
+
+        // Instanced mesh particles also allow overriding <name>_points.materials.
+        let instanced_req = json!({"scene":floor_scene(),"options":{"name":"sparks","rate":60,"lifetime":1.0,"size":0.02,"geometry":"box"}});
+        let mut instanced = vork_std::sim::evaluate("particles", &instanced_req.to_string()).unwrap()["scene"].take();
+        let inst_points = instanced["nodes"].as_array().unwrap().iter()
+            .position(|node| node["name"] == "sparks_points").unwrap();
+        instanced["materials"]["glow"] = json!({"inputs": {"base_color": [1.0, 0.4, 0.05], "emission_color": [1.0, 0.4, 0.05], "emission_luminance": 5.0}});
+        instanced["nodes"][inst_points]["materials"] = json!(["glow"]);
+        admit(&instanced).unwrap();
+    }
+
+    #[test]
     fn saved_smoke_source_mismatch_can_be_rebuilt_with_recorded_options() {
-        let options = json!({"name":"gas", "domain":{"origin":[0,0,0],"size":[1,1,1],"resolution":[8,8,8]}});
+        let options = json!({"name":"gas", "domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.125}});
         let request = json!({"scene":floor_scene(), "options":options});
         let current = vork_std::sim::evaluate("smoke", &request.to_string()).unwrap()["scene"].take();
         let advect = current["programs"]["gas_advect"]["source"].as_str().unwrap();
@@ -1339,13 +1412,12 @@ mod tests {
         let rows = floor_scene()["geometry"]["floor"]["attributes"]["POSITION"].clone();
         let writer = |scene: &mut Value| {
             scene["programs"]["push"] = json!({"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { points_store(0, points_load(1)); }",
-                "schedule":"simulation","dispatch":1});
+                "schedule":"frame","dispatch":1});
             scene["materials"]["push"] = json!({"program":"push","inputs":{"points":{"buffer":rows.clone()}}});
         };
         let fixed = "triangle_mesh collider floor must be fixed";
         let mut scene = solver();
         writer(&mut scene);
-        scene["simulation"]["init"].as_array_mut().unwrap().push(json!("push"));
         let error = format!("{:#}", admit(&scene).expect_err("admission admitted a written collider"));
         assert!(error.contains(fixed), "{error}");
         let mut authored = floor_scene();
@@ -1353,6 +1425,51 @@ mod tests {
         let request = json!({"scene":authored,"options":options()}).to_string();
         let error = format!("{:#}", vork_std::sim::evaluate("rigid", &request).expect_err("the builder admitted a written collider"));
         assert!(error.contains(fixed), "{error}");
+    }
+
+    /// Builder and admission apply the same writability rule to collider
+    /// buffers: a simulation pass reads non-state buffers read-only and writes
+    /// only `simulation.state`, while a frame pass reads `simulation.state`
+    /// read-only.
+    #[test]
+    fn collider_buffer_writability_matches_between_builder_and_admission() {
+        let fixed = "triangle_mesh collider floor must be fixed";
+        let named_floor = || {
+            let mut scene = floor_scene();
+            let pos = scene["geometry"]["floor"]["attributes"]["POSITION"].clone();
+            scene["buffers"] = json!({"floor_pos": pos});
+            scene["geometry"]["floor"]["attributes"]["POSITION"] = json!("floor_pos");
+            scene
+        };
+
+        // Simulation pass reading a non-state collider buffer is read-only.
+        let mut ro_sim = named_floor();
+        ro_sim["programs"] = json!({"sense":{"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { let _ = points_load(0); }",
+            "schedule":"simulation","dispatch":1}});
+        ro_sim["materials"] = json!({"sense":{"program":"sense","inputs":{"points":{"buffer":"floor_pos"}}}});
+        ro_sim["simulation"] = json!({"t0":0,"dt":"1/240","seed":1,"state":[],"init":["sense"],"steps":[]});
+        let built = expand(ro_sim, options());
+        admit(&built).expect("read-only simulation pass on non-state collider must be admitted");
+        assert!(!typed(&built).compute_binding_writable("sense", "floor_pos"));
+
+        // Putting the collider buffer in simulation.state makes the simulation pass a writer.
+        let mut rw_sim = built.clone();
+        rw_sim["simulation"]["state"].as_array_mut().unwrap().push(json!("floor_pos"));
+        let error = format!("{:#}", admit(&rw_sim).expect_err("admission admitted a simulation-state written collider"));
+        assert!(error.contains(fixed), "{error}");
+        let request = json!({"scene":rw_sim,"options":options()}).to_string();
+        let error = format!("{:#}", vork_std::sim::evaluate("rigid", &request).expect_err("builder admitted a simulation-state written collider"));
+        assert!(error.contains(fixed), "{error}");
+
+        // A frame pass binding a simulation.state buffer is read-only (builder and admission agree).
+        let mut ro_frame = named_floor();
+        ro_frame["programs"] = json!({"look":{"source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { let _ = points_load(0); }",
+            "schedule":"frame","dispatch":1}});
+        ro_frame["materials"] = json!({"look":{"program":"look","inputs":{"points":{"buffer":"floor_pos"}}}});
+        ro_frame["simulation"] = json!({"t0":0,"dt":"1/240","seed":1,"state":["floor_pos"],"init":[],"steps":[]});
+        let built = expand(ro_frame, options());
+        admit(&built).expect("frame pass reading simulation.state collider must be admitted");
+        assert!(!typed(&built).compute_binding_writable("look", "floor_pos"));
     }
 
     /// Audit 226 item 4: the force program is renamed and the corrected
@@ -1392,6 +1509,159 @@ mod tests {
         let rebuilt = expand(scene, stronger);
         assert_eq!(rebuilt["materials"]["rig_force"]["inputs"]["strength"], 2);
         assert_eq!(rebuilt["materials"]["rig_force"]["inputs"]["gust"], 0.5);
+    }
+
+    #[test]
+    fn particles_node_allows_authored_material_transform_and_visibility() {
+        let request = json!({
+            "scene": {"version": 2, "nodes": []},
+            "options": {"name": "embers", "rate": 24, "lifetime": 1.0, "dt": "1/24"}
+        }).to_string();
+        let mut scene = vork_std::sim::evaluate("particles", &request).unwrap()["scene"].take();
+        scene["programs"]["ember_look"] = json!({
+            "source": "import vork; struct Inputs { Attribute<float> age; Attribute<float> temperature; }; Closure surface(ShadingContext c, Inputs i) { Closure r = {}; r.emission_color = float3(1., .4, .05); r.emission_luminance = max(0., read_attribute(i.temperature, c).value * (1. - read_attribute(i.age, c).value)); return r; }"
+        });
+        scene["materials"]["ember_look"] = json!({
+            "program": "ember_look",
+            "inputs": {"age": {"attribute": "age"}, "temperature": {"attribute": "temperature"}}
+        });
+        let node = scene["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["name"] == "embers_points").unwrap();
+        node["materials"] = json!(["ember_look"]);
+        node["translation"] = json!([1.0, 2.0, 3.0]);
+        node["visible"] = json!(false);
+        admit(&scene).expect("custom material, transform, and visibility on sim/particles node must be admitted");
+
+        // Editing the generated geometry binding directly stays refused.
+        let mut bad = scene.clone();
+        bad["nodes"].as_array_mut().unwrap().iter_mut().find(|n| n["name"] == "embers_points").unwrap()["geometry"] = json!("other");
+        let error = format!("{:#}", admit(&bad).expect_err("editing geometry must be refused"));
+        assert!(error.contains("node embers_points.geometry"), "{error}");
+        assert!(error.contains("vork sim particles"), "{error}");
+    }
+
+    #[test]
+    fn solver_nodes_allow_render_look_metadata_and_preserve_on_rebuild() {
+        let apply_look = |node: &mut Value, tag: &str| {
+            node["light_link_tags"] = json!([tag]);
+            node["visible"] = json!(true);
+            node["visible_camera"] = json!(true);
+            node["visible_shadow"] = json!(false);
+            node["visible_diffuse"] = json!(false);
+            node["visible_glossy"] = json!(false);
+            node["visible_transmission"] = json!(false);
+            node["pass_index"] = json!(42);
+            node["is_holdout"] = json!(true);
+            node["is_shadow_catcher"] = json!(true);
+        };
+        let assert_look = |node: &Value, tag: &str| {
+            assert_eq!(node["light_link_tags"], json!([tag]));
+            assert_eq!(node["visible_shadow"], json!(false));
+            assert_eq!(node["visible_diffuse"], json!(false));
+            assert_eq!(node["visible_glossy"], json!(false));
+            assert_eq!(node["visible_transmission"], json!(false));
+            assert_eq!(node["pass_index"], json!(42));
+            assert_eq!(node["is_holdout"], json!(true));
+            assert_eq!(node["is_shadow_catcher"], json!(true));
+        };
+
+        // sim/smoke: light_link_tags + visibility + mattes + custom medium + light linking, surviving rebuild.
+        let mut base = floor_scene();
+        base["nodes"].as_array_mut().unwrap().push(json!({
+            "type": "light", "name": "billet_lamp", "shape": "point", "energy": 50,
+            "translation": [0.5, 0.5, 0.5], "illuminates": ["forge_room"]
+        }));
+        base["nodes"][0]["light_link_tags"] = json!(["forge_room"]);
+        let smoke_opts = json!({"name":"fire","domain":{"center":[0.5,0.5,0.5],"size":[1,1,1],"voxel_size":0.5}});
+        let mut smoke = vork_std::sim::evaluate("smoke", &json!({"scene":base,"options":smoke_opts}).to_string()).unwrap()["scene"].take();
+        let vol_idx = smoke["nodes"].as_array().unwrap().iter().position(|n| n["name"] == "fire_volume").unwrap();
+        smoke["materials"]["custom_fire"] = smoke["materials"]["fire_medium"].clone();
+        smoke["nodes"][vol_idx]["materials"] = json!(["custom_fire"]);
+        apply_look(&mut smoke["nodes"][vol_idx], "fire_vol");
+        admit(&smoke).unwrap();
+
+        let mut smoke_opts2 = smoke_opts;
+        smoke_opts2["buoyancy"] = json!(0.005);
+        let smoke_rebuilt = vork_std::sim::evaluate("smoke", &json!({"scene":smoke,"options":smoke_opts2}).to_string()).unwrap()["scene"].take();
+        admit(&smoke_rebuilt).unwrap();
+        let vol_rebuilt = smoke_rebuilt["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "fire_volume").unwrap();
+        assert_look(vol_rebuilt, "fire_vol");
+        assert_eq!(vol_rebuilt["materials"], json!(["custom_fire"]));
+
+        // Solver-owned fields on smoke volume remain refused.
+        for (field, value) in [("scale", json!([2, 2, 2])), ("active", json!(false))] {
+            let mut bad = smoke_rebuilt.clone();
+            bad["nodes"][vol_idx][field] = value;
+            let error = format!("{:#}", admit(&bad).unwrap_err());
+            assert!(error.contains(&format!("node fire_volume.{field}")), "{error}");
+        }
+
+        // sim/particles: render-look metadata + custom material + placement transform survive rebuild.
+        let part_opts = json!({"name":"rain","rate":60,"lifetime":1.0,"size":0.01});
+        let mut particles = vork_std::sim::evaluate("particles", &json!({"scene":floor_scene(),"options":part_opts}).to_string()).unwrap()["scene"].take();
+        let pts_idx = particles["nodes"].as_array().unwrap().iter().position(|n| n["name"] == "rain_points").unwrap();
+        particles["materials"]["drop"] = json!({"inputs": {"base_color": [0.8, 0.9, 1.0]}});
+        particles["nodes"][pts_idx]["materials"] = json!(["drop"]);
+        particles["nodes"][pts_idx]["translation"] = json!([1.0, 2.0, 3.0]);
+        apply_look(&mut particles["nodes"][pts_idx], "rain_tag");
+        admit(&particles).unwrap();
+
+        let mut part_opts2 = part_opts;
+        part_opts2["rate"] = json!(90);
+        let part_rebuilt = vork_std::sim::evaluate("particles", &json!({"scene":particles,"options":part_opts2}).to_string()).unwrap()["scene"].take();
+        admit(&part_rebuilt).unwrap();
+        let pts_rebuilt = part_rebuilt["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "rain_points").unwrap();
+        assert_look(pts_rebuilt, "rain_tag");
+        assert_eq!(pts_rebuilt["materials"], json!(["drop"]));
+        assert_eq!(pts_rebuilt["translation"], json!([1.0, 2.0, 3.0]));
+
+        // sim/rigid: render-look metadata allowed and preserved on rebuild, while materials stays options-owned.
+        let mut rigid = solver();
+        let piece_idx = rigid["nodes"].as_array().unwrap().iter().position(|n| n["name"] == "rig_pieces_0").unwrap();
+        apply_look(&mut rigid["nodes"][piece_idx], "debris");
+        admit(&rigid).unwrap();
+
+        let mut rigid_mat_edit = rigid.clone();
+        rigid_mat_edit["materials"]["override_mat"] = json!({"inputs": {"base_color": [1, 0, 0]}});
+        rigid_mat_edit["nodes"][piece_idx]["materials"] = json!(["override_mat"]);
+        refused(&rigid_mat_edit, "node rig_pieces_0.materials");
+
+        let mut rigid_opts2 = options();
+        rigid_opts2["gravity"] = json!([0, -5, 0]);
+        let rigid_rebuilt = expand(rigid, rigid_opts2);
+        admit(&rigid_rebuilt).unwrap();
+        let piece_rebuilt = rigid_rebuilt["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "rig_pieces_0").unwrap();
+        assert_look(piece_rebuilt, "debris");
+    }
+
+    #[test]
+    fn rational_dt_admits_across_smoke_particles_and_rigid() {
+        // Smoke with rational dt ("1/96"), then particles inheriting and then with numeric 1/96.
+        let smoke = vork_std::sim::evaluate("smoke", &json!({
+            "scene": floor_scene(),
+            "options": {"name": "fire", "dt": "1/96", "domain": {"center": [0.5, 0.5, 0.5], "size": [1, 1, 1], "voxel_size": 0.5}}
+        }).to_string()).unwrap()["scene"].take();
+        admit(&smoke).unwrap();
+
+        let smoke_and_particles = vork_std::sim::evaluate("particles", &json!({
+            "scene": smoke,
+            "options": {"name": "sparks", "rate": 96, "lifetime": 1.0, "dt": 1.0 / 96.0}
+        }).to_string()).unwrap()["scene"].take();
+        admit(&smoke_and_particles).unwrap();
+
+        // Rigid with rational dt ("1/120"), plus smoke sharing the exact clock.
+        let mut rigid_opts = options();
+        rigid_opts["dt"] = json!("1/120");
+        let rigid = vork_std::sim::evaluate("rigid", &json!({
+            "scene": floor_scene(),
+            "options": rigid_opts
+        }).to_string()).unwrap()["scene"].take();
+        admit(&rigid).unwrap();
+
+        let rigid_and_smoke = vork_std::sim::evaluate("smoke", &json!({
+            "scene": rigid,
+            "options": {"name": "plume", "dt": "1/120", "domain": {"center": [0.5, 0.5, 0.5], "size": [1, 1, 1], "voxel_size": 0.5}}
+        }).to_string()).unwrap()["scene"].take();
+        admit(&rigid_and_smoke).unwrap();
     }
 }
 

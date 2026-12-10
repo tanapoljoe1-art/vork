@@ -153,7 +153,3 @@ public HitTriangle gaussian_local_triangle<G:IHitGeometry>(G g,uint instance,uin
 public HitTriangle gaussian_triangle<G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse,float3 world) {
     return gaussian_local_triangle<G>(g,instance,primitive,object,inverse,mul(inverse,float4(world,1.)));
 }
-
-public HitSurface gaussian_surface<V:IVariant,P:IProgram,G:IHitGeometry>(G g,uint instance,uint primitive,uint object,float3x4 inverse,float3 world,float3 direction,float2 pixel,Lobe lobe) {
-    return triangle_surface<V,P>(gaussian_triangle<G>(g,instance,primitive,object,inverse,world),primitive,float2(0.),direction,pixel,lobe);
-}

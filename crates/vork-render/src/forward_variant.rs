@@ -1,19 +1,19 @@
 //! The forward variant key and its generated entry module. build.rs includes
 //! this file too, so the precompiled generic and runtime variants come from one
-//! definition (docs/design/shaders.md: a variant is one `IVariant` type).
+//! definition (docs/design/shader-rules.md: a variant is one `IVariant` type).
 
 /// The native raster film consumers, shared by shipped and installed shaders.
 const RASTER_FILM_STAGES: &[(&[&str], &[&str])] = &[
     // Source module names also apply when validating a module without an entry.
-    (&["gi_ray"], &["gi_programs"]),
-    (&["reflections_hits"], &["reflections_programs"]),
+    (&["gi_ray"], &["gi_programs", "gi_wavefront_trace", "gi_wavefront_shade"]),
+    (&["reflections_hits"], &["reflections_programs", "reflections_wavefront_trace", "reflections_wavefront_shade", "reflections_wavefront_continue"]),
     (&["probe_update"], &["probe_programs"]),
     (&[], &["surface_main"]),
     (&[], &[
         "camera_evaluate", "camera_index", "camera_classify", "camera_prefix",
         "camera_scatter", "camera_combine", "camera_receivers", "decoupled_programs",
     ]),
-    (&[], &["controls_fs", "transparent_controls_fs"]),
+    (&["controls"], &["controls_fs", "transparent_controls_fs"]),
 ];
 
 pub fn raster_film_flag(module: &str, entry: Option<&str>) -> Option<&'static str> {
@@ -183,7 +183,7 @@ impl ForwardKey {
         // Primitive identity preserves averaging on one surface; pixel depth slopes join continuous creases.
         let (primitive, assign) = (", uint primitive : SV_PrimitiveID", "v.primitive=primitive;");
         let body = format!(
-            "import forward;\n#ifdef VORK_SOFTWARE_RASTER\nimport software_surface;\nimport frame;\nimport vork_constants;\n#define SOFTWARE_SAMPLE , float2 sample_position:SV_VulkanSamplePosition\n#else\n#define SOFTWARE_SAMPLE\n#endif\n[shader(\"fragment\")]\n\
+            "import controls;\n#ifdef VORK_SOFTWARE_RASTER\nimport software_surface;\nimport frame;\nimport vork_constants;\n#define SOFTWARE_SAMPLE , float2 sample_position:SV_VulkanSamplePosition\n#else\n#define SOFTWARE_SAMPLE\n#endif\n[shader(\"fragment\")]\n\
              Output {entry}(Varying v, bool front : SV_IsFrontFace{primitive} SOFTWARE_SAMPLE) {{{assign}\n#ifdef VORK_SOFTWARE_RASTER\nif ((objects[v.object].metadata.y&REG_OBJECT_IMPLICIT)==0u) v=software_surface(v.object,primitive,v.position,floor(v.position.xy)+sample_position,float2(0.));\n#endif\nreturn {function}<Key,{program}>(v,front);}}\n"
         );
         variant_module(self.features, false, false, false, programs, &body)
@@ -332,6 +332,7 @@ pub fn hit_kernel_registers(module: &str, probes: bool) -> Vec<String> {
         "gi_ray" => 12,
         "reflections_hits" => 14,
         "probe_update" => 14,
+        "hit_program_eval" => 7,
         "path" => crate::binding_abi::PATH_MATERIAL_FIRST,
         _ => return Vec::new(),
     };
@@ -343,14 +344,26 @@ pub fn hit_kernel_registers(module: &str, probes: bool) -> Vec<String> {
         material + crate::binding_abi::MATERIAL.len() as u32 + if probes { 3 } else { 0 }
     };
     defines.push(format!("-DVORK_HIT_REGISTER=b{hit_slot}"));
-    if module == "gi_ray" {
-        defines.push(format!("-DVORK_GI_QUERY_REGISTER=u{}",material+6+if probes {3} else {0}));
-        defines.push(format!("-DVORK_GI_GUIDE_REGISTER=u{}",material+7+if probes {3} else {0}));
-        defines.push(format!("-DVORK_GI_LIGHT_REGISTER=t{}",material+8+if probes {3} else {0}));
-    }
-    if module == "reflections_hits" {
-        defines.push(format!("-DVORK_REFLECTION_FIELDS_REGISTER=b{}",material+6+if probes {3} else {0}));
-        defines.push(format!("-DVORK_REFLECTION_MEDIUM_REGISTER=b{}",material+7+if probes {3} else {0}));
+    let wf_slot = match module {
+        "gi_ray" => {
+            defines.push(format!("-DVORK_GI_QUERY_REGISTER=u{}",material+6+if probes {3} else {0}));
+            defines.push(format!("-DVORK_GI_GUIDE_REGISTER=u{}",material+7+if probes {3} else {0}));
+            defines.push(format!("-DVORK_GI_LIGHT_REGISTER=t{}",material+8+if probes {3} else {0}));
+            Some(hit_slot + 4)
+        }
+        "reflections_hits" => {
+            defines.push(format!("-DVORK_REFLECTION_FIELDS_REGISTER=b{}",material+6+if probes {3} else {0}));
+            Some(hit_slot + 2)
+        }
+        "hit_program_eval" => Some(hit_slot + 1),
+        _ => None,
+    };
+    if let Some(wf) = wf_slot {
+        defines.push(format!("-DVORK_WF_CONFIG_REGISTER=b{wf}"));
+        defines.push(format!("-DVORK_WF_REQUESTS_REGISTER=u{}", wf + 1));
+        defines.push(format!("-DVORK_WF_BINS_REGISTER=u{}", wf + 2));
+        defines.push(format!("-DVORK_WF_TRANSFER_REGISTER=u{}", wf + 3));
+        defines.push(format!("-DVORK_WF_PENDING_REGISTER=u{}", wf + 4));
     }
     if module == "path" {
         defines.push("-DVORK_PATH_ENVIRONMENT_REGISTER=t16".to_owned());

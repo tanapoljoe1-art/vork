@@ -517,7 +517,6 @@ pub fn map_acceleration_structure_descriptor<'a>(
         usage |= MTLAccelerationStructureUsage::PreferFastBuild;
     } else if flags.contains(wgt::AccelerationStructureFlags::PREFER_FAST_TRACE)
         && !flags.contains(wgt::AccelerationStructureFlags::ALLOW_UPDATE)
-        && matches!(entries, crate::AccelerationStructureEntries::Curves { .. })
         && objc2::available!(macos = 26.0, ios = 26.0, tvos = 26.0, visionos = 26.0)
     {
         usage |= MTLAccelerationStructureUsage::PreferFastIntersection;

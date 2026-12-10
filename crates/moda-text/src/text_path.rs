@@ -385,7 +385,7 @@ pub fn size_at(sizes: &PathSizes, advance: f64) -> f64 {
 /// own glyphs take. (Before, the whole run up to a glyph was re-integrated at that glyph's size, so text jumped — a gap
 /// or an overlap — where its size changed: 15 px after 400 px of 64 px type then 16 px type on a 200 px circle.) It
 /// integrates from the start on a fixed grid of advance, so a result doesn't depend on the order of the queries;
-/// ascending queries continue from the last grid point instead of starting over. The TS twin is `TextPathSpacing`.
+/// ascending queries continue from the last grid point instead of starting over.
 #[derive(Debug, Clone)]
 pub struct PathSpacing<'a> {
     measure: &'a PathMeasure,
@@ -708,7 +708,7 @@ mod tests {
         assert!((off2[0] - off[0] + 8.0).abs() < 1e-4);
     }
 
-    /// The TS twin (`TextPathSpacing`, packages/editor/test/textPathSpacing.test.ts) asserts these same numbers.
+    /// Regression values for [`PathSpacing`] on a semicircular path.
     #[test]
     fn twin_reference_values() {
         let m = PathMeasure::new(&upper_semicircle(150.0), false, false).unwrap();

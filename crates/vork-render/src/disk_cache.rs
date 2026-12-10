@@ -6,22 +6,33 @@ pub(crate) mod setup_recipes;
 pub(crate) use pipeline_seed::setup_recipe;
 pub(crate) use pipeline_seed::{RasterCapabilities, NativeWriter, PipelineFamily, PipelineInput};
 #[doc(hidden)]
-pub use pipeline_seed::{capture_release_capabilities, cloud_seed_base, cloud_seed_build, downloaded_seed_files, has_complete_seed_pair, publish_downloaded_seed_pair, release_cache_inputs};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-#[doc(hidden)]
-pub use pipeline_seed::{SEED_PLATFORM, SeedAsset, pipeline_seed_asset};
+pub use pipeline_seed::{capture_release_capabilities, cloud_seed_base, cloud_seed_build, downloaded_seed_files, explicit_cloud_seed_url, has_complete_seed_pair, portable_cache_inputs, publish_downloaded_seed_pair, release_cache_inputs};
 #[cfg(target_os = "linux")]
-pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_seed_families};
+#[doc(hidden)]
+pub use pipeline_seed::has_local_pipeline_seed;
+#[cfg(target_os = "linux")]
+pub(crate) use pipeline_seed::{has_pipeline_seed_candidate, probe_driver_cache_families, probe_seed_families, vulkan_adapter_seed_key};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) use pipeline_seed::pending_seed_download;
 
-use crate::constants::{DISK_CACHE_BUDGET, DISK_CACHE_HEADROOM_DIVISOR};
+use crate::constants::{
+    DISK_CACHE_BUDGET, DISK_CACHE_EVICT_HEADROOM_DIVISOR, DISK_CACHE_HEADROOM_DIVISOR,
+};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     time::SystemTime,
 };
+
+fn configure_slang_stdlib_cache(root: &Path) {
+    if std::env::var_os("VORK_SLANG_STDLIB_CACHE")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        vork_slang::set_stdlib_cache_dir(root);
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -62,21 +73,28 @@ impl Store {
         store
     }
     pub(crate) fn host_paths() -> Self {
-        Self { native: None, root: cache_root(), identity: blake3::hash(b"host-preprocessing"), simulation: None }
+        let root = cache_root();
+        configure_slang_stdlib_cache(&root);
+        Self { native: None, root, identity: blake3::hash(b"host-preprocessing"), simulation: None }
     }
     pub fn new(adapter: &wgpu::AdapterInfo, device: &wgpu::Device) -> Self {
         let device_identity = device_identity(adapter);
         let mut identity = blake3::Hasher::new();
         identity.update(env!("VORK_BUILD_ID").as_bytes());
         identity.update(device_identity.as_bytes());
+        let root = cache_root();
+        configure_slang_stdlib_cache(&root);
         let store = Self {
             native: None,
             identity: identity.finalize(),
             simulation: pipeline_seed::backend_key(device).map(|driver| simulation_identity(device_identity, &driver)),
-            root: cache_root(),
+            root,
         };
         store.trim();
         store
+    }
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
     }
     pub fn path(&self, kind: &str, version: u32, hash: blake3::Hash) -> PathBuf {
         debug_assert_ne!(kind, "simulation", "simulation checkpoints are addressed by Store::simulation_path");
@@ -84,14 +102,14 @@ impl Store {
         // CPU decoding is independent of renderer builds and adapters. Codec
         // revisions belong in the caller's explicit format version.
         match kind {
-            "decoded-texture" | "native-decoded-texture" | "decoded-display-table" | "curve-tubes" | "metal-library" => {}
+            "decoded-texture" | "native-decoded-texture" | "decoded-display-table" | "metal-library" => {}
             // Slang emits native source/IR, not device machine code. Generated
             // scene text is the caller's key; embedded modules, generators and
             // pinned compiler inputs have their own content identity.
             "slang-variant" | "path-stage" | "path-engine" => {
                 key.update(env!("VORK_SHADER_ID").as_bytes());
             }
-            "slang-program" | "slang-resolve" | "aov-resolve" => {
+            "slang-program" => {
                 key.update(env!("VORK_PORTABLE_ID").as_bytes());
             }
             "compressed-texture" => {
@@ -185,6 +203,8 @@ fn reserve_bytes(
     evict: bool,
     staged: u64,
 ) -> std::io::Result<Option<u64>> {
+    #[cfg(test)]
+    TEST_RESERVE_SCANS.with(|count| count.set(count.get() + 1));
     let mut files = Vec::new();
     let mut bytes = 0u64;
     let mut credit = 0;
@@ -247,12 +267,21 @@ fn reserve_bytes(
     if incoming > budget || pinned > budget - incoming {
         return Ok(None);
     }
-    let after_removal = if evict {
-        trim_to_budget(files, bytes - credit, budget - incoming)
+    let limit = budget - incoming;
+    let after_removal = if evict && bytes - credit > limit {
+        // When a write overflows the budget, clear a fraction of the budget as
+        // headroom so subsequent writes reuse store.lock's byte count instead of
+        // rescanning every cache entry under the exclusive lock on each write.
+        let headroom = if incoming > 0 {
+            budget / DISK_CACHE_EVICT_HEADROOM_DIVISOR
+        } else {
+            0
+        };
+        trim_to_budget(files, bytes - credit, limit.saturating_sub(headroom))
     } else {
         bytes - credit
     };
-    Ok((after_removal <= budget - incoming).then(|| after_removal + incoming))
+    Ok((after_removal <= limit).then(|| after_removal + incoming))
 }
 
 fn current_budget(root: &Path, committed: u64, staged: u64) -> u64 {
@@ -264,7 +293,7 @@ fn current_budget(root: &Path, committed: u64, staged: u64) -> u64 {
     })
 }
 fn trim_to_budget(
-    mut files: Vec<(SystemTime, u64, PathBuf)>,
+    files: Vec<(SystemTime, u64, PathBuf)>,
     mut bytes: u64,
     budget: u64,
 ) -> u64 {
@@ -272,10 +301,12 @@ fn trim_to_budget(
         return bytes;
     }
     // Advisory records never take precedence over a driver archive or shader payload.
-    files.sort_unstable_by_key(|(used, _, path)| {
-        (!pipeline_seed::advisory_entry(path), *used)
-    });
-    for (_, len, path) in files {
+    let mut files: Vec<_> = files
+        .into_iter()
+        .map(|(used, len, path)| (!pipeline_seed::advisory_entry(&path), used, len, path))
+        .collect();
+    files.sort_unstable_by_key(|&(non_advisory, used, _, _)| (non_advisory, used));
+    for (_, _, len, path) in files {
         if bytes <= budget {
             break;
         }
@@ -606,7 +637,7 @@ pub(crate) fn read_packaged_metal_library(
     shaders: &Path,
     packed_digest: &str,
 ) -> Option<Vec<u8>> {
-    use sha2::{Digest, Sha256};
+    use crate::sha256::Sha256;
 
     let name = source_entry.file_name()?.to_str()?;
     // Two packages can emit different libraries for the same source entry.
@@ -632,7 +663,7 @@ fn portable_name(name: &str) -> bool {
     let Some((key, kind)) = name.split_once('.') else { return false; };
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())
         && matches!(kind, "path-engine-v1.entry" | "path-stage-v1.entry" | "path-stage-v2.entry" | "slang-variant-v1.entry" | "slang-program-v2.entry"
-            | "slang-resolve-v2.entry" | "aov-resolve-v1.entry" | "slang-closed-input-v1.entry")
+            | "slang-closed-input-v1.entry")
 }
 
 pub(crate) fn shipped_shaders() -> Option<&'static Path> {
@@ -701,6 +732,8 @@ pub(crate) fn open_payload(path: &Path, expected: usize) -> Option<ReadOnlyPaylo
 }
 
 pub(crate) fn read_mapped(path: &Path) -> Option<MappedPayload> {
+    #[cfg(test)]
+    record_mapped_read(path);
     #[cfg(not(windows))]
     let file = fs::File::open(path).ok()?;
     #[cfg(windows)]
@@ -780,6 +813,175 @@ pub fn write(path: &Path, payload: &[u8]) -> std::io::Result<()> {
 /// Serialize existing buffers directly, without copying decoded pixel allocations.
 pub(crate) fn write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     publish_parts(path, parts).map(|_| ())
+}
+
+enum StreamSink<'a> {
+    Measure(usize),
+    Slice(&'a mut [u8]),
+    #[cfg(test)]
+    Writer(&'a mut dyn Write),
+}
+
+/// Host-budgeted binary cache stream encoder shared by subdivision and modelling caches.
+pub(crate) struct StreamEncoder<'a> {
+    sink: StreamSink<'a>,
+    label: &'static str,
+}
+
+impl<'a> StreamEncoder<'a> {
+    #[cfg(test)]
+    pub(crate) fn writer(dst: &'a mut dyn Write, label: &'static str) -> Self {
+        Self { sink: StreamSink::Writer(dst), label }
+    }
+
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match &mut self.sink {
+            StreamSink::Measure(total) => {
+                *total = total
+                    .checked_add(bytes.len())
+                    .ok_or_else(|| std::io::Error::other(format!("{} overflow", self.label)))?;
+                Ok(())
+            }
+            StreamSink::Slice(dst) => dst.write_all(bytes),
+            #[cfg(test)]
+            StreamSink::Writer(dst) => dst.write_all(bytes),
+        }
+    }
+
+    pub(crate) fn write_u8(&mut self, value: u8) -> std::io::Result<()> {
+        self.write_bytes(&[value])
+    }
+
+    pub(crate) fn write_u32(&mut self, value: u32) -> std::io::Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    pub(crate) fn write_f32(&mut self, value: f32) -> std::io::Result<()> {
+        self.write_bytes(&value.to_le_bytes())
+    }
+
+    pub(crate) fn write_count(&mut self, count: usize) -> std::io::Result<()> {
+        self.write_bytes(&(count as u64).to_le_bytes())
+    }
+
+    pub(crate) fn write_array<T: bytemuck::Pod>(&mut self, values: &[T]) -> std::io::Result<()> {
+        self.write_count(values.len())?;
+        self.write_bytes(bytemuck::cast_slice(values))
+    }
+}
+
+/// Measure, allocate within `budget`, encode, and atomically publish a binary cache stream.
+pub(crate) fn write_stream(
+    path: &Path,
+    label: &'static str,
+    budget: &vork_limits::host::Budget,
+    mut encode: impl FnMut(&mut StreamEncoder<'_>) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    let mut measure = StreamEncoder { sink: StreamSink::Measure(0), label };
+    encode(&mut measure)?;
+    let size = match measure.sink {
+        StreamSink::Measure(total) => total,
+        _ => unreachable!(),
+    };
+    let mut bytes = budget.array(label, size, |_| 0u8)?;
+    let mut writer = StreamEncoder { sink: StreamSink::Slice(&mut bytes[..]), label };
+    encode(&mut writer)?;
+    Ok(write(path, &bytes)?)
+}
+
+/// Host-budgeted binary cache stream decoder shared by subdivision and modelling caches.
+pub(crate) struct StreamReader<'a> {
+    bytes: &'a [u8],
+    label: &'static str,
+}
+
+impl<'a> StreamReader<'a> {
+    pub(crate) fn new(bytes: &'a [u8], label: &'static str) -> Self {
+        Self { bytes, label }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    pub(crate) fn take(&mut self, len: usize) -> anyhow::Result<&'a [u8]> {
+        use anyhow::Context as _;
+        let (used, rest) = self
+            .bytes
+            .split_at_checked(len)
+            .with_context(|| format!("short {} entry", self.label))?;
+        self.bytes = rest;
+        Ok(used)
+    }
+
+    pub(crate) fn count(&mut self) -> anyhow::Result<usize> {
+        Ok(usize::try_from(u64::from_le_bytes(
+            self.take(8)?.try_into()?,
+        ))?)
+    }
+
+    pub(crate) fn stream<'b, T>(
+        &mut self,
+        budget: &'b vork_limits::host::Budget,
+        owner: &mut vork_limits::host::Reservation<'b>,
+        item_label: &'static str,
+        width: usize,
+        decode: impl Fn(&[u8]) -> T,
+    ) -> anyhow::Result<Vec<T>> {
+        use anyhow::Context as _;
+        let count = self.count()?;
+        let bytes = self.take(
+            count
+                .checked_mul(width)
+                .with_context(|| format!("{} overflow", self.label))?,
+        )?;
+        Ok(budget
+            .array(item_label, count, |i| decode(&bytes[i * width..][..width]))?
+            .retain(owner))
+    }
+
+    pub(crate) fn array<'b, T: bytemuck::Pod>(
+        &mut self,
+        budget: &'b vork_limits::host::Budget,
+        item_label: &'static str,
+    ) -> anyhow::Result<vork_limits::host::Array<'b, T>> {
+        use anyhow::Context as _;
+        let count = self.count()?;
+        let width = size_of::<T>();
+        let bytes = self.take(
+            count
+                .checked_mul(width)
+                .with_context(|| format!("{} stream overflow", self.label))?,
+        )?;
+        Ok(budget.array(item_label, count, |i| {
+            bytemuck::pod_read_unaligned(&bytes[i * width..][..width])
+        })?)
+    }
+
+    pub(crate) fn retained_array<'b, T: bytemuck::Pod>(
+        &mut self,
+        budget: &'b vork_limits::host::Budget,
+        owner: &mut vork_limits::host::Reservation<'b>,
+        item_label: &'static str,
+    ) -> anyhow::Result<Vec<T>> {
+        Ok(self.array(budget, item_label)?.retain(owner))
+    }
+
+    pub(crate) fn string<'b>(
+        &mut self,
+        budget: &'b vork_limits::host::Budget,
+        owner: &mut vork_limits::host::Reservation<'b>,
+        item_label: &'static str,
+    ) -> anyhow::Result<String> {
+        let len = self.count()?;
+        let text = std::str::from_utf8(self.take(len)?)?;
+        let bytes = budget.array(item_label, len, |i| text.as_bytes()[i])?;
+        Ok(String::from_utf8(bytes.retain(owner))?)
+    }
 }
 
 /// Setup observes best-effort writes from all compiler and renderer worker threads.
@@ -1172,7 +1374,7 @@ mod tests {
         // Another simulation engine build may compute different state.
         let other = here.clone().with_simulation_engine(b"another engine");
         assert_ne!(checkpoint(&here), checkpoint(&other));
-        assert_eq!(here.path("curve-tubes", 1, lineage), other.path("curve-tubes", 1, lineage));
+        assert_eq!(here.path("decoded-texture", 1, lineage), other.path("decoded-texture", 1, lineage));
     }
 
     // Exercise the same source tree hashing the build script uses.
@@ -1230,7 +1432,6 @@ mod tests {
         for kind in [
             "decoded-texture",
             "native-decoded-texture",
-            "curve-tubes",
             "compressed-texture",
         ] {
             assert_eq!(a.path(kind, 2, content), b.path(kind, 2, content));
@@ -1239,9 +1440,10 @@ mod tests {
             a.path("slang-variant", 1, content),
             b.path("slang-variant", 1, content)
         );
-        for kind in ["slang-program", "slang-resolve", "aov-resolve"] {
-            assert_eq!(a.path(kind, 1, content), b.path(kind, 1, content));
-        }
+        assert_eq!(
+            a.path("slang-program", 1, content),
+            b.path("slang-program", 1, content)
+        );
         assert_ne!(a.path("pipeline", 1, content), b.path("pipeline", 1, content));
         assert_ne!(
             a.path("slang-variant", 1, content),
@@ -1280,7 +1482,7 @@ mod tests {
 
     #[test]
     fn packaged_metal_library_switch_uses_the_current_catalogue() {
-        use sha2::{Digest, Sha256};
+        use crate::sha256::Sha256;
 
         let root = tempfile::tempdir().unwrap();
         let store = Store::for_test(root.path().join("cache"));
@@ -1317,8 +1519,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("vork-shipped-shaders-{}", std::process::id()));
         let store = Store::for_test(root.join("cache"));
         let shaders = root.join("shaders");
-        for kind in ["path-stage", "slang-variant", "slang-program", "slang-resolve", "aov-resolve", "slang-closed-input", "slang-input", "pipeline", "pipeline-keys", "shader-warm"] {
-            let version = if matches!(kind, "slang-resolve" | "slang-program") {2} else {1};
+        for kind in ["path-stage", "slang-variant", "slang-program", "slang-closed-input", "slang-input", "pipeline", "pipeline-keys", "shader-warm"] {
+            let version = if kind == "slang-program" {2} else {1};
             let path = store.path(kind, version, blake3::hash(b"fixture"));
             // A shipped asset is the store entry, packed.
             let entry = shaders.join(path.file_name().unwrap());
@@ -1328,7 +1530,7 @@ mod tests {
             lzma_rs::xz_compress(&mut fs::read(&entry).unwrap().as_slice(), &mut packed).unwrap();
             fs::write(&shipped, &packed).unwrap();
             fs::remove_file(&entry).unwrap();
-            let portable = matches!(kind, "path-stage" | "slang-variant" | "slang-program" | "slang-resolve" | "aov-resolve" | "slang-closed-input");
+            let portable = matches!(kind, "path-stage" | "slang-variant" | "slang-program" | "slang-closed-input");
             assert_eq!(read_with_shaders(&path, || Some(&shaders)), portable.then(|| b"shipped".to_vec()));
             write(&path, b"local").unwrap();
             assert_eq!(read_with_shaders(&path, || panic!("local hit resolved a package path")).unwrap(), b"local");
@@ -1439,6 +1641,47 @@ mod tests {
         TEST_AVAILABLE_SPACE.with(|space| space.take());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn stage_admission_reclaims_abandoned_stages_under_space_pressure() {
+        struct ResetSpace;
+        impl Drop for ResetSpace {
+            fn drop(&mut self) {
+                TEST_AVAILABLE_SPACE.with(|space| space.take());
+            }
+        }
+        let _reset = ResetSpace;
+        let root = tempfile::tempdir().unwrap();
+        let live = admit_stage(root.path(), 64).unwrap().unwrap();
+        // Logical reservation pressure: pending bytes exceed the budget until the orphan is reaped.
+        let orphan_reservation = root.path().join(STAGED_DIRECTORY).join("orphan-reservation.tmp");
+        fs::write(&orphan_reservation, [0; 1024]).unwrap();
+        TEST_AVAILABLE_SPACE.with(|space| {
+            space.replace(Some(Box::new(|_| 128 * DISK_CACHE_HEADROOM_DIVISOR)));
+        });
+        assert!(orphan_reservation.exists());
+        let first = root.path().join("first.entry");
+        assert!(write_entry(&first, b"first").unwrap());
+        assert_eq!(read(&first).unwrap(), b"first");
+        assert!(live.path.exists());
+        assert!(!orphan_reservation.exists());
+        // Disk-space pressure: pending bytes fit, so admission must recheck free space after reaping.
+        let orphan_blocks = root.path().join(STAGED_DIRECTORY).join("orphan-blocks.tmp");
+        fs::write(&orphan_blocks, [0; 16]).unwrap();
+        let watched = orphan_blocks.clone();
+        TEST_AVAILABLE_SPACE.with(|space| {
+            space.replace(Some(Box::new(move |_| {
+                if watched.exists() { 0 } else { 128 * DISK_CACHE_HEADROOM_DIVISOR }
+            })));
+        });
+        assert!(orphan_blocks.exists());
+        let second = root.path().join("second.entry");
+        assert!(write_entry(&second, b"more").unwrap());
+        assert_eq!(read(&second).unwrap(), b"more");
+        assert!(live.path.exists());
+        assert!(!orphan_blocks.exists());
+    }
+
     #[test]
     fn concurrent_publication_worker() {
         let Some(root) = std::env::var_os("VORK_PUBLICATION_TEST_ROOT") else { return };
@@ -1521,21 +1764,11 @@ mod tests {
         assert!(active_stage_survived, "trim reclaimed a live writer's staging file");
         assert!(published_while_staging, "other writers waited for an unfinished stage");
         assert_eq!(read(&shared).unwrap(), payload);
-        #[cfg(unix)]
-        {
-            let live = admit_stage(root.path(), 64).unwrap().unwrap();
-            TEST_AVAILABLE_SPACE.with(|space| {
-                space.replace(Some(Box::new(|_| 128 * DISK_CACHE_HEADROOM_DIVISOR)));
-            });
-            let next = root.path().join("next.entry");
-            assert!(write_entry(&next, b"next").unwrap());
-            assert_eq!(read(&next).unwrap(), b"next");
-            assert!(live.path.exists());
-            assert!(!staged.exists());
-            TEST_AVAILABLE_SPACE.with(|space| space.take());
-        }
+        let live = admit_stage(root.path(), 64).unwrap().unwrap();
+        assert!(staged.exists(), "killed writer's staging file was already reclaimed before trim");
         store.trim();
         assert!(!staged.exists(), "trim did not reclaim the killed writer's staging file");
+        assert!(live.path.exists(), "trim reclaimed a live writer's staging file");
     }
 
     #[test]
@@ -1738,6 +1971,91 @@ mod tests {
         assert!(recent.exists());
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn overflowing_writes_at_budget_clear_headroom_to_avoid_rescanning_every_write() {
+        const NAME: &str = "overflowing_writes_at_budget_clear_headroom_to_avoid_rescanning_every_write";
+        const BUDGET: u64 = 16 * 1024;
+        if std::env::var_os("VORK_HYSTERESIS_TEST_ROOT").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("disk_cache::tests::{NAME}")])
+                .env("VORK_CACHE_BYTES", BUDGET.to_string())
+                .env("VORK_HYSTERESIS_TEST_ROOT", root.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("VORK_HYSTERESIS_TEST_ROOT").unwrap());
+        let payload = [0xABu8; 96]; // 32-byte digest + 96-byte payload = 128 bytes on disk.
+        let entry_bytes = (blake3::OUT_LEN + payload.len()) as u64;
+        let capacity = (BUDGET / entry_bytes) as usize;
+        for i in 0..capacity {
+            let path = root.join(format!("seed-{i:04}.entry"));
+            assert!(write_entry(&path, &payload).unwrap());
+        }
+        TEST_RESERVE_SCANS.with(|count| count.set(0));
+        let headroom_entries = ((BUDGET / DISK_CACHE_EVICT_HEADROOM_DIVISOR) / entry_bytes) as usize;
+        for i in 0..headroom_entries {
+            let path = root.join(format!("new-{i:04}.entry"));
+            assert!(write_entry(&path, &payload).unwrap());
+        }
+        let scans = TEST_RESERVE_SCANS.with(|count| count.get());
+        assert_eq!(scans, 1, "first overflowing write should clear headroom for the next {headroom_entries} writes");
+        for i in 0..headroom_entries {
+            let path = root.join(format!("new-{i:04}.entry"));
+            assert_eq!(read(&path).as_deref(), Some(payload.as_slice()));
+        }
+        let total: u64 = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|e| e == "entry"))
+            .map(|entry| entry.metadata().unwrap().len())
+            .sum();
+        assert!(total <= BUDGET, "store exceeded budget: {total} > {BUDGET}");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RESERVE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Checked before touching TEST_MAPPED_READS so tests that do not record
+    // mapped reads never trigger lazy TLS destructor registration (32 B).
+    static TEST_MAPPED_READ_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_MAPPED_READS: std::cell::RefCell<Option<Vec<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_mapped_read(path: &Path) {
+    if !TEST_MAPPED_READ_RECORDING.get() {
+        return;
+    }
+    TEST_MAPPED_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut() {
+            reads.push(path.to_path_buf());
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn record_mapped_reads<T>(f: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+    struct Guard(Option<Vec<PathBuf>>, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_MAPPED_READ_RECORDING.set(self.1);
+            TEST_MAPPED_READS.with(|reads| *reads.borrow_mut() = self.0.take());
+        }
+    }
+    let was_recording = TEST_MAPPED_READ_RECORDING.replace(true);
+    let previous = TEST_MAPPED_READS.with(|reads| reads.borrow_mut().replace(Vec::new()));
+    let _guard = Guard(previous, was_recording);
+    let result = f();
+    let recorded = TEST_MAPPED_READS
+        .with(|reads| reads.borrow_mut().take())
+        .unwrap_or_default();
+    (result, recorded)
 }
 
 #[cfg(all(test, unix))]
@@ -1848,3 +2166,41 @@ fn network_filesystem(path: &Path) -> bool {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn network_filesystem(_: &Path) -> bool { false }
+
+#[cfg(test)]
+mod stream_codec_tests {
+    use super::*;
+    use vork_limits::host::{Budget, Phase};
+
+    #[test]
+    fn stream_encoder_and_reader_roundtrip_and_reject_corrupt_entries() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("stream.entry");
+        let budget = Budget::new(1 << 20);
+        write_stream(&path, "test stream", &budget, |enc| {
+            enc.write_u32(42)?;
+            enc.write_array(&[1.0f32, 2.5, -3.0])?;
+            enc.write_array(b"NORMAL")?;
+            Ok(())
+        })?;
+        let mapped = read_mapped(&path).expect("written cache entry");
+        let mut reader = StreamReader::new(&mapped, "test stream");
+        let mut owner = Phase::default().reserve(&budget, "test owner")?;
+        assert_eq!(u32::from_le_bytes(reader.take(4)?.try_into()?), 42);
+        let floats: Vec<f32> = reader.retained_array(&budget, &mut owner, "floats")?;
+        assert_eq!(floats, [1.0, 2.5, -3.0]);
+        assert_eq!(reader.string(&budget, &mut owner, "name")?, "NORMAL");
+        assert!(reader.is_empty());
+
+        // Truncated input and count overflow are rejected cleanly.
+        let mut truncated = StreamReader::new(&mapped[..6], "test stream");
+        assert!(truncated.take(4).is_ok());
+        assert!(truncated.count().is_err());
+
+        let mut overflow = Vec::new();
+        overflow.extend_from_slice(&u64::MAX.to_le_bytes());
+        let mut bad = StreamReader::new(&overflow, "test stream");
+        assert!(bad.array::<u32>(&budget, "overflow").is_err());
+        Ok(())
+    }
+}

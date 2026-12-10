@@ -1,13 +1,9 @@
-//! Underline / strikethrough geometry — port of
-//! `utils/richtext/decorations.ts` (+ the quad builder from
-//! `utils/richtext/decorationGeometry.ts:52-99`). Not exercised by the Gate-1
-//! oracle (linebox.json carries no decoration rects); pinned by unit tests
-//! here and gated visually in M3a Gate 2.
+//! Underline and strikethrough geometry and quad builders.
 //!
-//! Quirks preserved: contiguous decorated segments merge into ONE rect;
-//! leading/trailing whitespace (JS `\s`) trimmed off the rect; color = LAST
-//! segment's color; thickness = max over the group of
-//! `max(1, round(fontSize·0.06)) × weightFactor` re-rounded.
+//! Rules: contiguous decorated segments merge into one rect; leading/trailing
+//! whitespace (ECMAScript `\s`) is trimmed off the rect; color is taken from
+//! the last segment; thickness is the max over the group of
+//! `max(1, round(fontSize·0.06)) × weightFactor`, re-rounded.
 //!
 //! CSS Text Decoration 3/4 styling ([`DecorationStyle`]): `text-decoration-style`
 //! (solid | double | dotted | dashed | wavy), `text-decoration-color`,
@@ -15,14 +11,14 @@
 //! em), from the longhands or the `text-decoration` shorthand. A run at the
 //! defaults draws exactly what it drew before; a group breaks where the styling
 //! changes. [`decoration_shapes`] turns a rect into what each style draws, and
-//! every lane draws those shapes (the TS twin is `decorationShapes`).
+//! every lane draws those shapes.
 
 use crate::measure::TextMeasurer;
 use crate::types::Line;
 
-/// `UNDERLINE_OFFSET_RATIO` (decorations.ts:3).
+/// Default underline offset below the baseline, as a fraction of font size.
 pub const UNDERLINE_OFFSET_RATIO: f64 = 0.1;
-/// `STRIKETHROUGH_OFFSET_RATIO` (decorations.ts:4).
+/// Default strikethrough offset above the baseline, as a fraction of font size.
 pub const STRIKETHROUGH_OFFSET_RATIO: f64 = 0.3;
 
 pub const TEXT_DECORATION_STYLE_PROPERTY: &str = "text-decoration-style";
@@ -30,7 +26,7 @@ pub const TEXT_DECORATION_COLOR_PROPERTY: &str = "text-decoration-color";
 pub const TEXT_DECORATION_THICKNESS_PROPERTY: &str = "text-decoration-thickness";
 pub const TEXT_UNDERLINE_OFFSET_PROPERTY: &str = "text-underline-offset";
 
-/// Pattern geometry, in units of `u = max(thickness, 1)` (`DECORATION_PATTERN` in decorations.ts).
+/// Pattern geometry, in units of `u = max(thickness, 1)`.
 /// Double: two lines of the thickness, a thickness apart.
 pub const DOUBLE_GAP: f64 = 1.0;
 /// Dashed: dashes 3u long, 2u apart.
@@ -90,7 +86,6 @@ pub enum DecorationLength {
 
 impl DecorationLength {
     /// `Some(None)` for `auto` / `from-font` (the default), `Some(Some(len))` for a length, `None` when unreadable.
-    /// `parseDecorationLength` in decorations.ts is the twin.
     pub fn parse(value: &str) -> Option<Option<DecorationLength>> {
         let v = value.trim().to_ascii_lowercase();
         if v == "auto" || v == "from-font" {
@@ -274,7 +269,6 @@ pub enum DecorationShape {
 
 /// The shapes `rect` draws, shifted by `offset_x`; dash, dot and wave patterns are phased from `origin_x` (in the
 /// rect's own x, before the offset), so pieces of one line drawn separately (the PDF lane's words) line up.
-/// `decorationShapes` in decorations.ts is the twin.
 pub fn decoration_shapes(rect: &DecorationRect, offset_x: f64, origin_x: f64) -> Vec<DecorationShape> {
     let t = rect.thickness;
     let u = t.max(1.0);
@@ -387,7 +381,7 @@ pub fn wave_edges(points: &[[f64; 2]], width: f64) -> (Vec<[f64; 2]>, Vec<[f64; 
 }
 
 /// The closed outline of each shape (rects and dots as polygons, a wave as its stroke's outline) — what the outline
-/// lanes fill (`decorationPolygons` in decorations.ts).
+/// lanes fill.
 pub fn decoration_polygons(shapes: &[DecorationShape]) -> Vec<Vec<[f64; 2]>> {
     shapes
         .iter()
@@ -405,7 +399,7 @@ pub fn decoration_polygons(shapes: &[DecorationShape]) -> Vec<Vec<[f64; 2]>> {
         .collect()
 }
 
-/// `numericWeightOf` (decorations.ts:14-18).
+/// Parse a CSS `font-weight` string to its numeric value.
 fn numeric_weight_of(font_weight: &str) -> i64 {
     match crate::jsnum::js_parse_int(font_weight) {
         Some(w) => w,
@@ -419,7 +413,7 @@ fn numeric_weight_of(font_weight: &str) -> i64 {
     }
 }
 
-/// `thicknessFor` (decorations.ts:20-36): weightFactor ∈
+/// Default decoration thickness: `weightFactor` ∈
 /// {1.0, 1.2, 1.4, 1.6, 1.8, 2.0} at <500/≥500/≥600/≥700/≥800/≥900.
 pub fn thickness_for(font_size: f64, font_weight: &str) -> f64 {
     let numeric_weight = numeric_weight_of(font_weight);
@@ -443,7 +437,7 @@ pub fn thickness_for(font_size: f64, font_weight: &str) -> f64 {
 /// The thinnest explicit `text-decoration-thickness` drawn, px.
 pub const MIN_EXPLICIT_THICKNESS: f64 = 0.5;
 
-/// One decoration group's rect from its segments' styles (`decorationRectFor` in decorations.ts): the auto rules
+/// One decoration group's rect from its segments' styles: the auto rules
 /// (thickness = max over the group of [`thickness_for`], underline 0.10 em below the baseline, line-through 0.30 em
 /// above it, the last segment's colour) unless the group's [`DecorationStyle`] (one per group) says otherwise.
 pub(crate) fn decoration_rect_for<'a>(
@@ -519,9 +513,9 @@ fn is_js_whitespace(c: char) -> bool {
     )
 }
 
-/// `computeTrimWidth` (decorations.ts:38-49) — `/^\s+/` and `/\s+$/`.
+/// Measure leading (`/^\s+/`) and trailing (`/\s+$/`) whitespace widths.
 /// `pub(crate)`: the visual-order decoration builder (`crate::bidi_visual`)
-/// trims group edges with the same JS-whitespace rule.
+/// trims group edges with the same whitespace rule.
 pub(crate) fn trim_widths<F: FnMut(&str) -> f64>(text: &str, mut measure: F) -> (f64, f64) {
     let leading: String = text.chars().take_while(|c| is_js_whitespace(*c)).collect();
     let trailing: String = {
@@ -532,8 +526,7 @@ pub(crate) fn trim_widths<F: FnMut(&str) -> f64>(text: &str, mut measure: F) -> 
             .collect();
         rev.into_iter().rev().collect()
     };
-    // a fully-whitespace segment is BOTH leading and trailing (the TS regexes
-    // both match the whole string) — keep that behavior.
+    // A fully-whitespace segment is counted as both leading and trailing.
     let leading_width = if leading.is_empty() {
         0.0
     } else {
@@ -547,10 +540,10 @@ pub(crate) fn trim_widths<F: FnMut(&str) -> f64>(text: &str, mut measure: F) -> 
     (leading_width, trailing_width)
 }
 
-/// Shared body of `computeUnderlineRects` / `computeStrikethroughRects`
-/// (decorations.ts:51-168) — they differ only in the decoration predicate and
-/// the y-offset sign/ratio. A group also breaks where the decoration styling
-/// ([`DecorationStyle`]) changes.
+/// Shared body of [`compute_underline_rects`] and
+/// [`compute_strikethrough_rects`] — they differ only in the decoration
+/// predicate and the y-offset sign/ratio. A group also breaks where the
+/// decoration styling ([`DecorationStyle`]) changes.
 fn compute_decoration_rects<M: TextMeasurer>(
     line: &Line,
     baseline_y: f64,
@@ -621,8 +614,7 @@ fn compute_decoration_rects<M: TextMeasurer>(
     rects
 }
 
-/// `computeUnderlineRects` (decorations.ts:51-109):
-/// `underlineY = baseline + 0.10 × maxFontSize`.
+/// Compute underline rectangles: `underlineY = baseline + 0.10 × maxFontSize`.
 pub fn compute_underline_rects<M: TextMeasurer>(
     line: &Line,
     baseline_y: f64,
@@ -637,8 +629,7 @@ pub fn compute_underline_rects<M: TextMeasurer>(
     )
 }
 
-/// `computeStrikethroughRects` (decorations.ts:111-168):
-/// `strikeY = baseline − 0.30 × maxFontSize`.
+/// Compute strikethrough rectangles: `strikeY = baseline − 0.30 × maxFontSize`.
 pub fn compute_strikethrough_rects<M: TextMeasurer>(
     line: &Line,
     baseline_y: f64,
@@ -661,8 +652,8 @@ fn push_quad(verts: &mut Vec<f32>, idx: &mut Vec<u32>, q: [[f64; 2]; 4]) {
     idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-/// `buildDecorationGeometry` (decorationGeometry.ts:52-99): solid quads
-/// centered on y, height = thickness, [x,y,u=0,v=0] vertices + 6 indices.
+/// Triangulate decoration rectangles: solid quads centered on y,
+/// height = thickness, `[x, y, u=0, v=0]` vertices + 6 indices.
 /// The other styles triangulate their [`decoration_shapes`] (dots as fans,
 /// a wave as a strip of quads); no two triangles overlap, so a translucent
 /// colour blends once.
@@ -743,7 +734,6 @@ mod tests {
 
     #[test]
     fn thickness_table() {
-        // decorations.ts:20-36
         assert_eq!(thickness_for(30.0, "400"), 2.0); // round(1.8)=2 ×1.0
         assert_eq!(thickness_for(30.0, "700"), 3.0); // 2×1.6=3.2→3
         assert_eq!(thickness_for(30.0, "900"), 4.0); // 2×2.0=4
@@ -752,8 +742,8 @@ mod tests {
 
     #[test]
     fn merged_rect_trims_whitespace_and_uses_last_color() {
-        // decorations.ts:60-95 — "ab " + "cd" underlined, trailing space of
-        // the LAST decorated segment trimmed, color from last segment
+        // "ab " + "cd" underlined: trailing space of the last decorated
+        // segment is trimmed, and color comes from the last segment.
         let line = Line {
             segments: vec![
                 seg("xx", None, "400", 16.0, "#000"),

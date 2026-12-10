@@ -1689,6 +1689,11 @@ impl Document {
         bounds: &mut BoundsBatch,
     ) -> Result<serde_json::Value> {
         use serde_json::{Value, json};
+        ensure!(
+            matches!(kind, "node" | "path" | "text"),
+            anyhow::anyhow!("ask: {kind} is unavailable on a canvas")
+                .context(FailureKind::Requires3dScene)
+        );
         let &i = self.by_name.get(name)
             .with_context(|| format!("ask: unknown canvas node {name:?}"))?;
         if kind == "node" && read != "transform"
@@ -1773,7 +1778,8 @@ impl Document {
                     }
                     effect = subtree;
                 }
-                _ => bail!("ask: {kind} is unavailable on a canvas"),
+                _ => return Err(anyhow::anyhow!("ask: {kind} is unavailable on a canvas")
+                    .context(FailureKind::Requires3dScene)),
             }
         }
         // The world image is a placed rectangle. Planning its geometry only requires
@@ -1788,16 +1794,14 @@ impl Document {
                 time.as_ref()?;
                 let src = format!("{}gpu/ask/{i}", moda_engine::effects::PIXEL_SINK_SRC_PREFIX);
                 let size = match &world.source { PictureSource::Group(_) => self.page.size, PictureSource::World(scene) => scene.render.resolution };
-                captures.push((src.clone(), size, 0));
+                captures.push(CaptureTexture::pending_as(&src, size));
                 Some(Picture { src, size })
             })
             .collect::<Vec<_>>();
-        if !captures.is_empty() {
-            crate::canvas_draw::install_captures(&captures);
-        }
         let plan = self.plan(&pictures)?;
         let retained = self.retained.borrow();
         let boxes = retained.as_ref().unwrap().measured_boxes(&plan, self.items.len(), &bounds.wanted);
+        drop(captures);
         bounds.measured.insert(MeasuredBounds { time: request.clone(), boxes, effect }).answer(self, i, read)
     }
 
@@ -3869,7 +3873,9 @@ impl Pictures {
                         crate::shot::worker::ValueEdit::Write(plan) => {
                             world.include_inputs()?;
                             let mut candidate = handle.clone();
-                            crate::InstalledScene::edit_notices(&plan, new, &mut candidate.notices);
+                            crate::InstalledScene::edit_notices(
+                                &plan, new, new.render.settings.integrator.is_path(), &mut candidate.notices,
+                            );
                             candidate.notices.replay();
                             pending_world_edits.push((index, plan));
                             worlds.push(candidate);
@@ -4892,13 +4898,13 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     ensure_usage!(outputs.iter().all(|o| *o == Output::Color), "a 2D canvas has one channel, color; depth, motion, object IDs and AOVs are 3D outputs");
     ensure_usage!(png_depth == crate::PngDepth::Eight, "--png-depth 16: a 2D canvas is 8-bit");
     let is_video = |path: &PathBuf| shot::video_destination(path);
-    let is_png = |path: &PathBuf| shot::png_destination(path);
+    let is_still_image = |path: &PathBuf| shot::still_image_destination(path);
     let is_exr = |path: &PathBuf| shot::exr_destination(path);
     for path in &out {
         ensure_usage!(shot::recognized_destination(path),
-            "--out {}: unrecognized extension; use .png (one still), .exr (with {EXR_FRAME_FIELD}), .mp4, .mov, or a directory (no extension, or end the path with /)", path.display());
+            "--out {}: unrecognized extension; use .png, .jpg or .jpeg (one still), .exr (with {EXR_FRAME_FIELD}), .mp4, .mov, or a directory (no extension, or end the path with /)", path.display());
         ensure_usage!(!is_exr(path) || path.file_name().is_some_and(|name| name.to_string_lossy().contains(EXR_FRAME_FIELD)), "EXR destination requires a {EXR_FRAME_FIELD} frame placeholder");
-        ensure_usage!(!is_png(path) || !shot::has_frame_pattern(path), "--out {}: PNG frame patterns are unsupported; use a directory (every frame as {}.png)", path.display(), "N".repeat(OUTPUT_FRAME_DIGITS));
+        ensure_usage!(!is_still_image(path) || !shot::has_frame_pattern(path), "--out {}: PNG and JPEG file destinations require a single filename; use a directory (every frame as {}.png)", path.display(), "N".repeat(OUTPUT_FRAME_DIGITS));
     }
     shot::validate_unique_destinations(&out)?;
     let video_paths: Vec<PathBuf> = out.iter().filter(|p| is_video(p)).cloned().collect();
@@ -4926,8 +4932,8 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         std::fs::create_dir_all(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     }
     for path in &directory_paths {
-        ensure_usage!(!is_png(path) || frames == 1, "--out {}: a PNG file is one still; add --at SECONDS, or use a directory for every frame", path.display());
-        if is_png(path) || is_exr(path) {
+        ensure_usage!(!is_still_image(path) || frames == 1, "--out {}: a PNG or JPEG file is one still; add --at SECONDS, or use a directory for every frame", path.display());
+        if is_still_image(path) || is_exr(path) {
             std::fs::create_dir_all(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
         } else {
             std::fs::create_dir_all(path)?;
@@ -5083,7 +5089,10 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
         document.items.iter().filter(|item| matches!(item.node.kind, crate::canvas_draw::Kind::Path(_))).count(), document.worlds.len() - groups);
     let world_settings: Vec<_> = target.pictures.worlds.iter().enumerate().filter_map(|(index, picture)| {
         let mut settings = match &*picture.borrow() {
-            EmbeddedPicture::World(world) => world.render_settings(&profile_record, frames),
+            EmbeddedPicture::World(world) => {
+                world.warn_delivery_denoise(&renderer, sample_window);
+                world.render_settings(&profile_record, frames, sample_window)
+            }
             EmbeddedPicture::Group(_) => return None,
         };
         let name = document.items[document.worlds[index].item].name.as_str();
@@ -5798,7 +5807,7 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     let stages_end = Instant::now();
     let mut report = shot::Publication::report_header(&renderer, &pipeline_timings_before, wall, stages_end, crate::timing::StageTotals {
         setup_ms: (loop_start - wall).as_secs_f64() * 1000., first_frame_ms, frames_ms: (stages_end - loop_start).as_secs_f64() * 1000.,
-        gpu_spans_ms: Vec::new(), denoise_busy_ms: 0., denoise_wait_ms: 0.,
+        gpu_spans_ms: Vec::new(), gpu_pass_complete: false, denoise_busy_ms: 0., denoise_wait_ms: 0.,
     }, device_reused,
         frames, first_frame, at, [w, h], &out, serde_json::json!({
             "canvas": true,
@@ -5821,6 +5830,9 @@ pub(crate) fn render(request: Request, device_worker: std::thread::ScopedJoinHan
     report["render_settings"] = render_settings;
     report["install_reused"] = install_reused.into();
     if diagnostics { let _ = writeln!(std::io::stderr(), "render: {workers} canvas frame worker(s)"); }
+    if !interrupted && let Some(export) = &opened.files.export {
+        export.verify_pinned().map_err(|error| crate::failure::scene(error.into()))?;
+    }
     publication.finish(&mut report, interrupted, warnings, &out, chunk.as_ref(), output_run.as_ref())?;
     Ok(RenderedShot::canvas(report, install_reused, encoders, renderer, Kept { scene, base, call, document, target,
         admission_warnings, document_warnings, target_warnings, image_warnings }))
@@ -6239,8 +6251,8 @@ mod canvas_regressions {
         isolated["nodes"][1]["mask-type"] = json!("luminance");
         let (masked, _) = render("isolated-luminance-mask", &isolated, None)?;
         assert!(near(&masked[centre..][..4], [0, 0, 128], 1), "isolated mask child: {:?}", &masked[centre..][..4]);
-        let decode = |c: f32| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        let encode = |c: f32| if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1. / 2.4) - 0.055 };
+        let decode = vork_scene::v2::srgb_to_linear;
+        let encode = vork_scene::v2::linear_to_srgb;
         let alpha = 128f32 / 255.;
         for (index, (name, space)) in [("sRGB", S::Srgb), ("Display P3", S::DisplayP3), ("Linear Rec.709", S::LinearRec709),
             ("Linear Rec.2020", S::LinearRec2020), ("ACEScg", S::ACEScg)].into_iter().enumerate() {
@@ -6399,8 +6411,8 @@ mod canvas_regressions {
         let identity = render("identity", json!({"space": "2d", "view": {"program": "std/standard", "inputs": {}}}), json!({}))?;
         assert!(identity.chunks_exact(4).all(|p| p == colour), "{:?}", &identity[..4]);
         // One stop up, in linear light, and still one flat colour.
-        let decode = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
-        let encode = |c: f64| if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1. / 2.4) - 0.055 };
+        let decode = vork_scene::v2::srgb_to_linear_f64;
+        let encode = vork_scene::v2::linear_to_srgb_f64;
         let lifted = [128., 64., 32.].map(|c: f64| (encode(2. * decode(c / 255.)).clamp(0., 1.) * 255.).round() as u8);
         let viewed = render("lifted", json!({"space": "2d", "view": {"program": "std/standard", "inputs": {"exposure": 1}}}), json!({}))?;
         assert!(viewed[3] == 255 && viewed[..3].iter().zip(&lifted).all(|(a, b)| a.abs_diff(*b) <= 1), "{:?} for {lifted:?}", &viewed[..4]);
@@ -6546,7 +6558,7 @@ mod canvas_regressions {
             assert!(white.iter().all(|c| (c - 1.).abs() < 1e-5), "{space}: {white:?}");
             let back = working.to_srgb.apply(working.from_srgb.apply([0.75, 0.25, 0.5]));
             for (a, b) in back.into_iter().zip([0.75, 0.25, 0.5]) { assert!((a - b).abs() < 1e-4, "{space}: {back:?}"); }
-            assert_eq!(working.from_srgb.encode, !other.working().is_linear(), "{space}");
+            assert_eq!(working.from_srgb.steps().2, !other.working().is_linear(), "{space}");
         }
     }
 

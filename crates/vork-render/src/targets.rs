@@ -278,14 +278,29 @@ impl Plan {
             }
         }
     }
+    /// World-space aim target for node `i`, or `None` when it has no `target`.
     /// `absent` says which nodes do not exist at this sample: a node never aims at one (rule 1).
-    pub fn aim(&self, i: usize, world: Mat4, worlds: &[Mat4], node: &vork_scene::Node, absent: impl Fn(usize) -> bool) -> Result<Mat4> {
-        let Some(target) = self.aims[i] else { return Ok(world); };
-        let eye = world.w_axis.truncate();
-        let target = match target {
+    pub fn target_world(
+        &self,
+        i: usize,
+        worlds: &[Mat4],
+        node: &vork_scene::Node,
+        absent: impl Fn(usize) -> bool,
+    ) -> Result<Option<Vec3>> {
+        let Some(target) = self.aims[i] else {
+            return Ok(None);
+        };
+        let point = match target {
             Aim::Node(index) => {
-                let name = match &node.target { Some(vork_scene::AimTarget::Node(name)) => name.as_str(), _ => "" };
-                ensure!(!absent(index), "node {:?}: target {name:?} is absent (active); aim at a node that exists", node.name);
+                let name = match &node.target {
+                    Some(vork_scene::AimTarget::Node(name)) => name.as_str(),
+                    _ => "",
+                };
+                ensure!(
+                    !absent(index),
+                    "node {:?}: target {name:?} is absent (active); aim at a node that exists",
+                    node.name
+                );
                 worlds[index].w_axis.truncate()
             }
             Aim::Point => {
@@ -295,6 +310,13 @@ impl Plan {
                 Vec3::from_array(*point)
             }
         };
+        Ok(Some(point))
+    }
+
+    /// `absent` says which nodes do not exist at this sample: a node never aims at one (rule 1).
+    pub fn aim(&self, i: usize, world: Mat4, worlds: &[Mat4], node: &vork_scene::Node, absent: impl Fn(usize) -> bool) -> Result<Mat4> {
+        let Some(target) = self.target_world(i, worlds, node, absent)? else { return Ok(world); };
+        let eye = world.w_axis.truncate();
         let direction = target - eye;
         ensure!(direction.length_squared() > super::constants::ORIENTATION_EPSILON,
             "node {:?}: target coincides with the node origin", node.name);
@@ -332,7 +354,9 @@ impl Plan {
             (NodeKind::Camera { .. }, Some(ray)) => glam::Quat::from_rotation_arc(ray, Vec3::NEG_Z),
             _ => glam::Quat::IDENTITY,
         };
-        Ok(Mat4::look_to_rh(eye, direction, up).inverse()
+        // Aim rotates the basis around the authored origin. Inverting a translated
+        // view matrix would round that origin again, visibly moving distant cameras.
+        Ok(Mat4::from_translation(eye) * Mat4::look_to_rh(Vec3::ZERO, direction, up).transpose()
             * Mat4::from_quat(glam::Quat::from_array(node.transform.resolved_rotation()).normalize() * correction)
             * Mat4::from_mat3(linear))
     }

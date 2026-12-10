@@ -1,6 +1,7 @@
 bevel(scene, name, input, width, segments=1, angle=π/6)
 Set width in local metres measured back along each face. Edges whose unsigned dihedral exceeds angle in radians are bevelled. Short features can reduce the setback locally. A selected edge can taper to a point where it ends. One segment gives a chamfer. More segments sample a circular fillet.
 Input names a geometry or a static imported node such as car/Wheel or car/#3. The object form puts the name in geometry and applies optional node TRS. See vork help geo/boolean for imported selectors and slots. Reduce width if neighbouring faces or corner joins collide.
+Emits geometry under <name>_mesh (no mesh node is added).
 
 <!-- help-example builder -->
 <!-- geo-example -->

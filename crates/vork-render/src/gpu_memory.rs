@@ -82,6 +82,57 @@ pub(crate) fn wait(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors, 
     wait_with_deadline(device, queue, errors, submission, None)
 }
 
+/// Wait for `submission` to complete while checking `stop` every ~10 ms.
+/// Returns `Ok(true)` once the submission completed, or `Ok(false)` as soon as
+/// `stop.requested()` becomes true so callers stop queueing further GPU chunks.
+pub(crate) fn wait_or_stop(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    errors: &Errors,
+    submission: &wgpu::SubmissionIndex,
+    stop: &dyn crate::shot::StopSignal,
+) -> Result<bool> {
+    const STOP_POLL: Duration = Duration::from_millis(10);
+    let mut last_heartbeat = Instant::now();
+    errors.check()?;
+    loop {
+        if stop.requested() {
+            return Ok(false);
+        }
+        match device.poll(wgpu::PollType::Wait {
+            submission_index: Some(submission.clone()),
+            timeout: Some(STOP_POLL),
+        }) {
+            Ok(_) => {
+                errors.check()?;
+                return Ok(true);
+            }
+            Err(wgpu::PollError::Timeout) => {
+                errors.check()?;
+                if last_heartbeat.elapsed() >= LOSS_PROBE {
+                    last_heartbeat = Instant::now();
+                    let needs_heartbeat = {
+                        #[cfg(target_os = "macos")]
+                        { unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_none() }
+                        #[cfg(not(target_os = "macos"))]
+                        { true }
+                    };
+                    if needs_heartbeat {
+                        crate::command_finish::Segments::flush(queue);
+                        #[cfg(test)]
+                        WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
+                    }
+                    errors.check()?;
+                }
+            }
+            Err(error) => {
+                errors.poll_failed(error)?;
+                return Ok(false);
+            }
+        }
+    }
+}
+
 fn wait_with_deadline(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Errors,
     submission: Option<wgpu::SubmissionIndex>, completion_timeout: Option<Duration>) -> Result<()> {
     profile_span!(_profile, "gpu_wait");
@@ -98,9 +149,20 @@ fn wait_with_deadline(device: &wgpu::Device, queue: &wgpu::Queue, errors: &Error
             Ok(_) => return errors.check(),
             Err(wgpu::PollError::Timeout) => {
                 errors.check()?;
-                crate::command_finish::Segments::flush(queue);
-                #[cfg(test)]
-                WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
+                // NVIDIA reports Xid 109 timeouts only to a later submission;
+                // Metal reports command buffer errors through completion
+                // handlers and needs no extra empty submissions.
+                let needs_heartbeat = {
+                    #[cfg(target_os = "macos")]
+                    { unsafe { device.as_hal::<wgpu::hal::api::Metal>() }.is_none() }
+                    #[cfg(not(target_os = "macos"))]
+                    { true }
+                };
+                if needs_heartbeat {
+                    crate::command_finish::Segments::flush(queue);
+                    #[cfg(test)]
+                    WAIT_HEARTBEATS.with(|count| count.set(count.get() + 1));
+                }
                 errors.check()?;
                 if deadline.is_some_and(|end| Instant::now() >= end) {
                     return Err(wgpu::PollError::Timeout.into());
@@ -460,12 +522,16 @@ fn creating<T>(description: String, create: impl FnOnce() -> T) -> T {
     create()
 }
 
-pub(crate) fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>) -> wgpu::RenderPipeline {
+pub(crate) fn render_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::RenderPipelineDescriptor<'_>,
+    target: vork_slang::compile_memory::DriverTarget,
+    stage: vork_slang::compile_memory::DriverStage,
+) -> wgpu::RenderPipeline {
     let code_bytes = desc.vertex.module.passthrough_code_bytes()
         + desc.fragment.as_ref().map_or(0, |fragment| fragment.module.passthrough_code_bytes());
     let _permit = vork_slang::compile_memory::driver(
-        code_bytes,
-        desc.fragment.as_ref().and_then(|fragment| fragment.entry_point),
+        vork_slang::compile_memory::DriverWork::new(target, stage, code_bytes),
     );
     let _driver = vork_slang::progress::driver_guard();
     let _progress = vork_slang::progress::Job::pipeline(desc.label.unwrap_or("pipeline"));
@@ -474,10 +540,18 @@ pub(crate) fn render_pipeline(device: &wgpu::Device, desc: &wgpu::RenderPipeline
         || allocation(device, 0, || device.create_render_pipeline(desc))))
 }
 
-pub(crate) fn compute_pipeline(device: &wgpu::Device, desc: &wgpu::ComputePipelineDescriptor<'_>) -> wgpu::ComputePipeline {
+pub(crate) fn compute_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::ComputePipelineDescriptor<'_>,
+    target: vork_slang::compile_memory::DriverTarget,
+    stage: vork_slang::compile_memory::DriverStage,
+) -> wgpu::ComputePipeline {
     let _permit = vork_slang::compile_memory::driver(
-        desc.module.passthrough_code_bytes(),
-        desc.entry_point,
+        vork_slang::compile_memory::DriverWork::new(
+            target,
+            stage,
+            desc.module.passthrough_code_bytes(),
+        ),
     );
     let _driver = vork_slang::progress::driver_guard();
     let _progress = vork_slang::progress::Job::pipeline(desc.label.unwrap_or("pipeline"));
@@ -844,7 +918,7 @@ mod tests {
     #[test]
     fn metal_completion_retains_its_code_through_callback_and_poll() {
         for callback in [false, true] {
-            for (code, terminal) in [(8, false), (2, true), (11, true)] {
+            for (code, terminal) in [(8, false), (1, true), (2, true), (3, true), (4, true), (11, true)] {
                 let device = Errors::default();
                 let reason = wgpu::DeviceLostReason::MetalCommandBuffer(code);
                 let detail = "driver-localized description with a buffer label";

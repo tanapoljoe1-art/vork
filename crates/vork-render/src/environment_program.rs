@@ -77,44 +77,24 @@ pub(crate) fn install_source_in(
     opened: &crate::footage::Opened,
 ) -> Result<(Source, Option<Program>)> {
     let material = &scene.materials[name];
-    let bundled_source = vork_slang::module_source(&material.program);
-    let (source, origin) = if let Some(source) = bundled_source {
-        (
-            source.to_owned(),
-            PathBuf::from(format!("{}.slang", material.program)),
-        )
-    } else {
-        programs::program_source(
-            base,
-            &material.program,
-            scene
-                .programs
-                .get(&material.program)
-                .context("unknown environment program")?,
-        )?
-    };
+    let (source, origin, bundled) = programs::resolve_program_source(scene, base, &material.program, "environment")?;
     let values = material
         .inputs
         .iter()
         .map(|(k, v)| Ok((k.clone(), serde_json::to_value(v)?)))
         .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
     let (mut installed, bake) = bake_animated(
-        r, &source, &origin, bundled_source.is_none(), &values, Some((scene, base, name)), opened,
+        r, &source, &origin, !bundled, &values, Some((scene, base, name)), opened,
     )?;
     if let Some(primary) = &mut installed.primary {
-        primary.builtin_image = bundled_source.is_some() && material.program == "std/environment_image";
+        primary.builtin_image = bundled && material.program == "std/environment_image";
     }
     Ok((installed, bake))
 }
 
 /// The Slang compile cache key of an environment program.
 pub(crate) fn program_key(abi: &vork_slang::Abi, source: &str, origin: &Path) -> Result<blake3::Hash> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"environment-images-v7");
-    hash.update(abi.cache_identity()?.as_bytes());
-    hash.update(source.as_bytes());
-    hash.update(origin.to_string_lossy().as_bytes());
-    Ok(hash.finalize())
+    programs::stage_key(b"environment-images-v7", &[], abi, source, origin)
 }
 
 pub(crate) fn compiled(r: &Renderer, source: &str, origin: &Path) -> Result<EnvironmentProgram> {

@@ -1,6 +1,5 @@
-//! HTML-subset → `Paragraph[]` — line-for-line port of
-//! `utils/richtext/parser.ts` over html5ever (via `scraper`, the pinned
-//! WHATWG-parity parser — DECISION §6). Every function cites its TS lines.
+//! HTML-subset → `Paragraph[]` parser over html5ever (via `scraper`,
+//! WHATWG-compliant HTML parsing).
 
 use crate::font_weight::{
     normalize_font_weight_value, normalize_letter_spacing_value, normalize_typography_font_style,
@@ -11,7 +10,7 @@ use crate::paragraph_direction::{DeclaredDirection, ParagraphDirection};
 use crate::types::{default_style, Align, InlineRun, InlineStyle, ListMetadata, Paragraph};
 use scraper::{Html, Node};
 
-/// `INLINE_TAGS` (parser.ts:7).
+/// Recognized inline formatting HTML tags.
 fn is_inline_tag(tag: &str) -> bool {
     matches!(
         tag,
@@ -19,17 +18,17 @@ fn is_inline_tag(tag: &str) -> bool {
     )
 }
 
-/// `BLOCK_TAGS` (parser.ts:8).
+/// Recognized block-level HTML tags.
 fn is_block_tag(tag: &str) -> bool {
     matches!(tag, "p" | "div" | "li" | "ul" | "ol")
 }
 
-/// `parseLetterSpacingPx` (parser.ts:10-30): normalize, then
+/// Parse a CSS `letter-spacing` value to px: normalize, then match
 /// `^(-?(?:\d+\.?\d*|\.\d+))(px|em)?$`.
 fn parse_letter_spacing_px(value: &str, font_size_px: f64) -> Option<f64> {
     let normalized = normalize_letter_spacing_value(value)?;
     let raw = normalized.trim();
-    // The TS regex allows '-' but not '+'.
+    // Allows a leading '-' but not '+'.
     let (num, unit) = match_letter_spacing_number(raw)?;
     let amount = js_parse_float(num)?;
     match unit.map(|u| u.to_lowercase()).as_deref() {
@@ -39,7 +38,7 @@ fn parse_letter_spacing_px(value: &str, font_size_px: f64) -> Option<f64> {
     }
 }
 
-/// `^(-?(?:\d+\.?\d*|\.\d+))(px|em)?$` (parser.ts:14) — case-insensitive.
+/// Match `^(-?(?:\d+\.?\d*|\.\d+))(px|em)?$` (case-insensitive).
 fn match_letter_spacing_number(raw: &str) -> Option<(&str, Option<&str>)> {
     let bytes = raw.as_bytes();
     let mut i = 0usize;
@@ -80,7 +79,7 @@ fn match_letter_spacing_number(raw: &str) -> Option<(&str, Option<&str>)> {
     None
 }
 
-/// `parseFontSizePx` (parser.ts:32-56): `^([0-9]*\.?[0-9]+)(px|em|pt|%)?$`.
+/// Parse a CSS `font-size` value to px: `^([0-9]*\.?[0-9]+)(px|em|pt|%)?$`.
 fn parse_font_size_px(value: &str, inherited_font_size_px: f64) -> Option<f64> {
     let (num, unit) = match_css_number_with_unit_unsigned(value.trim(), &["px", "em", "pt", "%"])?;
     let amount = js_parse_float(num)?;
@@ -88,14 +87,13 @@ fn parse_font_size_px(value: &str, inherited_font_size_px: f64) -> Option<f64> {
         None | Some("px") => Some(amount),
         Some("pt") => Some(amount), // a point is a px (72 per inch)
         Some("em") => Some(amount * inherited_font_size_px),
-        // `%` is `em` scaled by 100. Keep this arm in lockstep with the TS twin:
-        // dropping it renders a `font-size: 60%` exponent at the full inherited size.
+        // `%` is `em` scaled by 100 (e.g. `font-size: 60%` scales the inherited size).
         Some("%") => Some(amount / 100.0 * inherited_font_size_px),
         _ => None,
     }
 }
 
-/// `^([0-9]*\.?[0-9]+)(unit)?$` (no sign — parser.ts:33/56).
+/// Match an unsigned CSS number with optional unit: `^([0-9]*\.?[0-9]+)(unit)?$`.
 fn match_css_number_with_unit_unsigned<'a>(
     raw: &'a str,
     allowed: &[&str],
@@ -167,8 +165,8 @@ enum LineHeightValue {
     Auto,
 }
 
-/// `parseLineHeightValue` (parser.ts:53-68): `^([0-9]*\.?[0-9]+)(px|em|%)?$`;
-/// `em`/unitless → multiple (legacy `Nem` behavior, parser.ts:65-67).
+/// Parse a CSS `line-height` value: `^([0-9]*\.?[0-9]+)(px|em|%)?$`;
+/// `em` and unitless values are multipliers (legacy `Nem` behavior).
 fn parse_line_height_value(value: &str) -> Option<LineHeightValue> {
     if value.trim().eq_ignore_ascii_case("normal") {
         return Some(LineHeightValue::Auto);
@@ -185,7 +183,7 @@ fn parse_line_height_value(value: &str) -> Option<LineHeightValue> {
     }
 }
 
-/// `parseInlineStyle` (parser.ts:70-152).
+/// Parse a CSS `style` attribute onto a clone of `inherited`.
 pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> InlineStyle {
     let mut style = inherited.clone();
     let Some(style_attr) = style_attr else {
@@ -229,14 +227,13 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
                 let inherited_fs = if inherited.font_size != 0.0 {
                     inherited.font_size
                 } else {
-                    16.0 // DEFAULT_STYLE.fontSize || 16 (parser.ts:86)
+                    16.0 // Fallback when inherited font_size is 0.
                 };
                 if let Some(fs) = parse_font_size_px(&value, inherited_fs) {
                     style.font_size = fs;
                 }
             }
             "font-weight" => {
-                // parser.ts:91-108
                 let relative_weight =
                     normalize_font_weight_value(&value, Some(inherited.font_weight.as_str()));
                 let normalized = normalize_typography_font_weight(&value);
@@ -259,7 +256,6 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
                 }
             }
             "font-style" => {
-                // parser.ts:110-115
                 match normalize_typography_font_style(&value) {
                     Some(s) => style.font_style = s.to_string(),
                     None => style.font_style = value.clone(),
@@ -287,7 +283,7 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
             | crate::paragraph_format::TEXT_SPACING_TRIM_PROPERTY
             | crate::paragraph_format::TEXT_AUTOSPACE_PROPERTY
             | "white-space" => {
-                // parser.ts: inherits; the paragraph a run opens takes it, like `text-wrap`.
+                // Paragraph-level property: inherits; the paragraph a run opens takes it, like `text-wrap`.
                 pending_paragraph.push((prop.clone(), value.clone()));
             }
             crate::lang::LANG_PROPERTY => {
@@ -304,11 +300,11 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
             crate::vertical::WRITING_MODE_PROPERTY
             | crate::vertical::TEXT_ORIENTATION_PROPERTY
             | crate::vertical::TEXT_COMBINE_UPRIGHT_PROPERTY => {
-                // Vertical text (parser.ts): inherits; the node takes its first run's writing mode.
+                // Vertical text: inherits; the node takes its first run's writing mode.
                 style.vertical.apply_declaration(&prop, &value);
             }
             crate::ruby::RUBY_PROPERTY | crate::ruby::RUBY_ALIGN_PROPERTY | crate::ruby::RUBY_SIZE_PROPERTY => {
-                // Ruby (parser.ts): on the span it annotates.
+                // Ruby annotation on the span.
                 style.ruby.apply_declaration(&prop, &value);
             }
             crate::run_fill::TEXT_FILL_PROPERTY => {
@@ -336,12 +332,11 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
                 None => {}
             },
             "font-feature-settings" => {
-                // F7.3 (parser.ts `font-feature-settings`): inherits like
-                // every other run style; `normal` clears.
+                // Inherits like every other run style; `normal` clears.
                 style.font_features = crate::font_features::parse_font_feature_settings(&value);
             }
             "font-variation-settings" => {
-                // E6.3 (parser.ts): inherits; `normal` clears.
+                // Inherits like every other run style; `normal` clears.
                 style.font_variations =
                     crate::font_variations::parse_font_variation_settings(&value);
             }
@@ -351,20 +346,18 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
                 }
             }
             crate::tab_stops::TAB_STOPS_PROPERTY => {
-                // parser.ts: inherits; the paragraph a run opens takes it, like `text-wrap`.
+                // Inherits; the paragraph a run opens takes it, like `text-wrap`.
                 style.tab_stops = crate::tab_stops::parse_tab_stops(&value).map(std::sync::Arc::new);
             }
             "text-wrap" | "text-wrap-style" => {
-                // E6.3 (parser.ts): inherits; the paragraph a run opens takes it.
+                // Inherits; the paragraph a run opens takes it.
                 style.text_wrap = crate::text_wrap::TextWrap::parse(&value);
             }
             "text-transform" => {
-                // E6.3 text case (parser.ts `text-transform`): inherits; the
-                // run text is rewritten after the walk (`crate::text_case`).
+                // Text case: inherits; the run text is rewritten after the walk (`crate::text_case`).
                 style.text_transform = crate::text_case::TextTransform::parse(&value);
             }
             "text-decoration" => {
-                // parser.ts:129-135
                 let v = value.to_lowercase();
                 style.text_decoration = Some(
                     if v.contains("underline") && v.contains("line-through") {
@@ -385,7 +378,7 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
             | crate::decorations::TEXT_DECORATION_COLOR_PROPERTY
             | crate::decorations::TEXT_DECORATION_THICKNESS_PROPERTY
             | crate::decorations::TEXT_UNDERLINE_OFFSET_PROPERTY => {
-                // parser.ts: inherits like `text-decoration`.
+                // Inherits like `text-decoration`.
                 style.decoration.apply_declaration(&prop, &value);
             }
             _ => {}
@@ -396,7 +389,6 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
         None if declared_color => style.fill = None,
         None => {}
     }
-    // parser.ts:141-150
     if let Some(px) = pending_line_height_px {
         let fs = if style.font_size != 0.0 {
             style.font_size
@@ -437,7 +429,8 @@ pub fn parse_inline_style(style_attr: Option<&str>, inherited: &InlineStyle) -> 
     style
 }
 
-/// `applyTagStyle` (parser.ts:154-183). `<a>` implies nothing: as in Figma, a link is just a link, drawn
+/// Apply semantic HTML tag defaults (`b`, `strong`, `i`, `em`, `u`, `s`, etc.).
+/// `<a>` implies nothing: as in Figma, a link is just a link, drawn
 /// underlined only when its text is styled so.
 pub fn apply_tag_style(tag: &str, style: &InlineStyle) -> InlineStyle {
     let mut updated = style.clone();
@@ -473,7 +466,7 @@ pub fn apply_tag_style(tag: &str, style: &InlineStyle) -> InlineStyle {
     updated
 }
 
-/// `extractParagraphAlignFromStyle` (parser.ts):
+/// Extract `text-align` from a `style` attribute:
 /// `/text-align\s*:\s*(left|center|right|justify|start|end)/i` searched anywhere. `start` / `end` stay logical until
 /// the paragraph's direction is known (`crate::paragraph_direction::resolve_paragraph_direction`).
 pub fn extract_align_from_style(style_attr: Option<&str>) -> Align {
@@ -512,7 +505,7 @@ pub fn extract_align_from_style(style_attr: Option<&str>) -> Align {
     "left"
 }
 
-/// `sanitizeText` (parser.ts): `\r\n?` → `\n`, strip U+00AD/U+2060/U+FEFF
+/// Sanitize text node contents: `\r\n?` → `\n`, strip U+00AD/U+2060/U+FEFF
 /// (but NOT U+200D — see below), and U+200C unless it follows a character of a
 /// script it shapes ([`zwnj_shapes_after`]). Keep U+200B for wrapping.
 pub fn sanitize_text(text: &str) -> String {
@@ -556,8 +549,7 @@ fn sanitize_with_source(text: &str, soft_hyphens: bool, source_start: usize) -> 
 
 /// Scripts whose shaping a ZERO WIDTH NON-JOINER changes: the cursive ones (Arabic,
 /// Syriac, Thaana, N'Ko, Mandaic, Mongolian, Hanifi Rohingya, Adlam) and the Brahmic
-/// ones (Devanagari … Sinhala, Myanmar, Khmer). Code-point blocks, as parser.ts
-/// `zwnjShapesAfter`.
+/// ones (Devanagari … Sinhala, Myanmar, Khmer), matched by code-point blocks.
 pub fn zwnj_shapes_after(c: char) -> bool {
     matches!(
         c as u32,
@@ -601,7 +593,7 @@ impl WalkState {
         }
     }
 
-    /// `ensureParagraph` (parser.ts:208-217).
+    /// Ensure an active paragraph exists, creating one if `current` is `None`.
     fn ensure_paragraph(
         &mut self,
         current: Option<usize>,
@@ -635,8 +627,7 @@ impl WalkState {
     }
 }
 
-/// `parseHtmlToParagraphs` (parser.ts:196-333). The LRU paragraph cache
-/// (parser.ts:336-356) is a perf detail with no semantic effect — omitted.
+/// Result of parsing rich-text HTML into paragraphs and decoded source text.
 pub struct ParsedText {
     pub paragraphs: Vec<Paragraph>,
     /// Decoded source, with paragraph separators, before sanitization and case transforms.
@@ -705,9 +696,9 @@ pub fn parse_rich_text_with_source(html: &str) -> ParsedText {
     ParsedText { paragraphs: state.paragraphs, source_text: state.source_text }
 }
 
-/// `walk` (parser.ts:219-325). `currentPara` is an index into
-/// `state.paragraphs` (paragraphs are pushed on creation, so indices are
-/// stable references).
+/// Recursively walk a DOM subtree into `state.paragraphs`. `current_para` is
+/// an index into `state.paragraphs` (paragraphs are pushed on creation, so
+/// indices are stable references).
 fn walk(
     state: &mut WalkState,
     node: ego_tree::NodeRef<'_, Node>,
@@ -791,7 +782,7 @@ apply_tag_style(&tag, &style_after_attr)
             let mut para = current_para;
             let mut before_count = 0usize;
 
-            // List containers (parser.ts:253-276)
+            // List containers
             if tag == "ul" {
                 let level = state.list_stack.len() as i64;
                 state.list_stack.push(ListCtx {
@@ -840,7 +831,6 @@ apply_tag_style(&tag, &style_after_attr)
                 before_count = state.paragraphs.len();
             }
 
-            // parser.ts:285-290
             if tag == "li" {
                 if let Some(top) = state.list_stack.last() {
                     if top.list_type == "ul" {
@@ -866,7 +856,7 @@ apply_tag_style(&tag, &style_after_attr)
             }
 
             if is_block {
-                // parser.ts:296-315 — empty block still emits a paragraph
+                // Empty block still emits a paragraph.
                 if state.paragraphs.len() == before_count {
                     let mut base = style_after_tag.clone();
                     if tag == "p" {
@@ -914,7 +904,7 @@ apply_tag_style(&tag, &style_after_attr)
                     state.paragraphs.push(p);
                 }
                 para = None;
-                // parser.ts:319-322 — advance OL index after closing the li
+                // Advance OL index after closing the `<li>`.
                 if tag == "li" {
                     if let Some(top) = state.list_stack.last_mut() {
                         if top.list_type == "ol" {
@@ -925,7 +915,7 @@ apply_tag_style(&tag, &style_after_attr)
             }
             para
         }
-        _ => current_para, // comments / doctype / PI — parser.ts:234
+        _ => current_para, // comments / doctype / PI
     }
 }
 
@@ -949,7 +939,7 @@ mod tests {
 
     #[test]
     fn a_tab_with_no_stops_of_its_own_takes_the_default_stops() {
-        // parser.ts twin (tabStops.test.ts): only the paragraph with a tab, and never in place of its own stops.
+        // Only the paragraph with a tab gets default stops, and never in place of its own stops.
         let paras = parse_rich_text_to_paragraphs("<p>a\tb</p><p>c</p>");
         let stops = paras[0].tab_stops.as_deref().expect("default stops");
         assert!(stops.stops.is_empty());
@@ -963,7 +953,7 @@ mod tests {
 
     #[test]
     fn zwnj_survives_only_where_it_shapes() {
-        // parser.ts `keepMeaningfulZwnj` (textBreakRules.test.ts has the same cases).
+        // ZWNJ is stripped unless it follows a cursive/Brahmic script character.
         assert_eq!(sanitize_text("a\u{200C}b"), "ab");
         assert_eq!(sanitize_text("\u{200C}هفت"), "هفت");
         assert_eq!(sanitize_text("هفت\u{200C}سین"), "هفت\u{200C}سین");
@@ -975,7 +965,7 @@ mod tests {
 
     #[test]
     fn pt_em_nem_units() {
-        // parser.ts:44-47 (pt = px at 72 per inch, em ×inherited), :65-67 (legacy Nem)
+        // pt = px (72 per inch), em scales inherited size, legacy Nem line-height.
         let d = default_style();
         let s = parse_inline_style(Some("font-size: 24pt"), &d);
         assert_eq!(s.font_size, 24.0);
@@ -991,7 +981,7 @@ mod tests {
 
     #[test]
     fn percent_font_size_scales_inherited() {
-        // parser.ts:48-51 — `%` resolves against the parent size, like `em`.
+        // `%` resolves against the parent size, like `em`.
         // Dropping it rendered a `font-size: 60%` exponent at the numeral's own size.
         let mut d = default_style();
         d.font_size = 40.0;
@@ -1038,7 +1028,6 @@ mod tests {
 
     #[test]
     fn b_only_bumps_400() {
-        // parser.ts:157-160
         let d = default_style();
         let bolded = apply_tag_style("b", &d);
         assert_eq!(bolded.font_weight, "700");
@@ -1068,7 +1057,6 @@ mod tests {
 
     #[test]
     fn br_and_zero_width_break_survive() {
-        // parser.ts:238-242, :192-194
         let paras = parse_rich_text_to_paragraphs("<p>a<br>b\u{200B}c</p>");
         assert_eq!(paras.len(), 1);
         let texts: Vec<&str> = paras[0].runs.iter().map(|r| r.text.as_str()).collect();
@@ -1077,7 +1065,6 @@ mod tests {
 
     #[test]
     fn list_stack_and_ol_start() {
-        // parser.ts:253-322
         let paras = parse_rich_text_to_paragraphs(
             "<ul><li>a</li><ul><li>b</li></ul></ul><ol start=\"3\"><li>c</li><li>d</li></ol>",
         );
@@ -1128,7 +1115,6 @@ mod tests {
 
     #[test]
     fn empty_p_inherits_last_observed_style() {
-        // parser.ts:296-315
         let paras = parse_rich_text_to_paragraphs("<p style=\"font-size: 40px\">x</p><p></p>");
         assert_eq!(paras.len(), 2);
         let base = paras[1].base_style.as_ref().unwrap();

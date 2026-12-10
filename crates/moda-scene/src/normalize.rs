@@ -1,15 +1,11 @@
-//! Node normalization at load — port of `normalizeNodeInPlace`
-//! (`core/scene/scene.normalize.ts`) and its helper modules. These repair
-//! current-schema input (agent-written, imported or malformed), not old
-//! document shapes: there are no migrations (docs/document-format.md). All
-//! passes are idempotent in-place mutations, run in the exact TS order.
+//! Node normalization at load.
 //!
-//! `dash` has no pass: every writer stores `number[]` (the agent paths parse
-//! string presets through `parseDashPattern` before storing).
+//! Repairs malformed current-schema inputs (path points and line perimeter
+//! anchors) without running legacy migrations. All passes are idempotent
+//! in-place mutations.
 //!
-//! The brush / variable-width stroke fields have no pass here: the TS editor
-//! normalizes them on write (scene.mutations.ts, Scene.admitNode on insert),
-//! Stroke properties are read by the typed paint records.
+//! `dash` has no pass because writers store `number[]` directly, and stroke
+//! properties are read by the typed paint records.
 
 use crate::types::{JsonMap, RawNode};
 use crate::value::{json, Map, Value};
@@ -43,7 +39,7 @@ pub fn compact_map(m: &mut JsonMap) {
     *m = exact;
 }
 
-/// Entry point — `normalizeNodeInPlace` (scene.normalize.ts:173-230).
+/// Normalize a node's path points and line anchors in place.
 pub fn normalize_node_in_place(node: &mut RawNode) {
     normalize_path_points_in_place(node);
     if node.node_type() == "line" {
@@ -52,7 +48,7 @@ pub fn normalize_node_in_place(node: &mut RawNode) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. path point sanitization (pathHelpers.ts:8-196 via scene.normalize.ts:100-127)
+// Path point sanitization
 // ---------------------------------------------------------------------------
 
 fn is_finite_xy_point(v: Option<&Value>) -> bool {
@@ -60,7 +56,7 @@ fn is_finite_xy_point(v: Option<&Value>) -> bool {
         if is_finite_number(o.get("x")).is_some() && is_finite_number(o.get("y")).is_some())
 }
 
-/// `isValidPathPoint` (pathHelpers.ts:14-51).
+/// Validate a path point object's required coordinates, control points, and arc flags.
 fn is_valid_path_point(v: &Value) -> bool {
     let Some(o) = v.as_object() else { return false };
     if is_finite_number(o.get("x")).is_none() || is_finite_number(o.get("y")).is_none() {
@@ -98,9 +94,8 @@ fn is_valid_path_point(v: &Value) -> bool {
     true
 }
 
-/// `sanitizePathPoints` (pathHelpers.ts:136-196): strip `incomingHandle`,
-/// strip malformed `outgoingHandle`, coerce arc 0/1 flags to booleans, drop
-/// invalid points.
+/// Sanitize a path's `points` array: strip `incomingHandle`, strip malformed
+/// `outgoingHandle`, coerce arc 0/1 flags to booleans, and drop invalid points.
 pub fn sanitize_path_points(value: Option<&Value>) -> (Vec<Value>, bool) {
     let Some(Value::Array(arr)) = value else {
         return (Vec::new(), true);
@@ -193,7 +188,7 @@ fn normalize_path_points_in_place(node: &mut RawNode) {
 }
 
 // ---------------------------------------------------------------------------
-// 11. legacy line anchors (lineAnchorNormalize.ts)
+// Line anchor normalization
 // ---------------------------------------------------------------------------
 
 const KNOWN_PRESETS: [&str; 9] = [
@@ -212,7 +207,7 @@ fn is_finite_integer(v: Option<&Value>) -> Option<f64> {
     is_finite_number(v).filter(|f| f.fract() == 0.0)
 }
 
-/// `normalizePerimeterParam` (lineAnchorNormalize.ts:54-69).
+/// Validate and normalize a perimeter anchor's `param` payload (`scalar` or `edge`).
 fn normalize_perimeter_param(raw: Option<&Value>) -> Option<JsonMap> {
     let o = raw?.as_object()?;
     match o.get("kind").and_then(Value::as_str) {
@@ -236,8 +231,8 @@ fn normalize_perimeter_param(raw: Option<&Value>) -> Option<JsonMap> {
     }
 }
 
-/// `normalizeAnchor` (lineAnchorNormalize.ts:81-161). Returns the normalized
-/// anchor or None (caller decides drop-vs-keep per :199-235).
+/// Validate and normalize a line anchor object (`preset`, `bbox`, or `perimeter`),
+/// returning `None` if malformed.
 fn normalize_anchor(raw: &Value) -> Option<Value> {
     let a = raw.as_object()?;
     let node_id = a.get("nodeId").and_then(Value::as_str)?.to_string();
@@ -280,8 +275,7 @@ fn normalize_anchor(raw: &Value) -> Option<Value> {
                 m.insert("param".into(), Value::Object(param));
                 return Some(with_subpath(m));
             }
-            // Forward-compat: unknown param kinds preserved unchanged
-            // (lineAnchorNormalize.ts:126-144).
+            // Forward-compat: preserve unknown perimeter param kinds unchanged.
             if let Some(Value::Object(p)) = a.get("param") {
                 if let Some(kind) = p.get("kind").and_then(Value::as_str) {
                     if kind != "scalar" && kind != "edge" {
@@ -303,7 +297,8 @@ fn is_perimeter_kind(raw: Option<&Value>) -> bool {
     matches!(raw, Some(Value::Object(o)) if o.get("kind").and_then(Value::as_str) == Some("perimeter"))
 }
 
-/// lineAnchorNormalize.ts:199-235.
+/// Normalize `startAnchor` and `endAnchor` on a line node in place, dropping
+/// malformed known-perimeter anchors.
 pub fn normalize_line_anchors_in_place(node: &mut RawNode) -> bool {
     if node.node_type() != "line" {
         return false;
@@ -317,8 +312,7 @@ pub fn normalize_line_anchors_in_place(node: &mut RawNode) -> bool {
                 node.set(key, normalized);
                 changed = true;
             } else {
-                // Malformed known-perimeter payloads are dropped (set
-                // undefined in TS → remove the key here).
+                // Drop malformed known-perimeter payloads.
                 node.remove(key);
                 changed = true;
             }
@@ -369,7 +363,7 @@ mod tests {
         n
     }
 
-    /// Every pass must be idempotent (PLAN M0c: "idempotent in-place passes").
+    /// Every normalization pass must be idempotent.
     fn assert_idempotent(v: Value) {
         let mut once = node(v);
         normalize_node_in_place(&mut once);
@@ -378,7 +372,7 @@ mod tests {
         assert_eq!(once, twice);
     }
 
-    // 3. path point sanitization (pathHelpers.ts:136-196)
+    // Path point sanitization
     #[test]
     fn path_points_sanitized() {
         let n = normalized(json!({"id":"p","type":"path","x":0,"y":0,"points":[
@@ -399,15 +393,15 @@ mod tests {
         ]}));
     }
 
-    // 11. legacy line anchors (lineAnchorNormalize.ts)
+    // Line anchor normalization
     #[test]
     fn line_perimeter_anchors_validated() {
         let v = json!({"id":"l","type":"line","points":[0,0,1,1],
             "endAnchor":{"nodeId":"b","kind":"perimeter","param":{"kind":"scalar","t":"NaN-ish"}}});
         let n = normalized(v);
-        // malformed perimeter dropped (lineAnchorNormalize.ts:211-216)
+        // Malformed perimeter anchor is dropped.
         assert!(!n.has("endAnchor"));
-        // unknown future param kind preserved (lineAnchorNormalize.ts:133-144)
+        // Unknown future param kind is preserved.
         let v = json!({"id":"l","type":"line","points":[0,0,1,1],
             "endAnchor":{"nodeId":"b","kind":"perimeter","param":{"kind":"bezier","q":1}}});
         let n = normalized(v.clone());

@@ -20,10 +20,14 @@ DiffusionReceiver load_diffusion(StructuredBuffer<uint> records, uint r) {
     return DiffusionReceiver(float3(asfloat(records[r]),asfloat(records[r+1u]),asfloat(records[r+2u])),unpack_rgb9e5(records[r+6u]),float3(rg,ba.x),float3(ba.y,gb),float3(asfloat(records[r+7u]),asfloat(records[r+8u]),asfloat(records[r+9u])),coverage,asfloat(records[r+11u]));
 }
 void clear_diffusion_record(RWStructuredBuffer<uint> records, uint r) {records[r+10u]=0u;}
+float3 finite_half_nonneg(float3 v) {
+    return select(v>float3(0.),min(v,float3(65504.)),float3(0.));
+}
 void store_diffusion(RWStructuredBuffer<uint> records, uint r, DiffusionReceiver c) {
     records[r]=asuint(c.light.x);records[r+1u]=asuint(c.light.y);records[r+2u]=asuint(c.light.z);
-    records[r+3u]=packHalf2x16(c.radius.xy);
-    records[r+4u]=packHalf2x16(float2(c.radius.z,c.albedo.x));records[r+5u]=packHalf2x16(c.albedo.yz);
+    let radius=finite_half_nonneg(c.radius);let albedo=finite_half_nonneg(c.albedo);
+    records[r+3u]=packHalf2x16(radius.xy);
+    records[r+4u]=packHalf2x16(float2(radius.z,albedo.x));records[r+5u]=packHalf2x16(albedo.yz);
     records[r+6u]=pack_rgb9e5(c.ambient);records[r+10u]=asuint(c.coverage);records[r+11u]=asuint(c.geometric_coverage);
     records[r+7u]=asuint(c.position.x);records[r+8u]=asuint(c.position.y);records[r+9u]=asuint(c.position.z);
 }
@@ -33,7 +37,8 @@ float3 radial_pdf(float r, float3 d) {
 }
 struct DiffusionTap {float3 light;float3 ambient;float3 weight;};
 DiffusionTap diffusion_self(DiffusionReceiver center, float r, float proposal) {
-    let w=radial_pdf(r,max(center.radius,float3(1e-8)))/max(proposal,1e-20);
+    let active=center.radius>float3(0.);
+    let w=select(active,radial_pdf(r,max(center.radius,float3(1e-8)))/max(proposal,1e-20),float3(0.));
     return DiffusionTap(center.light*w,center.ambient*w,w);
 }
 DiffusionTap diffusion_sample(DiffusionReceiver center, DiffusionReceiver other, float r, float proposal, float footprint=0.) {
@@ -41,7 +46,8 @@ DiffusionTap diffusion_sample(DiffusionReceiver center, DiffusionReceiver other,
     // Integrate a finite donor footprint at the profile singularity. Each
     // covered position stays separate, including folds of the same object.
     let distance=max(sqrt(dot(delta,delta)+footprint*footprint),1e-8);
-    let w=radial_pdf(distance,max(center.radius,float3(1e-8)))/max(proposal,1e-20)*(r/distance);
+    let active=center.radius>float3(0.);
+    let w=select(active,radial_pdf(distance,max(center.radius,float3(1e-8)))/max(proposal,1e-20)*(r/distance),float3(0.));
     return DiffusionTap(other.light*w,other.ambient*w,w);
 }
 DiffusionTap diffusion_tap(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint pixel, uint object, DiffusionReceiver center, float r, float proposal, float footprint=0.) {
@@ -68,6 +74,9 @@ DiffusionTap diffusion_tap(StructuredBuffer<uint> slots, StructuredBuffer<uint> 
 
 // Bilinear weights apply to complete taps, never to IDs or surface positions.
 DiffusionTap diffusion_footprint(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint2 size, float2 q, uint object, DiffusionReceiver center, float r, float proposal, float footprint) {
+    // Probes outside the bilinear support of [0, size) evaluate exclusively to
+    // diffusion_self; returning early avoids int2(floor(q)) overflow and frac(Inf) NaN.
+    if (!all(isfinite(q)) || !(all(q>float2(-1.)) && all(q<float2(size)))) {return diffusion_self(center,r,proposal);}
     let base=int2(floor(q));let f=frac(q);var result=(DiffusionTap)0;
     for (uint y=0u;y<2u;y++) {for (uint x=0u;x<2u;x++) {
         let p=base+int2(x,y);let w=select(x==0u,1.-f.x,f.x)*select(y==0u,1.-f.y,f.y);

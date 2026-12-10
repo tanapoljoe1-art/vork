@@ -20,7 +20,7 @@ class ReplayTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.work = Path(directory.name)
+        self.work = Path(directory.name).resolve()
         self.out = self.work / "evidence"
         self.scene = {
             "id": "slack-thread", "width": 1920, "height": 1080, "fps": 30,

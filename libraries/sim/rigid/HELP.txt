@@ -3,10 +3,11 @@ sim/rigid advances solid bodies on the scene clock and renders them as instances
 vork sim rigid REQUEST [--output FILE]
 <!-- /help-reference -->
 Pass the whole {"scene": SCENE, "options": OPTIONS} request as inline JSON, a file path or - for stdin.
-SCENE is the scene JSON object. Its resource paths are relative to the working directory,
-even when the request comes from a file elsewhere.
+SCENE is the scene JSON object. Relative resource paths resolve against the request FILE's folder,
+or the current working directory for stdin (-) and inline JSON.
 Without --output, the reply goes to stdout and large buffers go to sidecars in the working directory.
---output FILE writes the {result, scene} JSON reply with any buffer sidecars beside FILE.
+--output FILE writes the {result, scene} JSON reply with resource paths rebased once relative to FILE's directory
+and any buffer sidecars beside FILE. To chain a saved reply, pass a request file in its folder, run from its folder, or chain stdout replies until the final --output.
 Save the scene member as its own JSON file in the same directory to render.
 This example uses request.json and python (python3 on some systems).
 <!-- help-reference -->
@@ -21,40 +22,84 @@ Give each body a render geometry and a collision shape in local metres.
 <!-- /help-example -->
 Options
   name       Required solver name and prefix for generated resources. Omit slashes and dots.
-  body       Required nonempty list of active bodies.
+  body       Required nonempty list of active bodies (up to 16,777,216).
+  body[].asleep   Start a stationary body eligible for sleep when its island is supported.
+  joint      Optional connections. Name each active body used as an endpoint. Each active body can have up to 32 joints.
   collider   Optional list of colliders bound to scene nodes.
-  dt         Tick duration in seconds. Uses the scene clock or 1/240 s if absent.
+  dt         Tick duration in seconds as a number or fraction string (e.g. "1/120"). Uses the scene clock or 1/240 s if absent.
   seed       Unsigned 32-bit seed on the shared clock. Uses the scene seed or 1 if absent.
   gravity    World acceleration in m/s². Defaults to [0,-9.81,0].
   sleep      Defaults to true. Set false to keep integrating resting bodies.
   force      Optional object with program (a scene.programs name) and inputs (named material inputs).
              The program imports sim, declares public struct Inputs, and defines
-             public float3 force(Point p, Inputs i).
-             It reads centre position, velocity, stable id, time and dt. Return acceleration in m/s².
+             public float3 force(Point p, Inputs i). Return acceleration in m/s².
+             Callback struct:
+               Point { float3 position; float3 velocity; uint id; float time; float dt; }
+             position is the body centre of mass, velocity is in m/s, id is the stable body index,
+             and time and dt are in seconds.
 
 Body fields
+  name       Optional nonempty name unique within this solver. The name world is reserved.
   geometry   Key in scene.geometry. For example, scene.geometry.crate can be {"std":"box","size":[1,1,1]}.
   materials  Optional list of render material names.
   shape      Collision shape in local metres (see below).
   mass       Mass in kilograms. Defaults to 1.
-  translation, rotation   Render pivot in metres and xyzw orientation. Default to zero and identity.
+  translation, rotation   Render pivot in metres and orientation ([x,y,z,w] quaternion or {"euler":[x,y,z]} radians, Blender XYZ). Default to zero and identity.
   velocity, angular_velocity   Initial velocity in m/s and world angular velocity in rad/s. Default to zero.
   friction   Nonnegative sliding friction. Defaults to 0.5.
   bounciness Restitution from 0 to 1. Defaults to 0.
 
+Joint fields
+  type       revolute, prismatic, spherical, fixed, glue, distance, piston, generic, generic_spring, motor or cone_twist.
+  a, b       Body names. B may also be "world" or {"node":"floor"} for a declared collider.
+  frame_a, frame_b   Local attachment frames, each with translation in metres (default zero)
+             and a rotation ([x,y,z,w] quaternion or {"euler":[x,y,z]} radians, Blender XYZ; default identity). A world frame is absolute.
+  limits     Optional [lower, upper] in radians for revolute or metres for prismatic
+             (both use frame A's +X axis). Distance requires nonnegative bounds in metres
+             ([0,length] for a rope, [length,length] for a rod).
+  linear_limits, angular_limits   For generic, generic_spring and piston (x axis only), optional
+             {x?: [lower,upper], y?: [lower,upper], z?: [lower,upper]} in metres and radians.
+             Omit an axis to leave it free; set lower == upper (e.g. [0,0]) to lock it.
+             Matches Blender GENERIC / GENERIC_SPRING / PISTON (Euler XYZ for multi-axis angular).
+  linear_spring, angular_spring   For generic_spring, optional {x?, y?, z?} spring axes, each
+             {stiffness, damping?, target?}: stiffness in N/m (linear) or N·m/rad (angular),
+             damping in N·s/m or N·m·s/rad (default 0), equilibrium target offset (default 0).
+  linear_velocity, angular_velocity, max_force, max_torque   For motor, drives body a relative
+             to b along/around frame A's +X axis in m/s and rad/s, capped by optional max_force (N)
+             and max_torque (N·m). All other DOFs stay free so motor pairs with revolute, prismatic,
+             piston or generic (matching Blender MOTOR).
+  swing_limits, twist_limits   For cone_twist (ball-and-socket with elliptical swing cone and twist
+             around frame A's +X): optional swing_limits [swing_y, swing_z] in [0, pi] radians and
+             optional twist_limits [lower, upper] in radians.
+  disable_collisions   Optional boolean (default true). Set false to keep contacts between a and b.
+  area, strength   For glue, supply the shared face area in m² and tensile strength in Pa.
+             Place both local attachment frames at the shared face centroid. The force limit is
+             strength × area. The torque limit is force × sqrt(area / π) / 4 for a circular section.
+             Override either limit on an individual joint with break_force or break_torque.
+  break_force, break_torque   Thresholds in N and N·m. Either threshold can break any joint.
+             A glue joint holds a fixed pose and tests the impulse transmitted at contact onset over a 10 ms response interval. Take publication returns events grouped by solver name. Each break includes bond (the zero-based joint index), time, point, impulse and angular_impulse. Read the same stream with vork take events.
+             The break normal is approximate. It points between the two centres and can differ
+             from the fracture-face normal.
+
 Collider fields
   node       Name of a mesh node. It can use named or inline geometry, including std shapes.
-  shape      A triangle_mesh reads the triangles of a fixed node. Box, sphere and convex_hull
-             colliders follow the bound node's rigid transform. Collider nodes may share geometry.
+             Transform or animate the bound node for collider pose and motion (collider entries do
+             not accept translation, rotation, velocity or angular_velocity).
+             Independent key times can cost quadratic memory per tick (about 29 MB of matrices for 256 colliders with distinct interior keys).
+  shape      A triangle_mesh reads the triangles of a fixed node. Box, sphere, cylinder, capsule,
+             convex_hull, compound and convex_decomposition colliders follow the bound node's rigid transform. Collider nodes may share geometry.
   friction, bounciness   Contact friction and restitution, with the same ranges and defaults as bodies.
   A contact uses the geometric mean of the two frictions, sqrt(a*b), and the larger bounciness.
-  translation, rotation, velocity, angular_velocity   Initial rows use the body defaults and units.
-             The solver samples collider pose and motion from the bound node.
-  mass       Optional shape mass in kg for box, sphere and convex_hull, default 1. Colliders have zero
+  mass       Optional shape mass in kg for box, sphere, cylinder, capsule, convex_hull, compound and convex_decomposition, default 1. Colliders have zero
              inverse mass and their motion is prescribed by the node.
 
 Shape fields depend on type. A box takes full size as [x,y,z], a sphere takes radius,
-a convex_hull takes vertices in render-pivot coordinates, and triangle_mesh takes only type.
+a cylinder takes radius and height along local Y, a capsule takes radius and total height
+(>= 2 * radius, including hemispherical end caps) along local Y, a convex_hull takes vertices
+in render-pivot coordinates, a compound takes children (each with shape, optional translation and
+optional rotation in local metres), a convex_decomposition takes optional max_hulls (default 16),
+concavity (default 0.0025) and resolution (default 32) to decompose body.geometry or collider.node
+into convex hulls, and triangle_mesh takes only type.
 
 The same device and vork build reproduce the simulation exactly with the same inputs.
 Different devices may produce different results. Publish a take to share the same
@@ -67,7 +112,9 @@ ending at the tick; motion blur turns the held pose by a fraction of it).
 vork sim rigid records its options in simulation.solvers. The expanded buffers, passes, dispatches
 <!-- /help-reference -->
 and pieces nodes are a read-only view of that record: loading rebuilds them from it and refuses any
-edit, animation track or outside writer, naming the difference. Frame passes may read solver state.
+edit, animation track or outside writer, naming the difference. Render-look fields on pieces nodes
+(light_link_tags, visibility flags, pass_index, is_holdout, is_shadow_catcher) stay editable.
+Frame passes may read solver state.
 The force material's own inputs stay editable and animatable like any material input.
 Force programs can bind solver buffers as read-only inputs. With solver name "run", set
 force.inputs to {"centres":{"buffer":"run_position"}} and read centres_load(id) in Slang.
@@ -77,8 +124,8 @@ To change the setup, re-run vork sim rigid on the scene with new options under t
 replaces that solver. Editing a collider node's geometry or the scene dt also needs a re-run.
 Bodies whose paths can touch advance together. When an impulse brings two groups into reach
 during a tick, the solver joins them and replays their motion from the start of that tick.
-If a group spends its sweep budget, it finishes the tick on its last solved velocities without a
-certificate; nothing stops. The rigid_sweeps_exhausted notice reports the island, limiting elements
+If a group spends its sweep budget or a zero-time refinement still cannot advance its clock,
+it finishes the tick on its last solved velocities without a certificate. The rigid_sweeps_exhausted notice reports the island, limiting elements
 and uncertified seconds. Animated colliders always push with their full speed.
 Render records notices in its receipt and metadata. Vork take publish prints notices on
 stderr and records per-tick island and body details in the take index. See vork help take.

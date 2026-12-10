@@ -1,68 +1,40 @@
-//! Core scene types for moda-render.
+//! Core scene types for `moda-scene` and downstream rendering crates.
 //!
-//! ============================================================================
-//! FROZEN AT M0c EXIT (PLAN.md §0 rule 4).
-//!
-//! This file is the shared-type contract between moda-scene and every other
-//! crate in the workspace (`crates/moda-scene/src/types.rs` is frozen at M0c
-//! exit; `crates/moda-engine/src/seams.rs` freezes at M1 exit). Changes after
-//! M0c require a recorded interface-change note and sign-off from all
-//! in-flight track owners (DECISION.md tripwire #5 applies by analogy).
-//! ============================================================================
-//!
-//! Design: the scene document is parsed PERMISSIVELY (PLAN M0c: "permissive
-//! serde — RawNode + unknown-field spillover"). Nodes are kept as ordered maps
-//! of typed values ([`crate::value`]: numbers are numbers, known field names an
-//! enum), mirroring the dynamic objects the TS `Scene` mutates in place during
-//! migration, with typed accessors layered on top. Unknown fields are
-//! detected against per-node-type known-field tables (`fields.rs`) and feed
-//! the manifest's `unknown` verdict (PLAN §3).
-//!
-//! Ground truth: `research/inventory/scene-schema.md`; node definitions
-//! `core/scene/nodes.ts`; envelope `core/scene/Scene.ts:2613-2796`.
+//! Scene documents are parsed permissively: nodes are kept as ordered maps of
+//! typed values ([`crate::value`]: numbers are numbers, known field names an
+//! enum) with typed accessors layered on top. Unknown fields are detected
+//! against per-node-type known-field tables (`fields.rs`) and feed the
+//! manifest's `unknown` verdict.
 
 use crate::value::{Map, Value};
 use std::collections::BTreeMap;
 
-/// Ordered object of typed values ([`crate::value::Map`]), mirroring JS object
-/// insertion-order semantics that the TS migrations rely on.
+/// Ordered map of typed JSON values ([`crate::value::Map`]), preserving key
+/// insertion order.
 pub type JsonMap = Map;
 
-/// Node id — arbitrary string (`core/types.ts:2`).
+/// Arbitrary node identifier string.
 pub type NodeId = String;
 
-/// The scene-root pseudo-parent id (`core/scene/scene.constants.ts:1`).
+/// The scene-root pseudo-parent id.
 pub const SCENE_ROOT_ID: &str = "canvas";
 
-/// Page-background transient node id prefix (`core/utils/idGenerator.ts:23`).
+/// Page-background transient node id prefix.
 pub const PAGE_BG_PREFIX: &str = "__page_bg_";
 
-/// `computePageBgId` clone (`core/utils/idGenerator.ts:25-27`).
+/// Return the synthetic page-background node id for `page_id`.
 pub fn compute_page_bg_id(page_id: &str) -> NodeId {
     format!("{PAGE_BG_PREFIX}{page_id}")
 }
 
-/// `isPageBgId` clone (`core/utils/idGenerator.ts:29-31`).
+/// Return `true` if `id` is a synthetic page-background node id.
 pub fn is_page_bg_id(id: &str) -> bool {
     id.starts_with(PAGE_BG_PREFIX)
 }
 
-/// Valid node types — the Rust mirror of `SCENE_NODE_TYPES` in `core/scene/nodes.ts`
-/// (the canonical roster, compile-time pinned to the TS `SceneNode` union there). Legacy
-/// `'text'` and `'image'` are silently dropped at hydration — that is a *known* drop, not
-/// an "unknown" manifest verdict; see `KNOWN_DROPPED_NODE_TYPES` below.
-///
-/// This roster must be a **superset** of the TS one, and the asymmetry is the whole design:
-/// - A type in `nodes.ts` but **missing here is silently DROPPED** at native hydration
-///   (`scene.rs`) while the browser renders it — a bug, and one no other gate caught before
-/// - A type here but **not yet in `nodes.ts` is legitimate** — an engine must render a NEWER
-///   doc's node as known-but-unsupported (hydrates, one manifest axis, no crash) rather than
-///   dropping it and reporting a clean `full` manifest for a doc it did not actually draw.
-///
-/// `tests/scene_schema_parity.rs` enforces exactly that: TS ⊆ this list, with every
-/// deliberately-ahead entry declared in its `RUST_AHEAD_OF_TS` list. So a missing mirror
-/// fails the build, a typo here fails the build, and a declared forward-registration passes.
-///
+/// Supported node types recognized at hydration. Retired types (`"text"`,
+/// `"image"`, `"camera"`) are silently dropped at hydration rather than
+/// producing an `"unknown"` manifest verdict; see [`KNOWN_DROPPED_NODE_TYPES`].
 pub const VALID_NODE_TYPES: [&str; 12] = [
     "rectangle",
     "ellipse",
@@ -113,9 +85,8 @@ impl PlacementField {
     }
 }
 
-/// A scene node held as a raw ordered JSON object, exactly as the TS `Scene`
-/// holds dynamic node objects. Migrations mutate it in place; accessors apply
-/// the render-time defaults table (scene-schema.md §15) on read.
+/// A scene node held as a raw ordered JSON object. Normalization mutates it in
+/// place; typed accessors apply render-time defaults ([`crate::defaults`]) on read.
 ///
 /// A path's `points` may be held compactly ([`crate::path_points::CompactPoints`], see [`RawNode::compact`]): the
 /// map then keeps `"points": null` in their place (so its keys, and their order, are the node's). Semantic reads
@@ -379,11 +350,6 @@ impl RawNode {
         self.get(key).is_some_and(|field| field.eq_json(value))
     }
 
-    /// Heap bytes the compact points hold (0 when held as JSON).
-    pub fn compact_points_bytes(&self) -> usize {
-        self.1.as_ref().map_or(0, |c| c.heap_bytes())
-    }
-
     pub fn id(&self) -> &str {
         lookup_known(&self.0, crate::value::K::Id).and_then(Value::as_str).unwrap_or("")
     }
@@ -543,7 +509,8 @@ impl RawNode {
         lookup(&self.0, key).and_then(Value::as_object)
     }
 
-    /// JS truthiness for a field value (used to clone `!!node.foo` checks).
+    /// Whether a field value is truthy (non-null, non-false, non-zero finite number,
+    /// non-empty string, or any array/object).
     pub fn truthy(&self, key: &str) -> bool {
         if key == "points" && self.1.is_some() {
             return true; // an array
@@ -718,9 +685,7 @@ mod copy_on_write_tests {
     }
 }
 
-/// A page, kept raw like nodes (page background fill keys are the full §3.5
-/// surface — `core/scene/scene.pages.ts:73-101`). Typed accessors for the
-/// structural fields.
+/// A page held as a raw ordered JSON map, with typed accessors for structural fields.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawPage(pub JsonMap);
 
@@ -759,7 +724,7 @@ impl RawPage {
 }
 
 // ---------------------------------------------------------------------------
-// Scene config (`core/scene/scene.config.ts:79-128`)
+// Scene config
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -780,20 +745,20 @@ impl Default for SceneConfig {
 }
 
 // ---------------------------------------------------------------------------
-// Scene document envelope (`canvas_data`, scene-schema.md §1.2)
+// Scene document envelope (`canvas_data`)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
 pub struct SceneDocument {
     /// Flat node array (z-order = array order), AFTER hydration filtering +
-    /// migration. Hierarchy via group/container `children` id refs.
+    /// normalization. Hierarchy via group/container `children` id refs.
     pub nodes: Vec<RawNode>,
     pub pages: Vec<RawPage>,
 
     pub config: SceneConfig,
     pub canvas_root_node_ids: Vec<NodeId>,
-    /// 'vertical'|'horizontal'|'grid'|'pages'|'freeform'; absent => vertical
-    /// behavior (`core/scene/scene.layout.ts:17-18`).
+    /// `'vertical' | 'horizontal' | 'grid' | 'pages' | 'freeform'`; absent uses
+    /// vertical page layout.
     pub layout_mode: Option<String>,
     pub grid_columns: Option<f64>,
     /// Envelope keys we did not recognize (manifest `unknown` feed).
@@ -830,7 +795,7 @@ impl SceneDocument {
 }
 
 // ---------------------------------------------------------------------------
-// Affine transform (`core/scene/affineTransform.ts:18-25, 35-41`)
+// Affine transform
 // ---------------------------------------------------------------------------
 
 /// 2x3 affine: x' = a*x + c*y + e ; y' = b*x + d*y + f.
@@ -844,8 +809,8 @@ pub struct Affine {
     pub f: f64,
 }
 
-/// Decomposed TRS (degrees), `core/scene/affineTransform.ts:35-41`.
-/// world = Translate(x,y) * Rotate(rotation) * Scale(scaleX,scaleY) * local.
+/// Decomposed 2D translation, rotation (degrees), and scale.
+/// `world = Translate(x, y) * Rotate(rotation) * Scale(scale_x, scale_y) * local`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transform2D {
     pub x: f64,
@@ -864,10 +829,10 @@ pub struct Rect {
 }
 
 // ---------------------------------------------------------------------------
-// Display list (`core/rendering/displayList.ts`)
+// Display list
 // ---------------------------------------------------------------------------
 
-/// `PaintKind` (displayList.ts:10-20).
+/// Kind of paint item emitted in a display list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintKind {
     PageBackground,
@@ -883,7 +848,7 @@ pub enum PaintKind {
 }
 
 impl PaintKind {
-    /// Exact TS string literal — the oracle-dump contract.
+    /// Canonical camelCase string token for this paint kind.
     pub fn as_str(self) -> &'static str {
         match self {
             PaintKind::PageBackground => "pageBackground",
@@ -900,7 +865,7 @@ impl PaintKind {
     }
 }
 
-/// `PaintPhase` (displayList.ts:22).
+/// Coarse paint phase for a display-list item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintPhase {
     Background,
@@ -920,7 +885,7 @@ impl PaintPhase {
     }
 }
 
-/// `PaintEffectDescriptor.kind` (displayList.ts:35-38).
+/// Kind of paint effect attached to a display-list item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaintEffectKind {
     Shadow,
@@ -939,7 +904,7 @@ pub struct PaintEffect {
     pub source_node_id: NodeId,
 }
 
-/// `ClipDescriptor` (displayList.ts:40-44).
+/// Ancestor clip or mask descriptor in a display-list item's clip chain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClipDescriptor {
     pub owner_node_id: NodeId,
@@ -948,10 +913,10 @@ pub struct ClipDescriptor {
     pub mode: &'static str,
 }
 
-/// `PaintFallbackReason` (displayList.ts:24-33).
+/// Reason token explaining why an item cannot use the simple fast path.
 pub type FallbackReason = &'static str;
 
-/// `PaintItem` (displayList.ts:54-70).
+/// One item in a page or canvas display list.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintItem {
     pub id: String,
@@ -966,8 +931,7 @@ pub struct PaintItem {
     pub world_affine: Option<Affine>,
     pub opacity: f64,
     pub clip_chain: Vec<ClipDescriptor>,
-    /// Some(mode) only when blendMode present and != 'normal'
-    /// (displayList.ts:367-369).
+    /// `Some(mode)` only when `blendMode` is present and not `"normal"`.
     pub blend_mode: Option<String>,
     pub effects: Vec<PaintEffect>,
     pub fallback_reasons: Vec<FallbackReason>,
@@ -982,11 +946,11 @@ pub struct DisplayList {
 }
 
 // ---------------------------------------------------------------------------
-// Feature manifest (PLAN.md §3 — schema frozen at M0c)
+// Feature manifest
 // ---------------------------------------------------------------------------
 
-/// Axis/page/document verdict. `Unknown` (permissive-serde spillover hit
-/// something new) is distinct from gated/`Unsupported` (PLAN §3).
+/// Axis/page/document verdict. `Unknown` (permissive-serde spillover hit an
+/// unrecognized field or type) is distinct from gated/`Unsupported`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AxisStatus {
     Full,
@@ -1059,7 +1023,7 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// `renderable = no unsupported axis on requested pages` (PLAN §3).
+    /// True when no requested page reports an `Unsupported` axis.
     pub fn renderable(&self) -> bool {
         !self.pages.iter().any(|p| {
             p.axes
@@ -1070,8 +1034,7 @@ impl Manifest {
 }
 
 // ---------------------------------------------------------------------------
-// Font catalog (headless response `fonts` — FontFamilyCatalogEntry[],
-// scene-schema.md §1.1/§14; MSDF predicate `core/config/msdfFonts.ts:27-31`)
+// Font catalog
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1087,14 +1050,12 @@ pub struct FontVariantEntry {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FontCatalog {
-    /// lowercase family name -> variants (`utils/fontStore.ts:223-225` —
-    /// lookup is `familyName.toLowerCase()`).
+    /// Lowercase family name -> available variants (lookups normalize with `to_lowercase()`).
     pub families: BTreeMap<String, Vec<FontVariantEntry>>,
 }
 
 impl FontCatalog {
-    /// `isMsdfFamily` clone (`core/config/msdfFonts.ts:27-31`): any variant
-    /// with `msdf_ready && atlas_urls non-empty`.
+    /// Returns `true` if `family` has any variant with `msdf_ready` and non-empty `atlas_urls`.
     pub fn is_msdf_family(&self, family: &str) -> bool {
         self.families
             .get(&family.to_lowercase())

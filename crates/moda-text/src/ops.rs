@@ -9,8 +9,7 @@ pub use moda_scene::paint::append_gradient_stops;
 use serde_json::Value;
 
 // ---------------------------------------------------------------------------
-// Output types (re-exported through moda-engine's seams.rs — see SEAMS.md
-// change log entry for M3a Gate 2)
+// Output types
 // ---------------------------------------------------------------------------
 
 /// Which pipeline draws an op (modules from the extraction manifest).
@@ -151,12 +150,12 @@ pub struct TextNodeSpec {
     pub fill_override: Option<String>,
     pub gradient: Option<GradientSpec>,
 
-    /// The node's text effects from `effects` (drop shadows, glow, echo,
-    /// extrude), pre-resolved exactly like `WebGPUTextSystem.resolveNodeEffects`
-    /// (WebGPUTextSystem.ts:551-585): hidden entries, non-drawing drop
-    /// shadows and other types already dropped, colors resolved to plain CSS
-    /// strings (glow/extrude default '#000000' when unresolvable), node array
-    /// order kept (back-to-front). The vector lane renders them all, in order
+    /// The node's resolved text effects from `effects` (drop shadows, glow,
+    /// echo, extrude): hidden entries, non-drawing drop shadows, and other
+    /// types are already filtered out, colors are resolved to plain CSS
+    /// strings (glow/extrude default to `'#000000'` when unresolvable), and
+    /// node array order is preserved (back-to-front). The vector lane renders
+    /// them all, in order
     /// (`vector::ops::resolve_effect_passes`); the MSDF plan draws every drop
     /// shadow ([`TextNodeSpec::drop_shadows`]), back to front, before the
     /// stroke and fill passes.
@@ -248,8 +247,8 @@ impl TextNodeSpec {
 }
 
 impl TextNodeSpec {
-    /// The drop shadows of [`TextNodeSpec::effects`], back to front: the MSDF
-    /// lane draws one shadow pass per entry (`MsdfTextRenderer.ts:792-828`).
+    /// The drop shadows of [`TextNodeSpec::effects`], back to front (one
+    /// shadow pass per entry).
     pub fn drop_shadows(&self) -> impl Iterator<Item = &TextDropShadow> {
         self.effects.iter().filter_map(|e| match e {
             TextEffectSpec::DropShadow(s) => Some(s),
@@ -272,11 +271,9 @@ pub struct TextDropShadow {
     pub opacity: f64,
 }
 
-/// One resolved text effect — `ResolvedTextEffect`
-/// (vectorTextEffects.ts:51-63): the effect params minus id/visible.
-/// Numeric params are `Option<f64>`: `None` mirrors a JS `undefined` /
-/// non-number value, which the pass resolver's `Number.isFinite` guards
-/// reject (or default, for the optional params).
+/// One resolved text effect (effect parameters minus id/visible).
+/// Numeric params are `Option<f64>`: `None` represents an omitted or
+/// non-numeric value, which finite-value guards reject or default.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextEffectSpec {
     DropShadow(TextDropShadow),
@@ -305,13 +302,12 @@ pub enum TextEffectSpec {
 }
 
 // ---------------------------------------------------------------------------
-// parseGradientStops port (`WebGPUGradientSystem.ts:420-477`)
+// Gradient stop parsing
 // ---------------------------------------------------------------------------
 
 
-/// Strict color parse used by gradient stops: `colorToNormalizedRgba`
-/// DIRECTLY (hex / integer-rgb only — named colors and hsl() fall to the
-/// white default; colorHelpers.ts:377-399).
+/// Strict color parse used by gradient stops: hex or integer-rgb only (named
+/// colors and `hsl()` fall back to the white default).
 fn color_to_normalized_rgba_strict(color: &str) -> Option<[f64; 4]> {
     crate::color::strict_color_to_normalized_rgba(color)
 }
@@ -327,9 +323,7 @@ pub fn parse_gradient_stops(color_stops: Option<&Vec<Value>>) -> Vec<(f64, [f64;
     while i < arr.len() {
         let offset = arr[i].as_f64().unwrap_or(f64::NAN);
         let color_value = arr.get(i + 1);
-        // Math.max(0, Math.min(1, offset)) — NaN propagates to NaN in JS;
-        // fixtures always carry numbers, treat NaN as 0 like JS Math.min/max
-        // chain would yield NaN → clamp deterministically to 0 here and note.
+        // Clamp offset to [0, 1], treating NaN deterministically as 0.
         let validated_offset = if offset.is_nan() {
             0.0
         } else {
@@ -382,8 +376,8 @@ pub(crate) fn emoji_runs_in_layout_order<'a>(runs: &'a [MsdfRun]) -> Vec<&'a Msd
     out
 }
 
-/// `generateBulletDisc` (`msdfLayoutUtils.ts:87-106`): clamped ≥3 segments,
-/// fan triangulation, verts as [x, y, 0, 0].
+/// Generate a fan-triangulated bullet disc (at least 3 segments, vertices as
+/// `[x, y, 0, 0]`).
 pub fn generate_bullet_disc(
     center_x: f64,
     center_y: f64,

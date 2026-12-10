@@ -10,8 +10,11 @@ bool begin_path_sample(bool adaptive,uint2 xy,uint width,uint height,uint index,
     // Monitor values influence future allocation only, never another pixel's film.
     path_output[xy] = moment.mean;
     if (path_settings.environment.w != 0u) {
-        path_guides[pixel * 2u] *= float(index + 1u) / float(index);
-        path_guides[pixel * 2u + 1u].xyz *= float(index + 1u) / float(index);
+        let scale = float(index + 1u) / float(index);
+        store_path_guide(pixel, 0u, load_path_guide(pixel, 0u) * scale);
+        var normal = load_path_guide(pixel, 1u);
+        normal.xyz *= scale;
+        store_path_guide(pixel, 1u, normal);
     }
     return false;
 }

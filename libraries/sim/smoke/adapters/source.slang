@@ -3,7 +3,8 @@ void compute(ComputeContext tick, Inputs inputs) {
     SmokeDomain grid = smoke_domain();
     uint id = tick.id.x;
     int3 p = grid.smoke_cell(id);
-    SmokeRate contribution = source(grid.context(float3(p), grid.quantities(p), tick), inputs);
+    float3 q = float3(d_load(id), t_load(id), fuel_load(id));
+    SmokeRate contribution = source(grid.context(float3(p), grid.cell_velocity(p), q, tick), inputs);
     float3 rate = float3(contribution.density, contribution.temperature, contribution.fuel);
     float3 previous = rates_load(id);
     float3 sum = previous + rate;

@@ -25,6 +25,7 @@ import probes;
 // word. Hardware refraction uses the shared dielectric interface walk instead.
 interface ITransmission {
     static uint2 size();
+    static bool has_receivers();
     static float4 receiver(int2 pixel);
     static float4 color(float2 uv, float lod);
     static float3 background(float2 uv);
@@ -55,6 +56,7 @@ float4 opaque_point<O:ITransmission>(float2 pixel) {
 struct TransmissionHit { float2 uv; bool found; float distance; };
 TransmissionHit transmission_hit<O:ITransmission>(float3 origin, float3 direction) {
     let missed=TransmissionHit(float2(0.),false,0.);
+    if (!O.has_receivers()) {return missed;}
     float3 start,end;if (!screen_ray_segment(origin,direction,frame,start,end)) {return missed;}
     let delta=end-start;let begin=0.;let finish=1.;
     let size=float2(O.size());
@@ -191,12 +193,14 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
         var interior_world=v.world;
         var exit_tint=float3(1.);
         if (V.has_solid_transmission && !c.geometry_thin_walled && ((entering && dot(into,into)>0.) || rear_tir)) {
-            var inside=rear_tir ? reflect(-view,n) : into;
             {
+#ifndef VORK_NO_SOLID_TRANSMISSION_BOUNCES
+            var inside=rear_tir ? reflect(-view,n) : into;
             // Entry consumes one boundary event. Reserve subsequent events for
             // each internal reflection and the exit, like the authored path budget.
             for (uint bounce=1u;bounce<=frame.environment_links.z;bounce++) {
                 let boundary=O.solid_exit(v.object,exit,inside,eta);
+#ifndef VORK_NO_SCREEN_REFRACTION
                 if (local_fallback) {
                     // A submerged opaque receiver can terminate the interior segment before the liquid exits.
                     let receiver=transmission_hit<O>(exit,inside);
@@ -204,6 +208,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
                         interior_hit=receiver;interior_world=exit+inside*receiver.distance;chord+=receiver.distance;break;
                     }
                 }
+#endif
                 // An open volume boundary has no exit interface. Continue its interior
                 // ray into the scene; do not invent an exit normal, thickness, or black wall.
                 if (!boundary.found) {out_dir=inside;escaped=true;break;}
@@ -222,6 +227,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
                 // next boundary. It never samples the unrelated camera pixel.
                 inside=reflect(inside,boundary.normal);
             }
+#endif
             if (!escaped && !interior_hit.found) {O.exhausted(v.object);}
             }
         }
@@ -236,7 +242,8 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
             && (frame.environment_links.x&REG_RAY_TRANSMISSION)!=0u;
         var transmitted_scene=float3(0.);
         var found=false;
-        if ((frame.environment_links.w&1u)==0u) {
+#ifndef VORK_NO_SCREEN_REFRACTION
+        if ((frame.environment_links.w&1u)==0u && O.has_receivers()) {
             var hit=TransmissionHit(float2(0.),false,0.);
             var hit_world=exit;
             if (V.has_solid_transmission && !c.geometry_thin_walled && escaped) {
@@ -268,6 +275,7 @@ float3 transmission_radiance<V:IVariant,O:ITransmission,P:IProgram>(Varying v,Su
                 if (!world_allowed && captured.a<1.) {transmitted_scene=max(captured.rgb-O.background(hit.uv)*(1.-captured.a),float3(0.));}
             }
         }
+#endif
         if (!found && world_allowed && escaped) {
             transmitted_scene=frame.radiance.xyz;
             if (frame.environment.x>0.) {

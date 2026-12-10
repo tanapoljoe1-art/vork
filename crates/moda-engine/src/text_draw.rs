@@ -32,11 +32,9 @@ use crate::seams::{DrawItem, TextQuadBatch};
 // Font host discovery (Gate 2; M4 replaces with catalog ingest)
 // ---------------------------------------------------------------------------
 
-// Pinned on the first SUCCESSFUL load (process-wide, like the browser's font
-// cache) or on an explicit `install_text_host` (the wasm editor). A FAILED
-// lazy load is NOT cached: embedders (the mobile FFI) materialize fonts
-// per-canvas over the network, and a transient failure on the first text
-// canvas must not poison every later text render in the process.
+// Pinned on the first successful load (process-wide) or on an explicit
+// `install_text_host`. A failed lazy load is not cached so a transient failure
+// on the first text canvas does not poison later text renders in the process.
 static HOST: std::sync::RwLock<Option<Arc<TextHost>>> = std::sync::RwLock::new(None);
 
 /// Process-wide programmatic fonts-dir override, consulted BEFORE the
@@ -90,13 +88,10 @@ fn discover_fonts_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-/// WASM-EDITOR PROTOTYPE (research/wasm-editor/SPIKE-wasm-render.md): install
-/// an explicitly-constructed TextHost (e.g. loaded from an in-memory file map
-/// on wasm32, where directory discovery is meaningless). REPLACES any
-/// previously-installed host — the wasm editor re-installs after each
-/// incremental font ingest (per-canvas on-demand feeding); readers clone the
-/// `Arc` per frame, so a swap between frames is safe. Native callers install
-/// once (or rely on lazy directory discovery below).
+/// Install an explicitly-constructed `TextHost` (e.g. backed by in-memory font
+/// blobs). Replaces any previously-installed host; readers clone the `Arc` per
+/// frame, so a swap between frames is safe. Callers install once or rely on
+/// lazy directory discovery below.
 pub fn install_text_host(host: Arc<TextHost>) {
     let mut guard = HOST.write().unwrap();
     // Task #95 residency: a host swap (font install) changes atlas page
@@ -198,23 +193,11 @@ fn text_host_snapshot() -> Result<(Arc<TextHost>, u64)> {
     Ok((host, text_host_generation()))
 }
 
-pub fn font_substitutions(html: &str) -> Vec<(String, String)> {
-    text_host_snapshot()
-        .map(|(host, _)| moda_text::runs::substituted_families(html, &host.catalog))
-        .unwrap_or_default()
-}
-
-pub fn text_host() -> Result<Arc<TextHost>> {
-    text_host_snapshot().map(|(host, _)| host)
-}
-
-// Per-thread vector font store (`--text-engine vector`): parsed opentype.js-
-// exact fonts over the same vendored TTF bytes the browser's VectorFontCache
-// fetches. Thread-local (not the global host) because the store caches
-// `Rc<OtjsFont>` and per-font RefCell curve caches — renders are
-// single-threaded per plan. LENIENT vendor gaps: a catalog TTF that is not
-// vendored behaves like the browser's not-yet-loaded font (per-node MSDF
-// fallback) instead of the oracle's hard panic.
+// Per-thread vector font store: parsed font outlines backed by the active
+// `TextHost`'s TTF bytes. Thread-local (not the global host) because the store
+// caches `Rc<OtjsFont>` and per-font `RefCell` curve caches — renders are
+// single-threaded per plan. Missing TTFs fall back cleanly per node rather than
+// panicking.
 thread_local! {
     // The cached store plus the TEXT_HOST_GENERATION it was built at — reused only
     // while the GLOBAL generation is unchanged, so a host swap (`install_text_host`
@@ -231,25 +214,18 @@ thread_local! {
 
 /// The vector font store paired with the text host it was built from.
 ///
-/// These two are ONE snapshot on purpose. The store resolves a variant
-/// by looking the CATALOG's `ttf_url` string up in `MANIFEST.files`, so a store
-/// built over a different fonts dir than the catalog misses EVERY url and each
-/// node silently degrades to the deprecated MSDF lane (`font-unavailable`). That
-/// is exactly what the warm server lane did: `moda-py` swaps in a per-canvas
-/// catalog host via `install_text_host` while leaving `MODA_FONTS_DIR` pinned at
-/// the baked `/opt/moda/native/fonts`, so every non-baked family (Roboto, Open
-/// Sans, Poppins, …) rendered MSDF. Returning the pair from a SINGLE host read
-/// also means a host swap mid-node can't hand a caller store-A + catalog-B, and
-/// the generation stamp means a swap since the store was built always rebuilds it.
+/// These two are one snapshot on purpose. The store resolves a variant by
+/// looking the catalog's `ttf_url` string up in `MANIFEST.files`, so a store
+/// built over a different fonts directory than the catalog misses every URL and
+/// silently degrades to the fallback lane (`font-unavailable`). Returning the
+/// pair from a single host read prevents a host swap mid-node from pairing
+/// store-A with catalog-B, and the generation stamp rebuilds the store after a
+/// host swap.
 ///
-/// This is the ONLY way to get a store, on every lane — there is deliberately no
-/// `install_vector_store` escape hatch any more. It existed for the wasm editor
-/// (whose fonts live in an in-memory VFS, where `discover_fonts_dir` is
-/// meaningless), but the store it installed became byte-identical to this one the
-/// moment the host started handing stores out: `load_url` reads through
-/// `host::read_file_bytes`, which is VFS-first, so the lazy path sees exactly the
-/// bytes the feeder installed. Keeping it would have left the pairing invariant
-/// "structural for the lazy store, only as good as its install site otherwise" —
+/// This is the only way to obtain a vector store — there is no separate
+/// `install_vector_store` escape hatch because `load_url` reads through
+/// `host::read_file_bytes` (VFS-first), so the lazy path sees every installed
+/// font directly and keeps the store/catalog pairing structural.
 /// i.e. exactly the per-call-site convention that failed here in the first place.
 pub(crate) fn vector_store_and_host() -> Result<(
     std::rc::Rc<moda_text::vector::VectorFontStore>,
@@ -272,22 +248,12 @@ pub(crate) fn vector_store_and_host() -> Result<(
     Ok((store, host))
 }
 
-/// The loaded fonts as a text measurer needs them (moda-layout's `ModaText::vector`): the vector font store and the
-/// text host whose catalog it was built from. `None` when no fonts are installed.
-pub fn layout_fonts() -> Option<(
-    std::rc::Rc<moda_text::vector::VectorFontStore>,
-    Arc<TextHost>,
-)> {
-    vector_store_and_host().ok()
-}
-
 fn try_build_vector_batch(
     spec: &TextNodeSpec,
     model_matrix: [f32; 16],
     z: f64,
     page_clip: [f32; 4],
     render_scale: f64,
-    fall_label: &str,
     placement: moda_text::vector::VectorPlacement,
 ) -> Result<Option<TextBuildOutcome>> {
     // vork: the vector lane's batch is built by moda-text-draw's `try_build_vector_batch` (the same code, ported
@@ -295,29 +261,13 @@ fn try_build_vector_batch(
 
     // One snapshot: store and catalog must come from the SAME host.
     let (store, host) = vector_store_and_host()?;
-    // Text in a family this catalog can't draw draws in a stand-in: say so (whichever lane draws it).
-    for (requested, drawn) in moda_text::runs::substituted_families(&spec.html, &host.catalog) {
-        moda_assets::report::record(moda_assets::report::RuntimeEvent::FontSubstituted {
-            node_id: spec.node_id.clone(),
-            requested,
-            drawn,
-        });
-    }
     match moda_text_draw::try_build_vector_batch(&store, &host, spec, model_matrix, z, page_clip, render_scale, placement)? {
         Ok(moda_text_draw::TextBuildOutcome::Item(batch)) => {
             Ok(Some(TextBuildOutcome::Item(Box::new(DrawItem::Text(batch)))))
         }
         Ok(moda_text_draw::TextBuildOutcome::Empty) => Ok(Some(TextBuildOutcome::Empty)),
         Ok(moda_text_draw::TextBuildOutcome::Degraded { reason }) => Ok(Some(TextBuildOutcome::Degraded { reason })),
-        Err(reason) => {
-            moda_assets::report::record(moda_assets::report::RuntimeEvent::FontFallbackClass {
-                node_id: spec.node_id.clone(),
-                reason: format!("{fall_label}: {reason}"),
-                cause: format!("{fall_label}: {reason}"),
-                families: Vec::new(),
-            });
-            Ok(None)
-        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -410,10 +360,8 @@ pub(crate) fn richtext_model_matrix(scene: &Scene, node_id: &str) -> Option<[f32
     ])
 }
 
-/// Extract the renderWithMsdf fill parameters (`resolveTextNodeFill`,
-/// `WebGPUTextSystem.ts:526-624`). Shader fills (`fillPriority: 'shader'`)
-/// land in M4 (PLAN "richtext shader fills") — per-run colors apply, matching
-/// the production ineligible-shader fallback.
+/// Extract fill override and gradient parameters for a text node. Shader fills
+/// fall back to per-run colors when ineligible.
 fn extract_fill(node: &RawNode) -> (Option<String>, Option<GradientSpec>) {
     // The glyph-colour override: the `textFills` stack folded to one paint
     // (E3.1 P6; its top layer when it doesn't fold).
@@ -539,11 +487,6 @@ pub fn degraded_zoom_limited_count() -> u64 {
     DEGRADED_ZOOM_LIMITED.with(std::cell::Cell::get)
 }
 
-/// Whether the current camera build has any zoom-limited Degraded text.
-pub fn degraded_zoom_limited() -> bool {
-    degraded_zoom_limited_count() > 0
-}
-
 fn note_degraded_zoom_limited() {
     DEGRADED_ZOOM_LIMITED.with(|c| c.set(c.get() + 1));
 }
@@ -623,7 +566,6 @@ fn vector_or_degraded(
         z,
         clip,
         render_scale,
-        moda_assets::report::VECTOR_LANE_LABEL,
         moda_text::vector::VectorPlacement::VectorParity,
     )? {
         return Ok(out);
@@ -635,10 +577,9 @@ fn vector_or_degraded(
     })
 }
 
-/// M4d: build the Degraded-tier raster batch for a fallback-class node.
-/// Placement mirrors the Canvas2D display quad
-/// (`richtext/transforms.ts:77-117`): quad = texture logical size, alignment
-/// offsets against the node box, and node opacity applied once to the raster.
+/// Build the Degraded-tier raster batch for a fallback-class node:
+/// quad = texture logical size, alignment offsets against the node box, and
+/// node opacity applied once to the raster.
 ///
 /// In a camera build ([`enter_degraded_camera`]) the raster is sized to the
 /// screen and text under about a pixel is skipped (`Empty`). Elsewhere (an export
@@ -665,15 +606,13 @@ fn build_degraded_batch(
     })
 }
 
-/// `WebGPUTextSystem.resolveNodeEffects` (WebGPUTextSystem.ts:551-585):
-/// resolve a node's text effects (`effects` entries of type drop-shadow,
-/// glow, echo, extrude) for the text renderers — drop hidden entries
+/// Resolve a node's text effects (`effects` entries of type drop-shadow,
+/// glow, echo, extrude) for the text renderers: drop hidden entries
 /// (`visible: false`), drop shadows that draw nothing (no colour, or neither
-/// a blur nor an offset: `effect::drop_shadow_draws`) and every other type,
-/// keep node array order (back-to-front). Effect colors are literals (the
-/// editor keeps one next to every variable binding), so a
-/// missing/non-string glow / extrude color falls to the browser's
-/// `?? '#000000'` default here; a drop shadow needs a string colour.
+/// a blur nor an offset: `effect::drop_shadow_draws`), and drop other effect
+/// types, preserving node array order (back-to-front). Missing or non-string
+/// glow/extrude colors default to `"#000000"`; drop shadows require a string
+/// colour.
 pub(crate) fn extract_node_effects(node: &RawNode) -> Vec<moda_text::TextEffectSpec> {
     use moda_text::TextEffectSpec as E;
     let mut out = Vec::new();
@@ -969,12 +908,11 @@ pub fn node_text_path(node: &RawNode) -> Option<moda_text::text_path::TextPathSp
     })
 }
 
-/// Extract the `TextNodeSpec` for a richtext node — shared by the MSDF
-/// plan path, the Degraded tier, and M4d's text-as-mask source
+/// Extract the `TextNodeSpec` for a richtext node — shared by the text
+/// plan path, the Degraded tier, and text-as-mask sources
 /// (`effects::mask::text_mask_source`).
-/// E7.20: `resizeMode: 'auto-width'` — the text never wraps at the box edge, until the box reaches its
-/// `maxWidth` (Figma's max width): the editor clamps the box there and the lines wrap at it. Mirrors
-/// `autoWidthWrapsAtMax` / `isUnwrappedAutoWidth` in the editor's `core/scene/textAutoWidth.ts`.
+/// `resizeMode: 'auto-width'` keeps text unwrapped until the box reaches its
+/// `maxWidth` (within `MAX_WIDTH_REACHED_TOLERANCE_PX`), at which point lines wrap.
 pub fn node_auto_width(node: &RawNode) -> bool {
     if node.str("resizeMode") != Some("auto-width") {
         return false;
@@ -1056,17 +994,15 @@ pub fn node_to_text_spec(node: &RawNode) -> TextNodeSpec {
     }
 }
 
-/// Plan one richtext node (`renderWithMsdf` orchestration). `page_clip` must
-/// be the EFFECTIVE clip (page ∧ ancestor rect-mask AABBs) — text is NOT
-/// clipped to the node rect (WebGPUTextSystem.ts:890-891). `shader_time_s`
-/// only matters for shader fills (renderer-clock params; 0 on exports).
+/// Plan one richtext node. `effective_clip` must be the effective clip
+/// (page ∩ ancestor rect-mask AABBs) — text is not clipped to the node rect
+/// unless `clipTextToBounds` is explicitly set.
 #[allow(clippy::too_many_arguments)]
 pub fn build_richtext_item(
     scene: &Scene,
     node: &RawNode,
     z: f64,
     effective_clip: [f32; 4],
-    shader_time_s: f64,
     render_scale: f64,
     caches: Option<TextCacheCtx<'_>>,
 ) -> Result<TextBuildOutcome> {
@@ -1152,7 +1088,6 @@ pub fn build_richtext_item(
             z,
             effective_clip,
             render_scale,
-            moda_assets::report::VECTOR_LANE_LABEL,
             moda_text::vector::VectorPlacement::VectorParity,
         )? {
             return Ok(out);
@@ -1199,12 +1134,11 @@ fn built_text_batch(built: &Result<TextBuildOutcome>) -> Option<&crate::seams::T
 }
 
 // ---------------------------------------------------------------------------
-// Shape text (text-in-shape frames) — `WebGPUShapeSystem.renderShapeText`
-// (:1258-1343) + `core/scene/textInShapeHelpers.ts`
+// Shape text (text-in-shape frames)
 // ---------------------------------------------------------------------------
 
-/// `getTextBoundsFromShape` (textInShapeHelpers.ts:82-182) — local-space
-/// text-area bounds per shape type. `SHAPE_DEFAULTS.textFrame.padding = 8`.
+/// Compute local-space text-area bounds per shape type using `padding`
+/// (default text-frame padding is 8 px).
 fn text_bounds_from_shape(node: &RawNode, padding: f64) -> Option<(f64, f64, f64, f64)> {
     let w = node.f64("width").unwrap_or(0.0);
     let h = node.f64("height").unwrap_or(0.0);
@@ -1249,7 +1183,7 @@ fn text_bounds_from_shape(node: &RawNode, padding: f64) -> Option<(f64, f64, f64
             Some((rx - sw / 2.0, ry - sh / 2.0, sw, sh))
         }
         "path" => {
-            // centroid + min distance to edges (textInShapeHelpers.ts:159-180)
+            // Centroid plus minimum distance to edges.
             let points = node.points()?;
             if points.is_empty() {
                 return None;
@@ -1317,7 +1251,7 @@ fn dist_point_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     ((p.0 - px).powi(2) + (p.1 - py).powi(2)).sqrt()
 }
 
-/// `hasTextContent` (textInShapeHelpers.ts:42-53).
+/// Returns true if the shape node has non-whitespace text after stripping HTML tags.
 pub(crate) fn has_text_content(node: &RawNode) -> bool {
     let Some(content) = node.str("textContent") else {
         return false;
@@ -1339,13 +1273,11 @@ fn strip_tags(html: &str) -> String {
     out
 }
 
-/// Plan one shape's text frame at `z = shape z + SHAPE_TEXT_Z_OFFSET`
-/// (`renderShapeText`). Returns Empty when the shape has no text. The
-/// synthetic node takes the PLAIN page clip (`_pageClipBoundsOverride` =
-/// `getPageClipFromScene`), padding 0 (the frame bounds already inset), and
-/// vertical align default 'middle'. Horizontal alignment is NOT applied
-/// outside the HTML (copy the bug — `renderShapeText` line 1334-1339 is a
-/// no-op; the golden's "centered" frame text is left-aligned).
+/// Plan one shape's text frame at `z = shape z + SHAPE_TEXT_Z_OFFSET`.
+/// Returns `Empty` when the shape has no text. The synthetic node takes the
+/// plain page clip, padding 0 (the frame bounds are already inset), and
+/// vertical align defaulting to `'middle'`. Horizontal alignment is driven by
+/// the HTML markup only.
 #[allow(clippy::too_many_arguments)]
 pub fn build_shape_text_item(
     scene: &Scene,
@@ -1364,8 +1296,8 @@ pub fn build_shape_text_item(
     if !has_text_content(node) {
         return Ok(TextBuildOutcome::Empty);
     }
-    // getTextPadding (textInShapeHelpers.ts:284-315): shape.textPadding, else a default
-    // capped relative to the shape so badge-sized shapes keep a usable text area.
+    // Use `shape.textPadding`, or a default capped relative to the shape so
+    // badge-sized shapes keep a usable text area.
     let padding = node.text_frame_padding();
     let Some((bx, by, bw, bh)) = text_bounds_from_shape(node, padding) else {
         return Ok(TextBuildOutcome::Empty);
@@ -1387,7 +1319,7 @@ pub fn build_shape_text_item(
     };
     let world_x = trs.x + rox * trs.scale_x;
     let world_y = trs.y + roy * trs.scale_y;
-    // affineFromTRS (affineTransform.ts:55-73) → affineToMatrix4x4.
+    // Build the 4×4 column-major model matrix from TRS.
     let (a, b, c, d) = (
         cos * trs.scale_x,
         sin * trs.scale_x,
@@ -1463,8 +1395,8 @@ pub fn build_shape_text_item(
         }
         cache_slot = Some((cache, key));
     }
-    // Shape text draws as richtext does (`WebGPUShapeSystem.renderShapeText` pushes a synthetic RichTextNode into
-    // the text batch). Shape-text synthetic nodes carry no fillPriority: never a shader fill.
+    // Shape text draws through the same vector/degraded text lane as richtext
+    // and never carries a shader fill.
     let mut built = vector_or_degraded(&spec, model, z, page_clip, render_scale);
     if let Some((cache, key)) = cache_slot {
         name_built_text(&mut built, key);
@@ -1476,19 +1408,8 @@ pub fn build_shape_text_item(
 }
 
 // ---------------------------------------------------------------------------
-// M4b — connector labels (`WebGPUShapeSystem.renderLine` text half +
-// `renderConnectorText` :1349-1473) + the connector HTML normalizer
-// (`core/scene/connectorTextHelpers.ts:886-1027, 1306-1373`) + the intrinsic
-// content measurement (`utils/canvas2dRichTextRenderer.ts
-// measureRichTextContentSize` :419-444 over `utils/richtext/intrinsicSize.ts
-// measureParagraphsIntrinsicSize` :5-82).
-//
-// MEASUREMENT NOTE (recorded deviation, not a quirk): production measures
-// label content with Canvas2D (full Chromium shaping/kerning) even for
-// MSDF-eligible families; natively the MSDF naive-advance measurer is
-// injected into the SAME shared layout math. Gap extents can differ by the
-// kerning delta (typically sub-pixel to ~1px per label) — the PNG SSIM gate
-// arbitrates. The drawn glyphs themselves are MSDF in both worlds.
+// Connector labels: intrinsic content measurement, HTML alignment normalizer,
+// and line text-gap + label batch planning.
 // ---------------------------------------------------------------------------
 
 /// Result of planning one connector's label: the body text-gap to carve and
@@ -1499,7 +1420,7 @@ pub struct ConnectorTextPlan {
     pub outcome: Option<TextBuildOutcome>,
 }
 
-/// `hasConnectorText` (connectorTextHelpers.ts:71-76).
+/// Returns true if the line node has non-whitespace connector label text.
 fn has_connector_text(node: &RawNode) -> bool {
     match node.str("textContent") {
         Some(html) => !strip_tags(html).trim().is_empty(),
@@ -1507,8 +1428,8 @@ fn has_connector_text(node: &RawNode) -> bool {
     }
 }
 
-/// `measureParagraphsIntrinsicSize` (`utils/richtext/intrinsicSize.ts:5-82`) with the vector lane's measurer and
-/// metrics (the fonts the label draws with).
+/// Measure intrinsic paragraph layout size `(max_line_width, total_height)`
+/// using the vector lane's measurer and font metrics.
 fn measure_paragraphs_intrinsic_size(
     paragraphs: &[moda_text::Paragraph],
     max_width: f64,
@@ -1612,9 +1533,9 @@ fn measure_paragraphs_intrinsic_size(
     (max_line_width, total_height)
 }
 
-/// `measureRichTextContentSize` (canvas2dRichTextRenderer.ts:419-444) for
-/// the connector temp node: width 10000 (prevent wrapping), no padding,
-/// paragraphSpacing 0; returns CEILed dimensions.
+/// Measure intrinsic connector text content size with `max_width = 10000`
+/// (prevent wrapping), no padding, and `paragraph_spacing = 0`, returning
+/// ceiled `(width, height)`.
 fn measure_connector_text_size(
     store: &moda_text::vector::VectorFontStore,
     catalog: &moda_text::Catalog,
@@ -1625,7 +1546,7 @@ fn measure_connector_text_size(
     (w.ceil(), h.ceil())
 }
 
-// --- connector HTML normalizer (connectorTextHelpers.ts:911-1057) ----------
+// --- connector HTML normalizer ---------------------------------------------
 
 /// `STYLE_ATTR_RE` = `\sstyle\s*=\s*(['"])(.*?)\1` (non-greedy) over an
 /// opening tag. Returns (start, end, quote, content-range) of the matched
@@ -1670,8 +1591,7 @@ fn find_style_attr(tag: &str) -> Option<(usize, usize, char, std::ops::Range<usi
     None
 }
 
-/// `extractConnectorAlignFromStyleContent` (:930-937): first
-/// `text-align: <value>`; justify → left.
+/// Extract the first `text-align: <value>` from a style attribute (`justify` maps to `left`).
 fn extract_align_from_style_content(style: &str) -> Option<&'static str> {
     let lower = style.to_lowercase();
     let mut i = 0usize;
@@ -1703,7 +1623,7 @@ fn extract_align_from_style_content(style: &str) -> Option<&'static str> {
     None
 }
 
-/// `injectConnectorTextAlignIntoOpeningTag` (:1029-1044).
+/// Inject `text-align: <align>;` into an HTML opening tag's `style` attribute.
 fn inject_text_align_into_opening_tag(opening_tag: &str, tag: &str, align: &str) -> String {
     // `^<([a-z0-9]+)\b([^>]*)>$` — attrs are everything after the tag name.
     let inner = &opening_tag[1..opening_tag.len() - 1]; // strip < >
@@ -1749,9 +1669,9 @@ fn intern_align(a: &str) -> &'static str {
     }
 }
 
-/// `normalizeConnectorParagraphTextAlign` (connectorTextHelpers.ts:970-1027):
-/// every block opening tag (`p|li|div|ul|ol`) gets an explicit `text-align`,
-/// with block-local continuation semantics and the ul/ol-wrapper li rule.
+/// Ensure every block opening tag (`p|li|div|ul|ol`) carries an explicit
+/// `text-align`, with block-local continuation semantics and the `ul`/`ol`
+/// wrapper `li` propagation rule.
 pub fn normalize_connector_paragraph_text_align(html: &str, align: &str) -> String {
     if html.is_empty() {
         return html.to_string();
@@ -1809,7 +1729,8 @@ pub fn normalize_connector_paragraph_text_align(html: &str, align: &str) -> Stri
             out.push_str(full);
             let closed = frames.pop();
             if let (Some(closed), Some(parent)) = (closed, frames.last_mut()) {
-                // shouldPropagateClosedBlockAlignment (:1046-1057)
+                // Do not propagate closed `li` alignment back onto a `ul`/`ol`
+                // parent that already had an explicit alignment.
                 let suppress = (parent.tag == "ul" || parent.tag == "ol")
                     && closed.tag == "li"
                     && parent.own_explicit.is_some();
@@ -1840,9 +1761,8 @@ pub fn normalize_connector_paragraph_text_align(html: &str, align: &str) -> Stri
     out
 }
 
-/// `getEffectiveConnectorTextAlignFromNormalizedHtml`
-/// (connectorTextHelpers.ts:1352-1373): the FIRST parsed paragraph's align
-/// (justify → left), else `line.textAlign ?? 'center'`.
+/// Return the effective alignment from normalized connector HTML: the first
+/// parsed paragraph's align (`justify` → `left`), else `line.textAlign ?? 'center'`.
 fn effective_connector_text_align(normalized_html: &str, node: &RawNode) -> &'static str {
     if !normalized_html.is_empty() {
         let paragraphs = moda_text::parser::parse_rich_text_to_paragraphs(normalized_html);
@@ -1859,10 +1779,8 @@ fn effective_connector_text_align(normalized_html: &str, node: &RawNode) -> &'st
     intern_align(node.str("textAlign").unwrap_or("center"))
 }
 
-/// `renderLine`'s text half + `renderConnectorText` — plan one connector's
-/// gap + label. `z` is the line's z + SHAPE_TEXT_Z_OFFSET; `page_clip` is
-/// the PLAIN page clip (renderConnectorText computes its own
-/// `getPageClipFromScene`).
+/// Plan one connector's text gap and label batch. `z` is the line's
+/// `z + SHAPE_TEXT_Z_OFFSET`; `page_clip` is the plain page clip.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_connector_text(
     scene: &Scene,
@@ -1959,8 +1877,7 @@ pub fn plan_connector_text(
         }
     };
 
-    // --- renderConnectorText (:1349-1473) --- (trs/scale hoisted above the
-    // cache lookup so the key and the model share one derivation)
+    // --- connector label placement (TRS/scale hoisted above cache lookup) ---
     let offset_x = node.f64("textOffsetX").unwrap_or(0.0);
     let offset_y = node.f64("textOffsetY").unwrap_or(0.0);
     let final_pos = ct::apply_text_offsets(&text_pos, offset_x, offset_y);
@@ -2044,9 +1961,8 @@ pub fn plan_connector_text(
     })
 }
 
-/// `getAbsoluteLineCoordinates` (connectorTextHelpers.ts:190-248): node
-/// canvas affine applied to endpoints + waypoints; affine kept for the
-/// rounded-elbow local-space sampler.
+/// Apply the node's canvas affine to line endpoints and waypoints, retaining
+/// the affine for the rounded-elbow local-space sampler.
 fn abs_line_geometry(
     scene: &Scene,
     node: &RawNode,
@@ -2097,128 +2013,6 @@ fn abs_line_geometry(
 /// and placed glyph x positions, plus each line's baseline. A node the vector
 /// lane would not draw comes back as `{ engine, reason }` with no paragraphs.
 ///
-/// The editor measures with this so a fitted box or an edit overlay agrees
-/// with the pixels by construction (docs/qa/text-editing.md).
-/// E8.22: the glyph-alternates query (`moda_text::vector::alternates`) over the installed fonts: the alternates the
-/// resolved variant `family` / `weight` / `style` offers for `text`, starting from the run's `font-feature-settings`
-/// (`features_css`, empty for none). `{ "default": …, "alternates": [ { feature, value, fontFeatures, glyphIds,
-/// glyphNames, advance, path } ] }`; an error when the variant has no installed font.
-pub fn glyph_alternates_json(
-    family: &str,
-    weight: i64,
-    style: &str,
-    text: &str,
-    features_css: &str,
-) -> Result<serde_json::Value> {
-    let (store, host) = vector_store_and_host()?;
-    let features = moda_text::font_features::parse_font_feature_settings(features_css);
-    match moda_text::vector::alternates::glyph_alternates(&store, &host.catalog, family, weight, style, text, &features)
-    {
-        Some(a) => Ok(a.to_json()),
-        None => Err(anyhow!("no installed font for {family} {weight} {style}")),
-    }
-}
-
-/// A richtext node's laid-out lines, each line's text (its segments joined), in paragraph order: the lines the
-/// canvas draws, soft wraps included (motion's `text.units(by: line)`). `None` for a node that isn't text.
-pub fn node_layout_lines(scene: &moda_scene::Scene, node_id: &str) -> Option<Vec<String>> {
-    let node = scene.effective_node(node_id)?;
-    if node.str("type") != Some("richtext") {
-        return None;
-    }
-    let spec = moda_text::RichTextNodeSpec {
-        node_id: node.id().to_string(),
-        html_content: node_html_in(scene, node),
-        width: node.f64("width"),
-        height: node.f64("height"),
-        paragraph_spacing: node.f64("paragraphSpacing").unwrap_or(0.0),
-        line_height_policy: Default::default(),
-        vertical_align: node.str("verticalAlign").map(str::to_string),
-        truncation: None,
-        auto_width: node_auto_width(node),
-        area: crate::text_area::node_area_spec(scene, node),
-    };
-    // moda-text reports its layout as serde_json.
-    use serde_json::Value;
-    let layout = layout_rich_text_json(&spec).ok()?;
-    let mut out = Vec::new();
-    for para in layout.get("paragraphs")?.as_array()? {
-        for line in para.get("lines").and_then(Value::as_array).into_iter().flatten() {
-            let text: String = line
-                .get("segments")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|seg| seg.get("text").and_then(Value::as_str))
-                .collect();
-            out.push(text);
-        }
-    }
-    Some(out)
-}
-
-pub fn layout_rich_text_json(spec: &moda_text::RichTextNodeSpec) -> Result<serde_json::Value> {
-    // moda-text reports its layout as serde_json.
-    use serde_json::Value;
-    let (store, host) = vector_store_and_host()?;
-    let vector = moda_text::vector::layout_rich_text_node_vector(spec, &store, &host.catalog);
-    if vector.get("engine").and_then(Value::as_str) == Some("vector") {
-        return Ok(vector);
-    }
-    // The vector lane declined (emoji, a complex script, a glyph no face covers): the canvas draws the node
-    // through the degraded tier (`build_degraded_batch`), so report ITS lines, placed in the node the way the
-    // raster is placed.
-    let text_spec = TextNodeSpec {
-        node_id: spec.node_id.clone(),
-        html: spec.html_content.clone().into(),
-        width: spec.width,
-        height: spec.height,
-        paragraph_spacing: spec.paragraph_spacing,
-        line_height_policy: spec.line_height_policy,
-        vertical_align: spec.vertical_align.clone(),
-        auto_width: spec.auto_width,
-        ..Default::default()
-    };
-    #[cfg(test)]
-    crate::test_fonts();
-    let Ok(engine) = moda_text::degraded::engine() else {
-        return Ok(vector);
-    };
-    let Ok(mut layout) = engine.layout_json(&text_spec) else {
-        return Ok(vector);
-    };
-    let logical_w = layout["logicalW"].as_f64().unwrap_or(0.0);
-    let logical_h = layout["logicalH"].as_f64().unwrap_or(0.0);
-    let (dx, dy) = moda_text::degraded::raster_offset(&text_spec, logical_w, logical_h);
-    let shift = |v: &mut Value, d: f64| {
-        if let Some(n) = v.as_f64() {
-            *v = serde_json::json!(n + d);
-        }
-    };
-    if let Some(paragraphs) = layout["paragraphs"].as_array_mut() {
-        for p in paragraphs {
-            for l in p["lines"].as_array_mut().into_iter().flatten() {
-                shift(&mut l["lineStartX"], dx);
-                shift(&mut l["lineTopY"], dy);
-                shift(&mut l["baselineY"], dy);
-                for s in l["segments"].as_array_mut().into_iter().flatten() {
-                    shift(&mut s["x"], dx);
-                }
-            }
-        }
-    }
-    layout["vectorDecline"] = vector.get("reason").cloned().unwrap_or(Value::Null);
-    Ok(layout)
-}
-
-// ---------------------------------------------------------------------------
-// Gate-1 verification dump (`--dump-text-quads`)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// GPU side
-// ---------------------------------------------------------------------------
-
 // ---------------------------------------------------------------------------
 // GPU side: moda-text-draw (vork) holds it; see PROVENANCE.md.
 // ---------------------------------------------------------------------------

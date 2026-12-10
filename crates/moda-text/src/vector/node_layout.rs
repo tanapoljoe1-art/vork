@@ -1,11 +1,5 @@
-//! Per-node VECTOR layout walk — the Rust mirror of the oracle's
-//! `dumpRichTextNodeVector` (`tools/oracle/dump-linebox.mjs`, `--engine
-//! vector` lane), which itself mirrors `WebGPUTextSystem.renderWithVector`
-//! (WebGPUTextSystem.ts:633-762) → `VectorTextRenderer.drawRuns/buildLayout`
-//! (VectorTextRenderer.ts:352-378, 1073-1133) → `walkLines` (387-494).
-//!
-//! Every emitted JSON key matches the oracle dump exactly (Gate 1 compares
-//! key sets and numbers at 1e-3 px).
+//! Per-node vector layout walk: run resolution, wrapping, baseline placement,
+//! and structured JSON layout dump.
 
 use serde_json::{json, Map, Value};
 
@@ -56,14 +50,12 @@ fn cluster_extra_px(
     sums.into_iter().filter(|(_, px)| px.abs() > 1e-6).collect()
 }
 
-/// `sanitizeText` (utils/richtext/parser.ts:192-194).
+/// Sanitize text before layout (delegates to [`crate::parser::sanitize_text`]).
 pub(crate) fn sanitize_text(text: &str) -> String {
     crate::parser::sanitize_text(text)
 }
 
-/// Mirror of `VectorTextRenderer.makeMetricsProvider`
-/// (VectorTextRenderer.ts:1143-1159): TTF baseline metrics per style
-/// variant, MSDF-formula scaling, 0.8/0.2-em fallback.
+/// Supplies TTF baseline metrics per style variant with 0.8/0.2-em fallback.
 pub struct VectorMetricsProvider<'a> {
     pub store: &'a VectorFontStore,
     pub catalog: &'a Catalog,
@@ -114,13 +106,11 @@ impl FontMetricsProvider for VectorMetricsProvider<'_> {
 }
 
 /// Q-125: `getCanvasFontMetrics` truth for the hybrid arm's `Canvas2dParity`
-/// walks. The default-config golden draws fallback-class nodes through the
-/// Canvas2D raster pipeline, whose per-line baselines AND intrinsic content
-/// height come from Chromium's `TextMetrics.fontBoundingBox{Ascent,Descent}`
-/// (`getCanvasFontMetrics`, canvasFontMetrics.ts:22-25) — and Blink returns
-/// those ROUNDED to integer px (`SimpleFontData::PlatformInit`; verified
-/// against Chromium: Tajawal 24px → 15/9 where the TTF floats are
-/// 15.432/8.568, 50px → 32/18, 9.3px → 6/3). The vector engine's own lane
+/// walks. The Canvas2D raster pipeline computes per-line baselines and
+/// intrinsic content height from `TextMetrics.fontBoundingBox{Ascent,Descent}`,
+/// which Blink rounds to integer px (`SimpleFontData::PlatformInit`; e.g.
+/// Tajawal 24px → 15/9 where raw TTF floats are 15.432/8.568, 50px → 32/18,
+/// 9.3px → 6/3). The vector engine's own lane
 /// (`VectorParity`) keeps the float TTF metrics (`makeMetricsProvider`).
 /// Recorded deviation: the rounding is applied to `chooseBaselineMetrics`
 /// floats — for fonts where Chromium's fontBoundingBox source differs from
@@ -131,8 +121,7 @@ pub(crate) struct Canvas2dFontMetricsProvider<'a>(pub(crate) VectorMetricsProvid
 impl FontMetricsProvider for Canvas2dFontMetricsProvider<'_> {
     fn metrics(&self, style: &InlineStyle) -> (f64, f64) {
         let (a, d) = self.0.metrics(style);
-        // JS `Math.round` / Blink's metric rounding: floor(x + 0.5) on the
-        // positive ascent/descent magnitudes.
+        // Half-up rounding (`floor(x + 0.5)`) on positive ascent/descent magnitudes.
         ((a + 0.5).floor(), (d + 0.5).floor())
     }
 
@@ -141,8 +130,7 @@ impl FontMetricsProvider for Canvas2dFontMetricsProvider<'_> {
     }
 }
 
-/// Mirror of `VectorTextRenderer.bulletXHeightPx`
-/// (VectorTextRenderer.ts:1167-1178).
+/// Compute x-height in px for bullet sizing from the font's OS/2 metrics.
 pub(crate) fn bullet_x_height_px(
     store: &VectorFontStore,
     catalog: &Catalog,
@@ -200,12 +188,9 @@ pub(crate) enum RunResolution {
     Fallback {
         reason: &'static str,
         family: Option<String>,
-        /// Fallback diagnostics.
-        ///
-        /// Deliberately SEPARATE from `reason`/`family`: those two are the
-        /// oracle dump's byte-compared JSON contract (`fixtures/oracle-vector`),
-        /// so the dump ignores this field while the engine folds it into the
-        /// resource report.
+        /// Fallback diagnostics, kept separate from `reason`/`family` so the
+        /// engine can fold structured misses into the resource report without
+        /// altering the compact JSON dump keys.
         diag: FallbackDiagnostics,
     },
 }
@@ -235,10 +220,8 @@ pub(crate) struct FallbackDiagnostics {
     pub detail: Option<String>,
     /// The families this decline is about, for the report's structured `families`.
     ///
-    /// Separate from the sibling `family` field, which is the ORACLE dump's
-    /// byte-compared JSON contract and is `None` for `coverage` (the TS oracle
-    /// emits no family there). Reporting it only through that field is what left
-    /// coverage declines with `families: []` — the very gap this closes.
+    /// Kept separate from the sibling `family` field, which is `None` for
+    /// coverage declines in the compact JSON dump.
     ///
     /// A LIST, not an `Option`, because a decline is a property of the whole NODE:
     /// one declining run sends every run to MSDF, so a mixed-family node has more
@@ -278,9 +261,8 @@ fn emoji_decline_families(runs: &[MsdfRun]) -> Vec<String> {
     out
 }
 
-/// Mirror of `VectorTextRenderer.resolveVectorRuns`
-/// (VectorTextRenderer.ts:1098-1133) / the dump's
-/// `resolveVectorRunsForDump`.
+/// Resolve every run's variant and per-script coverage fallbacks for the
+/// vector lane.
 pub(crate) fn resolve_vector_runs(
     runs: &[MsdfRun],
     store: &VectorFontStore,
@@ -292,8 +274,8 @@ pub(crate) fn resolve_vector_runs(
 /// What the vector lane does with an emoji run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmojiRuns {
-    /// Decline the whole node (`emoji-run`): the TS oracle's contract, kept by the
-    /// consumers that only understand glyph outlines (the text-layer extractor).
+    /// Decline the whole node (`emoji-run`): used by consumers that only
+    /// understand glyph outlines (e.g. the text-layer extractor).
     Decline,
     /// Keep the node: each emoji cluster lays out as a 1 em placeholder and draws as a
     /// colour-bitmap quad beside the outlined text (`VectorNodeOps::emojis`).
@@ -389,7 +371,7 @@ pub(crate) fn resolve_vector_runs_with(
         let Some(variant) = resolve_vector_run_variant(run, catalog) else {
             return RunResolution::Fallback {
                 reason: "unresolved-variant",
-                // JS `run.fontFamily ?? null` — always a string on text runs.
+                // Text runs always carry a font family name.
                 family: Some(run.font_family.clone()),
                 diag: FallbackDiagnostics {
                     font_miss: None,
@@ -472,9 +454,8 @@ fn fallback_entry(node_id: &str, engine: &str, reason: &str) -> Value {
     json!({ "nodeId": node_id, "engine": engine, "reason": reason })
 }
 
-/// `dumpRichTextNodeVector` (tools/oracle/dump-linebox.mjs vector lane) —
-/// browser-vector placement (`VectorPlacement::VectorParity`), the
-/// `fixtures/oracle-vector` contract.
+/// Dump a rich-text node's vector layout as JSON using
+/// [`VectorPlacement::VectorParity`].
 pub fn dump_rich_text_node_vector(
     spec: &RichTextNodeSpec,
     store: &VectorFontStore,
@@ -514,8 +495,8 @@ pub fn layout_rich_text_node_vector(
 
 /// [`layout_rich_text_node_vector`] with the metrics a script reads (`moda_engine::text_metrics`): each glyph's
 /// source code point in its segment's text (`c`) and advance in px (`a`, letter spacing included), each segment's
-/// font ascent and descent in px (`ascent`, `descent`), and each line's descent. Kept out of the plain layout, whose
-/// JSON is compared key for key with the TS oracle's.
+/// font ascent and descent in px (`ascent`, `descent`), and each line's descent. Kept out of the plain layout dump
+/// to keep its JSON schema minimal.
 pub fn layout_rich_text_node_detail(
     spec: &RichTextNodeSpec,
     store: &VectorFontStore,
@@ -624,8 +605,7 @@ fn dump_with(
             }
             _ => r,
         },
-        // `diag` is deliberately DROPPED here: this dump's JSON is byte-compared
-        // against the TS oracle fixtures, which have no such fields.
+        // `diag` is omitted from the compact JSON dump schema.
         RunResolution::Fallback { reason, family, .. } => {
             let mut entry = fallback_entry(&spec.node_id, "msdf-fallback", reason);
             if let Some(f) = family {
@@ -641,8 +621,7 @@ fn dump_with(
     match dump_vector_layout(spec, &resolved, store, catalog, placement, detail) {
         Ok(v) => v,
         Err(e) => {
-            // renderWithVector's catch (WebGPUTextSystem.ts:758-761): ANY
-            // vector-path throw → MSDF fallback for the node, error recorded.
+            // Any vector-path shaping error declines the node to fallback.
             let mut entry = fallback_entry(&spec.node_id, "msdf-fallback", "vector-error");
             entry
                 .as_object_mut()
@@ -671,7 +650,7 @@ fn dump_vector_layout(
     let vertical = writing_mode.is_vertical() && resolved.iter().any(|r| r.vertical.glyph.is_some());
     let (box_w, box_h) = if vertical { (box_h, box_w) } else { (box_w, box_h) };
 
-    // buildLayout (VectorTextRenderer.ts:1077-1086).
+    // Build paragraph layout.
     let paragraphs = convert_msdf_runs_to_paragraphs(resolved);
     // Q-121: the dump models the same parity split as the render walk —
     // `Canvas2dParity` (hybrid lane) measures letter-spaced runs with the
@@ -887,11 +866,9 @@ fn dump_vector_layout(
                     segments_out.push(Value::Object(out));
                     continue;
                 };
-                // Q-121: hybrid lane (`Canvas2dParity`) — letter-spaced
-                // segments shape per-char like the Canvas2D raster.
-                // Q-122: ls==0 hybrid segments shape with HarfBuzz semantics
-                // (rustybuzz; oracle mirror is harfbuzzjs in the dump tool).
-                // F7.3 / Q-121 / Q-122 and E8.22: the draw walk's own dispatch (`measure::shape_segment`).
+                // Dispatch segment shaping (per-char for letter-spaced
+                // Canvas2dParity, rustybuzz for ls==0 Canvas2dParity or
+                // HarfBuzz-routed fonts, otjs otherwise).
                 let shaped = crate::vector::measure::shape_segment(
                     store, catalog, &family, weight, st, size, &font, &seg.text, &seg.style, placement,
                 )?;
@@ -921,10 +898,9 @@ fn dump_vector_layout(
                     out.insert("ascent".to_string(), json!(ascent));
                     out.insert("descent".to_string(), json!(descent));
                 }
-                // E8.22: the segment's character attributes, and for the edit overlay how much wider each cluster is
-                // than the font's bare advance (the horizontal scale and the kerning method, per code-point index into
-                // `text`). The overlay draws such a segment unkerned (`font-kerning: none`): the browser kerns only
-                // inside each of its text pieces, and the per-character letter spacing splits them.
+                // Character attributes and per-cluster kerning deltas relative to bare
+                // advances (horizontal scale and kerning method, per code-point index
+                // into `text`).
                 let ch = seg.style.character;
                 if !ch.is_default() {
                     let mut c = Map::new();
@@ -949,8 +925,7 @@ fn dump_vector_layout(
                 }
                 segments_out.push(Value::Object(out));
             }
-            // A poisoned measure during the walk is the same first-throw the
-            // browser would have hit.
+            // Surface any poisoned measurement error from the walk.
             if let Some(e) = measurer.take_poison() {
                 return Err(e);
             }

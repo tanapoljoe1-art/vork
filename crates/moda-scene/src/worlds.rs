@@ -36,15 +36,15 @@ pub(crate) struct Placed {
 }
 
 impl Placed {
-    /// The node's own local transform (`calculateAccumulatedTransform`, nodeTransformUtils.ts:251-311).
+    /// The node's own local transform.
     pub(crate) fn own(node: &RawNode) -> Placed {
         let (scale_x, scale_y) = node.scale_xy();
         Placed::local(node, scale_x, scale_y)
     }
 
     /// The node's local transform as the transform parent of what is under it:
-    /// `parent.type === 'group' ? parent.scaleX||1 : parent.scale||1` (nodeTransformUtils.ts:288-289). A boolean's
-    /// canonical node is a group-like transform parent (E7.1).
+    /// groups (and boolean source nodes) propagate `scaleX`/`scaleY` (defaulting 0 to 1),
+    /// while other parent types propagate uniform `scale`.
     pub(crate) fn parent(node: &RawNode, boolean_source: bool) -> Placed {
         let (scale_x, scale_y) = if node.node_type() == "group" || boolean_source {
             let sx = node.placement_number(PlacementField::ScaleX).unwrap_or(1.0);

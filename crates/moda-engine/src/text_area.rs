@@ -1,11 +1,9 @@
-//! Area type from the scene (E8.14): a richtext node's `moda_text::area::AreaSpec` — its own outline and Area
-//! Type Options (`area`), the frames before it in its thread (`threadPrev`), and the Text Wrap objects above it
-//! (`wrapsText`), each in the frame's own local px.
+//! Area type from the scene: resolves a richtext node's `moda_text::area::AreaSpec`
+//! — its own outline and Area Type Options (`area`), the frames before it in its
+//! thread (`threadPrev`), and the Text Wrap objects above it (`wrapsText`), each
+//! in the frame's own local px, then hands it to `moda-text` for layout geometry.
 //!
-//! The editor builds the same input from its scene for the edit overlay and the caret
-//! (`utils/text/areaTextResolve.ts`); both hand it to moda-text, which does all the geometry.
-//!
-//! Model (see `RichTextNode` in `core/scene/nodes.ts`):
+//! Model:
 //! - `area: { points?, boxWidth?, boxHeight?, inset?, firstBaseline?, minBaseline?, rows?, rowGutter?, columns?,
 //!   columnGutter?, flow? }` makes a text node area type: its text fits the outline (`points`, drawn at `boxWidth`
 //!   × `boxHeight` and scaled with the node; the box without them) and never spills out of it.

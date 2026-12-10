@@ -318,7 +318,7 @@ impl Grid {
         );
         Self::decode(&output.stdout, width)
     }
-    fn decode(bytes: &[u8], width: u32) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8], width: u32) -> Result<Self> {
         ensure!(
             bytes.len() >= 40 && &bytes[..8] == b"VORKVDB1",
             "invalid grid loader header"

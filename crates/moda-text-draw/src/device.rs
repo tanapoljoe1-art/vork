@@ -137,6 +137,12 @@ impl PipelineDevice {
         hosts.push(owner.clone());
         Self(owner)
     }
+    /// Wait for all enqueued optional canvas pipeline jobs (including child jobs
+    /// they enqueue) to finish, returning early if the device is lost.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn settle(&self) {
+        self.0.jobs.settle(|| self.0.host.as_ref().is_some_and(|host| host.gpu_lost()));
+    }
 }
 
 impl Drop for PipelineDevice {
@@ -214,7 +220,18 @@ type Job = Box<dyn FnOnce() + Send>;
 /// One optional driver creation at a time per host. Required callers never use this queue.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct OptionalJobs(std::sync::Arc<std::sync::Mutex<Worker>>);
+struct OptionalJobs {
+    state: std::sync::Arc<std::sync::Mutex<JobsState>>,
+    settled: std::sync::Arc<std::sync::Condvar>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct JobsState {
+    worker: Worker,
+    pending: usize,
+    worker_id: Option<std::thread::ThreadId>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
@@ -228,29 +245,66 @@ enum Worker {
 #[cfg(not(target_arch = "wasm32"))]
 impl OptionalJobs {
     fn enqueue(&self, job: Job) -> anyhow::Result<()> {
-        let mut worker = self.0.lock().unwrap();
-        if matches!(*worker, Worker::Idle) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(state.worker, Worker::Idle) {
             let (send, recv) = std::sync::mpsc::channel::<Job>();
-            let queue = std::sync::Arc::downgrade(&self.0);
+            let queue = std::sync::Arc::downgrade(&self.state);
+            let settled = self.settled.clone();
             let thread = std::thread::Builder::new().name("canvas pipelines".into()).spawn(move || {
                 for job in recv {
                     // Claim one job under the same lock as close, then compile outside it.
-                    if !queue.upgrade().is_some_and(|q| matches!(*q.lock().unwrap(), Worker::Running(..))) {
+                    let run = queue.upgrade().is_some_and(|q| matches!(q.lock().unwrap().worker, Worker::Running(..)));
+                    if !run {
+                        if let Some(q) = queue.upgrade() {
+                            let mut g = q.lock().unwrap();
+                            g.pending = 0;
+                            settled.notify_all();
+                        }
                         break;
                     }
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    if let Some(q) = queue.upgrade() {
+                        let mut g = q.lock().unwrap();
+                        g.pending = g.pending.saturating_sub(1);
+                        if g.pending == 0 {
+                            settled.notify_all();
+                        }
+                    }
                 }
             })?;
-            *worker = Worker::Running(send, thread);
+            state.worker_id = Some(thread.thread().id());
+            state.worker = Worker::Running(send, thread);
         }
-        match &*worker {
-            Worker::Running(send, _) => send.send(job).map_err(|_| anyhow::anyhow!("canvas pipeline worker stopped")),
+        match &state.worker {
+            Worker::Running(send, _) => {
+                send.send(job).map_err(|_| anyhow::anyhow!("canvas pipeline worker stopped"))?;
+                state.pending += 1;
+                Ok(())
+            }
             _ => anyhow::bail!("canvas pipeline worker stopped"),
         }
     }
 
+    fn settle(&self, lost: impl Fn() -> bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.worker_id == Some(std::thread::current().id()) {
+            return;
+        }
+        while state.pending > 0 && !matches!(state.worker, Worker::Closed) {
+            if lost() {
+                return;
+            }
+            state = self.settled.wait_timeout(state, std::time::Duration::from_millis(1)).unwrap().0;
+        }
+    }
+
     fn close(&self, lost: impl Fn() -> bool) {
-        let worker = std::mem::replace(&mut *self.0.lock().unwrap(), Worker::Closed);
+        let worker = {
+            let mut state = self.state.lock().unwrap();
+            let worker = std::mem::replace(&mut state.worker, Worker::Closed);
+            self.settled.notify_all();
+            worker
+        };
         if let Worker::Running(sender, thread) = worker {
             drop(sender);
             if thread.thread().id() != std::thread::current().id() {
@@ -380,7 +434,7 @@ mod tests {
         jobs.enqueue(Box::new(move || {
             started.send(()).unwrap();
             let deadline = Instant::now() + timeout;
-            while !matches!(*active.0.lock().unwrap(), Worker::Closed) {
+            while !matches!(active.state.lock().unwrap().worker, Worker::Closed) {
                 assert!(Instant::now() < deadline, "queue never closed");
                 std::thread::yield_now();
             }
@@ -416,7 +470,7 @@ mod tests {
                 started.send(())?;
                 let owner = worker.owner.as_ref().unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !matches!(*owner.jobs.0.lock().unwrap(), Worker::Closed) {
+                while !matches!(owner.jobs.state.lock().unwrap().worker, Worker::Closed) {
                     anyhow::ensure!(std::time::Instant::now() < deadline, "device never closed its queue");
                     std::thread::yield_now();
                 }
@@ -440,6 +494,24 @@ mod tests {
         joined.try_recv()??;
         assert!(compiler.enqueue(|| {}).is_err());
         assert!(OptionalCompiler::new(&device).enqueue(|| {}).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn settle_waits_for_parent_and_child_jobs() -> anyhow::Result<()> {
+        let jobs = std::sync::Arc::new(OptionalJobs::default());
+        let child_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let jobs_for_parent = jobs.clone();
+        let flag_for_child = child_ran.clone();
+        jobs.enqueue(Box::new(move || {
+            jobs_for_parent.enqueue(Box::new(move || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                flag_for_child.store(true, std::sync::atomic::Ordering::SeqCst);
+            })).expect("child job enqueued");
+        }))?;
+        jobs.settle(|| false);
+        assert!(child_ran.load(std::sync::atomic::Ordering::SeqCst));
+        jobs.close(|| false);
         Ok(())
     }
 }

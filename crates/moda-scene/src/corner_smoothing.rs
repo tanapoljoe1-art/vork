@@ -109,9 +109,8 @@ pub fn corner_params(radius: f64, smoothing: f64, budget: f64) -> CornerParams {
     }
 }
 
-/// `normalizeRoundedRectRadii` (roundedRectRadii.ts:32-62) on expanded radii
-/// `[tl, tr, br, bl]`: clamp each to half the short side, then scale all down
-/// together so no edge's two radii overlap.
+/// Normalize expanded corner radii `[tl, tr, br, bl]`: clamp each to half the
+/// short side, then scale all down together so no edge's two radii overlap.
 pub fn normalize_radii(width: f64, height: f64, radii: [f64; 4]) -> [f64; 4] {
     let w = width.abs();
     let h = height.abs();
@@ -292,7 +291,7 @@ pub fn smoothed_rect_path(width: f64, height: f64, radii: [f64; 4], smoothing: f
     out
 }
 
-/// `KAPPA` (`utils/path/constants.ts:9`), the plain quarter-circle handle.
+/// Quarter-circle cubic Bezier handle factor (`4 * (sqrt(2) - 1) / 3`).
 const KAPPA: f64 = 0.5522847498;
 
 fn dist(p: (f64, f64), q: (f64, f64)) -> f64 {
@@ -309,29 +308,6 @@ fn arc_tangent(center: (f64, f64), pt: (f64, f64), dir: (f64, f64)) -> (f64, f64
     } else {
         (-t.0, -t.1)
     }
-}
-
-/// Node-local path points in the scene's JSON `points` shape
-/// (`{type: move|line|curve, x, y, cp1, cp2}`).
-pub fn smoothed_rect_json_points(
-    width: f64,
-    height: f64,
-    radii: [f64; 4],
-    smoothing: f64,
-) -> Vec<crate::value::Value> {
-    use crate::value::json;
-    smoothed_rect_path(width, height, radii, smoothing)
-        .into_iter()
-        .map(|s| match s {
-            Seg::Move(x, y) => json!({"type": "move", "x": x, "y": y}),
-            Seg::Line(x, y) => json!({"type": "line", "x": x, "y": y}),
-            Seg::Cubic { cp1, cp2, to } => json!({
-                "type": "curve", "x": to.0, "y": to.1,
-                "cp1": {"x": cp1.0, "y": cp1.1},
-                "cp2": {"x": cp2.0, "y": cp2.1},
-            }),
-        })
-        .collect()
 }
 
 /// Flatten a segment list (Move + Line/Cubic) into a polygon, `steps` per cubic.

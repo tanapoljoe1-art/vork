@@ -143,6 +143,7 @@ macro_rules! include_spirv_raw {
                 spirv: Some($crate::__macro_helpers::Cow::Borrowed($crate::include_spirv_source!($($token)*))),
                 // This is unused for SPIR-V
                 num_workgroups: (0, 0, 0),
+                math_mode: $crate::ShaderMathMode::Fast,
                 dxil: None,
                 metallib: None,
                 msl: None,

@@ -14,12 +14,12 @@ base_color is linear RGB; base_metalness=1
 makes metal; specular_roughness controls highlight width. Inputs and defaults:
 vork help field material.inputs. For one input, use vork help field std/openpbr.specular_roughness.
 For terrain material inputs and bindings, use vork help std/soil, std/stone or std/ground.
-Image inputs bind {"image": name}; std/openpbr uses UV0, red for scalar inputs
+Image inputs bind {"image": name}; std/openpbr uses TEXCOORD_0 (the UV attribute exposed by std builders and imported assets), red for scalar inputs
 and RGB for colour. Add attribute and/or factor to multiply their linear values, e.g. {"image":"cloth","attribute":"COLOR_0","factor":[1,0.8,0.6]}.
 With an image, channel selects the sampled image component. With only an attribute, it selects the attribute component. Custom UV transforms need a program.
 For tiled colour textures and rotated normal maps, see vork help images.
 For true displacement, subdivide the mesh or supply a dense grid. Bind a height
-image and UV attribute to an authored program with surface and displace stages.
+image and UV attribute (e.g. TEXCOORD_0) to an authored program with surface and displace stages.
 Return an object-local offset from displace. std/openpbr has no displacement input.
 For glass panes use transmission_weight: 1 and geometry_thin_walled: true.
 Use transmission_color for glass tint and subsurface_color for scattering colour.
@@ -37,8 +37,13 @@ report the Beer-only approximation for scattering.
 MATERIAL REFERENCE
 Solid glass requires closed mesh boundaries; model hollow vessels with a shell.
 Assign material.priority for overlapping solids (vork help field material.priority).
-The owner supplies IOR/absorption; lower-priority boundaries pass through. Touching
-faces cross directly between media; thin sheets have no interior.
+The owner supplies IOR/absorption; lower-priority boundaries pass through. In std/path,
+each submerged lower-priority crossing shares the internal 64-crossing per-path transparent
+safety limit (alongside cutouts and thin transparent sheets), while straight/matched solid
+crossings use min(secondary.bounces, secondary.transmission.bounces) (12 in std/path);
+grazing rays along overlapping liquid/glass shells can exhaust the 64-crossing submerged
+limit and emit transparent_crossing_limit. Touching faces cross directly between media;
+thin sheets have no interior.
 With transmission_depth=0, a closed solid shows the authored transmission_color;
 each thin sheet applies the full tint.
 For paper, leaves and curtains, use geometry_thin_walled=true, transmission_weight=0 and

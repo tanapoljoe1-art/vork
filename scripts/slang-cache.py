@@ -137,14 +137,17 @@ def snapshot(compiler, args):
 
 
 def identity_compiler(compiler):
+    compiler = compiler.resolve()
     real = os.environ.get('VORK_BUILD_REAL_SLANGC')
-    if real:
-        real = Path(real).resolve()
-        codegen = compiler.with_name('slang-codegen')
+    candidates = [Path(real).resolve()] if real else []
+    sibling = compiler.with_name(compiler.name + '.real')
+    if sibling.is_file():
+        candidates.append(sibling.resolve())
+    codegen = compiler.with_name('slang-codegen')
+    for candidate in candidates:
         # The VM's guard executes this same native binary after admission.
-        if (real == compiler.with_name('slangc.real') and codegen.is_file()
-                and codegen.samefile(real)):
-            return real
+        if candidate == sibling and codegen.is_file() and codegen.samefile(candidate):
+            return candidate
     return compiler
 
 

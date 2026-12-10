@@ -8,7 +8,6 @@ import hashlib
 import json
 from pathlib import Path
 import tarfile
-import zipfile
 
 from release_inventory import registry_runtime, registry_sdk
 
@@ -17,11 +16,14 @@ p.add_argument('--tree', required=True, type=Path)
 p.add_argument('--dist', required=True, type=Path)
 p.add_argument('--platform', required=True)
 p.add_argument('--native-npm-only', action='store_true')
-p.add_argument('--qualification-wheel', action='store_true')
+p.add_argument('--source', type=Path, default=Path(__file__).resolve().parents[1],
+               help='product source checkout (defaults to this repository)')
 a = p.parse_args()
+source_root = a.source.resolve()
 try:
-    runtime = registry_runtime(a.tree, a.platform)
-    manifest = Path(__file__).resolve().parents[1] / 'packages/ts/package.json'
+    dist_kwargs = {'dist_dir': source_root / 'dist'} if (source_root / 'dist' / 'archive-inputs.json').is_file() else {}
+    runtime = registry_runtime(a.tree, a.platform, **dist_kwargs)
+    manifest = source_root / 'packages/ts/package.json'
     _, sdk = registry_sdk(a.tree, json.loads(manifest.read_text())['exports'])
 except (ValueError, OSError) as error:
     p.error(str(error))
@@ -41,15 +43,6 @@ with tarfile.open(next(a.dist.glob(f'voyager-so-vork-{a.platform}-engine-*.tgz')
 assert actual == expected, 'npm changed runtime bytes or file set'
 if a.native_npm_only:
     raise SystemExit(0)
-if a.qualification_wheel:
-    with zipfile.ZipFile(next(a.dist.glob(f'vork_native_{a.platform.replace("-", "_")}-*.whl'))) as z:
-        actual = {n.split('/runtime/', 1)[1]: hashlib.sha256(z.read(n)).hexdigest()
-                  for n in z.namelist() if '/runtime/' in n}
-        if a.platform != 'windows-x64':
-            for name in ['vork', 'vork-slang-filesystem', 'vork-take-io', 'slang/bin/slangc']:
-                info = z.getinfo('vork_native_' + a.platform.replace('-', '_') + '/runtime/' + name)
-                assert (info.external_attr >> 16) & 0o111, name
-    assert actual == expected, 'wheel changed runtime bytes or file set'
 print(f'{a.platform}: {len(expected)} runtime files preserved byte for byte in published packages')
 
 expected_sdk = {name: hashlib.sha256(source.read_bytes()).hexdigest()

@@ -1,4 +1,4 @@
-// progressive-blur — (native-only; hand-authored, no TS-renderer twin).
+// progressive-blur — hand-authored spatially varying Gaussian blur pass.
 //
 // One direction of a separable Gaussian whose radius varies per pixel: Figma's
 // progressive blur. The radius ramps linearly from `radii.x` at `line.xy` to

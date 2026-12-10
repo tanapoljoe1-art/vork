@@ -3,31 +3,7 @@ use crate::text::{Mesh, fill};
 use anyhow::{Context, Result, ensure};
 use glam::{DQuat, DVec2, DVec3};
 use lyon_path::math::point;
-use serde::Deserialize;
-
-fn scale() -> serde_json::Value {
-    serde_json::json!(1)
-}
-fn name() -> String {
-    "sweep".into()
-}
-fn caps() -> bool {
-    true
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Options {
-    #[serde(default = "name")]
-    name: String,
-    profile: Vec<[f32; 2]>,
-    path: Vec<[f32; 3]>,
-    #[serde(default = "scale")]
-    scale: serde_json::Value,
-    #[serde(default)]
-    twist: f64,
-    #[serde(default = "caps")]
-    caps: bool,
-}
+use vork_scene::libraries::std_helpers::SweepOptions as Options;
 
 pub(crate) fn evaluate(argument: &str) -> Result<String> {
     let o: Options = serde_json::from_str(argument)?;

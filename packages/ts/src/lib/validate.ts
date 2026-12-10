@@ -27,18 +27,3 @@ export function checkOptions(value: object, allowed: readonly string[]): void {
 export function checkName(name:unknown,kind='name'):asserts name is string {
   if(typeof name!=='string'||!name||name.includes('/')) throw new RangeError(`${kind} must be nonempty without /`);
 }
-
-// Scale every corner by one factor so each shared edge fits, preserving unequal radii.
-// Normalize first so sums of finite radii cannot overflow. Not a std entry point.
-export function clampRadii(radii: number[], edges: [number, number[]][]): number[] {
-  for (const r of radii)
-    if (!Number.isFinite(r) || r < 0) throw new RangeError('radius must be finite and >= 0');
-  const maximum = Math.max(0, ...radii);
-  if (maximum === 0) return radii.slice();
-  let fitted = maximum;
-  for (const [length, corners] of edges) {
-    const sum = corners.reduce((total, i) => total + radii[i]! / maximum, 0);
-    if (sum > 0) fitted = Math.min(fitted, length / sum);
-  }
-  return fitted === maximum ? radii.slice() : radii.map(r => (r / maximum) * fitted);
-}

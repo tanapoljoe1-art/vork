@@ -3,7 +3,7 @@ struct Row { sh:array<vec4<f32>,4>, summary:vec4<f32> }
 @group(0) @binding(0) var source:texture_2d_array<u32>;
 @group(0) @binding(1) var proposal:texture_2d<f32>;
 @group(0) @binding(2) var<storage,read_write> rows:array<Row>;
-@group(0) @binding(3) var<storage,read_write> distribution:array<vec2<f32>>;
+@group(0) @binding(3) var<storage,read_write> distribution:array<u32>;
 @group(0) @binding(4) var<storage,read_write> statistics:array<vec4<f32>,$STATISTICS_VECTORS>;
 const PI:f32=$PI;
 @compute @workgroup_size(64) fn peaks(@builtin(global_invocation_id) id:vec3<u32>) {
@@ -53,7 +53,7 @@ const PI:f32=$PI;
                 rgb+=(value.rgb/scale)*(value.a*weight);
             }}
             let luminance=dot(rgb,vec3<f32>($LUMINANCE));total+=luminance*omega;
-            distribution[y*size.x+x]=vec2(total,luminance);
+            distribution[y*size.x+x]=bitcast<u32>(total);
         }
         rows[y].summary.y=total;
     }
@@ -74,17 +74,59 @@ const PI:f32=$PI;
     statistics[5]=vec4(statistics[0].rgb*statistics[4].x,0.);
     if any((bitcast<vec3<u32>>(statistics[5].rgb) & vec3<u32>(0x7f800000u))==vec3<u32>(0x7f800000u)) {statistics[4].z=1.;}
     statistics[4].y=total;
+    let cells=size.x*size.y;
+    for(var y=0u;y<size.y;y++) {
+        var m=0.;
+        if y==size.y-1u {m=1.;}
+        else if total>0. {m=rows[y].summary.y/total;}
+        else {m=(1.-cos(PI*f32(y+1u)/f32(size.y)))*.5;}
+        distribution[cells+y]=bitcast<u32>(m);
+    }
+    var lo=0u;
+    var hi=0u;
+    for(var b=0u;b<256u;b++) {
+        let edge_lo=f32(b)*(1./256.);
+        let edge_hi=f32(b+1u)*(1./256.);
+        while lo+1u<size.y && bitcast<f32>(distribution[cells+lo])<=edge_lo {lo+=1u;}
+        if b==255u {hi=size.y-1u;}
+        else {while hi+1u<size.y && bitcast<f32>(distribution[cells+hi])<=edge_hi {hi+=1u;}}
+        distribution[cells+size.y+b]=(lo&0xffffu)|(hi<<16u);
+    }
 }
 @compute @workgroup_size(64) fn normalize_rows(@builtin(global_invocation_id) id:vec3<u32>) {
     let size=textureDimensions(proposal);let y=id.x;if y>=size.y {return;}
     let total=statistics[4].y;var prefix=0.;if y>0u {prefix=rows[y-1u].summary.y;}
+    let cells=size.x*size.y;
+    let row_start=select(0.,bitcast<f32>(distribution[cells+y-1u]),y>0u);
+    let row_end=bitcast<f32>(distribution[cells+y]);
+    let row_mass=max(row_end-row_start,0.);
+    let next_below=select(0.,bitcast<f32>(bitcast<u32>(row_mass)-1u),row_mass>0.);
+    var q:array<u32,64>;
+    var k=0u;
+    var edge_k=0.;
     for(var x=0u;x<size.x;x++) {
         let index=y*size.x+x;
-        if total>0. {distribution[index]=vec2((prefix+distribution[index].x)/total,distribution[index].y/total);}
+        var val=0.;
+        if x==size.x-1u {val=row_end;}
+        else if total>0. {val=(prefix+bitcast<f32>(distribution[index]))/total;}
         else {
             let row=(1.-cos(PI*f32(y)/f32(size.y)))*.5;let next=(1.-cos(PI*f32(y+1u)/f32(size.y)))*.5;
-            distribution[index]=vec2(row+(next-row)*f32(x+1u)/f32(size.x),1./(4.*PI));
+            val=row+(next-row)*f32(x+1u)/f32(size.x);
+        }
+        distribution[index]=bitcast<u32>(val);
+        let c=val-row_start;
+        while k<64u && c>edge_k {
+            q[k]=x;
+            k+=1u;
+            edge_k=min((f32(k)*(1./64.))*row_mass,next_below);
         }
     }
-    if y==size.y-1u {distribution[size.x*size.y-1u].x=1.;}
+    while k<64u {
+        q[k]=size.x-1u;
+        k+=1u;
+    }
+    let row_q_base=cells+size.y+256u+y*32u;
+    for(var j=0u;j<32u;j++) {
+        distribution[row_q_base+j]=(q[j*2u]&0xffffu)|(q[j*2u+1u]<<16u);
+    }
 }

@@ -800,6 +800,7 @@ fn geometric_queries_admit_finite_procedural_helpers() {
     for (index,(setup, expr)) in [
         ("", "noise(ctx.POSITION)"),
         ("NoiseOptions o = NoiseOptions(); o.detail = 2.5;", "noise(ctx.POSITION, o)"),
+        ("NoiseOptions o = NoiseOptions(); o.detail = inputs.detail;", "noise(ctx.POSITION, o)"),
         ("NoiseOptions o = NoiseOptions(); o.distortion = 1.; o.dimensions = 1;", "noise(ctx.POSITION, o)"),
         ("NoiseOptions o = NoiseOptions(); o.distortion = 1.; o.dimensions = 2;", "noise(ctx.POSITION, o)"),
         ("NoiseOptions o = NoiseOptions(); o.distortion = 1.; o.dimensions = 4;", "noise(ctx.POSITION, o)"),
@@ -807,7 +808,7 @@ fn geometric_queries_admit_finite_procedural_helpers() {
         ("", "white_noise(ctx.POSITION).value"), ("", "gabor(ctx.POSITION).value"),
         ("", "magic(ctx.POSITION).factor"), ("", "wave(ctx.POSITION)"),
     ].iter().enumerate() {
-        let source=format!("import vork; import blender.procedurals; struct Inputs {{}}; Closure surface(ShadingContext ctx,Inputs inputs) {{let h=trace(ctx.POSITION,ctx.NORMAL,0.,1.);{setup} Closure c={{}};c.base_color=float3({expr})+float3(h.hit?0.:.1);return c;}}");
+        let source=format!("import vork; import blender.procedurals; struct Inputs {{ float detail = 2.5; }}; Closure surface(ShadingContext ctx,Inputs inputs) {{let h=trace(ctx.POSITION,ctx.NORMAL,0.,1.);{setup} Closure c={{}};c.base_color=float3({expr})+float3(h.hit?0.:.1);return c;}}");
         eprintln!("admitting {expr}");
         compiler.compile_surface(&abi(),&source,Path::new("finite-procedurals.slang"),&format!("finiteProcedural{index}")).unwrap_or_else(|e|panic!("{expr}: {e:#}"));
     }
@@ -1093,4 +1094,26 @@ Closure lit(ShadingContext ctx, Inputs inputs, Lighting lighting) {{ return unli
         let slots = if expected { 3 } else { 2 };
         assert!(program.slang.contains(&format!("float4 light[{slots}]")));
     }
+}
+
+#[test]
+#[ignore = "requires pinned Slang toolchain"]
+fn stock_ocean_water_proves_no_subsurface() {
+    // geo/ocean mounts its default water shader onto single-sided open sheets
+    // (sea_surface and sea_horizon). Open sheets must not request solid
+    // random-walk subsurface transport, which otherwise walks indefinitely and
+    // triggers subsurface_walk_cap warnings.
+    let abi = Abi { aov_count: 0, context: Abi::spec_context(), closure: vork_slang::openpbr_fields() };
+    let source = include_str!("../../../libraries/geo/ocean/water.slang");
+    let program = Compiler::discover()
+        .compile_surface(&abi, source, Path::new("libraries/geo/ocean/water.slang"), "geooceanwater")
+        .unwrap();
+    assert!(
+        !program.capabilities.spatial_subsurface,
+        "stock geo/ocean water.slang must not request spatial subsurface on open sheets"
+    );
+    assert!(
+        !program.capabilities.subsurface,
+        "stock geo/ocean water.slang must not request subsurface on open sheets"
+    );
 }

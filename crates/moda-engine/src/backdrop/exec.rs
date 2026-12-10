@@ -1,14 +1,10 @@
-//! Backdrop effect-chain executor — the middle of the SEAMS §7 pass-split
-//! contract: copy `region_px` from the resolved target, run
-//! (coverage →) (refraction →) blur | pixelate | dither, composite back with
+//! Backdrop effect-chain executor — the middle of the pass-split contract:
+//! copy `region_px` from the resolved target, run
+//! (coverage →) (refraction →) blur | pixelate | dither, and composite back with
 //! SDF/coverage alpha, sampling only already-drawn content.
 //!
-//! Faithful port of `WebGPUBackdropBlurRenderer.compositeShapeBackdropBlur`
-//! + the `run*Pass` methods
-//! (`renderers/webgpu/rendering/systems/effects/WebGPUBackdropBlurRenderer.ts`).
-//! All WGSL comes from the extracted modules (`backdrop-*` in moda-shaders);
-//! the composite blend state is consumed from the extraction manifest
-//! (DECISION §1.3 — never hand-coded).
+//! All WGSL comes from the `backdrop-*` shader modules in `moda-shaders`;
+//! the composite blend state is consumed from the shader manifest.
 
 use std::io::Write as _;
 use anyhow::{anyhow, bail, Result};
@@ -19,10 +15,13 @@ use super::kernel::{
     backdrop_blur_passes, blur_pass_uniform, generate_optimized_gaussian_kernel, BlurPass,
 };
 
-/// `MAX_DIFFUSION_DITHER_CELLS` (`WebGPUBackdropBlurRenderer.ts:212`).
+/// Maximum cell count permitted for error-diffusion dithering before falling
+/// back to ordered Bayer dithering.
 pub const MAX_DIFFUSION_DITHER_CELLS: u64 = 1 << 18;
 
-/// `resolveDitherRenderPattern` (`WebGPUBackdropBlurRenderer.ts:221-224`).
+/// Resolve the active dither pattern, downgrading error-diffusion patterns
+/// (`pattern >= 2`) to ordered dithering (`1`) when `cell_count` exceeds
+/// `MAX_DIFFUSION_DITHER_CELLS`.
 pub fn resolve_dither_render_pattern(pattern: u32, cell_count: u64) -> u32 {
     if pattern >= 2 && cell_count > MAX_DIFFUSION_DITHER_CELLS {
         1

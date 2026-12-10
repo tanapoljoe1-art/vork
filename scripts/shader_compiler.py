@@ -27,19 +27,31 @@ def toolchain(compiler):
         if value['stamp'] == [list(row) for row in toolchain_stamp(compiler)]:
             return value['digest']
 
-    root = compiler.resolve().parent.parent
+    compiler = compiler.resolve()
+    root = compiler.parent.parent
+    canonical_bin = 'bin/slangc.exe' if compiler.suffix.lower() == '.exe' else 'bin/slangc'
     h = hashlib.sha256()
     for tree in ('bin', 'lib', 'include'):
-        for path in sorted((root / tree).rglob('*')):
+        entries = []
+        for path in (root / tree).rglob('*'):
             if path.is_file() and '__pycache__' not in path.parts:
-                # The VM invokes this native executable behind an admission
-                # wrapper. Hash its shaders and libraries, not host queue code.
-                if tree == 'bin' and compiler.name == 'slangc.real' and path != compiler and path.suffix != '.slang':
-                    continue
-                name = path.relative_to(root).as_posix().encode()
-                data = path.read_bytes()
-                h.update(len(name).to_bytes(8, 'little') + name)
-                h.update(len(data).to_bytes(8, 'little') + data)
+                if tree == 'bin':
+                    # Hash only the compiler executable (under a canonical name so a
+                    # wrapped `slangc.real` matches a plain `slangc` installation) and
+                    # bundled `.slang` modules, ignoring unrelated tools or host wrappers.
+                    if path == compiler:
+                        name = canonical_bin.encode()
+                    elif path.suffix == '.slang':
+                        name = path.relative_to(root).as_posix().encode()
+                    else:
+                        continue
+                else:
+                    name = path.relative_to(root).as_posix().encode()
+                entries.append((name, path))
+        for name, path in sorted(entries, key=lambda item: item[0]):
+            data = path.read_bytes()
+            h.update(len(name).to_bytes(8, 'little') + name)
+            h.update(len(data).to_bytes(8, 'little') + data)
     return h.hexdigest()
 
 

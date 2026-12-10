@@ -229,16 +229,7 @@ dependencies = [
  "cc",
  "cfg-if",
  "constant_time_eq",
- "cpufeatures 0.3.1",
-]
-
-[[package]]
-name = "block-buffer"
-version = "0.10.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
-dependencies = [
- "generic-array",
+ "cpufeatures",
 ]
 
 [[package]]
@@ -340,7 +331,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cpufeatures 0.3.1",
+ "cpufeatures",
  "rand_core",
 ]
 
@@ -465,15 +456,6 @@ dependencies = [
 
 [[package]]
 name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
@@ -537,16 +519,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
-name = "crypto-common"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
-dependencies = [
- "generic-array",
- "typenum",
-]
-
-[[package]]
 name = "cssparser"
 version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -575,7 +547,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -603,16 +575,6 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer",
- "crypto-common",
 ]
 
 [[package]]
@@ -668,6 +630,12 @@ checksum = "cd1511a7b6a56299bd043a9c167a6d2bfb37bf84a6dfceaba651168adfb43c87"
 dependencies = [
  "dtoa",
 ]
+
+[[package]]
+name = "dunce"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dyn-clone"
@@ -896,16 +864,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "generic-array"
-version = "0.14.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
-dependencies = [
- "typenum",
- "version_check",
-]
-
-[[package]]
 name = "getopts"
 version = "0.2.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1116,11 +1074,6 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash 0.2.0",
-]
 
 [[package]]
 name = "heck"
@@ -1746,9 +1699,6 @@ dependencies = [
  "bytemuck",
  "fast_image_resize",
  "image",
- "moxcms",
- "png",
- "resvg",
  "wgpu",
 ]
 
@@ -1761,7 +1711,6 @@ name = "moda-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "bytemuck",
  "half",
  "hashbrown 0.16.1",
@@ -1782,12 +1731,9 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "unicode-segmentation",
+ "vork-scene",
  "wgpu",
 ]
-
-[[package]]
-name = "moda-plain-text"
-version = "0.1.0"
 
 [[package]]
 name = "moda-scene"
@@ -1798,6 +1744,7 @@ dependencies = [
  "i_overlay",
  "indexmap",
  "kurbo",
+ "moda-color",
  "rayon",
  "rustc-hash 2.1.3",
  "serde",
@@ -1811,6 +1758,7 @@ dependencies = [
  "naga",
  "serde",
  "serde_json",
+ "vork-scene",
 ]
 
 [[package]]
@@ -1825,7 +1773,7 @@ dependencies = [
  "icu_provider",
  "icu_segmenter",
  "moda-assets",
- "moda-plain-text",
+ "moda-color",
  "moda-scene",
  "moda-shaders",
  "resvg",
@@ -1867,6 +1815,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "mozjpeg"
+version = "0.10.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b7891b80aaa86097d38d276eb98b3805d6280708c4e0a1e6f6aed9380c51fec9"
+dependencies = [
+ "arrayvec",
+ "bytemuck",
+ "libc",
+ "mozjpeg-sys",
+ "rgb",
+]
+
+[[package]]
+name = "mozjpeg-sys"
+version = "2.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f0dc668bf9bf888c88e2fb1ab16a406d2c380f1d082b20d51dd540ab2aa70c1"
+dependencies = [
+ "cc",
+ "dunce",
+ "libc",
+ "nasm-rs",
+]
+
+[[package]]
 name = "naga"
 version = "29.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1890,6 +1863,16 @@ dependencies = [
  "spirv",
  "thiserror",
  "unicode-ident",
+]
+
+[[package]]
+name = "nasm-rs"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "706bf8a5e8c8ddb99128c3291d31bd21f4bcde17f0f4c20ec678d85c74faa149"
+dependencies = [
+ "jobserver",
+ "log",
 ]
 
 [[package]]
@@ -2587,15 +2570,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
-name = "relative-path"
-version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38540a682c6e9bca04a8bca9e5ec5a6ba168dfbb04c9998fe517a9befb92eb68"
-dependencies = [
- "serde_core",
-]
-
-[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2660,35 +2634,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9da7f59328b09405b181fee1018925fad50f157afb43c0c0f5c522c256dd5907"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "rquickjs"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e04e4eedfb060b503b5f0a2644abb890b0b3620d3fb674f9455f230014964e4"
-dependencies = [
- "rquickjs-core",
-]
-
-[[package]]
-name = "rquickjs-core"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e4f499ac5b943d97ee6dbc44f23c2c10426f420f7d2f1793d6318911b6608c"
-dependencies = [
- "hashbrown 0.17.1",
- "relative-path",
- "rquickjs-sys",
-]
-
-[[package]]
-name = "rquickjs-sys"
-version = "0.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a13ac243b86a74120814ef7e9e30ad5a2c1199b7b9963b1cf7c84e4cdc1cad99"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -2877,9 +2822,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2887,18 +2832,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2947,17 +2892,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "170fb83ab34de17dc69aa7c67482b22218ddb85da56546f9bd6b929e32a05930"
 dependencies = [
  "stable_deref_trait",
-]
-
-[[package]]
-name = "sha2"
-version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest",
 ]
 
 [[package]]
@@ -3406,12 +3340,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "typenum"
-version = "1.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
 name = "ufbx"
 version = "0.9.0"
 dependencies = [
@@ -3608,19 +3536,18 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vork-audio"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "hound",
  "rustfft",
- "serde_json",
  "vork-limits",
  "vork-media",
 ]
 
 [[package]]
 name = "vork-cli"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3630,7 +3557,6 @@ dependencies = [
  "memmap2",
  "semver",
  "serde",
- "sha2",
  "stacker",
  "tar",
  "tempfile",
@@ -3649,7 +3575,7 @@ dependencies = [
 
 [[package]]
 name = "vork-encode"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "ash",
@@ -3666,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "vork-inputs"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "blake3",
  "libc",
@@ -3677,15 +3603,16 @@ dependencies = [
 
 [[package]]
 name = "vork-json"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "serde",
  "serde_json",
+ "vork-limits",
 ]
 
 [[package]]
 name = "vork-limits"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "vork-manifold"
@@ -3699,7 +3626,7 @@ dependencies = [
 
 [[package]]
 name = "vork-media"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "cc",
@@ -3714,7 +3641,7 @@ dependencies = [
 
 [[package]]
 name = "vork-mesh"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "glam",
@@ -3727,7 +3654,7 @@ dependencies = [
 
 [[package]]
 name = "vork-render"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "ash",
@@ -3754,6 +3681,7 @@ dependencies = [
  "moda-text",
  "moda-text-draw",
  "moxcms",
+ "mozjpeg",
  "num-bigint",
  "num-traits",
  "objc2",
@@ -3763,8 +3691,8 @@ dependencies = [
  "pollster",
  "proptest",
  "rayon",
+ "ring",
  "serde",
- "sha2",
  "smallvec",
  "svgtypes",
  "tempfile",
@@ -3795,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "vork-scene"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "cssparser",
@@ -3813,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "vork-slang"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3832,7 +3760,7 @@ dependencies = [
 
 [[package]]
 name = "vork-splat"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "flate2",
@@ -3841,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "vork-std"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3859,7 +3787,6 @@ dependencies = [
  "num-rational",
  "num-traits",
  "proptest",
- "rquickjs",
  "serde",
  "svgtypes",
  "tempfile",
@@ -3869,15 +3796,15 @@ dependencies = [
  "vork-manifold",
  "vork-scene",
  "vork-slang",
+ "vork-take",
  "vork-time",
  "vork-usd",
- "windows-sys 0.61.2",
  "xberg-ttf-parser",
 ]
 
 [[package]]
 name = "vork-take"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -3888,7 +3815,7 @@ dependencies = [
 
 [[package]]
 name = "vork-time"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "num-bigint",
@@ -3902,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "vork-usd"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "anyhow",
  "glam",

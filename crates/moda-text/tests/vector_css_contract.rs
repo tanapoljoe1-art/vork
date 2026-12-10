@@ -11,6 +11,8 @@ fn draw_with(css: &str, stroke: bool, prepare: impl FnOnce(&mut TextNodeSpec)) -
     draw_at_scale(css, stroke, 1., prepare)
 }
 
+const SAMPLE_TEXT: &str = "Hamburgefonts";
+
 fn draw_at_scale(css: &str, stroke: bool, scale: f64, prepare: impl FnOnce(&mut TextNodeSpec)) -> VectorNodeOps {
     let root = std::path::Path::new("/rmbugs-vector-fonts");
     moda_text::host::install_vfs(std::collections::HashMap::from([(
@@ -27,7 +29,7 @@ fn draw_at_scale(css: &str, stroke: bool, scale: f64, prepare: impl FnOnce(&mut 
         &serde_json::json!({"files":{url:{"path":"variable.ttf"}}}),
     );
     let mut spec = TextNodeSpec {
-        html: format!("<p><span style=\"font-family: Variable; font-size: 80px; color: black; {css}\">Hamburgefonts</span></p>").into(),
+        html: format!("<p><span style=\"font-family: Variable; font-size: 80px; color: black; {css}\">{SAMPLE_TEXT}</span></p>").into(),
         width: Some(1000.), height: Some(200.),
         stroke_color: stroke.then(|| "red".into()), stroke_width: stroke.then_some(10.),
         ..Default::default()
@@ -96,7 +98,7 @@ fn text_stroke_paints_over_fill() {
 #[test]
 fn unit_ranges_keep_full_layout_and_shared_pivots() {
     let draw_range = |range| draw_with("", true, |spec| {
-        let count = moda_text::plain_text::parse_plain_text(&spec.html).chars().count();
+        let count = SAMPLE_TEXT.chars().count();
         spec.unit_transforms = vec![moda_text::vector::ops::GlyphXform::resolve(4., 7., 1.5, 30., 1.); count].into();
         spec.unit_groups = vec![0; count].into();
         spec.unit_range = range;

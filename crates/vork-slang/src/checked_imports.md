@@ -12,17 +12,31 @@ diagnostics.
 
 `CheckedImport` in `filesystem.rs` describes the Rust opt-in. Token identity
 opts in when root normalization is enabled and the supplied source has neither
-`__FILE` nor `__BASE_FILE`. The codegen caller opts in for a supplied-only
-expected receipt, default precision and optimization, and a non-reflection
-pass. The effects probe and the final wrapper use separate retained sessions
-because their renderer ABI modules differ. Ordinary stage discovery and
-reflection require Slang's AST and reflection outputs.
+`__FILE` nor `__BASE_FILE`. Stage discovery and reflection (`CheckedImport::Probe`,
+mode `@probe`) opts in under the same supplied-only receipt and default
+precision rules and shares the retained `identity` session so parsed
+`vork.slang` / `std.*` / `blender.*` modules stay warm across `prepare_program`
+and `reflect_program` without running `-dump-ast` or WGSL codegen. Optimized
+(`-O2`) paint and composite wrapper compiles also opt into `CheckedImport::Wrapper`,
+keying the retained `wrapper` session on its command-line options. If `vork_inputs`
+contains a scalar integer or non-vector/matrix/struct/array field (potential
+`enum` input), `@probe` declines and falls back to the ordinary request so AST
+enum reflection recovers exact `InputEnum` metadata. The effects probe and the
+final wrapper use separate retained sessions because their renderer ABI modules
+differ. Idle companion workers are returned to a bounded process-wide pool on
+thread exit so consecutive scoped thread pools reuse warmed sessions.
 
 The staged path engine sends a native material module name for single-material
-code capture and an engine mode for the path ray-generation request. These
-modes have separate session slots and use the same worker eligibility checks.
-Requests rooted at `path_material.slang` or `path_raygen.slang` fall back
-because their basenames differ from the checked root.
+code capture (`path_material.slang`, `CheckedImport::Native`) and an engine mode
+for the path ray-generation request. Single-material `path_material.slang` units
+(entry `path_material`) reuse the retained `native` session across distinct
+material modules in a scene, and per-material raster evaluation units rooted at
+`camera_program_eval_unit.slang` (entry `camera_program_eval`) and
+`hit_program_eval_unit.slang` (entry `hit_program_eval`) use dedicated
+`cameraEval` and `hitEval` session slots so shared engine/library imports stay
+parsed across distinct `program_<tag>` modules while tracking loaded dynamic
+module names to reset on any reuse. Requests rooted at `path_raygen.slang` fall
+back because their basename differs from the checked roots.
 
 `checked_import_rules` in `checked_imports.hpp` names the worker-side rules.
 The first input's basename must be `program.slang`. A checked codegen request
@@ -39,11 +53,13 @@ the proof's receipt fails coverage against the expected identity.
 
 A retained session checks its recorded file reads, canonical names and type
 probes, including failed searches, before reuse. Changed observations or
-options create a new session. Slang retains loaded modules until session
-destruction, so the 33rd root starts a fresh checked session. A checked
-attempt that declines clears that session and hands the original command to
-the ordinary worker. This fallback also applies to the first root after a
-rollover.
+options create a new session. Session freshness checks use a non-recording peek
+so unrelated modules loaded by prior roots in the same session do not leak into
+a later root's observations or fail `verify_proof`. Slang retains loaded
+modules until session destruction, so the 129th root starts a fresh checked
+session. A checked attempt that declines clears that session and hands the
+original command to the ordinary worker. This fallback also applies to the
+first root after a rollover.
 
 ## Parity contract
 

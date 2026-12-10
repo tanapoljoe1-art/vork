@@ -17,17 +17,12 @@ import tarfile
 import tomllib
 import urllib.request
 
-from release_platforms import extended_windows_path
+from release_platforms import extended_windows_path, host_target, sha256_file
 from vdb_dist import check_vdb_asset, check_take_io_asset, native_asset
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / 'dist/vdb'
 SOURCES = json.loads((DIST / 'sources.json').read_text())
-PLATFORMS = {
-    ('Linux', 'x86_64'): 'linux-x64',
-    ('Darwin', 'arm64'): 'darwin-arm64',
-    ('Windows', 'amd64'): 'windows-x64',
-}
 
 
 def run(*args):
@@ -40,8 +35,7 @@ def fetch(name, spec, cache):
         with urllib.request.urlopen(spec['url'], timeout=90) as response, archive.with_suffix('.partial').open('wb') as out:
             shutil.copyfileobj(response, out)
         archive.with_suffix('.partial').replace(archive)
-    with archive.open('rb') as file:
-        actual = hashlib.file_digest(file, 'sha256').hexdigest()
+    actual = sha256_file(archive)
     if actual != spec['sha256']:
         raise RuntimeError(f'{archive}: SHA-256 mismatch, remove the cached archive and retry')
     return archive
@@ -388,7 +382,7 @@ def main():
     parser.add_argument('--jobs', default=min(os.cpu_count() or 1, 8), type=int)
     parser.add_argument('--fixture', action='store_true', help='also build the non-shipping import witness generator')
     args = parser.parse_args()
-    target = PLATFORMS.get((platform.system(), platform.machine().lower()))
+    target = host_target(strict=False)
     if not target:
         parser.error('build natively on Linux x86_64, macOS arm64 or Windows x86_64')
     prefix, trees = build(args, target)

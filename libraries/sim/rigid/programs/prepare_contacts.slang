@@ -8,7 +8,9 @@ struct Inputs {
     float correction_fraction;
     float max_correction_speed;
     float restitution_threshold;
+    float3 gravity;
     uint sweep_cap;
+    uint sleep_skip = 0;
 };
 
 float3 rotateAnchor(float4 q, float3 v) {
@@ -19,14 +21,19 @@ float3 rotateAnchor(float4 q, float3 v) {
 // The previous_* bindings expose the tick-start generation throughout all
 // submission cuts and every sweep of this attempt.
 struct RestartPairRows : IPairRows {
-    uint2 loadPair(uint row) {
+    PairKey loadPair(uint row) {
+#ifdef RIGID_COMPOUND
+        return uint4(previous_cached_a_load(row), previous_cached_b_load(row),
+                     previous_cached_shape_a_load(row), previous_cached_shape_b_load(row));
+#else
         return uint2(previous_cached_a_load(row), previous_cached_b_load(row));
+#endif
     }
 }
 
-uint contactHistoryPair(bool restart, uint hint, uint a, uint b) {
-    if (restart) return findPair(RestartPairRows(), previous_cached_count_load(0), hint, uint2(a, b));
-    return cachedPair(hint, a, b);
+uint contactHistoryPair(bool restart, uint hint, uint a, uint b, uint sa, uint sb) {
+    if (restart) return findPair(RestartPairRows(), previous_cached_count_load(0), hint, makePairKey(a, b, sa, sb));
+    return cachedPairKey(hint, a, b, sa, sb);
 }
 
 uint priorContacts(bool restart, uint i) {
@@ -58,17 +65,17 @@ float3 priorTangentImpulse(bool restart, uint i) {
 }
 
 float3 pointVelocity(PairPose pose, uint body, float3 anchor) {
-    return velocity_load(body) + cross(angular_velocity_load(body), anchor - pairCentre(pose, body));
+    return pairVelocity(pose,body) + cross(pairSpin(pose,body), anchor - pairCentre(pose, body));
 }
 
 // A friction impulse at a real surface changes tangential travel. A moving
 // prescribed surface can also stop at the next tick boundary. Limit the
 // speculative horizon when either effect could move a witness by one slop.
-bool needsImpactHorizon(uint a, uint b, float3 n, float3 relative, float closing, float horizon, float slop) {
+bool needsImpactHorizon(PairPose pose,uint a, uint b, float3 n, float3 relative, float closing, float horizon, float slop) {
     if (closing <= 0.) return false;
-    float3 wa = angular_velocity_load(a), wb = angular_velocity_load(b);
-    if ((inverse_mass_load(a) == 0. && (any(velocity_load(a) != 0.) || any(wa != 0.))) ||
-        (inverse_mass_load(b) == 0. && (any(velocity_load(b) != 0.) || any(wb != 0.)))) return true;
+    float3 wa = pairSpin(pose,a), wb = pairSpin(pose,b);
+    if ((inverse_mass_load(a) == 0. && (any(pairVelocity(pose,a) != 0.) || any(wa != 0.))) ||
+        (inverse_mass_load(b) == 0. && (any(pairVelocity(pose,b) != 0.) || any(wb != 0.)))) return true;
     float friction = sqrt(friction_load(a)) * sqrt(friction_load(b));
     if (friction * closing * horizon <= slop) return false;
     float slip = length(relative - dot(relative, n) * n)
@@ -77,20 +84,31 @@ bool needsImpactHorizon(uint a, uint b, float3 n, float3 relative, float closing
     return slip * horizon > slop;
 }
 
-void processPair(float tickDuration, uint pair, Inputs inputs) {
+void processPair(float tickDuration, uint tick, uint pair, Inputs inputs) {
     PairPose pose = samplePairPose(pair_a_load(pair), pair_b_load(pair), tickDuration);
     speculative_store(pair, 0);
+    impact_onset_store(pair,0);
     uint a = pair_a_load(pair), b = pair_b_load(pair);
+    uint sa = pairShapeA(pair), sb = pairShapeB(pair);
     uint body = inverse_mass_load(a)>0. ? a : b;
+    bool restart = local_reset_load(body)==1;
+    uint old = contactHistoryPair(restart,pair,a,b,sa,sb);
+    uint latched=0;
+    if (old!=missingPair) latched=restart ? previous_cached_latch_load(old) : cached_latch_load(old);
+    if (latched!=0 && local_active_load(body)!=0 && separation_load(pair)>2.*inputs.slop) {
+        recordRigidEvent(a,b,2,tickDuration-local_left_load(body),float3(0.),float3(0.),
+                         float3(0.),float3(0.),b,0.);
+        latched=0;
+    }
+    impact_latch_store(pair,latched);
     // Swept envelopes expand monotonically during a tick. Preserve the fact
     // that this pair has taken the restitution path across row moves and replay.
     uint seen = 0;
     if (work_counts_load(RIGID_SWEEPS)!=0) {
-        uint prior = cachedPair(pair, a, b);
+        uint prior = cachedPairKey(pair, a, b, sa, sb);
         if (prior != missingPair) seen = cached_deferred_load(prior);
     }
     deferred_store(pair,seen);
-    bool restart = local_reset_load(body)!=0;
     if (work_counts_load(RIGID_SWEEPS)!=0 && inverse_mass_load(a)>0. && inverse_mass_load(b)>0. &&
         parent_load(a)!=parent_load(b)) {
         contact_count_store(pair,0);
@@ -100,7 +118,7 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         // Pair rows may move when a trajectory envelope grows. Stage the
         // inactive patch in its new row before cache_contacts overwrites
         // the old stream; its anchors here are already in local space.
-        uint old = contactHistoryPair(restart, pair, a, b);
+        uint old = contactHistoryPair(restart, pair, a, b, sa, sb);
         speculative_store(pair,2);
         uint points = old != missingPair ? priorContacts(restart,old) : 0;
         contact_count_store(pair,points);
@@ -120,7 +138,7 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         return;
     }
     if (contact_count_load(pair)==0) return;
-    float horizon=local_left_load(body);
+    float horizon=min(local_left_load(body),pose.horizon);
     uint root=parent_load(body);
     // A zero-time solve refines velocities which already include the preceding
     // impulses. Positional bias cannot repair a gap before time advances and
@@ -130,24 +148,38 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
     float3 n = normal_load(pair);
     float gap = separation_load(pair);
     float restitution = max(bounciness_load(a), bounciness_load(b));
-    float3 relative = velocity_load(b) - velocity_load(a);
-    float angularClosing = length(cross(angular_velocity_load(a), n)) * bound_radius_load(a)
-        + length(cross(angular_velocity_load(b), n)) * bound_radius_load(b);
+    // Resting contacts along gravity see a gravity kick gn * dt per tick and
+    // can settle across slop; horizontal impacts (e.g. billiards) have gn = 0
+    // and retain restitution down to the quiet speed floor.
+    float gn = max(
+        inverse_mass_load(a) > 0. ? abs(dot(n, inputs.gravity + acceleration_load(a))) : 0.,
+        inverse_mass_load(b) > 0. ? abs(dot(n, inputs.gravity + acceleration_load(b))) : 0.
+    );
+    float restitutionThreshold = max(
+        inputs.restitution_threshold,
+        max(2.0 * gn * inputs.interval, sqrt(2.0 * gn * inputs.slop))
+    );
+    float3 relative = pairVelocity(pose,b) - pairVelocity(pose,a);
+    float angularClosing = length(cross(pairSpin(pose,a), n)) * bound_radius_load(a)
+        + length(cross(pairSpin(pose,b), n)) * bound_radius_load(b);
     float closingBound = -dot(n, relative) + angularClosing;
     // Preserve incident velocity if rebound travel can exceed one solver slop.
-    bool impact = closingBound > inputs.restitution_threshold
+    bool impact = closingBound > restitutionThreshold
                && restitution * closingBound * horizon > inputs.slop;
     // Rotation can change the supporting feature before the end of the
     // interval. Cast if its projected travel exceeds the contact tolerance.
     bool rotating = angularClosing * horizon > inputs.slop;
-    // The sweep that spends the island's budget finishes the tick without a
-    // certificate (docs/design/sim-rigid.md#sweep-budget-exhaustion). Nothing waits for its time
-    // of impact then: every pair beyond the contact shell gets a speculative
-    // row below, and pairs inside it keep their contact rows.
-    bool last = local_sweeps_load(root) + 1 >= inputs.sweep_cap;
-    if (!last && (impact || rotating) && gap > 2. * inputs.slop) {
+    // A newly closing pair beyond the contact shell that will reach the
+    // surface during this sweep must advance to its time of impact so onset
+    // events, friction and breakable joints see the full incident impulse.
+    bool onset = latched == 0 && closingBound > 0. && closingBound * horizon > gap;
+    // A refinement at the same instant must be ready to finish the tick
+    // if the clock still cannot advance. Like the budget's last sweep, it
+    // includes speculative rows for pairs outside the contact shell.
+    bool terminal = refine || local_sweeps_load(root) + 1 >= inputs.sweep_cap;
+    if (!terminal && (impact || rotating || onset) && gap > 2. * inputs.slop) {
         // Count pair visits deferred for impact time during this tick.
-        if (impact) {
+        if (impact || onset) {
             work_counts_atomic_add(RIGID_IMPACT_VISITS,1);
             if (seen==0) { deferred_store(pair,1); work_counts_atomic_add(RIGID_IMPACT_PAIRS,1); }
         }
@@ -160,11 +192,11 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
     // ulps of either sign; treating the positive side as speculative dropped
     // the load it carried, so stacks rebuilt it every few ticks and jittered.
     // Impacts and rotations deeper than the shell returned above, except on
-    // the budget's last sweep: there nothing waits for its time of impact, so
+    // a terminal sweep: there nothing waits for its time of impact, so
     // every pair beyond the shell gets a speculative row that limits closing
     // to its gap.
     if (gap > 2. * inputs.slop) {
-        bool shortHorizon = !last && needsImpactHorizon(a, b, n, relative, closingBound, horizon, inputs.slop);
+        bool shortHorizon = !terminal && needsImpactHorizon(pose, a, b, n, relative, closingBound, horizon, inputs.slop);
         speculative_store(pair, 1);
         // A speculative patch can only limit closing speed over this sweep.
         for (uint k = 0; k < contact_count_load(pair); ++k) {
@@ -172,13 +204,12 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
             float witnessGap = max(gap, dot(n, anchor_b_load(slot) - anchor_a_load(slot)));
             float closingLimit = witnessGap / horizon;
             if (shortHorizon) closingLimit = max(closingLimit, closingBound);
-            target_speed_store(slot, -closingLimit);
+            target_speed_store(slot, float2(-closingLimit));
             normal_impulse_store(slot, 0.);
             tangent_impulse_store(slot, float3(0));
         }
         return;
     }
-    uint old = contactHistoryPair(restart, pair, a, b);
     uint matches = 0;
     if (old != missingPair && priorKind(restart,old) == witness_kind_load(pair)
         && dot(priorNormal(restart,old), n) > 0.95)
@@ -186,7 +217,8 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
     // Reuse a face patch while its material points remain in the contact
     // shell. Re-clipping nearly coincident faces changes edge identifiers
     // under tiny rotations and can discard the impulses carrying a stack.
-    if (old != missingPair && witness_kind_load(pair) < 2 && priorKind(restart,old) < 2
+    if (old != missingPair && (witness_kind_load(pair) < 2 || witness_kind_load(pair) == 6)
+        && (priorKind(restart,old) < 2 || priorKind(restart,old) == 6)
         && dot(priorNormal(restart,old), n) > 0.999) {
         uint live = priorContacts(restart,old);
         float4 qa = pairRotation(pose, a), qb = pairRotation(pose, b);
@@ -223,13 +255,42 @@ void processPair(float tickDuration, uint pair, Inputs inputs) {
         // fed energy into resting stacks, more of it with more friction.
         float depth = max(0., penetration - inputs.slop);
         float closing = -dot(n, pointVelocity(pose, b, pb) - pointVelocity(pose, a, pa));
-        float bounce = closing > inputs.restitution_threshold ? restitution * closing : 0;
+        float incident=closing;
+        bool wasAsleep = inputs.sleep_skip != 0u && tick > 0 && previous_asleep_load(a) != 0u
+            && (inverse_mass_load(b) == 0. || previous_asleep_load(b) != 0u);
+        bool initialContact=(tick==0 && local_left_load(a)==tickDuration && local_sweeps_load(root)==0) || wasAsleep;
+        if (initialContact) {
+            // At the authored pose, support against the first gravity kick
+            // is already touching. Only incoming motion can begin an impact.
+            float3 va=previous_velocity_load(a)+cross(previous_angular_velocity_load(a),pa-pairCentre(pose,a));
+            float3 vb=inverse_mass_load(b)==0. ? pointVelocity(pose,b,pb) :
+                previous_velocity_load(b)+cross(previous_angular_velocity_load(b),pb-pairCentre(pose,b));
+            incident=-dot(n,vb-va);
+        }
+        if (closing>0. && incident>0. && latched==0) impact_onset_store(pair,1);
+        if (initialContact && incident<=0.) impact_latch_store(pair,1);
+        // Continuous restitution ramp from zero at restitutionThreshold; remove
+        // the symplectic-Euler gravity phase shift across the sub-tick horizon
+        // so vertical bounces match authored bounciness without a cliff, dip,
+        // or super-elastic overshoot.
+        float bounce = 0.;
+        if (restitution > 0. && closing > restitutionThreshold) {
+            float ramp = saturate((closing - restitutionThreshold) / max(restitutionThreshold, 1e-6));
+            float phaseShift = gn * (horizon - 0.5 * inputs.interval);
+            float vApproach = max(0., closing - phaseShift);
+            bounce = max(0., restitution * vApproach * ramp - phaseShift);
+        }
         float correction = min(inputs.max_correction_speed, depth * inputs.correction_fraction / inputs.interval);
         // CCD can stop just outside the geometric surface. At impact
         // speed retain restitution inside that contact shell as well.
-        float target = penetration < 0 ? penetration / inputs.interval : correction;
-        if (bounce > 0.) target = max(bounce,target);
-        target_speed_store(slot, refine ? min(0.,target) : target);
+        float target = penetration < 0. ? penetration / inputs.interval : correction;
+        if (bounce > 0.) target = max(bounce, target);
+        float physical = penetration < 0. ? penetration / inputs.interval : 0.;
+        if (bounce > 0.) physical = max(physical, bounce);
+        float2 speeds = float2(physical, target);
+        if (refine) speeds = min(float2(0.), speeds);
+        impact_impulse_store(slot, float4(0.));
+        target_speed_store(slot, speeds);
         // A prescribed body has infinite mass: its row always demands its full
         // surface speed (docs/design/sim-rigid.md#sweep-budget-exhaustion). Where it has overrun an
         // established contact, the stored impulse belongs to a push that
@@ -277,5 +338,5 @@ void compute(ComputeContext ctx, Inputs inputs) {
         initial_overlap_store(0, overlaps);
     }
     for (uint pair = ctx.id.x; pair < count; pair += inputs.pair_lanes)
-        processPair(ctx.dt, pair, inputs);
+        processPair(ctx.dt, ctx.frame, pair, inputs);
 }

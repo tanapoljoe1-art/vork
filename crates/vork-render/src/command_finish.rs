@@ -1,11 +1,19 @@
 //! Reuse the bounded command-validation workers across exposures.
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, Ordering}, mpsc};
+use std::time::Instant;
 
-pub(crate) struct PathInterval {
-    pub(crate) query: Option<(wgpu::QuerySet, u32)>,
-    pub(crate) rays: u32,
-    pub(crate) launch: u32,
+struct MetalInFlight {
+    submission: wgpu::SubmissionIndex,
+    est_ms: f64,
+    submitted_at: Instant,
+    done: Arc<AtomicBool>,
 }
+
+/// Maximum in-flight GPU work submissions while a cancellable still is active.
+/// Keeping 2 submissions in flight saturates the GPU queue without bubbles
+/// while bounding mid-sample `supersedes` cancellation latency to ~1-2 chunks.
+const CANCEL_IN_FLIGHT_LIMIT: usize = 2;
 
 /// Ordered recording segments. Streaming plans publish each completed segment
 /// immediately; deferred plans retain it, unfinished, until their packed upload
@@ -15,42 +23,306 @@ pub(crate) struct PathInterval {
 /// native buffer count grows with resolution, bands, samples or work blocks.
 #[derive(Default)]
 pub(crate) struct Segments {
-    state: Arc<Mutex<State>>,
+    owner: StreamingOwner,
     estimated_ms: f64,
     /// A step's whole-span charge, replaced by its own pieces if it charges them.
     provisional_ms: f64,
-    path_measurements: Option<crate::raster_budget::Measurements>,
-    path_end: Option<(wgpu::QuerySet, u32)>,
-    /// Includes work for which the optional query page was refused.
-    path_intervals: Vec<PathInterval>,
-    path_launch: u32,
-    /// Resolved span pairs of finished samples whose steps had no measured
-    /// cost: their buffer and (offset, span) slots, read by the next live-queue
-    /// readback. The spans timed so far in this frame.
-    span_source: Option<wgpu::Buffer>,
-    pending_spans: Vec<(u64, usize)>,
-    live_spans: Vec<(usize, f64)>,
     pub(crate) raster_feedback: Option<crate::raster_budget::Feedback>,
 }
+
+#[derive(Clone)]
+struct StreamContext {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    errors: crate::gpu_memory::Errors,
+    backend: wgpu::Backend,
+}
+
+impl StreamContext {
+    fn from_renderer(r: &crate::Renderer) -> Self {
+        Self {
+            device: r.device.clone(),
+            queue: r.queue.clone(),
+            errors: r.errors.clone(),
+            backend: r.adapter_info.backend,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     encoders: Vec<(wgpu::CommandEncoder, bool)>,
     stream: bool,
     segmented: bool,
     finish_ms: f64,
+    metal_in_flight: VecDeque<MetalInFlight>,
+    metal_in_flight_est_ms: f64,
+    stop: Option<Arc<dyn crate::shot::StopSignal>>,
+    stop_aborted: bool,
+    stop_in_flight: VecDeque<wgpu::SubmissionIndex>,
+    #[cfg(test)]
+    max_stop_in_flight: usize,
+    last_submission: Option<wgpu::SubmissionIndex>,
+    on_submit: Option<Box<dyn FnOnce() + Send>>,
 }
+
 impl State {
-    fn complete(&mut self, queue: &wgpu::Queue, encoder: wgpu::CommandEncoder, submit_after: bool, loss: &crate::failure::SessionLoss) {
-        if loss.is_lost() { return; }
-        self.segmented = true;
-        if self.stream {
-            let (_, finish_ms) = Segments::finish_encoder(queue, encoder);
-            self.finish_ms += finish_ms;
-        } else { self.encoders.push((encoder, submit_after)); }
+    fn clear_metal_in_flight(&mut self) {
+        self.metal_in_flight.clear();
+        self.metal_in_flight_est_ms = 0.;
+    }
+
+    fn retire_metal_done(&mut self) {
+        while self.metal_in_flight.front().is_some_and(|item| item.done.load(Ordering::Acquire)) {
+            let item = self.metal_in_flight.pop_front().unwrap();
+            self.metal_in_flight_est_ms = (self.metal_in_flight_est_ms - item.est_ms).max(0.);
+        }
+    }
+
+    fn track_metal_submission(&mut self, ctx: &StreamContext, submission: wgpu::SubmissionIndex, est_ms: f64) {
+        if ctx.backend != wgpu::Backend::Metal || !self.stream {
+            return;
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&done);
+        ctx.queue.on_submitted_work_done(move || {
+            signal.store(true, Ordering::Release);
+        });
+        self.metal_in_flight_est_ms += est_ms.max(0.);
+        self.metal_in_flight.push_back(MetalInFlight {
+            submission,
+            est_ms: est_ms.max(0.),
+            submitted_at: Instant::now(),
+            done,
+        });
     }
 }
+
+/// Single submission owner shared across explicit cuts, automatic `bound_passes`
+/// cuts, and final-sample submission. Every streaming submission flows through
+/// this owner so cancellation pacing, `CANCEL_IN_FLIGHT_LIMIT`, Metal pacing,
+/// and `last_submission` stay consistent across every cut path.
+#[derive(Clone, Default)]
+struct StreamingOwner(Arc<Mutex<State>>);
+
+impl StreamingOwner {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.0.lock().expect("recording segments poisoned")
+    }
+
+    fn has_stop(&self) -> bool {
+        self.lock().stop.is_some()
+    }
+
+    fn stop_aborted(&self) -> bool {
+        self.lock().stop_aborted
+    }
+
+    /// Check cancellation without waiting on `stop_in_flight` (used for deferred
+    /// admission boundaries where no queue submission occurs yet).
+    fn check_stop_requested(&self) -> bool {
+        let stop = {
+            let state = self.lock();
+            if state.stop_aborted {
+                return false;
+            }
+            match state.stop.clone() {
+                Some(stop) => stop,
+                None => return true,
+            }
+        };
+        if stop.requested() {
+            self.lock().stop_aborted = true;
+            return false;
+        }
+        true
+    }
+
+    /// Pace GPU submissions under a cancellable stop signal so at most
+    /// `CANCEL_IN_FLIGHT_LIMIT` bounded chunks sit on the GPU queue at once.
+    /// Returns `false` if `stop` was requested before queueing the next chunk.
+    fn pace_stop_flight(&self, ctx: &StreamContext) -> bool {
+        loop {
+            let stop = {
+                let state = self.lock();
+                if state.stop_aborted {
+                    return false;
+                }
+                match state.stop.clone() {
+                    Some(stop) => stop,
+                    None => return true,
+                }
+            };
+            if stop.requested() {
+                self.lock().stop_aborted = true;
+                return false;
+            }
+            let oldest = {
+                let mut state = self.lock();
+                if state.stop_aborted {
+                    return false;
+                }
+                if state.stop_in_flight.len() < CANCEL_IN_FLIGHT_LIMIT {
+                    return true;
+                }
+                if ctx.errors.health().session.is_lost() {
+                    state.stop_in_flight.clear();
+                    return true;
+                }
+                match state.stop_in_flight.pop_front() {
+                    Some(oldest) => oldest,
+                    None => return true,
+                }
+            };
+            match crate::gpu_memory::wait_or_stop(&ctx.device, &ctx.queue, &ctx.errors, &oldest, &*stop) {
+                Ok(true) => {}
+                Ok(false) => {
+                    let mut state = self.lock();
+                    state.stop_in_flight.push_front(oldest);
+                    state.stop_aborted = true;
+                    return false;
+                }
+                Err(_) => {
+                    self.lock().stop_in_flight.clear();
+                    break;
+                }
+            }
+        }
+        self.check_stop_requested()
+    }
+
+    /// Prevent Metal streaming submissions across passes, tiles, or samples from
+    /// piling up in the AGX queue and stretching later command buffers past the
+    /// interactivity watchdog. Zero-cost on fast scenes where submissions finish
+    /// well below the budget window.
+    fn pace_metal_flight(&self, ctx: &StreamContext, next_est_ms: f64) {
+        if ctx.backend != wgpu::Backend::Metal {
+            return;
+        }
+        let over_limit = |q: &VecDeque<MetalInFlight>, est: f64| {
+            q.front().is_some_and(|oldest| {
+                est + next_est_ms > crate::raster_budget::TARGET_MS * 1.5
+                    || oldest.submitted_at.elapsed().as_secs_f64() * 1000. >= crate::raster_budget::TARGET_MS
+            })
+        };
+        let needs_poll = {
+            let mut state = self.lock();
+            if !state.stream || state.metal_in_flight.is_empty() {
+                return;
+            }
+            state.retire_metal_done();
+            over_limit(&state.metal_in_flight, state.metal_in_flight_est_ms)
+        };
+        if !needs_poll {
+            return;
+        }
+        let _ = ctx.device.poll(wgpu::PollType::Poll);
+        loop {
+            let (oldest, stop) = {
+                let mut state = self.lock();
+                state.retire_metal_done();
+                if !over_limit(&state.metal_in_flight, state.metal_in_flight_est_ms) {
+                    break;
+                }
+                if ctx.errors.health().session.is_lost() {
+                    state.clear_metal_in_flight();
+                    break;
+                }
+                let Some(oldest) = state.metal_in_flight.pop_front() else {
+                    break;
+                };
+                state.metal_in_flight_est_ms = (state.metal_in_flight_est_ms - oldest.est_ms).max(0.);
+                (oldest, state.stop.clone())
+            };
+            if let Some(stop) = stop {
+                match crate::gpu_memory::wait_or_stop(&ctx.device, &ctx.queue, &ctx.errors, &oldest.submission, &*stop) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.lock().stop_aborted = true;
+                        break;
+                    }
+                    Err(_) => {
+                        self.lock().clear_metal_in_flight();
+                        break;
+                    }
+                }
+            } else {
+                let _ = crate::gpu_memory::wait(&ctx.device, &ctx.queue, &ctx.errors, Some(oldest.submission));
+            }
+        }
+    }
+
+    fn submit_now(
+        &self,
+        ctx: &StreamContext,
+        encoder: wgpu::CommandEncoder,
+        est_ms: f64,
+        next_est_ms: f64,
+        track_metal: bool,
+        pace_metal: bool,
+    ) -> Option<wgpu::SubmissionIndex> {
+        if ctx.errors.health().session.is_lost() {
+            return None;
+        }
+        if !self.pace_stop_flight(ctx) {
+            return None;
+        }
+        let (submission, on_submit) = {
+            let mut state = self.lock();
+            if state.stop_aborted || ctx.errors.health().session.is_lost() {
+                return None;
+            }
+            let (submission, finish_ms) = Segments::finish_encoder(&ctx.queue, encoder);
+            state.finish_ms += finish_ms;
+            state.last_submission = Some(submission.clone());
+            if state.stop.is_some() {
+                state.stop_in_flight.push_back(submission.clone());
+                #[cfg(test)]
+                {
+                    state.max_stop_in_flight = state.max_stop_in_flight.max(state.stop_in_flight.len());
+                }
+            }
+            if track_metal {
+                state.track_metal_submission(ctx, submission.clone(), est_ms);
+            }
+            (submission, state.on_submit.take())
+        };
+        if let Some(on_submit) = on_submit {
+            on_submit();
+        }
+        if pace_metal {
+            self.pace_metal_flight(ctx, next_est_ms);
+        }
+        Some(submission)
+    }
+
+    fn complete(
+        &self,
+        ctx: &StreamContext,
+        encoder: wgpu::CommandEncoder,
+        submit_after: bool,
+        est_ms: f64,
+        next_est_ms: f64,
+        track_metal: bool,
+        pace_metal: bool,
+    ) -> Option<wgpu::SubmissionIndex> {
+        if ctx.errors.health().session.is_lost() {
+            return None;
+        }
+        {
+            let mut state = self.lock();
+            state.segmented = true;
+            if !state.stream {
+                state.encoders.push((encoder, submit_after));
+                return None;
+            }
+        }
+        self.submit_now(ctx, encoder, est_ms, next_est_ms, track_metal, pace_metal)
+    }
+}
+
 impl Segments {
-    fn state(&self) -> MutexGuard<'_, State> { self.state.lock().expect("recording segments poisoned") }
+    fn state(&self) -> MutexGuard<'_, State> { self.owner.lock() }
     pub(crate) fn streaming(&self) -> bool { self.state().stream }
     /// Begin a sample's recording. Its work joins the estimate of the queue
     /// submission still open from earlier samples of the same frame.
@@ -65,30 +337,46 @@ impl Segments {
     /// Its spans are measured afresh.
     pub(crate) fn begin_frame(&mut self) {
         self.submitted();
-        self.pending_spans.clear();
-        self.live_spans.clear();
+        let mut state = self.state();
+        state.clear_metal_in_flight();
+        state.stop_aborted = false;
+        state.stop_in_flight.clear();
+        #[cfg(test)]
+        {
+            state.max_stop_in_flight = 0;
+        }
+        state.last_submission = None;
+        state.on_submit = None;
     }
-    /// Time a finished sample's resolved span pairs at the next live-queue
-    /// readback, which the host waits on anyway.
-    pub(crate) fn time_spans_later(&mut self, resolved: &wgpu::Buffer, spans: impl IntoIterator<Item = (u64, usize)>) {
-        self.span_source = Some(resolved.clone());
-        self.pending_spans.extend(spans);
+
+    pub(crate) fn set_on_submit(&mut self, hook: Option<Box<dyn FnOnce() + Send>>) {
+        self.state().on_submit = hook;
     }
-    /// Up to `count` pending span slots and the buffer they are resolved in.
-    pub(crate) fn take_pending_spans(&mut self, count: usize) -> Option<(wgpu::Buffer, Vec<(u64, usize)>)> {
-        if self.pending_spans.is_empty() { return None; }
-        let taken = self.pending_spans.drain(..count.min(self.pending_spans.len())).collect();
-        Some((self.span_source.clone()?, taken))
+
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<dyn crate::shot::StopSignal>>) {
+        self.state().stop = stop;
     }
-    pub(crate) fn record_live_span(&mut self, span: usize, ms: f64) {
-        match self.live_spans.iter_mut().find(|(index, _)| *index == span) {
-            Some((_, cost)) => *cost = cost.max(ms),
-            None => self.live_spans.push((span, ms)),
+
+    pub(crate) fn stop_aborted(&self) -> bool {
+        self.owner.stop_aborted()
+    }
+
+    pub(crate) fn effective_budget_rate(&self, budget: &crate::raster_budget::Budget) -> Option<f64> {
+        match &self.raster_feedback {
+            Some(feedback) => feedback.effective_rate(budget),
+            None => budget.measured().then(|| budget.unit_ms(0.)),
         }
     }
-    /// The worst cost of a span timed live in this frame.
-    pub(crate) fn live_span_ms(&self, span: usize) -> Option<f64> {
-        self.live_spans.iter().find(|(index, _)| *index == span).map(|(_, ms)| *ms)
+
+    pub(crate) fn is_budget_observed_empty(&self, budget: &crate::raster_budget::Budget) -> bool {
+        match &self.raster_feedback {
+            Some(feedback) => feedback.is_observed_empty(budget),
+            None => !budget.measured() && budget.observed_empty(),
+        }
+    }
+
+    pub(crate) fn clear_metal_in_flight(&mut self) {
+        self.state().clear_metal_in_flight();
     }
     /// An actual queue submission closed the estimate.
     fn submitted(&mut self) { self.estimated_ms = 0.; self.provisional_ms = 0.; }
@@ -105,77 +393,84 @@ impl Segments {
     /// actual submission first only when the piece would exceed the budget,
     /// so work far below budget coalesces across passes, tiles and samples.
     pub(crate) fn admit(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, ms: f64) {
+        self.admit_labeled(r, encoder, ms, None);
+    }
+    pub(crate) fn admit_labeled(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, ms: f64, label: Option<&str>) {
         self.estimated_ms -= std::mem::take(&mut self.provisional_ms);
-        if self.estimated_ms > 0. && self.estimated_ms + ms > crate::raster_budget::TARGET_MS {
-            self.work_boundary(r, encoder);
+        let limit_ms = if self.owner.has_stop() {
+            crate::raster_budget::DISPATCH_TARGET_MS
+        } else {
+            crate::raster_budget::TARGET_MS
+        };
+        if self.estimated_ms > 0. && self.estimated_ms + ms > limit_ms {
+            if !self.streaming() {
+                if !self.owner.check_stop_requested() {
+                    return;
+                }
+            } else if self.owner.stop_aborted() {
+                return;
+            }
+            let finished_ms = ms;
+            self.work_boundary_labeled(r, encoder, label, finished_ms);
         }
         self.estimated_ms += ms;
     }
-
-    pub(crate) fn end_path_tile(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder) {
-        if let Some((queries, index)) = self.path_end.take() {
-            crate::timing::boundary(r, encoder, &queries, index);
-        }
-    }
-    /// Begin a path launch, charged at the cost per ray known so far.
-    pub(crate) fn begin_path_tile(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder,
-                                  budget: &crate::raster_budget::Budget, ray_ms: f64, rays: u32) {
-        if self.path_end.is_some() {
-            self.end_path_tile(r, encoder);
-        }
-        self.path_launch = self.path_launch.wrapping_add(1);
-        self.admit(r, encoder, ray_ms * f64::from(rays));
-        self.time_path_interval(r, encoder, budget, rays);
-    }
-    pub(crate) fn time_path_interval(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, budget: &crate::raster_budget::Budget, rays: u32) {
-        let measurements = self.path_measurements.get_or_insert_with(|| crate::raster_budget::Measurements::new("staged path tile"));
-        let query = measurements.writes(r, budget, rays).map(|writes| {
-            let begin = writes.beginning_of_pass_write_index.unwrap();
-            crate::timing::boundary(r, encoder, writes.query_set, begin);
-            self.path_end = Some((writes.query_set.clone(), writes.end_of_pass_write_index.unwrap()));
-            (writes.query_set.clone(), begin)
-        });
-        self.path_intervals.push(PathInterval { query, rays, launch: self.path_launch });
-    }
-    pub(crate) fn take_path_intervals(&mut self) -> Vec<PathInterval> {
-        std::mem::take(&mut self.path_intervals)
-    }
-    pub(crate) fn has_path_intervals(&self) -> bool { !self.path_intervals.is_empty() }
 
     /// An empty recording owned by these segments.
     pub(crate) fn encoder(&self, r: &crate::Renderer, label: Option<&str>) -> wgpu::CommandEncoder {
         let mut encoder = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label });
         if let Some(passes) = segment_passes(r) {
-            let loss = r.errors.health().session.clone();
-            let (state, device, queue) = (Arc::clone(&self.state), r.device.clone(), r.queue.clone());
+            let owner = self.owner.clone();
+            let ctx = StreamContext::from_renderer(r);
             encoder.bound_passes(passes, Arc::new(move |encoder: &mut wgpu::CommandEncoder| {
                 // The replacement inherits the bound from the recording encoder.
-                let finished = std::mem::replace(encoder, device.create_command_encoder(&Default::default()));
-                state.lock().expect("recording segments poisoned").complete(&queue, finished, false, &loss);
+                let finished = std::mem::replace(encoder, ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bound_passes segment") }));
+                owner.complete(&ctx, finished, false, 0., 0., true, true);
             }));
         }
         encoder
     }
-    fn complete(&mut self, r: &crate::Renderer, encoder: wgpu::CommandEncoder) {
-        self.state().complete(&r.queue, encoder, false, &r.errors.health().session);
+    fn complete(&mut self, r: &crate::Renderer, encoder: wgpu::CommandEncoder) -> Option<wgpu::SubmissionIndex> {
+        let ctx = StreamContext::from_renderer(r);
+        self.owner.complete(&ctx, encoder, false, 0., 0., true, true)
     }
     /// Retire a complete recording chunk through the existing submission owner.
     /// Unlike a Vulkan native boundary, this also releases encoder host state.
     pub(crate) fn cut(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder) {
-        let finished = std::mem::replace(encoder, self.encoder(r, None));
-        self.complete(r, finished);
+        self.cut_labeled(r, encoder, None);
+    }
+    pub(crate) fn cut_labeled(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, label: Option<&str>) -> Option<wgpu::SubmissionIndex> {
+        let finished = std::mem::replace(encoder, self.encoder(r, label));
+        self.complete(r, finished)
     }
     /// Keep a measured work budget at an actual queue-submit boundary, even
     /// when the packed frame upload defers and batches command validation.
-    pub(crate) fn work_boundary(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder) {
-        let finished = std::mem::replace(encoder, self.encoder(r, None));
-        self.state().complete(&r.queue, finished, true, &r.errors.health().session);
+    fn work_boundary_labeled(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, label: Option<&str>, next_est_ms: f64) -> Option<wgpu::SubmissionIndex> {
+        let submitted_ms = self.estimated_ms;
+        let finished = std::mem::replace(encoder, self.encoder(r, label));
+        let ctx = StreamContext::from_renderer(r);
+        let submission = self.owner.complete(&ctx, finished, true, submitted_ms, next_est_ms, true, true);
         self.submitted();
+        submission
+    }
+    /// Variant used by `LivePacer`, which manages its own tighter in-flight window.
+    pub(crate) fn work_boundary_labeled_paced(&mut self, r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, label: Option<&str>) -> Option<wgpu::SubmissionIndex> {
+        let finished = std::mem::replace(encoder, self.encoder(r, label));
+        let ctx = StreamContext::from_renderer(r);
+        let submission = self.owner.complete(&ctx, finished, true, 0., 0., false, false);
+        self.submitted();
+        submission
     }
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool { self.state().encoders.is_empty() }
     #[cfg(test)]
     pub(crate) fn segmented(&self) -> bool { self.state().segmented }
+    #[cfg(test)]
+    fn stop_in_flight_len(&self) -> usize { self.state().stop_in_flight.len() }
+    #[cfg(test)]
+    fn max_stop_in_flight(&self) -> usize { self.state().max_stop_in_flight }
+    #[cfg(test)]
+    fn last_submission(&self) -> Option<wgpu::SubmissionIndex> { self.state().last_submission.clone() }
     pub(crate) fn push(&mut self, encoder: wgpu::CommandEncoder) { self.state().encoders.push((encoder, false)); }
     /// Close a sample with the caller's existing measured/validation boundaries.
     pub(crate) fn finish_sample(
@@ -183,26 +478,49 @@ impl Segments {
         batch: Option<&mut Batch<'_>>, submission_end: bool, retain: bool,
     ) -> (Option<wgpu::CommandEncoder>, Option<wgpu::SubmissionIndex>, f64) {
         let mut encoder = encoder;
-        self.end_path_tile(r, &mut encoder);
-        self.path_intervals.clear();
-        if let Some(measurements) = self.path_measurements.take() {
-            measurements.finish(r, &mut encoder, self);
-        }
-        // A sample group end only marks the native recording: admission
-        // already cuts actual submissions where the estimate needs one.
-        if batch.is_some() && submission_end { encoder.submission_boundary(); }
-        let mut state = self.state();
-        state.encoders.push((encoder, false));
         if let Some(batch) = batch {
+            // A sample group end only marks the native recording: admission
+            // already cuts actual submissions where the estimate needs one.
+            if submission_end { encoder.submission_boundary(); }
+            let mut state = self.state();
+            state.encoders.push((encoder, false));
             if !state.segmented && retain { return (state.encoders.pop().map(|(encoder, _)| encoder), None, 0.); }
             for (encoder, submit_after) in state.encoders.drain(..) { batch.push_segment(encoder, submit_after); }
             (None, None, 0.)
         } else {
-            let (submission, finish_ms) = Self::submit_encoders(r, state.encoders.drain(..).map(|(encoder, _)| encoder));
-            let finish_ms = finish_ms + state.finish_ms;
-            drop(state);
+            if self.owner.stop_aborted() {
+                let (last, finish_ms) = {
+                    let mut state = self.state();
+                    state.encoders.clear();
+                    (state.last_submission.clone(), state.finish_ms)
+                };
+                self.submitted();
+                return (None, last, finish_ms);
+            }
+            let submitted_ms = self.estimated_ms;
+            let ctx = StreamContext::from_renderer(r);
+            let mut queued: Vec<wgpu::CommandEncoder> = self.state().encoders.drain(..).map(|(encoder, _)| encoder).collect();
+            queued.push(encoder);
+            let total = queued.len();
+            let mut last_submitted = None;
+            for (idx, enc) in queued.into_iter().enumerate() {
+                let is_last = idx + 1 == total;
+                let est_ms = if is_last { submitted_ms } else { 0. };
+                if let Some(sub) = self.owner.submit_now(&ctx, enc, est_ms, 0., true, is_last) {
+                    last_submitted = Some(sub);
+                } else if self.owner.stop_aborted() || ctx.errors.health().session.is_lost() {
+                    break;
+                }
+            }
             self.submitted();
-            (None, submission, finish_ms)
+            let state = self.state();
+            let finish_ms = state.finish_ms;
+            let fence = if state.stop_aborted {
+                state.last_submission.clone()
+            } else {
+                last_submitted
+            };
+            (None, fence, finish_ms)
         }
     }
 
@@ -213,21 +531,45 @@ impl Segments {
     {
         let pending = std::mem::replace(encoder, self.encoder(r, Some(label)));
         self.submitted();
-        let mut state = self.state();
-        Self::submit_encoders(r, state.encoders.drain(..).map(|(encoder, _)| encoder).chain(std::iter::once(pending)))
+        let queued: Vec<wgpu::CommandEncoder> = {
+            let mut state = self.state();
+            state.stop_in_flight.clear();
+            state.encoders.drain(..).map(|(encoder, _)| encoder).collect()
+        };
+        let (submission, elapsed) = Self::submit_encoders(r, queued.into_iter().chain(std::iter::once(pending)));
+        let on_submit = {
+            let mut state = self.state();
+            if let Some(sub) = &submission {
+                state.last_submission = Some(sub.clone());
+            }
+            state.on_submit.take()
+        };
+        if let Some(on_submit) = on_submit {
+            on_submit();
+        }
+        (submission, elapsed)
     }
 
+    #[cfg(test)]
     pub(crate) fn publish(
-        r: &crate::Renderer, mut batch: Batch<'_>, upload: &wgpu::Buffer,
+        r: &crate::Renderer, batch: Batch<'_>, upload: &wgpu::Buffer,
         bytes: &[u8], stream_ready: bool,
     ) -> anyhow::Result<(wgpu::SubmissionIndex, f64)> {
+        let (submission, ms, _) = Self::publish_cancellable(r, batch, upload, bytes, stream_ready, None)?;
+        Ok((submission.expect("nonempty sample batch"), ms))
+    }
+
+    pub(crate) fn publish_cancellable(
+        r: &crate::Renderer, mut batch: Batch<'_>, upload: &wgpu::Buffer,
+        bytes: &[u8], stream_ready: bool, stop: Option<&dyn crate::shot::StopSignal>,
+    ) -> anyhow::Result<(Option<wgpu::SubmissionIndex>, f64, bool)> {
         profile_span!(_profile, "validate_publish_inclusive");
         r.errors.check()?;
         if !bytes.is_empty() { r.uploads.write_buffer(upload, 0, bytes); }
         let start = std::time::Instant::now();
         batch.uploads_published();
-        let submission = batch.submit(r, stream_ready)?;
-        Ok((submission, start.elapsed().as_secs_f64() * 1000.))
+        let (submission, aborted) = batch.submit_cancellable(r, stream_ready, stop)?;
+        Ok((submission, start.elapsed().as_secs_f64() * 1000., aborted))
     }
 
     /// Finish and submit synchronous cuts in recording order.
@@ -285,10 +627,13 @@ impl Segments {
 /// native pass/barrier buffers already during recording, so streaming groups
 /// must be submitted here, rather than retained until the entire sample ends.
 pub(crate) fn submission_boundary(r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, segments: &mut Segments) {
+    submission_boundary_labeled(r, encoder, segments, None);
+}
+pub(crate) fn submission_boundary_labeled(r: &crate::Renderer, encoder: &mut wgpu::CommandEncoder, segments: &mut Segments, label: Option<&str>) {
     segments.state().segmented = true;
     if r.adapter_info.backend == wgpu::Backend::Vulkan { encoder.submission_boundary(); }
     else {
-        segments.cut(r, encoder);
+        segments.cut_labeled(r, encoder, label);
     }
 }
 
@@ -385,9 +730,15 @@ pub(crate) struct CommandFinish {
 
 impl CommandFinish {
     pub(crate) fn new() -> Self {
-        let count = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(crate::constants::COMMAND_FINISH_THREADS);
+        // Metal encodes GPU-local timestamp event serials in finish order, so
+        // keep validation ordered on one worker thread on macOS.
+        let count = if cfg!(target_os = "macos") {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(crate::constants::COMMAND_FINISH_THREADS)
+        };
         let mut completed = Vec::with_capacity(count);
         let mut senders = Vec::with_capacity(count);
         let mut threads = Vec::with_capacity(count);
@@ -459,15 +810,47 @@ impl Batch<'_> {
     fn uploads_published(&mut self) { self.ownership.publish(); }
 
     /// Submit ready validation prefixes in order.
-    /// Validation may overlap later recording; submission never waits for the GPU.
-    fn submit(mut self, r: &crate::Renderer, stream_ready: bool) -> anyhow::Result<wgpu::SubmissionIndex> {
+    /// Validation may overlap later recording; submission never waits for the GPU
+    /// unless a cancellable `stop` signal paces in-flight submissions.
+    #[cfg(test)]
+    fn submit(self, r: &crate::Renderer, stream_ready: bool) -> anyhow::Result<wgpu::SubmissionIndex> {
+        let (submission, _) = self.submit_cancellable(r, stream_ready, None)?;
+        Ok(submission.expect("nonempty sample batch"))
+    }
+
+    fn submit_cancellable(
+        mut self,
+        r: &crate::Renderer,
+        stream_ready: bool,
+        stop: Option<&dyn crate::shot::StopSignal>,
+    ) -> anyhow::Result<(Option<wgpu::SubmissionIndex>, bool)> {
         let mut last = None;
         let mut commands = Vec::new();
+        let mut in_flight: VecDeque<wgpu::SubmissionIndex> = VecDeque::new();
+        let pace = |in_flight: &mut VecDeque<wgpu::SubmissionIndex>| -> anyhow::Result<bool> {
+            let Some(stop) = stop else { return Ok(true); };
+            if stop.requested() {
+                return Ok(false);
+            }
+            while in_flight.len() >= CANCEL_IN_FLIGHT_LIMIT {
+                let Some(oldest) = in_flight.pop_front() else { break };
+                if !r.wait_or_stop(&oldest, stop)? {
+                    return Ok(false);
+                }
+            }
+            Ok(!stop.requested())
+        };
         loop {
             while let Some(command) = self.next() {
                 commands.push(command.expect("command validation worker stopped"));
                 if self.at_submission_boundary() {
-                    last = Some(self.submit_commands(r, &mut commands)?);
+                    if !pace(&mut in_flight)? {
+                        commands.clear();
+                        return Ok((last, true));
+                    }
+                    let sub = self.submit_commands(r, &mut commands)?;
+                    if stop.is_some() { in_flight.push_back(sub.clone()); }
+                    last = Some(sub);
                     continue;
                 }
                 // Cold/ GPU-bound flights validate before submission. Interleaving
@@ -488,14 +871,28 @@ impl Batch<'_> {
                         Err(mpsc::TryRecvError::Disconnected) => panic!("command validation worker stopped"),
                     }
                 }
-                last = Some(self.submit_commands(r, &mut commands)?);
+                if !pace(&mut in_flight)? {
+                    commands.clear();
+                    return Ok((last, true));
+                }
+                let sub = self.submit_commands(r, &mut commands)?;
+                if stop.is_some() { in_flight.push_back(sub.clone()); }
+                last = Some(sub);
             }
             // A bounded window submits what it holds before validating more.
-            if !commands.is_empty() { last = Some(self.submit_commands(r, &mut commands)?); }
+            if !commands.is_empty() {
+                if !pace(&mut in_flight)? {
+                    commands.clear();
+                    return Ok((last, true));
+                }
+                let sub = self.submit_commands(r, &mut commands)?;
+                if stop.is_some() { in_flight.push_back(sub.clone()); }
+                last = Some(sub);
+            }
             // Submission refilled the window; finish once nothing remains.
             if self.received == self.sent { break; }
         }
-        Ok(last.expect("nonempty sample batch"))
+        Ok((last, false))
     }
     fn submit_commands(&mut self, r: &crate::Renderer, commands: &mut Vec<wgpu::CommandBuffer>) -> anyhow::Result<wgpu::SubmissionIndex> {
         r.errors.check()?;
@@ -542,6 +939,9 @@ impl Batch<'_> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
+        // Drop any unfinished encoders that were never dispatched to workers
+        // (e.g. when a cancellable submission stopped early).
+        self.queued.clear();
         // A preparation error can leave earlier groups validating. Collect their
         // results before another exposure leases the same completion channels.
         while self.next().is_some() {}
@@ -579,6 +979,156 @@ mod tests {
         let error = r.wait(None).expect_err("lost device must reject completion");
         assert_eq!(crate::failure::exit_code(&error), 4);
         assert!(format!("{error:#}").contains("GPU device lost"));
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires real Metal GPU; scripts/check-metal-contracts"]
+    fn metal_contract_timestamp_reuse_and_signal_retention() -> anyhow::Result<()> {
+        let r = crate::metal_contract_renderer()?;
+        let shader = r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("timestamp ordering contract"),
+            source: wgpu::ShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read_write> out: array<f32>;\n\
+                 @group(0) @binding(1) var<uniform> iters: u32;\n\
+                 @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {\n\
+                     var x = f32(id.x) * 0.001 + 0.1;\n\
+                     for (var i = 0u; i < iters; i = i + 1u) {\n\
+                         x = sin(x * 1.0001 + f32(i & 1023u) * 0.00013) + cos(x * 0.9999);\n\
+                     }\n\
+                     out[id.x] = x;\n\
+                 }"
+                .into(),
+            ),
+        });
+        let pipeline = r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("timestamp ordering contract"),
+            layout: None,
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        // Separate outputs so Metal has no automatic buffer hazard between the two passes.
+        let out_short = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 4096 * 4, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let out_long = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 4096 * 4, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let iters_short = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: &1_000u32.to_le_bytes(), usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let iters_long = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None, contents: &200_000u32.to_le_bytes(), usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg_short = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: out_short.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: iters_short.as_entire_binding() },
+            ],
+        });
+        let bg_long = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None, layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: out_long.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: iters_long.as_entire_binding() },
+            ],
+        });
+        let queries = r.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("timestamp reuse contract"), ty: wgpu::QueryType::Timestamp, count: 2,
+        });
+        let resolve = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 512, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+        });
+        let read = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None, size: 32, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        });
+        for iter in 0..8 {
+            let mut enc = r.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("timestamp reuse contract"),
+            });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("short pass"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &queries,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }),
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bg_short, &[]);
+                pass.dispatch_workgroups(64, 1, 1);
+            }
+            enc.resolve_query_set(&queries, 0..2, &resolve, 0);
+            enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("long pass"),
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                        query_set: &queries,
+                        beginning_of_pass_write_index: Some(0),
+                        end_of_pass_write_index: Some(1),
+                    }),
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bg_long, &[]);
+                pass.dispatch_workgroups(64, 1, 1);
+            }
+            enc.resolve_query_set(&queries, 0..2, &resolve, 256);
+            enc.copy_buffer_to_buffer(&resolve, 256, &read, 16, 16);
+            let submission = r.queue.submit([enc.finish()]);
+            let (tx, rx) = mpsc::channel();
+            read.map_async(wgpu::MapMode::Read, .., move |result| { tx.send(result).unwrap(); });
+            r.wait(Some(submission))?;
+            r.device.poll(wgpu::PollType::wait_indefinitely())?;
+            rx.recv()??;
+            let ticks: [u64; 4] = bytemuck::pod_read_unaligned(&read.get_mapped_range(..));
+            read.unmap();
+            assert!(ticks.iter().all(|&t| t != 0 && t != u64::MAX), "iter {iter}: unwritten ticks {ticks:?}");
+            assert!(ticks[1] >= ticks[0] && ticks[3] >= ticks[2] && ticks[2] >= ticks[1],
+                "iter {iter}: out-of-order reused timestamps {ticks:?}");
+            let d_short = ticks[1] - ticks[0];
+            let d_long = ticks[3] - ticks[2];
+            assert!(d_long > d_short.saturating_mul(2),
+                "iter {iter}: long pass ({d_long}) was not ordered distinctly from short pass ({d_short}): {ticks:?}");
+        }
+        // Submit GPU work followed by an empty Signal submission, then drop the
+        // device immediately while the signal is still in flight. Retained
+        // references must keep the signal event valid, and a successor renderer
+        // must immediately acquire and use the GPU.
+        let mut enc = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg_long, &[]);
+            pass.dispatch_workgroups(64, 1, 1);
+        }
+        r.queue.submit([enc.finish()]);
+        let _ = r.queue.submit([]);
+        drop(r);
+
+        let next = crate::metal_contract_renderer()?;
+        let check = next.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("next worker probe"), size: 4, mapped_at_creation: false,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        });
+        next.queue.write_buffer(&check, 0, &99u32.to_le_bytes());
+        let target = next.queue.submit([]);
+        let (tx, rx) = mpsc::channel();
+        check.map_async(wgpu::MapMode::Read, .., move |result| { tx.send(result).unwrap(); });
+        next.wait(Some(target))?;
+        next.device.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
+        assert_eq!(&*check.get_mapped_range(..), &99u32.to_le_bytes());
+        check.unmap();
         Ok(())
     }
 
@@ -998,6 +1548,281 @@ mod tests {
         // Even an empty native submission must signal its lifetime fence.
         renderer.wait(Some(renderer.queue.submit([])))?;
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn cancellable_batch_stops_submitting_remaining_segments_when_signaled() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct StopAfterChecks {
+            checks: AtomicUsize,
+            stop_at: usize,
+        }
+        impl crate::shot::StopSignal for StopAfterChecks {
+            fn requested(&self) -> bool {
+                self.checks.fetch_add(1, Ordering::AcqRel) + 1 >= self.stop_at
+            }
+            fn superseding(&self) -> bool { true }
+        }
+        let r = crate::test_renderer()?;
+        let source = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cancel source"), size: 16,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let finish = CommandFinish::new();
+        let mut batch = finish.batch(batch_window(&r));
+        for _ in 0..8 {
+            batch.push_segment(r.device.create_command_encoder(&Default::default()), true);
+        }
+        let stop = StopAfterChecks { checks: AtomicUsize::new(0), stop_at: 3 };
+        let before = submission_count();
+        let (last, _, aborted) = Segments::publish_cancellable(&r, batch, &source, &[], false, Some(&stop))?;
+        let submitted = submission_count() - before;
+        assert!(aborted, "batch must report aborted when stop fires mid-submission");
+        assert!(submitted < 8, "cancelled batch must stop queueing remaining segments (submitted {submitted}/8)");
+        if let Some(sub) = last {
+            r.wait(Some(sub))?;
+        }
+        r.errors.check()?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn cancellable_stream_pass_count_cuts_pace_in_flight_and_return_latest_fence() -> anyhow::Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct StopAtSubmissions {
+            baseline: usize,
+            stop_at_delta: usize,
+            checks: AtomicUsize,
+        }
+        impl crate::shot::StopSignal for StopAtSubmissions {
+            fn requested(&self) -> bool {
+                self.checks.fetch_add(1, Ordering::AcqRel);
+                submission_count() - self.baseline >= self.stop_at_delta
+            }
+            fn superseding(&self) -> bool { true }
+        }
+
+        let r = crate::test_renderer()?;
+        let Some(passes_per_segment) = segment_passes(&r) else {
+            return Ok(());
+        };
+        let expected: Vec<u32> = (1..=16u32).map(|v| v * 0x10203 + 7).collect();
+        let source = r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("stream cancel source"),
+            contents: bytemuck::cast_slice(&expected),
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
+        let output = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stream cancel output"),
+            size: (expected.len() * 4) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let read_output = |r: &crate::Renderer| -> anyhow::Result<Vec<u32>> {
+            let (tx, rx) = mpsc::channel();
+            output.map_async(wgpu::MapMode::Read, .., move |result| { let _ = tx.send(result); });
+            r.wait(None)?;
+            rx.recv()??;
+            let words: Vec<u32> = bytemuck::pod_collect_to_vec(&output.get_mapped_range(..));
+            output.unmap();
+            Ok(words)
+        };
+        let clear_output = |r: &crate::Renderer| -> anyhow::Result<()> {
+            let mut enc = r.device.create_command_encoder(&Default::default());
+            enc.clear_buffer(&output, 0, None);
+            r.wait(Some(Segments::submit(&r.queue, enc)))?;
+            Ok(())
+        };
+
+        let fill_and_cut = |encoder: &mut wgpu::CommandEncoder| {
+            while encoder.segment_passes().unwrap() < passes_per_segment {
+                drop(encoder.begin_compute_pass(&Default::default()));
+            }
+            // One more pass exceeds the per-segment limit and trips bound_passes.
+            drop(encoder.begin_compute_pass(&Default::default()));
+        };
+
+        // 1) Repeated automatic bound_passes cuts before any measured boundary,
+        //    plus final sample submission: GPU in-flight queue depth must stay
+        //    <= CANCEL_IN_FLIGHT_LIMIT at every submission.
+        clear_output(&r)?;
+        let baseline = submission_count();
+        let stop = Arc::new(StopAtSubmissions {
+            baseline,
+            stop_at_delta: usize::MAX,
+            checks: AtomicUsize::new(0),
+        });
+        let retired = Arc::new(AtomicUsize::new(0));
+        let mut segments = Segments::default();
+        segments.begin_frame();
+        segments.set_stop(Some(stop.clone()));
+        segments.begin(true);
+        let mut encoder = segments.encoder(&r, Some("pass-count stream"));
+        let cut_count = 5usize;
+        for seg in 0..=cut_count {
+            let prev_subs = submission_count();
+            if seg > 0 {
+                let in_flight_now = (prev_subs - baseline).saturating_sub(retired.load(Ordering::Acquire));
+                assert!(
+                    in_flight_now <= CANCEL_IN_FLIGHT_LIMIT,
+                    "live GPU in-flight count {in_flight_now} exceeded CANCEL_IN_FLIGHT_LIMIT ({CANCEL_IN_FLIGHT_LIMIT}) after cut {seg}"
+                );
+            }
+            encoder.copy_buffer_to_buffer(&source, (seg * 4) as u64, &output, (seg * 4) as u64, 4);
+            let done = Arc::clone(&retired);
+            encoder.on_submitted_work_done(move || { done.fetch_add(1, Ordering::Release); });
+            if seg < cut_count {
+                fill_and_cut(&mut encoder);
+            }
+        }
+        assert!(
+            stop.checks.load(Ordering::Acquire) >= cut_count,
+            "automatic bound_passes cuts must check cancellation pacing (got {} checks for {cut_count} cuts)",
+            stop.checks.load(Ordering::Acquire)
+        );
+        let checks_before_finish = stop.checks.load(Ordering::Acquire);
+        let (_, final_fence, _) = segments.finish_sample(&r, encoder, None, true, false);
+        assert!(
+            stop.checks.load(Ordering::Acquire) > checks_before_finish,
+            "finish_sample must also enforce cancellation pacing"
+        );
+        assert!(
+            segments.max_stop_in_flight() <= CANCEL_IN_FLIGHT_LIMIT,
+            "tracked stop_in_flight peaked at {}, exceeding CANCEL_IN_FLIGHT_LIMIT ({CANCEL_IN_FLIGHT_LIMIT})",
+            segments.max_stop_in_flight()
+        );
+        assert!(segments.stop_in_flight_len() <= CANCEL_IN_FLIGHT_LIMIT);
+        assert_eq!(submission_count() - baseline, cut_count + 1);
+        let final_fence = final_fence.expect("completed streaming sample must return final fence");
+        assert_eq!(
+            format!("{final_fence:?}"),
+            format!("{:?}", segments.last_submission().expect("last submission recorded"))
+        );
+        r.wait(Some(final_fence))?;
+        let words = read_output(&r)?;
+        assert_eq!(&words[..=cut_count], &expected[..=cut_count]);
+
+        // 2) Cancellation after automatic bound_passes cuts following an earlier
+        //    admit boundary must stop queueing further cuts and return the latest
+        //    bound_passes submission fence (not the older admit fence).
+        clear_output(&r)?;
+        let baseline = submission_count();
+        let stop = Arc::new(StopAtSubmissions {
+            baseline,
+            stop_at_delta: 3, // allow admit (#1) + cut 1 (#2) + cut 2 (#3), then abort cut 3
+            checks: AtomicUsize::new(0),
+        });
+        let mut segments = Segments::default();
+        segments.begin_frame();
+        segments.set_stop(Some(stop.clone()));
+        segments.begin(true);
+        let mut encoder = segments.encoder(&r, Some("admit then pass-count cancel"));
+        // Trigger one measured admit submission (#1).
+        encoder.copy_buffer_to_buffer(&source, 0, &output, 0, 4);
+        segments.admit(&r, &mut encoder, crate::raster_budget::DISPATCH_TARGET_MS);
+        segments.admit(&r, &mut encoder, crate::raster_budget::DISPATCH_TARGET_MS);
+        assert_eq!(submission_count() - baseline, 1);
+        let earlier_fence = format!("{:?}", segments.last_submission().expect("admit fence"));
+
+        // Now trigger 5 automatic pass-count cuts with NO admit calls.
+        for seg in 1..=5usize {
+            encoder.copy_buffer_to_buffer(&source, (seg * 4) as u64, &output, (seg * 4) as u64, 4);
+            fill_and_cut(&mut encoder);
+        }
+        encoder.copy_buffer_to_buffer(&source, 24, &output, 24, 4);
+        let subs_before_finish = submission_count() - baseline;
+        assert_eq!(subs_before_finish, 3, "cancellation during bound_passes must stop queueing further cuts");
+        assert!(segments.stop_aborted(), "cancelled bound_passes cut must mark stream aborted");
+        assert!(segments.max_stop_in_flight() <= CANCEL_IN_FLIGHT_LIMIT);
+        let latest_cut_fence = format!("{:?}", segments.last_submission().expect("latest cut fence"));
+        assert_ne!(latest_cut_fence, earlier_fence);
+        let (_, cancel_fence, _) = segments.finish_sample(&r, encoder, None, true, false);
+        assert_eq!(submission_count() - baseline, 3, "aborted finish_sample must not submit");
+        let cancel_fence = cancel_fence.expect("cancelled stream must return latest submitted fence");
+        assert_eq!(
+            format!("{cancel_fence:?}"),
+            latest_cut_fence,
+            "cancelled stream must return the latest bound_passes fence, not the stale earlier admit fence"
+        );
+        r.wait(Some(cancel_fence))?;
+        let words = read_output(&r)?;
+        assert_eq!(&words[..3], &expected[..3], "submitted cuts before abort must complete before returned fence");
+        assert_eq!(&words[3..7], &[0, 0, 0, 0], "aborted cuts and final encoder must never execute");
+
+        // 3) Cancellation firing right before finish_sample after bound_passes cuts
+        //    must not submit the final encoder and must return the last cut's fence.
+        clear_output(&r)?;
+        let baseline = submission_count();
+        let stop = Arc::new(StopAtSubmissions {
+            baseline,
+            stop_at_delta: 2, // allow cut 1 (#1) + cut 2 (#2), then abort at finish_sample
+            checks: AtomicUsize::new(0),
+        });
+        let mut segments = Segments::default();
+        segments.begin_frame();
+        segments.set_stop(Some(stop.clone()));
+        segments.begin(true);
+        let mut encoder = segments.encoder(&r, Some("cancel at final sample"));
+        for seg in 0..2usize {
+            encoder.copy_buffer_to_buffer(&source, (seg * 4) as u64, &output, (seg * 4) as u64, 4);
+            fill_and_cut(&mut encoder);
+        }
+        assert_eq!(submission_count() - baseline, 2);
+        let latest_cut_fence = format!("{:?}", segments.last_submission().expect("cut 2 fence"));
+        encoder.copy_buffer_to_buffer(&source, 8, &output, 8, 4);
+        let (_, cancel_fence, _) = segments.finish_sample(&r, encoder, None, true, false);
+        assert_eq!(submission_count() - baseline, 2, "final sample must abort instead of submitting after stop");
+        assert!(segments.stop_aborted());
+        assert!(segments.max_stop_in_flight() <= CANCEL_IN_FLIGHT_LIMIT);
+        let cancel_fence = cancel_fence.expect("final-sample abort must return last bound_passes cut fence");
+        assert_eq!(format!("{cancel_fence:?}"), latest_cut_fence);
+        r.wait(Some(cancel_fence))?;
+        let words = read_output(&r)?;
+        assert_eq!(&words[..2], &expected[..2]);
+        assert_eq!(words[2], 0, "aborted final encoder must not execute");
+
+        r.errors.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn segments_on_submit_fires_once_on_first_submission_and_clears_on_begin_frame() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let ctx = StreamContext {
+            device: device.clone(),
+            queue,
+            errors: crate::gpu_memory::Errors::install(&device, Default::default()),
+            backend: wgpu::Backend::Noop,
+        };
+        let mut segments = Segments::default();
+        segments.begin_frame();
+        segments.begin(true);
+
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f1 = Arc::clone(&fired);
+        segments.set_on_submit(Some(Box::new(move || {
+            f1.fetch_add(1, Ordering::AcqRel);
+        })));
+
+        let enc1 = device.create_command_encoder(&Default::default());
+        assert!(segments.owner.submit_now(&ctx, enc1, 0., 0., false, false).is_some());
+        assert_eq!(fired.load(Ordering::Acquire), 1, "first submission must fire on_submit hook");
+
+        let enc2 = device.create_command_encoder(&Default::default());
+        assert!(segments.owner.submit_now(&ctx, enc2, 0., 0., false, false).is_some());
+        assert_eq!(fired.load(Ordering::Acquire), 1, "on_submit hook must be one-shot");
+
+        let f2 = Arc::clone(&fired);
+        segments.set_on_submit(Some(Box::new(move || {
+            f2.fetch_add(1, Ordering::AcqRel);
+        })));
+        segments.begin_frame();
+        let enc3 = device.create_command_encoder(&Default::default());
+        assert!(segments.owner.submit_now(&ctx, enc3, 0., 0., false, false).is_some());
+        assert_eq!(fired.load(Ordering::Acquire), 1, "begin_frame must discard any unfired prior hook");
     }
 }
 

@@ -1,0 +1,3760 @@
+{
+  "geo": {
+    "builders": {
+      "bevel": {
+        "fields": [
+          "input",
+          "width",
+          "segments",
+          "angle"
+        ],
+        "reads_scene": true,
+        "schema": {
+          "$defs": {
+            "GeometryOperand": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "Translation, rotation and scale (glTF node TRS), flat on the node. Rotation is\nstored as a quaternion; an authored `{\"euler\": [x,y,z]}` converts losslessly.",
+                  "properties": {
+                    "geometry": {
+                      "type": "string"
+                    },
+                    "rotation": {
+                      "$ref": "#/$defs/Rotation",
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0
+                      ],
+                      "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
+                      "x-help-path": "node.rotation",
+                      "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
+                    },
+                    "scale": {
+                      "default": [
+                        1.0,
+                        1.0,
+                        1.0
+                      ],
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array",
+                      "x-help": "[x,y,z]; any zero world-scale component hides geometry, including children",
+                      "x-help-path": "node.scale",
+                      "x-source": "glTF 2.0"
+                    },
+                    "translation": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array",
+                      "x-help": "[x,y,z]; parent frame",
+                      "x-help-path": "node.translation",
+                      "x-source": "glTF 2.0"
+                    }
+                  },
+                  "required": [
+                    "geometry"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "Rotation": {
+              "anyOf": [
+                {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 4,
+                  "minItems": 4,
+                  "type": "array"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "euler": {
+                      "description": "Radians about X, then Y, then Z (fixed parent axes; Blender XYZ).",
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "euler"
+                  ],
+                  "type": "object"
+                }
+              ],
+              "description": "An authored rotation: a glTF quaternion or a tagged Euler triple."
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "angle": {
+              "default": 0.5235987755982989,
+              "format": "double",
+              "type": "number"
+            },
+            "input": {
+              "$ref": "#/$defs/GeometryOperand"
+            },
+            "segments": {
+              "default": 1,
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "width": {
+              "exclusiveMinimum": 0,
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "input",
+            "width"
+          ],
+          "title": "Bevel",
+          "type": "object"
+        }
+      },
+      "boolean": {
+        "fields": [
+          "operation",
+          "inputs"
+        ],
+        "reads_scene": true,
+        "schema": {
+          "$defs": {
+            "BooleanOperation": {
+              "enum": [
+                "union",
+                "difference",
+                "intersection"
+              ],
+              "type": "string"
+            },
+            "GeometryOperand": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "additionalProperties": false,
+                  "description": "Translation, rotation and scale (glTF node TRS), flat on the node. Rotation is\nstored as a quaternion; an authored `{\"euler\": [x,y,z]}` converts losslessly.",
+                  "properties": {
+                    "geometry": {
+                      "type": "string"
+                    },
+                    "rotation": {
+                      "$ref": "#/$defs/Rotation",
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0,
+                        1.0
+                      ],
+                      "x-help": "[x,y,z,w] quaternion | {euler:[x,y,z]} radians (Blender XYZ)",
+                      "x-help-path": "node.rotation",
+                      "x-source": "glTF 2.0 (quaternion); Blender XYZ Euler"
+                    },
+                    "scale": {
+                      "default": [
+                        1.0,
+                        1.0,
+                        1.0
+                      ],
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array",
+                      "x-help": "[x,y,z]; any zero world-scale component hides geometry, including children",
+                      "x-help-path": "node.scale",
+                      "x-source": "glTF 2.0"
+                    },
+                    "translation": {
+                      "default": [
+                        0.0,
+                        0.0,
+                        0.0
+                      ],
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array",
+                      "x-help": "[x,y,z]; parent frame",
+                      "x-help-path": "node.translation",
+                      "x-source": "glTF 2.0"
+                    }
+                  },
+                  "required": [
+                    "geometry"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "Rotation": {
+              "anyOf": [
+                {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 4,
+                  "minItems": 4,
+                  "type": "array"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "euler": {
+                      "description": "Radians about X, then Y, then Z (fixed parent axes; Blender XYZ).",
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "euler"
+                  ],
+                  "type": "object"
+                }
+              ],
+              "description": "An authored rotation: a glTF quaternion or a tagged Euler triple."
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "inputs": {
+              "items": {
+                "$ref": "#/$defs/GeometryOperand"
+              },
+              "minItems": 2,
+              "type": "array"
+            },
+            "operation": {
+              "$ref": "#/$defs/BooleanOperation"
+            }
+          },
+          "required": [
+            "operation",
+            "inputs"
+          ],
+          "title": "Boolean",
+          "type": "object"
+        }
+      },
+      "fracture": {
+        "fields": [
+          "input",
+          "sites",
+          "seed",
+          "materials",
+          "interior_material",
+          "noise"
+        ],
+        "reads_scene": true,
+        "schema": {
+          "$defs": {
+            "FractureNoise": {
+              "additionalProperties": false,
+              "description": "3D non-planar interior fracture topography settings.",
+              "properties": {
+                "amplitude": {
+                  "description": "Peak interior surface displacement amplitude in metres.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "detail": {
+                  "default": null,
+                  "description": "Target triangle edge length in metres on displaced interior cut faces.",
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "octaves": {
+                  "default": 4,
+                  "description": "Number of fractal noise octaves (1 to 6).",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "wavelength": {
+                  "default": 0.05,
+                  "description": "Primary spatial wavelength of the fracture relief in metres.",
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "amplitude"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "type": "string"
+            },
+            "interior_material": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "materials": {
+              "default": null,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "noise": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FractureNoise"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional 3D interior fracture surface relief. Omit for flat planar Voronoi cuts."
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sites": {
+              "items": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "name",
+            "input",
+            "sites"
+          ],
+          "title": "FractureOptions",
+          "type": "object"
+        }
+      },
+      "ocean": {
+        "fields": [
+          "size",
+          "resolution",
+          "wind_speed",
+          "wind_direction",
+          "choppiness",
+          "depth",
+          "seed",
+          "time_offset"
+        ],
+        "reads_scene": false,
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "choppiness": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "depth": {
+              "default": 200.0,
+              "format": "float",
+              "type": "number"
+            },
+            "name": {
+              "type": "string"
+            },
+            "resolution": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "size": {
+              "format": "float",
+              "type": "number"
+            },
+            "time_offset": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "wind_direction": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "wind_speed": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "name",
+            "size",
+            "resolution",
+            "wind_speed"
+          ],
+          "title": "OceanOptions",
+          "type": "object"
+        }
+      },
+      "scatter": {
+        "fields": [
+          "geometry",
+          "instance",
+          "density",
+          "volume_count",
+          "distance_min",
+          "seed",
+          "density_mask",
+          "rotation",
+          "scale",
+          "scale_mask"
+        ],
+        "reads_scene": true,
+        "schema": {
+          "$defs": {
+            "Buffer": {
+              "additionalProperties": false,
+              "properties": {
+                "count": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "x-help": "u32|null; file only",
+                  "x-help-path": "buffer.count",
+                  "x-source": "vork (explicit contract/technique choice)"
+                },
+                "data": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/InlineDataSchema"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "x-help": "number[]|number[][]; XOR file; one typed element per outer entry; vector/matrix entries contain 2/3/4/16 scalar components, not a flat scalar stream; mat4 column-major",
+                  "x-help-path": "buffer.data",
+                  "x-source": "vork (explicit contract/technique choice)"
+                },
+                "dims": {
+                  "description": "Dense typed array, x contiguous. Initially zero unless data or a binary file is supplied.\nField consumers interpret cell centres in local [-1,1]\u00b3.",
+                  "items": {
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "x-help": "[u32,u32,u32]|null; positive dense typed array dimensions; data or binary file optional; file count defaults to dims product and must match it; x contiguous; field cell centres span local [-1,1]\u00b3",
+                  "x-help-path": "buffer.dims",
+                  "x-source": "vork (explicit contract/technique choice)"
+                },
+                "file": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-help": "file-path; little-endian, or .vdb/.nvdb with grid; XOR data",
+                  "x-help-path": "buffer.file",
+                  "x-source": "vork (explicit contract/technique choice)"
+                },
+                "grid": {
+                  "description": "OpenVDB/NanoVDB field name; buffer.type describes voxel values.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "x-help": "name|null; .vdb/.nvdb only; f32 or vec3 voxels",
+                  "x-help-path": "buffer.grid",
+                  "x-source": "OpenVDB/NanoVDB; USD OpenVDBAsset fieldName"
+                },
+                "offset": {
+                  "default": 0,
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer",
+                  "x-help": "u64; bytes, multiple of 4",
+                  "x-help-path": "buffer.offset",
+                  "x-source": "vork (explicit contract/technique choice)"
+                },
+                "type": {
+                  "$ref": "#/$defs/BufferType",
+                  "x-help": "f32|i32|u32|vec2|vec3|vec4|ivec2|ivec3|ivec4|uvec2|uvec3|uvec4|mat4",
+                  "x-help-path": "buffer.type",
+                  "x-source": "vork (explicit contract/technique choice)"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            "BufferType": {
+              "enum": [
+                "f32",
+                "i32",
+                "u32",
+                "vec2",
+                "vec3",
+                "vec4",
+                "ivec2",
+                "ivec3",
+                "ivec4",
+                "uvec2",
+                "uvec3",
+                "uvec4",
+                "mat4"
+              ],
+              "type": "string"
+            },
+            "InlineDataSchema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": "array"
+                },
+                {
+                  "items": {
+                    "items": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              ],
+              "description": "Inline numeric elements. Matrices contain 16 column-major components."
+            },
+            "ScatterAlignment": {
+              "enum": [
+                "up",
+                "normal"
+              ],
+              "type": "string"
+            },
+            "ScatterMask": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/Buffer"
+                }
+              ],
+              "description": "Mask reference: a named scene buffer or an inline `Buffer` object."
+            },
+            "ScatterPrototypeInput": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "items": {
+                    "$ref": "#/$defs/WeightedPrototype"
+                  },
+                  "type": "array"
+                }
+              ]
+            },
+            "ScatterRotation": {
+              "additionalProperties": false,
+              "properties": {
+                "align": {
+                  "$ref": "#/$defs/ScatterAlignment"
+                },
+                "tilt": {
+                  "default": 0.0,
+                  "format": "double",
+                  "type": "number"
+                },
+                "up": {
+                  "default": [
+                    0.0,
+                    1.0,
+                    0.0
+                  ],
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "yaw": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ScatterYaw"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "ScatterScale": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                }
+              ]
+            },
+            "ScatterYaw": {
+              "anyOf": [
+                {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                {
+                  "const": true
+                }
+              ]
+            },
+            "WeightedPrototype": {
+              "additionalProperties": false,
+              "properties": {
+                "instance": {
+                  "type": "string"
+                },
+                "weight": {
+                  "default": 1.0,
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "instance"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "density": {
+              "format": "double",
+              "type": "number"
+            },
+            "density_mask": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScatterMask"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "distance_min": {
+              "default": 0.0,
+              "format": "double",
+              "type": "number"
+            },
+            "geometry": {
+              "type": "string"
+            },
+            "instance": {
+              "$ref": "#/$defs/ScatterPrototypeInput"
+            },
+            "name": {
+              "type": "string"
+            },
+            "rotation": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScatterRotation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scale": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScatterScale"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "scale_mask": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScatterMask"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "geometry",
+            "instance",
+            "density"
+          ],
+          "title": "ScatterOptions",
+          "type": "object"
+        },
+        "volume_schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "geometry": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "seed": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "volume_count": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "geometry",
+            "volume_count"
+          ],
+          "title": "ScatterVolumeOptions",
+          "type": "object"
+        }
+      },
+      "terrain": {
+        "fields": [
+          "height",
+          "spacing",
+          "origin",
+          "noise",
+          "erode",
+          "strata",
+          "cliffs",
+          "height_mask",
+          "slope_mask"
+        ],
+        "reads_scene": false,
+        "schema": {
+          "$defs": {
+            "CliffSettings": {
+              "additionalProperties": false,
+              "properties": {
+                "joints": {
+                  "description": "Two intersecting joint families. Omit to generate orientations and spacing by bed.",
+                  "items": {
+                    "$ref": "#/$defs/JointFamily"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "retreat": {
+                  "description": "Fraction of the fitted cliff block retreat to apply, from 0 to 1.",
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "x-help-default": 1.0
+                },
+                "seed": {
+                  "default": 0,
+                  "description": "Nonnegative integer seed for the cliff block pattern.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "JointFamily": {
+              "additionalProperties": false,
+              "properties": {
+                "spacing": {
+                  "description": "Positive distance between parallel joint traces, measured perpendicular to them in metres.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "strike": {
+                  "description": "Joint trace angle in radians measured from +X toward +Z.",
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "strike",
+                "spacing"
+              ],
+              "type": "object"
+            },
+            "TerrainBed": {
+              "additionalProperties": false,
+              "properties": {
+                "erodibility": {
+                  "description": "Positive relative erodibility. Values below 1 describe harder rock.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "thickness": {
+                  "description": "Positive bed thickness in metres.",
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "thickness",
+                "erodibility"
+              ],
+              "type": "object"
+            },
+            "TerrainCliffs": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "$ref": "#/$defs/CliffSettings"
+                }
+              ]
+            },
+            "TerrainErode": {
+              "additionalProperties": false,
+              "properties": {
+                "rain": {
+                  "description": "Nonnegative rain depth per step in metres. Zero runs thermal erosion only.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "repose": {
+                  "default": 0.5934119456780721,
+                  "description": "Thermal angle of repose in radians, greater than zero and less than \u03c0/2.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "steps": {
+                  "description": "Number of erosion steps, up to 4096. Zero skips erosion.",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "steps",
+                "rain"
+              ],
+              "type": "object"
+            },
+            "TerrainNoise": {
+              "additionalProperties": false,
+              "properties": {
+                "amplitude": {
+                  "description": "Amplitude of the simplex noise in metres.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "seed": {
+                  "default": 0,
+                  "description": "Nonnegative integer seed for the noise pattern.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "wavelength": {
+                  "description": "Positive spatial wavelength of the noise in metres.",
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "amplitude",
+                "wavelength"
+              ],
+              "type": "object"
+            },
+            "TerrainStrata": {
+              "additionalProperties": false,
+              "properties": {
+                "beds": {
+                  "description": "One or more beds in order from the datum upward. The sequence repeats.",
+                  "items": {
+                    "$ref": "#/$defs/TerrainBed"
+                  },
+                  "type": "array"
+                },
+                "datum": {
+                  "default": 0.0,
+                  "description": "Height of the reference bed boundary in metres, before dip and warp.",
+                  "format": "double",
+                  "type": "number"
+                },
+                "dip": {
+                  "default": [
+                    0.0,
+                    0.0
+                  ],
+                  "description": "X/Z gradients of bed height in metres of rise per metre of horizontal distance.",
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "warp": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TerrainNoise"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Simplex noise applied to the bed datum. Omit for no warp."
+                }
+              },
+              "required": [
+                "beds"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "cliffs": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainCliffs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Use true for default cliff refinement, false to disable it, or an object to tune it. Omit to disable."
+            },
+            "erode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainErode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Hydraulic and thermal erosion settings. Omit to skip erosion."
+            },
+            "height": {
+              "description": "Rectangular grid of heights in metres, at least 2 \u00d7 2, with rows along Z and columns along X.",
+              "items": {
+                "items": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "height_mask": {
+              "description": "Heights in metres at which the smooth height mask is zero and one. Omit to skip the mask.",
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "Name prefix for the generated <name>_mesh geometry and mesh node. Use a nonblank name without `.` or `/`.",
+              "type": "string"
+            },
+            "noise": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainNoise"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Seeded simplex noise added to the sampled heights. Omit for no added noise."
+            },
+            "origin": {
+              "default": [
+                0.0,
+                0.0
+              ],
+              "description": "X/Z position of the first height sample, in metres.",
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            "slope_mask": {
+              "description": "Inclinations in radians at which the smooth slope mask is zero and one. Omit to skip the mask.",
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "spacing": {
+              "description": "Positive distance between adjacent samples along either axis, in metres.",
+              "format": "double",
+              "type": "number"
+            },
+            "strata": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TerrainStrata"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repeating rock beds with their erodibility and datum. Omit for homogeneous rock."
+            }
+          },
+          "required": [
+            "name",
+            "height",
+            "spacing"
+          ],
+          "title": "TerrainOptions",
+          "type": "object"
+        }
+      }
+    },
+    "order": [
+      "ocean",
+      "terrain",
+      "boolean",
+      "bevel",
+      "fracture",
+      "scatter"
+    ]
+  },
+  "sim": {
+    "builders": {
+      "particles": {
+        "fields": [
+          "name",
+          "rate",
+          "lifetime",
+          "emitter",
+          "velocity",
+          "gravity",
+          "drag",
+          "size",
+          "source",
+          "force",
+          "collider",
+          "geometry",
+          "shape",
+          "dt"
+        ],
+        "options_type": "ParticleOptions",
+        "result_type": "BuildResult",
+        "schema": {
+          "$defs": {
+            "Clock": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "pattern": "^-?[0-9]+/[1-9][0-9]*$",
+                  "type": "string"
+                }
+              ],
+              "x-clock": true
+            },
+            "ParticleCollider": {
+              "additionalProperties": false,
+              "properties": {
+                "object": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "response": {
+                  "$ref": "#/$defs/ParticleColliderResponse"
+                },
+                "restitution": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "object",
+                "response"
+              ],
+              "type": "object"
+            },
+            "ParticleColliderResponse": {
+              "enum": [
+                "bounce",
+                "stick",
+                "die"
+              ],
+              "type": "string"
+            },
+            "ParticleEmitter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ParticlePoint"
+                },
+                {
+                  "$ref": "#/$defs/ParticleMesh"
+                }
+              ]
+            },
+            "ParticleMesh": {
+              "additionalProperties": false,
+              "properties": {
+                "node": {
+                  "type": "string"
+                },
+                "type": {
+                  "$ref": "#/$defs/ParticleMeshKind"
+                }
+              },
+              "required": [
+                "type",
+                "node"
+              ],
+              "type": "object"
+            },
+            "ParticleMeshKind": {
+              "enum": [
+                "vertices",
+                "surface"
+              ],
+              "type": "string"
+            },
+            "ParticlePoint": {
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "$ref": "#/$defs/ParticlePointTag"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            "ParticlePointTag": {
+              "enum": [
+                "point"
+              ],
+              "type": "string"
+            },
+            "ParticleShape": {
+              "enum": [
+                "sphere"
+              ],
+              "type": "string"
+            },
+            "RigidForce": {
+              "additionalProperties": false,
+              "properties": {
+                "inputs": {
+                  "additionalProperties": true,
+                  "default": {},
+                  "type": "object"
+                },
+                "program": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "program"
+              ],
+              "type": "object"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "collider": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ParticleCollider"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "drag": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "dt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Clock"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "emitter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ParticleEmitter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "force": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RigidForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "geometry": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "gravity": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "lifetime": {
+              "format": "float",
+              "type": "number"
+            },
+            "name": {
+              "type": "string"
+            },
+            "rate": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "shape": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ParticleShape"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "size": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RigidForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "velocity": {
+              "default": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            }
+          },
+          "required": [
+            "name",
+            "rate",
+            "lifetime"
+          ],
+          "title": "ParticleOptions",
+          "type": "object"
+        }
+      },
+      "rigid": {
+        "fields": [
+          "name",
+          "body",
+          "collider",
+          "joint",
+          "dt",
+          "seed",
+          "gravity",
+          "force",
+          "sleep"
+        ],
+        "options_type": "RigidOptions",
+        "result_type": "RigidResult",
+        "schema": {
+          "$defs": {
+            "Clock": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "pattern": "^-?[0-9]+/[1-9][0-9]*$",
+                  "type": "string"
+                }
+              ],
+              "x-clock": true
+            },
+            "ColliderNode": {
+              "additionalProperties": false,
+              "properties": {
+                "node": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "node"
+              ],
+              "type": "object"
+            },
+            "RigidAxisLimits": {
+              "additionalProperties": false,
+              "properties": {
+                "x": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "y": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "z": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "RigidAxisSprings": {
+              "additionalProperties": false,
+              "properties": {
+                "x": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidSpringAxis"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "y": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidSpringAxis"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "z": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidSpringAxis"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "RigidBody": {
+              "additionalProperties": false,
+              "properties": {
+                "angular_velocity": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "asleep": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "bounciness": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "friction": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "geometry": {
+                  "type": "string"
+                },
+                "mass": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "materials": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "rotation": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Rotation"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shape": {
+                  "$ref": "#/$defs/RigidShape"
+                },
+                "translation": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "velocity": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "geometry",
+                "shape"
+              ],
+              "type": "object"
+            },
+            "RigidBox": {
+              "additionalProperties": false,
+              "properties": {
+                "size": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidBoxTag"
+                }
+              },
+              "required": [
+                "type",
+                "size"
+              ],
+              "type": "object"
+            },
+            "RigidBoxTag": {
+              "enum": [
+                "box"
+              ],
+              "type": "string"
+            },
+            "RigidCapsule": {
+              "additionalProperties": false,
+              "properties": {
+                "height": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "radius": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidCapsuleTag"
+                }
+              },
+              "required": [
+                "type",
+                "radius",
+                "height"
+              ],
+              "type": "object"
+            },
+            "RigidCapsuleTag": {
+              "enum": [
+                "capsule"
+              ],
+              "type": "string"
+            },
+            "RigidChildShape": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RigidBox"
+                },
+                {
+                  "$ref": "#/$defs/RigidSphere"
+                },
+                {
+                  "$ref": "#/$defs/RigidCylinder"
+                },
+                {
+                  "$ref": "#/$defs/RigidCapsule"
+                },
+                {
+                  "$ref": "#/$defs/RigidConvexHull"
+                }
+              ]
+            },
+            "RigidCollider": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RigidPrimitiveCollider"
+                },
+                {
+                  "$ref": "#/$defs/RigidMeshCollider"
+                }
+              ]
+            },
+            "RigidCompound": {
+              "additionalProperties": false,
+              "properties": {
+                "children": {
+                  "items": {
+                    "$ref": "#/$defs/RigidCompoundChild"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidCompoundTag"
+                }
+              },
+              "required": [
+                "type",
+                "children"
+              ],
+              "type": "object"
+            },
+            "RigidCompoundChild": {
+              "additionalProperties": false,
+              "properties": {
+                "rotation": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Rotation"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shape": {
+                  "$ref": "#/$defs/RigidChildShape"
+                },
+                "translation": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "shape"
+              ],
+              "type": "object"
+            },
+            "RigidCompoundTag": {
+              "enum": [
+                "compound"
+              ],
+              "type": "string"
+            },
+            "RigidConvexDecomposition": {
+              "additionalProperties": false,
+              "properties": {
+                "concavity": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "max_hulls": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "resolution": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidConvexDecompositionTag"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            "RigidConvexDecompositionTag": {
+              "enum": [
+                "convex_decomposition"
+              ],
+              "type": "string"
+            },
+            "RigidConvexHull": {
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "$ref": "#/$defs/RigidConvexHullTag"
+                },
+                "vertices": {
+                  "items": {
+                    "items": {
+                      "format": "double",
+                      "type": "number"
+                    },
+                    "maxItems": 3,
+                    "minItems": 3,
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "type",
+                "vertices"
+              ],
+              "type": "object"
+            },
+            "RigidConvexHullTag": {
+              "enum": [
+                "convex_hull"
+              ],
+              "type": "string"
+            },
+            "RigidCylinder": {
+              "additionalProperties": false,
+              "properties": {
+                "height": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "radius": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidCylinderTag"
+                }
+              },
+              "required": [
+                "type",
+                "radius",
+                "height"
+              ],
+              "type": "object"
+            },
+            "RigidCylinderTag": {
+              "enum": [
+                "cylinder"
+              ],
+              "type": "string"
+            },
+            "RigidForce": {
+              "additionalProperties": false,
+              "properties": {
+                "inputs": {
+                  "additionalProperties": true,
+                  "default": {},
+                  "type": "object"
+                },
+                "program": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "program"
+              ],
+              "type": "object"
+            },
+            "RigidFrame": {
+              "additionalProperties": false,
+              "properties": {
+                "rotation": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Rotation"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "translation": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "RigidJoint": {
+              "additionalProperties": false,
+              "properties": {
+                "a": {
+                  "type": "string"
+                },
+                "angular_limits": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidAxisLimits"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "angular_spring": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidAxisSprings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "angular_velocity": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "area": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "b": {
+                  "$ref": "#/$defs/RigidJointEndpoint"
+                },
+                "break_force": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "break_torque": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "disable_collisions": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "frame_a": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidFrame"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "frame_b": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidFrame"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "limits": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "linear_limits": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidAxisLimits"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "linear_spring": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/RigidAxisSprings"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "linear_velocity": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "max_force": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "max_torque": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "strength": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "swing_limits": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "twist_limits": {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidJointKind"
+                }
+              },
+              "required": [
+                "type",
+                "a",
+                "b"
+              ],
+              "type": "object"
+            },
+            "RigidJointEndpoint": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "$ref": "#/$defs/ColliderNode"
+                }
+              ]
+            },
+            "RigidJointKind": {
+              "enum": [
+                "revolute",
+                "prismatic",
+                "spherical",
+                "fixed",
+                "glue",
+                "distance",
+                "piston",
+                "generic",
+                "generic_spring",
+                "motor",
+                "cone_twist"
+              ],
+              "type": "string"
+            },
+            "RigidMeshCollider": {
+              "additionalProperties": false,
+              "properties": {
+                "bounciness": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "friction": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "node": {
+                  "type": "string"
+                },
+                "shape": {
+                  "$ref": "#/$defs/RigidTriangleMesh"
+                }
+              },
+              "required": [
+                "node",
+                "shape"
+              ],
+              "type": "object"
+            },
+            "RigidPrimitiveCollider": {
+              "additionalProperties": false,
+              "properties": {
+                "bounciness": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "friction": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "mass": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "node": {
+                  "type": "string"
+                },
+                "shape": {
+                  "$ref": "#/$defs/RigidShape"
+                }
+              },
+              "required": [
+                "node",
+                "shape"
+              ],
+              "type": "object"
+            },
+            "RigidShape": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RigidBox"
+                },
+                {
+                  "$ref": "#/$defs/RigidSphere"
+                },
+                {
+                  "$ref": "#/$defs/RigidCylinder"
+                },
+                {
+                  "$ref": "#/$defs/RigidCapsule"
+                },
+                {
+                  "$ref": "#/$defs/RigidConvexHull"
+                },
+                {
+                  "$ref": "#/$defs/RigidCompound"
+                },
+                {
+                  "$ref": "#/$defs/RigidConvexDecomposition"
+                }
+              ]
+            },
+            "RigidSphere": {
+              "additionalProperties": false,
+              "properties": {
+                "radius": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "type": {
+                  "$ref": "#/$defs/RigidSphereTag"
+                }
+              },
+              "required": [
+                "type",
+                "radius"
+              ],
+              "type": "object"
+            },
+            "RigidSphereTag": {
+              "enum": [
+                "sphere"
+              ],
+              "type": "string"
+            },
+            "RigidSpringAxis": {
+              "additionalProperties": false,
+              "properties": {
+                "damping": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "stiffness": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "target": {
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "stiffness"
+              ],
+              "type": "object"
+            },
+            "RigidTriangleMesh": {
+              "additionalProperties": false,
+              "properties": {
+                "type": {
+                  "$ref": "#/$defs/RigidTriangleMeshTag"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            "RigidTriangleMeshTag": {
+              "enum": [
+                "triangle_mesh"
+              ],
+              "type": "string"
+            },
+            "Rotation": {
+              "anyOf": [
+                {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 4,
+                  "minItems": 4,
+                  "type": "array"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "euler": {
+                      "description": "Radians about X, then Y, then Z (fixed parent axes; Blender XYZ).",
+                      "items": {
+                        "format": "float",
+                        "type": "number"
+                      },
+                      "maxItems": 3,
+                      "minItems": 3,
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "euler"
+                  ],
+                  "type": "object"
+                }
+              ],
+              "description": "An authored rotation: a glTF quaternion or a tagged Euler triple."
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "body": {
+              "items": {
+                "$ref": "#/$defs/RigidBody"
+              },
+              "type": "array"
+            },
+            "collider": {
+              "items": {
+                "$ref": "#/$defs/RigidCollider"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "dt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Clock"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "force": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RigidForce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "gravity": {
+              "items": {
+                "format": "double",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "joint": {
+              "items": {
+                "$ref": "#/$defs/RigidJoint"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "seed": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "sleep": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "body"
+          ],
+          "title": "RigidOptions",
+          "type": "object"
+        }
+      },
+      "smoke": {
+        "fields": [
+          "name",
+          "domain",
+          "dt",
+          "seed",
+          "sources",
+          "shaping",
+          "look",
+          "buoyancy",
+          "cooling_rate",
+          "dissipation",
+          "viscosity",
+          "burn_rate",
+          "soot_yield",
+          "expansion",
+          "boundary",
+          "collider",
+          "modifier",
+          "force"
+        ],
+        "options_type": "SmokeOptions",
+        "result_type": "BuildResult",
+        "schema": {
+          "$defs": {
+            "BlendVolumeOp": {
+              "enum": [
+                "blend_to_target"
+              ],
+              "type": "string"
+            },
+            "Clock": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "pattern": "^-?[0-9]+/[1-9][0-9]*$",
+                  "type": "string"
+                }
+              ],
+              "x-clock": true
+            },
+            "FaceCondition": {
+              "enum": [
+                "open",
+                "closed"
+              ],
+              "type": "string"
+            },
+            "ImmediateVolumeOp": {
+              "enum": [
+                "add",
+                "maximum"
+              ],
+              "type": "string"
+            },
+            "ScalarBlendVolumeSource": {
+              "additionalProperties": false,
+              "properties": {
+                "blend_rate": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "center": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "field": {
+                  "$ref": "#/$defs/ScalarVolumeField"
+                },
+                "operation": {
+                  "$ref": "#/$defs/BlendVolumeOp"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "region": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/VolumeSourceRegion"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shape": {
+                  "$ref": "#/$defs/VolumeSourceShape"
+                },
+                "value": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "shape",
+                "center",
+                "radius",
+                "field",
+                "operation",
+                "value",
+                "blend_rate"
+              ],
+              "type": "object"
+            },
+            "ScalarVolumeField": {
+              "enum": [
+                "density",
+                "temperature",
+                "fuel"
+              ],
+              "type": "string"
+            },
+            "ScalarVolumeSource": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "field": {
+                  "$ref": "#/$defs/ScalarVolumeField"
+                },
+                "operation": {
+                  "$ref": "#/$defs/ImmediateVolumeOp"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "region": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/VolumeSourceRegion"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shape": {
+                  "$ref": "#/$defs/VolumeSourceShape"
+                },
+                "value": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "shape",
+                "center",
+                "radius",
+                "field",
+                "operation",
+                "value"
+              ],
+              "type": "object"
+            },
+            "SmokeBoundary": {
+              "additionalProperties": false,
+              "properties": {
+                "x_max": {
+                  "$ref": "#/$defs/FaceCondition"
+                },
+                "x_min": {
+                  "$ref": "#/$defs/FaceCondition"
+                },
+                "y_max": {
+                  "$ref": "#/$defs/FaceCondition"
+                },
+                "y_min": {
+                  "$ref": "#/$defs/FaceCondition"
+                },
+                "z_max": {
+                  "$ref": "#/$defs/FaceCondition"
+                },
+                "z_min": {
+                  "$ref": "#/$defs/FaceCondition"
+                }
+              },
+              "required": [
+                "x_min",
+                "x_max",
+                "y_min",
+                "y_max",
+                "z_min",
+                "z_max"
+              ],
+              "type": "object"
+            },
+            "SmokeBoundaryInput": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FaceCondition"
+                },
+                {
+                  "$ref": "#/$defs/SmokeBoundary"
+                }
+              ]
+            },
+            "SmokeDomain": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "size": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "voxel_size": {
+                  "format": "float",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "center",
+                "size",
+                "voxel_size"
+              ],
+              "type": "object"
+            },
+            "SmokeLook": {
+              "additionalProperties": false,
+              "properties": {
+                "emission": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "extinction": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "SmokeProgram": {
+              "additionalProperties": false,
+              "properties": {
+                "program": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "program"
+              ],
+              "type": "object"
+            },
+            "SmokeShaping": {
+              "additionalProperties": false,
+              "properties": {
+                "disturbance": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "sharpening": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "shredding": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
+                "turbulence": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/Turbulence"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "vorticity": {
+                  "format": "float",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "SmokeThresholdField": {
+              "enum": [
+                "density",
+                "temperature"
+              ],
+              "type": "string"
+            },
+            "Turbulence": {
+              "additionalProperties": false,
+              "properties": {
+                "amplitude": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "swirl_size": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "threshold": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "threshold_field": {
+                  "$ref": "#/$defs/SmokeThresholdField"
+                }
+              },
+              "required": [
+                "swirl_size",
+                "amplitude",
+                "threshold_field",
+                "threshold"
+              ],
+              "type": "object"
+            },
+            "VelocityBlendVolumeSource": {
+              "additionalProperties": false,
+              "properties": {
+                "blend_rate": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "center": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "field": {
+                  "$ref": "#/$defs/VelocityVolumeField"
+                },
+                "operation": {
+                  "$ref": "#/$defs/BlendVolumeOp"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "region": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/VolumeSourceRegion"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shape": {
+                  "$ref": "#/$defs/VolumeSourceShape"
+                },
+                "value": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "shape",
+                "center",
+                "radius",
+                "field",
+                "operation",
+                "value",
+                "blend_rate"
+              ],
+              "type": "object"
+            },
+            "VelocityVolumeField": {
+              "enum": [
+                "velocity"
+              ],
+              "type": "string"
+            },
+            "VelocityVolumeSource": {
+              "additionalProperties": false,
+              "properties": {
+                "center": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                },
+                "field": {
+                  "$ref": "#/$defs/VelocityVolumeField"
+                },
+                "operation": {
+                  "$ref": "#/$defs/ImmediateVolumeOp"
+                },
+                "radius": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "region": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/VolumeSourceRegion"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "shape": {
+                  "$ref": "#/$defs/VolumeSourceShape"
+                },
+                "value": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 3,
+                  "minItems": 3,
+                  "type": "array"
+                }
+              },
+              "required": [
+                "shape",
+                "center",
+                "radius",
+                "field",
+                "operation",
+                "value"
+              ],
+              "type": "object"
+            },
+            "VolumeSource": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScalarVolumeSource"
+                },
+                {
+                  "$ref": "#/$defs/ScalarBlendVolumeSource"
+                },
+                {
+                  "$ref": "#/$defs/VelocityVolumeSource"
+                },
+                {
+                  "$ref": "#/$defs/VelocityBlendVolumeSource"
+                },
+                {
+                  "$ref": "#/$defs/SmokeProgram"
+                }
+              ]
+            },
+            "VolumeSourceRegion": {
+              "enum": [
+                "volume",
+                "surface"
+              ],
+              "type": "string"
+            },
+            "VolumeSourceShape": {
+              "enum": [
+                "sphere"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "boundary": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SmokeBoundaryInput"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "buoyancy": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "burn_rate": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "collider": {
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "cooling_rate": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "dissipation": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "domain": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SmokeDomain"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "dt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Clock"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expansion": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "force": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SmokeProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "look": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SmokeLook"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "modifier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SmokeProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "seed": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "shaping": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SmokeShaping"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "soot_yield": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "sources": {
+              "items": {
+                "$ref": "#/$defs/VolumeSource"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "viscosity": {
+              "format": "float",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "title": "SmokeOptions",
+          "type": "object"
+        }
+      },
+      "soft": {
+        "fields": [
+          "name",
+          "body",
+          "collider",
+          "pins",
+          "dt",
+          "iterations",
+          "density",
+          "stretch_modulus",
+          "bending_rigidity",
+          "damping",
+          "collision_margin",
+          "friction",
+          "self_collision",
+          "gravity"
+        ],
+        "options_type": "SoftOptions",
+        "result_type": "BuildResult",
+        "schema": {
+          "$defs": {
+            "Clock": {
+              "anyOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "pattern": "^-?[0-9]+/[1-9][0-9]*$",
+                  "type": "string"
+                }
+              ],
+              "x-clock": true
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "bending_rigidity": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "body": {
+              "type": "string"
+            },
+            "collider": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "collision_margin": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "damping": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "density": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "dt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Clock"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "friction": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "gravity": {
+              "items": {
+                "format": "float",
+                "type": "number"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "iterations": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "pins": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "self_collision": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "stretch_modulus": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "body"
+          ],
+          "title": "SoftOptions",
+          "type": "object"
+        }
+      }
+    },
+    "grid_names": [
+      "density",
+      "temperature",
+      "fuel",
+      "velocity",
+      "flame"
+    ],
+    "help_order": [
+      "smoke",
+      "rigid",
+      "particles",
+      "soft"
+    ],
+    "order": [
+      "particles",
+      "smoke",
+      "rigid",
+      "soft"
+    ],
+    "rigid_result": {
+      "$defs": {
+        "PieceGroup": {
+          "additionalProperties": false,
+          "properties": {
+            "geometry": {
+              "type": "string"
+            },
+            "id": {
+              "items": {
+                "format": "uint32",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "node": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "geometry",
+            "node",
+            "id"
+          ],
+          "type": "object"
+        },
+        "RigidResources": {
+          "additionalProperties": false,
+          "properties": {
+            "buffers": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "materials": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "nodes": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "pieces": {
+              "items": {
+                "$ref": "#/$defs/PieceGroup"
+              },
+              "type": "array"
+            },
+            "programs": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "nodes",
+            "programs",
+            "materials",
+            "buffers",
+            "pieces"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "added": {
+          "$ref": "#/$defs/RigidResources"
+        }
+      },
+      "required": [
+        "added"
+      ],
+      "title": "RigidResult",
+      "type": "object"
+    }
+  },
+  "std": {
+    "helpers": {
+      "environment": {
+        "doc": "Preprocess HDR lighting into an ordinary image program and declared sun.",
+        "fields": [
+          "file",
+          "output",
+          "name",
+          "threshold",
+          "color_space",
+          "fps",
+          "scene_dir"
+        ],
+        "python_doc": "Preprocess HDR lighting. Image references are relative to scene_dir or the working directory.",
+        "schema": {
+          "$defs": {
+            "EnvironmentColorSpace": {
+              "enum": [
+                "sRGB",
+                "Linear Rec.709",
+                "Non-Color"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "color_space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EnvironmentColorSpace"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "file": {
+              "type": "string"
+            },
+            "fps": {
+              "default": null,
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ],
+              "x-sdk-default": 24
+            },
+            "name": {
+              "default": "environment",
+              "type": "string"
+            },
+            "output": {
+              "type": "string"
+            },
+            "scene_dir": {
+              "default": null,
+              "description": "Existing scene directory for relative image references. Defaults to the working directory.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "threshold": {
+              "default": 10.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "file",
+            "output"
+          ],
+          "title": "EnvironmentImageOptions",
+          "type": "object"
+        }
+      },
+      "extrude": {
+        "doc": "Polygon with holes \u2192 closed prism, in XY with +Z front, centred in Z. Uses the installed\nvork std loader (override its executable with VORK_BIN). Wall corners turning more than 30\u00b0\nare sharp. Cap UVs span the outline's bounds (u along +X, mirrored on the back; v down from\nthe top); wall u runs by length along each contour from its first point, v front to back.",
+        "fields": [
+          "outline",
+          "d",
+          "holes",
+          "depth",
+          "bevel_depth",
+          "bevel_resolution"
+        ],
+        "help": "d:SVG path in XY metres XOR outline/holes; first subpath outer, rest holes; curves flatten at 1e-4 of extent; XY outline/holes: either winding; depth:full Z thickness, centred; +Z front; bevel_depth:inward rim radius; bevel_resolution:1..32; wall corners >30\u00b0 sharp; cap uv spans outline bounds (v down); wall u along contour, v front\u2192back",
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "bevel_depth": {
+              "default": 0.0,
+              "description": "Rounded inward rim radius in metres.",
+              "format": "float",
+              "type": "number"
+            },
+            "bevel_resolution": {
+              "default": 4,
+              "description": "Quarter-circle subdivisions, 1..32.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "d": {
+              "default": null,
+              "description": "SVG path data in metres, in XY; exclusive with outline and holes.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "depth": {
+              "default": 1.0,
+              "description": "Full thickness along Z in metres, centred on z = 0.",
+              "format": "float",
+              "type": "number"
+            },
+            "holes": {
+              "default": [],
+              "description": "Polygons cut through the outline; inside it, not crossing or nesting.",
+              "items": {
+                "items": {
+                  "items": {
+                    "format": "float",
+                    "type": "number"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2,
+                  "type": "array"
+                },
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "name": {
+              "default": "extrude",
+              "type": "string"
+            },
+            "outline": {
+              "default": null,
+              "description": "Closed [x, y] polygon in metres; either winding; a repeated first point is ignored.",
+              "items": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "title": "ExtrudeOptions",
+          "type": "object"
+        }
+      },
+      "sky": {
+        "doc": "Nishita atmosphere and an ordinary solar emitter.",
+        "fields": [
+          "name",
+          "sun_elevation",
+          "sun_rotation",
+          "altitude",
+          "air_density",
+          "aerosol_density",
+          "ozone_density",
+          "sun_size",
+          "sun_intensity"
+        ],
+        "schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "aerosol_density": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "air_density": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "altitude": {
+              "default": 100.0,
+              "format": "float",
+              "type": "number"
+            },
+            "name": {
+              "default": "sky",
+              "type": "string"
+            },
+            "ozone_density": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "sun_elevation": {
+              "default": 0.261799,
+              "format": "float",
+              "type": "number"
+            },
+            "sun_intensity": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            },
+            "sun_rotation": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "sun_size": {
+              "default": 0.00951204,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "title": "SkyOptions",
+          "type": "object"
+        }
+      },
+      "sweep": {
+        "doc": "Sweep a profile along a polyline with rotation-minimising frames. Initial profile y\nfollows the most perpendicular world axis, preferring +Y, then +Z; x = tangent cross y.\nClosed paths require equal endpoint scales and whole turns of twist.",
+        "fields": [
+          "profile",
+          "path",
+          "scale",
+          "twist",
+          "caps"
+        ],
+        "help": "profile:[x,y][] in the plane normal to the path, x to the right, y up at the path start; path:polyline in metres; consecutive duplicates ignored; profile last=first closes the section (caps allowed), otherwise an open strip; path last=first closes the loop (no caps); frames are rotation-minimising along the path; scale: one value or one per path point, applied to the profile; twist: total rotation of the profile from path start to end in radians, linear in arc length; corners >30\u00b0 sharp; u along profile, v along path",
+        "schema": {
+          "$defs": {
+            "SweepScale": {
+              "anyOf": [
+                {
+                  "format": "double",
+                  "type": "number"
+                },
+                {
+                  "items": {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  "type": "array"
+                }
+              ]
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "caps": {
+              "default": true,
+              "description": "Fill ends of a closed section along an open path.",
+              "type": "boolean"
+            },
+            "name": {
+              "default": "sweep",
+              "type": "string"
+            },
+            "path": {
+              "description": "Path polyline in metres; repeat the first point to close the path.",
+              "items": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3,
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "profile": {
+              "description": "Profile polyline in metres; repeat the first point to close the section.",
+              "items": {
+                "items": {
+                  "format": "float",
+                  "type": "number"
+                },
+                "maxItems": 2,
+                "minItems": 2,
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "scale": {
+              "$ref": "#/$defs/SweepScale",
+              "default": 1,
+              "description": "Positive multiplier, uniform or one value per path point."
+            },
+            "twist": {
+              "default": 0.0,
+              "description": "Total rotation in radians, distributed by path arc length; whole turns for closed paths.",
+              "format": "double",
+              "type": "number"
+            }
+          },
+          "required": [
+            "profile",
+            "path"
+          ],
+          "title": "SweepOptions",
+          "type": "object"
+        }
+      },
+      "text": {
+        "doc": "Font file \u2192 ordinary geometry, in XY with +Z front. Uses the installed vork std loader\n(override its executable with VORK_BIN). No text object enters the scene.",
+        "fields": [
+          "body",
+          "font",
+          "size",
+          "extrude",
+          "bevel_depth",
+          "bevel_resolution",
+          "align_x",
+          "align_y"
+        ],
+        "help": "font:TrueType/OpenType file such as bundled Aileron Bold (Aileron-Bold.otf) in the vork install's examples/2d/assets/; extrude:half-depth; bevel_depth:metres",
+        "schema": {
+          "$defs": {
+            "TextAlignX": {
+              "enum": [
+                "left",
+                "center",
+                "right"
+              ],
+              "type": "string"
+            },
+            "TextAlignY": {
+              "enum": [
+                "top_baseline",
+                "top",
+                "center",
+                "bottom_baseline",
+                "bottom"
+              ],
+              "type": "string"
+            }
+          },
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "additionalProperties": false,
+          "properties": {
+            "align_x": {
+              "$ref": "#/$defs/TextAlignX",
+              "default": "left"
+            },
+            "align_y": {
+              "$ref": "#/$defs/TextAlignY",
+              "default": "top_baseline"
+            },
+            "bevel_depth": {
+              "default": 0.0,
+              "format": "float",
+              "type": "number"
+            },
+            "bevel_resolution": {
+              "default": 4,
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "body": {
+              "type": "string"
+            },
+            "extrude": {
+              "default": 0.0,
+              "description": "Half the extrusion thickness, as in Blender Text.",
+              "format": "float",
+              "type": "number"
+            },
+            "font": {
+              "description": "TrueType/OpenType font file; the font's licence remains the author's responsibility.",
+              "type": "string"
+            },
+            "name": {
+              "default": "text",
+              "type": "string"
+            },
+            "size": {
+              "default": 1.0,
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "body",
+            "font"
+          ],
+          "title": "TextOptions",
+          "type": "object"
+        }
+      }
+    }
+  }
+}

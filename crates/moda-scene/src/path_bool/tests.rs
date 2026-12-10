@@ -1,17 +1,13 @@
 //! Unit coverage for the boolean path solver.
 //!
 //! Every behavioural case is tiny — no operand larger than a few dozen cubics.
-//! The guard cases in `every_error_code_is_reachable_through_the_envelope` are
-//! exercise the guarded input sizes and a 60×60 intersection that produces
-//! 14,400 output points.
-
-use crate::value::{json, Value};
+//! The guard cases in `every_error_code_is_reachable` exercise the guarded
+//! input sizes and a 60×60 intersection that produces 14,400 output points.
 
 use super::convert::{conversion_count, flatten_subpath, points_to_subpaths};
 use super::solve::{
-    check_intermediate, check_output_finite, check_pairwise_work, check_request_bytes, solve_on,
-    Lane, MAX_INTERMEDIATE_CUBICS, MAX_OPERANDS, MAX_PAIRWISE_WORK, MAX_POINTS_TOTAL,
-    MAX_REQUEST_BYTES, MAX_TOTAL_CUBICS,
+    check_intermediate, check_output_finite, check_pairwise_work, solve_on, Lane,
+    MAX_INTERMEDIATE_CUBICS, MAX_OPERANDS, MAX_PAIRWISE_WORK, MAX_POINTS_TOTAL, MAX_TOTAL_CUBICS,
 };
 use super::*;
 
@@ -764,204 +760,120 @@ fn zero_area_single_segment_is_still_dropped() {
 }
 
 // ---------------------------------------------------------------------------
-// JSON envelope + error codes
+// Dense outputs, budgets, and error codes
 // ---------------------------------------------------------------------------
 
-fn request_json(op: &str, operands: Value) -> String {
-    json!({ "op": op, "operands": operands }).to_string()
+/// `n` line points around a circle. One cubic per point (the implicit closing
+/// segment replaces the `Move`), so the operand's cubic count is exactly `n` —
+/// which is what the work bounds are stated in.
+fn polygon_points(n: usize, radius: f64) -> Vec<PathPoint> {
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / n as f64 * std::f64::consts::TAU;
+            PathPoint::Line {
+                x: radius * t.cos(),
+                y: radius * t.sin(),
+            }
+        })
+        .collect()
 }
 
-/// `n` line points around a circle, as request JSON. One cubic per point (the
-/// implicit closing segment replaces the `Move`), so the operand's cubic count
-/// is exactly `n` — which is what the work bounds are stated in.
-fn polygon_points_json(n: usize, radius: f64) -> Value {
-    Value::Array(
-        (0..n)
-            .map(|i| {
-                let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                json!({ "type": "line", "x": radius * t.cos(), "y": radius * t.sin() })
-            })
-            .collect(),
-    )
-}
-
-/// `bars` parallel stripes as one operand, as request JSON: vertical when
-/// `vertical`, horizontal otherwise. Two perpendicular sets intersect in
-/// `bars²` little squares — the cheapest way to make small, legal operands
-/// (4 points and 4 cubics per bar) produce an enormous result.
-fn bars_json(bars: usize, vertical: bool) -> Value {
+/// `bars` parallel stripes as one operand: vertical when `vertical`, horizontal
+/// otherwise. Two perpendicular sets intersect in `bars²` little squares — the
+/// cheapest way to make small, legal operands (4 points and 4 cubics per bar)
+/// produce an enormous result.
+fn bars_points(bars: usize, vertical: bool) -> Vec<PathPoint> {
     let span = 2.0 * bars as f64;
-    Value::Array(
-        (0..bars)
-            .map(|i| {
-                let o = 2.0 * i as f64;
-                let r = if vertical {
-                    rect(o, 0.0, 1.0, span)
-                } else {
-                    rect(0.0, o, span, 1.0)
-                };
-                points_json(&r)
-            })
-            .flat_map(|v| v.as_array().expect("points").clone())
-            .collect(),
-    )
+    (0..bars)
+        .flat_map(|i| {
+            let o = 2.0 * i as f64;
+            if vertical {
+                rect(o, 0.0, 1.0, span)
+            } else {
+                rect(0.0, o, span, 1.0)
+            }
+        })
+        .collect()
 }
 
-fn points_json(points: &[PathPoint]) -> Value {
-    Value::Array(points.iter().map(PathPoint::to_json).collect())
-}
-
-fn solve_json(op: &str, operands: Value) -> Value {
-    crate::value::from_str(&boolean_paths_json(&request_json(op, operands)))
-        .expect("envelope is valid JSON")
+fn solve_request(op: BooleanOp, operands: Vec<BooleanOperand>) -> Result<BooleanOutcome, BooleanError> {
+    boolean_paths(&BooleanRequest {
+        op,
+        operands,
+        accuracy: None,
+    })
 }
 
 #[test]
 fn dense_boolean_result_can_be_the_next_operand() {
     // Perpendicular bars leave 3,600 unit squares and 14,400 points.
-    let grid = solve_json(
-        "intersect",
-        json!([
-            { "points": bars_json(60, true) },
-            { "points": bars_json(60, false) },
-        ]),
-    );
-    assert_eq!(grid["status"], "ok");
-    assert_eq!(grid["subpathCount"], 3_600);
-    assert_eq!(grid["points"].as_array().unwrap().len(), 14_400);
+    let (grid_points, grid_subpaths, _) = shape(run(
+        BooleanOp::Intersect,
+        vec![
+            operand(bars_points(60, true), FillRule::NonZero),
+            operand(bars_points(60, false), FillRule::NonZero),
+        ],
+    ));
+    assert_eq!(grid_subpaths, 3_600);
+    assert_eq!(grid_points.len(), 14_400);
 
     // Clip the actual returned path to one of its unit squares.
-    let clipped = solve_json(
-        "intersect",
-        json!([
-            { "points": grid["points"], "fillRule": grid["fillRule"] },
-            { "points": points_json(&rect(118.25, 118.25, 1.0, 1.0)) },
-        ]),
-    );
-    assert_eq!(clipped["status"], "ok", "{clipped}");
-    assert_eq!(clipped["subpathCount"], 1);
-    for (key, expected) in [
-        ("minX", 118.25),
-        ("minY", 118.25),
-        ("maxX", 119.0),
-        ("maxY", 119.0),
+    let (_, clipped_subpaths, clipped_bounds) = shape(run(
+        BooleanOp::Intersect,
+        vec![
+            operand(grid_points, FillRule::EvenOdd),
+            operand(rect(118.25, 118.25, 1.0, 1.0), FillRule::NonZero),
+        ],
+    ));
+    assert_eq!(clipped_subpaths, 1);
+    for (key, actual, expected) in [
+        ("minX", clipped_bounds.min_x, 118.25),
+        ("minY", clipped_bounds.min_y, 118.25),
+        ("maxX", clipped_bounds.max_x, 119.0),
+        ("maxY", clipped_bounds.max_y, 119.0),
     ] {
-        let actual = clipped["bounds"][key].as_f64().unwrap();
         assert!((actual - expected).abs() < 1e-6, "{key}: {actual}");
     }
 }
 
 #[test]
-fn json_round_trip_produces_an_ok_envelope() {
-    let response = solve_json(
-        "union",
-        json!([
-            { "points": points_json(&rect(0.0, 0.0, 10.0, 10.0)), "fillRule": "nonzero" },
-            { "points": points_json(&rect(5.0, 5.0, 10.0, 10.0)), "fillRule": "nonzero" },
-        ]),
-    );
-    assert_eq!(response["status"], "ok");
-    assert_eq!(response["fillRule"], "evenodd");
-    assert_eq!(response["closed"], true);
-    assert_eq!(response["subpathCount"], 1);
-    assert_eq!(response["bounds"]["minX"], 0.0);
-    assert_eq!(response["bounds"]["maxX"], 15.0);
-    let points = response["points"].as_array().expect("points array");
-    assert!(points.len() >= 3);
-    assert_eq!(points[0]["type"], "move");
-    // The envelope's points parse straight back into the internal shape.
-    let parsed: Vec<PathPoint> = points
-        .iter()
-        .map(|p| PathPoint::from_json(p).expect("point"))
-        .collect();
-    assert_close(even_odd_area(&parsed), 175.0, 0.05, "round-tripped area");
-}
-
-#[test]
-fn json_empty_envelope_has_no_points() {
-    let response = solve_json(
-        "intersect",
-        json!([
-            { "points": points_json(&rect(0.0, 0.0, 1.0, 1.0)), "fillRule": "nonzero" },
-            { "points": points_json(&rect(50.0, 50.0, 1.0, 1.0)), "fillRule": "nonzero" },
-        ]),
-    );
-    assert_eq!(response["status"], "empty");
-    assert!(response.get("points").is_none());
-}
-
-#[test]
-fn json_fill_rule_defaults_to_nonzero() {
-    let response = solve_json(
-        "union",
-        json!([
-            { "points": points_json(&rect(0.0, 0.0, 10.0, 10.0)) },
-            { "points": points_json(&rect(5.0, 5.0, 10.0, 10.0)) },
-        ]),
-    );
-    assert_eq!(response["status"], "ok");
-}
-
-#[test]
-fn every_error_code_is_reachable_through_the_envelope() {
-    let square = points_json(&rect(0.0, 0.0, 10.0, 10.0));
-
-    // invalid_json
-    let r: Value = crate::value::from_str(&boolean_paths_json("{not json")).unwrap();
-    assert_eq!(r["code"], "invalid_json");
-    assert_eq!(r["status"], "error");
-
-    // invalid_request — bad op, bad operands, bad point, bad fill rule
-    for body in [
-        json!({ "op": "xor", "operands": [] }),
-        json!({ "op": "union", "operands": {} }),
-        json!({ "op": "union", "operands": [{ "points": [{ "type": "wat" }] }, { "points": [] }] }),
-        json!({ "op": "union", "operands": [{ "points": [], "fillRule": "winding" }, { "points": [] }] }),
-    ] {
-        let r: Value = crate::value::from_str(&boolean_paths_json(&body.to_string())).unwrap();
-        assert_eq!(r["code"], "invalid_request", "for {body}");
-    }
-    // operandIndex is reported when the fault is attributable to an operand.
-    let attributed =
-        json!({ "op": "union", "operands": [{ "points": [] }, { "points": [{ "type": "wat" }] }] })
-            .to_string();
-    let r: Value = crate::value::from_str(&boolean_paths_json(&attributed)).unwrap();
-    assert_eq!(r["operandIndex"], 1);
+fn every_error_code_is_reachable() {
+    let square = rect(0.0, 0.0, 10.0, 10.0);
 
     // too_few_operands
-    let r = solve_json("union", json!([{ "points": square }]));
-    assert_eq!(r["code"], "too_few_operands");
+    let e = solve_request(BooleanOp::Union, vec![operand(square, FillRule::NonZero)])
+        .expect_err("1 operand must be refused");
+    assert_eq!(e.code, "too_few_operands");
 
     // too_many_operands
-    let many: Vec<Value> = (0..=MAX_OPERANDS)
-        .map(|i| json!({ "points": points_json(&rect(i as f64, 0.0, 1.0, 1.0)) }))
+    let many: Vec<BooleanOperand> = (0..=MAX_OPERANDS)
+        .map(|i| operand(rect(i as f64, 0.0, 1.0, 1.0), FillRule::NonZero))
         .collect();
-    let r = solve_json("union", Value::Array(many));
-    assert_eq!(r["code"], "too_many_operands");
+    let e = solve_request(BooleanOp::Union, many).expect_err("over MAX_OPERANDS must be refused");
+    assert_eq!(e.code, "too_many_operands");
 
     // non_finite_coordinate (out of range and NaN-shaped input)
-    let r = solve_json(
-        "union",
-        json!([
-            { "points": points_json(&rect(0.0, 0.0, 1.0, 1.0)) },
-            { "points": points_json(&rect(1.0e12, 0.0, 1.0, 1.0)) },
-        ]),
-    );
-    assert_eq!(r["code"], "non_finite_coordinate");
-    assert_eq!(r["operandIndex"], 1);
+    let e = solve_request(
+        BooleanOp::Union,
+        vec![
+            operand(rect(0.0, 0.0, 1.0, 1.0), FillRule::NonZero),
+            operand(rect(1.0e12, 0.0, 1.0, 1.0), FillRule::NonZero),
+        ],
+    )
+    .expect_err("out-of-range coordinate must be refused");
+    assert_eq!(e.code, "non_finite_coordinate");
+    assert_eq!(e.operand_index, Some(1));
 
     // too_complex — more cubics than the total budget, caught before any solve.
     // Four 9_000-point rings fit the conversion budget and expand to
     // 36_000 cubics, over the 32_000-cubic solver budget.
-    let zig = polygon_points_json(9_000, 100.0);
-    let r = solve_json("union", Value::Array(vec![json!({ "points": zig }); 4]));
-    assert_eq!(r["code"], "too_complex");
+    let zig = polygon_points(9_000, 100.0);
+    let e = solve_request(BooleanOp::Union, vec![operand(zig, FillRule::NonZero); 4])
+        .expect_err("over MAX_TOTAL_CUBICS must be refused");
+    assert_eq!(e.code, "too_complex");
     assert!(
-        r["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("36000 cubic segments"),
-        "refused by the cubic budget: {r}"
+        e.message.contains("36000 cubic segments"),
+        "refused by the cubic budget: {e:?}"
     );
     assert_eq!(
         MAX_TOTAL_CUBICS, 32_000,
@@ -984,16 +896,17 @@ fn every_error_code_is_reachable_through_the_envelope() {
     // operand 0, and no cap downstream of normalization carries an operand at
     // all. Deleting the comparison inside `check_pairwise_work` turns this
     // assertion red (it reports an `ok` outcome).
-    let ring = polygon_points_json(2_100, 100.0);
-    let exact = solve_on(
-        &parse_request(&request_json(
-            "union",
-            json!([{ "points": ring.clone() }, { "points": ring.clone() }]),
-        ))
-        .expect("parse"),
-        Lane::Exact,
-    )
-    .expect_err("2_100² curve pairs must be refused on the exact lane");
+    let ring = polygon_points(2_100, 100.0);
+    let ring_req = BooleanRequest {
+        op: BooleanOp::Union,
+        operands: vec![
+            operand(ring.clone(), FillRule::NonZero),
+            operand(ring, FillRule::NonZero),
+        ],
+        accuracy: None,
+    };
+    let exact = solve_on(&ring_req, Lane::Exact)
+        .expect_err("2_100² curve pairs must be refused on the exact lane");
     assert_eq!(exact.code, "too_complex");
     assert_eq!(
         exact.operand_index,
@@ -1003,12 +916,8 @@ fn every_error_code_is_reachable_through_the_envelope() {
     // The shipped lane does not fail the request over it: the polygon lane
     // answers the group flo_curves may not take (one ring, the union of two
     // copies of itself).
-    let r = solve_json(
-        "union",
-        json!([{ "points": ring.clone() }, { "points": ring }]),
-    );
-    assert_eq!(r["status"], "ok", "the polygon lane answers: {r}");
-    assert_eq!(r["subpathCount"], 1);
+    let (_, subpath_count, _) = shape(boolean_paths(&ring_req).expect("the polygon lane answers"));
+    assert_eq!(subpath_count, 1);
 
     // The two budget gates as pure functions. `check_pairwise_work` is the
     // single comparison every flo_curves entry routes through (normalization
@@ -1032,47 +941,16 @@ fn every_error_code_is_reachable_through_the_envelope() {
         "too_complex"
     );
 
-    // too_many_points — the request-byte budget, the only guard that runs
-    // before `serde_json` builds a `Value` tree. Without it a 10M-point operand
-    // is materialized in full (~500 B of `Value` per point, over a gigabyte)
-    // and only then refused; on wasm that allocation aborts the shared engine
-    // instance rather than this one call.
-    //
-    // 10.1 — the resource is "serde never ran", and the parse counter is what
-    // pins it. The error code alone cannot: the filler below is not valid JSON,
-    // so an ungated run still returns an error envelope (`invalid_json`) — and
-    // has already paid for the parse by the time it does.
-    let oversized = format!(
-        "{{\"op\":\"union\",\"operands\":[{}]}}",
-        "x".repeat(MAX_REQUEST_BYTES)
-    );
-    let parses_before = parse_count();
-    let r: Value = crate::value::from_str(&boolean_paths_json(&oversized)).unwrap();
-    assert_eq!(r["code"], "too_many_points", "over-budget request bytes");
-    assert_eq!(
-        parse_count(),
-        parses_before,
-        "the byte gate must refuse before serde builds a Value tree"
-    );
-    assert!(check_request_bytes(MAX_REQUEST_BYTES).is_ok());
-    assert_eq!(
-        check_request_bytes(MAX_REQUEST_BYTES + 1)
-            .expect_err("over MAX_REQUEST_BYTES must be refused")
-            .code,
-        "too_many_points"
-    );
-
-    // Five operands of 8_200 points fit in the request byte allowance.
-    // Their 41_000 points exceed the conversion budget. The counter
-    // distinguishes this refusal from the cubic guard after conversion.
-    let bulk: Vec<Value> = (0..5)
-        .map(|_| json!({ "points": polygon_points_json(8_200, 100.0) }))
+    // Five operands of 8_200 points = 41_000 points exceed the conversion budget.
+    // The counter distinguishes this refusal from the cubic guard after conversion.
+    let bulk: Vec<BooleanOperand> = (0..5)
+        .map(|_| operand(polygon_points(8_200, 100.0), FillRule::NonZero))
         .collect();
     let conversions_before = conversion_count();
-    let r = solve_json("union", Value::Array(bulk));
-    assert_eq!(r["code"], "too_many_points", "5 × 8_200 points in total");
+    let e = solve_request(BooleanOp::Union, bulk).expect_err("5 × 8_200 points in total");
+    assert_eq!(e.code, "too_many_points", "5 × 8_200 points in total");
     assert!(
-        r.get("operandIndex").is_none(),
+        e.operand_index.is_none(),
         "a cross-operand budget is not attributable to one operand"
     );
     assert_eq!(
@@ -1085,24 +963,9 @@ fn every_error_code_is_reachable_through_the_envelope() {
         "the fixture above is sized on this"
     );
 
-    // solver_failed — reachable two ways. A real panic inside flo_curves cannot
-    // be provoked from a fixture, so the envelope shaping is pinned directly.
-    let shaped = envelope(Err(BooleanError {
-        code: "solver_failed".to_string(),
-        message: "boom".to_string(),
-        operand_index: None,
-    }));
-    assert_eq!(shaped["status"], "error");
-    assert_eq!(shaped["code"], "solver_failed");
-    assert!(shaped.get("operandIndex").is_none());
-
-    // The other way is the output gate. A non-finite coordinate cannot be
-    // injected through the request — `validate` refuses it on the way in — so
-    // the scan is pinned as the pure function `solve` calls on the way out. It
-    // has to cover control points and arc parameters, not just anchors:
-    // `json!` encodes any non-finite f64 as `null`, so one missed field ships
-    // as `{"type":"curve","cp1":[null,null], ...}` inside a `status: "ok"`
-    // envelope and lands in a saved path node (6.3b).
+    // solver_failed — output gate. A non-finite coordinate cannot be injected
+    // through the request — `validate` refuses it on the way in — so the scan
+    // is pinned as the pure function `solve` calls on the way out.
     assert!(check_output_finite(&rect(0.0, 0.0, 10.0, 10.0)).is_ok());
     let nan = f64::NAN;
     let poisoned: [(&str, PathPoint); 6] = [
@@ -1154,11 +1017,6 @@ fn every_error_code_is_reachable_through_the_envelope() {
             panic!("non-finite {what} must be refused");
         };
         assert_eq!(e.code, "solver_failed", "non-finite {what}");
-        // And the envelope a caller sees is an error, not an `ok` carrying
-        // nulls — which is the whole point of catching it before serialization.
-        let shaped = envelope(Err(e));
-        assert_eq!(shaped["status"], "error", "non-finite {what}");
-        assert!(shaped.get("points").is_none(), "non-finite {what}");
     }
     // Infinity is the other non-finite case, and `f64::min`/`max` do propagate
     // it, so it would otherwise pass a bounds sanity check unnoticed.
@@ -1176,16 +1034,18 @@ fn every_error_code_is_reachable_through_the_envelope() {
 #[test]
 fn accuracy_is_clamped_rather_than_rejected() {
     for accuracy in [-5.0, 0.0, 1e-9, 1000.0] {
-        let body = json!({
-            "op": "union",
-            "accuracy": accuracy,
-            "operands": [
-                { "points": points_json(&rect(0.0, 0.0, 10.0, 10.0)) },
-                { "points": points_json(&rect(5.0, 5.0, 10.0, 10.0)) },
+        let out = boolean_paths(&BooleanRequest {
+            op: BooleanOp::Union,
+            operands: vec![
+                operand(rect(0.0, 0.0, 10.0, 10.0), FillRule::NonZero),
+                operand(rect(5.0, 5.0, 10.0, 10.0), FillRule::NonZero),
             ],
+            accuracy: Some(accuracy),
         });
-        let r: Value = crate::value::from_str(&boolean_paths_json(&body.to_string())).unwrap();
-        assert_eq!(r["status"], "ok", "accuracy {accuracy}");
+        assert!(
+            matches!(out, Ok(BooleanOutcome::Shape { .. })),
+            "accuracy {accuracy}: {out:?}"
+        );
     }
 }
 
@@ -1308,11 +1168,11 @@ fn a_balanced_figure_eight_is_not_dropped_as_degenerate() {
 }
 
 /// Balanced figure-8s (a random lobe and its mirror image, wound the other way: net area 0) now reach flo_curves.
-/// Every boolean and Pathfinder op on one and a random shape answers without a solver failure (a panic, which the
-/// wasm build would abort on; natively `catch_unwind` turns it into `solver_failed`).
+/// Every boolean op on one and a random shape answers without a solver failure (a panic, which `catch_unwind` turns
+/// into `solver_failed`).
 #[test]
 fn balanced_figure_eights_never_fail_the_solver() {
-    use super::panic_fuzz_tests::{Rng, BOOLEAN_OPS, PATHFINDER_OPS};
+    use super::panic_fuzz_tests::{Rng, BOOLEAN_OPS};
     for case in 0..60u64 {
         let mut rng = Rng::new(0xF18E ^ case.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let (cx, cy) = (rng.f(80.0, 120.0), rng.f(80.0, 120.0));
@@ -1369,26 +1229,6 @@ fn balanced_figure_eights_never_fail_the_solver() {
                 }) {
                     assert_ne!(e.code, "solver_failed", "case {case} {op:?}: {}", e.message);
                 }
-            }
-        }
-        for op in PATHFINDER_OPS {
-            let outcome = pathfinder_paths(&PathfinderRequest {
-                op,
-                operands: vec![
-                    operand(eight.clone(), FillRule::NonZero),
-                    operand(other.clone(), FillRule::NonZero),
-                ],
-                paint: vec![
-                    OperandPaint {
-                        painted: true,
-                        key: Some("a".into())
-                    };
-                    2
-                ],
-                accuracy: None,
-            });
-            if let Err(e) = outcome {
-                assert_ne!(e.code, "solver_failed", "case {case} {op:?}: {}", e.message);
             }
         }
     }

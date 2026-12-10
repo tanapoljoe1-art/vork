@@ -1,4 +1,4 @@
-// layer-filter-texture — (native-only; hand-authored, no TS-renderer twin).
+// layer-filter-texture — hand-authored texture displacement pass.
 //
 // Figma's texture effect over a layer-filter capture (moda-engine
 // layer_blur/exec.rs): every pixel samples the capture at a displaced

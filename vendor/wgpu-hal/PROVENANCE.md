@@ -40,13 +40,27 @@ usage declarations. Advertise `BUFFER_BINDING_ARRAY` alongside Tier-2 texture
 arrays. Native Slang shaders use a ParameterBlock of StructuredBuffers for this
 ABI. Remove when upstream supports Metal buffer binding arrays.
 
-Local patch: `src/metal/command.rs` orders the next encoder-boundary timestamp
-samples after a preceding counter resolve. The existing pre-resolve event only
-orders writes before reads; counter reuse also needs reads before later writes.
+Local patch: `src/metal/{command,completion,mod,device}.rs` orders Metal
+timestamp counter writes and resolves with a single queue-owned
+`MTLSharedEvent` (on Apple M4 neither `MTLFence` nor GPU-local `MTLEvent`
+serializes `MTLCounterSampleBuffer` writes with `resolveCounters`). Retaining
+the event on `QueueShared` and `QueueCompletion` avoids per-encoder Mach-port
+churn, and signaling `setSignaledValue(u64::MAX)` on any queue error or drop
+immediately unblocks queued timestamp waits so GPU restarts never stall on
+IOGPU sleep-port timeouts. `Queue::submit` also allocates empty
+`(wgpu internal) Signal` buffers with retained references (`commandBuffer`) so
+dropping a fence while a signal buffer is in flight cannot trigger
+`kIOGPUKernelCommandSignalSharedEvent: bad event port name`.
+Regression: `scripts/check-metal-contracts` (`metal_contract_timestamp_reuse_and_signal_retention`).
 
-Local diagnostic: the opt-in `macci-capture` feature captures installed Slang
-MSL through the no-op HAL. It shares Metal's immediate and argument-buffer
-slot assignment and flexible-array specialization in `src/metal_shader.rs`.
+Local diagnostic and packaging hook: `src/noop/metal_capture.rs` captures
+installed Slang MSL for the opt-in `macci-capture` feature and finalized MSL
+(fixed passthrough, flexible argument arrays, and Naga-lowered WGSL) on macOS
+via `noop::PREPARE_METAL_SOURCE`. It shares Metal's immediate and
+argument-buffer slot assignment, flexible-array specialization, vertex buffer
+mapping, and Naga-to-MSL lowering in `src/metal_shader.rs`, and `src/metal/device.rs`
+checks `PACKAGED_LIBRARY` for both passthrough MSL and Naga-lowered MSL
+(targeting MSL 3.2 with `ShaderMathMode::Safe`).
 
 Upstream examples (`halmark`, `raw-gles`, `ray-traced-triangle`), their target
 declarations and example-only dev dependencies are omitted. The renderer uses
@@ -258,3 +272,23 @@ multi-command-buffer submissions. Immediately after `cmd_copy_query_pool_results
 TRANSFER` (`SHADER_WRITE | TRANSFER_WRITE`) to `TRANSFER` (`TRANSFER_READ |
 TRANSFER_WRITE`). Remove when upstream wgpu-hal or AMD's PAL driver orders
 `vkCmdCopyQueryPoolResults` against `TRANSFER` barriers.
+
+Local patch: `src/metal/{device,mod}.rs` populates `immutable_buffer_mask` on
+Metal compute pipelines for passthrough Slang shaders from `PipelineLayout`
+(marking uniform, read-only storage, immediate-data, and argument-buffer slots
+`MTLMutabilityImmutable`) and sets
+`threadGroupSizeIsMultipleOfThreadExecutionWidth = true` when the declared
+workgroup thread count is a positive multiple of 32. Remove when upstream
+applies layout-derived mutability and execution-width hints to passthrough MSL.
+
+Local patch: `ShaderInput::Msl`, `PassthroughShader`, `MaterialUnit`, and
+`PACKAGED_LIBRARY` carry explicit `wgt::ShaderMathMode` into Metal library
+compilation (`MTLMathMode::Safe` + `MTLMathFloatingPointFunctions::Precise`)
+and material batch partitioning, rather than scanning leading `#pragma` lines
+of MSL source text. Regression: `metal::device::compute_pipeline_tests::passthrough_safe_math_policy_applies_without_leading_pragmas`. Remove when upstream exposes per-module `MTLCompileOptions` math settings on passthrough shaders.
+
+Local patch (diagnostic, opt-in): `src/vulkan/instance.rs` enables
+`VK_EXT_debug_utils` when `VORK_VK_STATS_LOG` is set (without enabling
+`InstanceFlags::DEBUG` shader debug instrumentation) and `src/vulkan/device.rs`
+exposes `Device::set_object_name` so Vulkan path pipelines receive verified
+per-creation debug names alongside wgpu-created pipelines.

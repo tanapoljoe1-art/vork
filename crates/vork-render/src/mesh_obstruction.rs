@@ -81,6 +81,10 @@ impl Obstructions {
         self.hits.contains_key(&camera) && self.time.as_ref().is_none_or(|time| time == request)
     }
 
+    pub(crate) fn remove(&mut self, camera: usize) {
+        self.hits.remove(&camera);
+    }
+
     pub(crate) fn get(&self, camera: usize, request: &vork_time::Request) -> Option<Obstruction> {
         if !self.covers(camera, request) { return None; }
         let mut hit = self.hits[&camera].clone()?;

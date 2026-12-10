@@ -1,45 +1,29 @@
-//! degraded.rs — the M4 **Degraded text tier** (DECISION §1.4 / PLAN M4).
+//! CPU-rasterized fallback text tier (**Degraded** lane).
 //!
-//! Fallback-class richtext nodes (non-catalog families incl. the default
-//! `sans-serif`, codepoints outside the MSDF atlas coverage — Q-28/Q-42 —
-//! and text-as-mask sources) are rendered by the **browser's Canvas2D
-//! engine** (full Chromium shaping). This module is the native stand-in:
-//! a CPU raster of the node produced by
+//! Handles fallback-class richtext nodes (non-catalog families including the
+//! default `sans-serif`, codepoints outside MSDF/vector coverage, and
+//! text-as-mask sources) as a CPU raster produced by:
 //!
-//! - the SAME shared layout core the Canvas2D engine injects measurement
-//!   into (`utils/richtext/layout.ts` → `crate::wrap`,
-//!   `positioning.ts` → `crate::positioning`,
-//!   `lineMetrics.ts` → `crate::line_metrics`,
-//!   `decorations.ts` → `crate::decorations`), and
-//! - **cosmic-text 0.19** (`ShapeLine` + swash) as the measurement/shaping/
-//!   raster engine — the spike-validated recipe
-//!   (`research/spikes/cosmic-text.md` §3–4, §9: shape once, wrap with OUR
-//!   ported greedy tokenizer, place lines with the shared half-leading
-//!   formula, rasterize via swash).
+//! - the shared layout core (`crate::wrap`, `crate::positioning`,
+//!   `crate::line_metrics`, `crate::decorations`), and
+//! - **cosmic-text 0.19** (`ShapeLine` + swash) as the measurement, shaping,
+//!   and raster engine: shape once, wrap with the greedy tokenizer, place
+//!   lines with the shared half-leading formula, and rasterize via swash.
 //!
-//! The parity target is `utils/canvas2dRichTextRenderer.ts`
-//! (`renderRichTextNodeToCanvasWithFixedSize`) + `core/text/textSizing.ts`
-//! (`getRichTextCanvasLogicalSize`): texture logical size = intrinsic
-//! content size (+6px horizontal texture padding each side), rasterized at
-//! `qualityScale = 2`. The raster provides fallback text and mask coverage.
+//! Texture logical size is the intrinsic content size (+6px horizontal texture
+//! padding each side), rasterized at `QUALITY_SCALE = 2`. The raster provides
+//! fallback text and mask coverage.
 //!
-//! Deliberate Canvas2D parity behaviors (copy, don't fix):
-//! - letterSpacing is added **between graphemes only** (measurement.ts:
-//!   197-213) — the opposite of the MSDF trailing-spacing quirk Q-10 — and a
-//!   non-zero spacing draws per-grapheme (kerning/ligatures break exactly
-//!   like `drawTextWithLetterSpacing`, utils/canvas/text.ts:3-31);
-//! - run colors parse with the FORGIVING parser (`parseColorInput`-class;
-//!   cf. Q-57), black-ish fallback to the raw string is replaced by the
-//!   TS DEFAULT_STYLE color on parse failure;
-//! - `text-align: justify` ≡ left, list paragraphs force left (Q-11).
+//! Key layout and rendering behaviors:
+//! - non-zero `letter-spacing` draws per-grapheme (breaking kerning/ligatures);
+//! - run colors parse with the forgiving parser (`crate::color`), falling back
+//!   to `default_style().color` on parse failure;
+//! - `text-align: justify` behaves as left, and list paragraphs force left.
 //!
-//! Font sources, in fontdb load order: OS fonts (macOS dev/CI — the same
-//! families the golden-capture Chromium fell back to: Helvetica, Georgia,
-//! Hiragino, Geeza Pro, Apple Color Emoji), then the vendored Noto fallback
-//! set under `fixtures/fonts-degraded/` (MANIFEST.json — makes Linux
-//! deterministic; cosmic-text's unix fallback lists name Noto families),
-//! then the vendored MSDF catalog TTFs (`fixtures/oracle/fonts`, so
-//! `Inter` etc. resolve identically to the browser's webfonts).
+//! Font sources, in fontdb load order: OS fonts, then the bundled Noto
+//! fallback set (makes Linux deterministic; cosmic-text's unix fallback lists
+//! name Noto families), then the catalog TTFs so catalog families like `Inter`
+//! resolve to the same faces as the vector lane.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -65,13 +49,13 @@ use crate::positioning::{
 use crate::types::{default_style, InlineStyle, Line, Paragraph};
 use crate::wrap::layout_paragraph_with_policy;
 
-/// `canvas2dRichTextRenderer.ts:107` — `const pixelRatio = 2`.
+/// Default supersampling pixel ratio for degraded text rasters.
 pub const QUALITY_SCALE: f64 = 2.0;
-/// `core/text/textSizing.ts:20` — constant horizontal texture padding.
+/// Constant horizontal texture padding (logical px, each side).
 const HORIZONTAL_TEXTURE_PADDING_PX: f64 = 6.0;
 
-/// The edge a degraded raster's quad is anchored to in its node (`getRichTextAlignmentFromHtml`,
-/// `core/text/textSizing.ts:35-40`): best-effort detection; explicit right beats center. `start` / `end` follow the
+/// The edge a degraded raster's quad is anchored to in its node: best-effort
+/// detection where explicit right beats center. `start` / `end` follow the
 /// first paragraph's direction (`crate::paragraph_direction`).
 pub fn rich_text_alignment_from_html(html: &str) -> &'static str {
     let lower = html.to_lowercase();
@@ -105,8 +89,9 @@ pub fn rich_text_alignment_from_html(html: &str) -> &'static str {
     "left"
 }
 
-/// Where a degraded raster of `logical_w` × `logical_h` sits in its node: the texture's top-left in node space
-/// (`richtext/transforms.ts:77-117`), from the quad's anchor ([`rich_text_alignment_from_html`]) and `verticalAlign`.
+/// Where a degraded raster of `logical_w` × `logical_h` sits in its node: the
+/// texture's top-left in node space, from the quad's anchor
+/// ([`rich_text_alignment_from_html`]) and `verticalAlign`.
 pub fn raster_offset(spec: &TextNodeSpec, logical_w: f64, logical_h: f64) -> (f64, f64) {
     let width_difference = spec.width.unwrap_or(400.0) - logical_w;
     let height_difference = spec.height.unwrap_or(200.0) - logical_h;
@@ -185,10 +170,8 @@ pub struct DegradedEngine {
     /// Heap bytes of the catalog TTFs this engine loaded.
     ///
     /// `load_catalog_fonts` does `std::fs::read` into `Source::Binary(Arc::new(..))`,
-    /// so every catalog face a canvas resolved is held in full, per engine — NOT
-    /// memory-mapped. A cache that holds engines therefore has to see these bytes or
-    /// its byte budget is fiction; `moda-py`'s host cache adds this to its own
-    /// accounting.
+    /// so every catalog face a canvas resolved is held in full, per engine — not
+    /// memory-mapped. Callers that cache engines can account for these bytes.
     catalog_bytes: u64,
 }
 
@@ -359,11 +342,9 @@ fn resolve_catalog_dir() -> Option<PathBuf> {
 /// then env (`MODA_DEGRADED_FONTS_DIR`, `MODA_FONTS_DIR`), else walk up from
 /// cwd. The programmatic path is how multithreaded hosts (the iOS FFI) wire
 /// fonts without setenv/getenv UB.
-/// On wasm32 (no filesystem) discovery finds nothing; the wasm editor
-/// swap-installs a VFS-fed engine via [`install_engine`] after every font
-/// install, and the empty-db guard in [`DegradedEngine::render_node`] keeps
-/// a pre-install call an Err (browser "texture not ready" parity) rather
-/// than a cosmic-text "no default font found" panic (= abort on wasm).
+/// When no filesystem fonts directory is configured (e.g. in-memory VFS hosts),
+/// callers install an engine via [`install_engine`] and the empty-db guard in
+/// [`DegradedEngine::render_node`] returns an `Err` rather than panicking.
 pub fn engine() -> Result<std::sync::Arc<DegradedEngine>, String> {
     if let Some(e) = engine_slot().read().expect("degraded engine slot").as_ref() {
         return Ok(e.clone());
@@ -391,11 +372,10 @@ pub fn engine() -> Result<std::sync::Arc<DegradedEngine>, String> {
 /// Two callers, for the same reason — a host that knows its fonts better than the lazy
 /// [`engine`] discovery can:
 ///
-/// * The **wasm editor** has no filesystem, so its font feeder rebuilds the engine from
-///   the VFS's catalog TTF bytes ([`DegradedEngine::from_font_data`]) on every
-///   `install_fonts`, mirroring the TextHost swap.
-/// * The **warm pooled native lane** (`moda-py`) renders many canvases in one process
-///   and installs a per-canvas engine via [`build_catalog_engine`] +
+/// * In-memory hosts rebuild the engine from VFS font bytes
+///   ([`DegradedEngine::from_font_data`]) when fonts are installed.
+/// * Pooled native hosts that render multiple canvases in one process install a
+///   per-canvas engine via [`build_catalog_engine`] +
 ///   [`install_engine_arc`], because the lazy
 ///   discovery resolves ONCE per process and would otherwise pin every later canvas to
 ///   whichever fonts dir was ambient at the first complex-script render. That was
@@ -404,13 +384,6 @@ pub fn engine() -> Result<std::sync::Arc<DegradedEngine>, String> {
 ///   reporting success.
 pub fn install_engine(engine: DegradedEngine) {
     *engine_slot().write().expect("degraded engine slot") = Some(std::sync::Arc::new(engine));
-}
-
-/// The engine currently installed, WITHOUT building one when none is (unlike [`engine`]). The wasm
-/// editor lane reads this: its engine arrives with the first font install, and building one before
-/// that would cache an empty font system.
-pub fn installed_engine() -> Option<std::sync::Arc<DegradedEngine>> {
-    engine_slot().read().expect("degraded engine slot").clone()
 }
 
 /// Install a pre-built engine (the LRU-cached per-canvas case — no rebuild).
@@ -535,11 +508,9 @@ pub(crate) fn build_host_engine(catalog_dir: &std::path::Path, manifest: &serde_
     )
 }
 
-/// Desktop fork: a fonts dir whose `MANIFEST.json` says `"systemFonts": false`
-/// keeps the OS fonts out of the degraded tier, so a native render falls back to
-/// exactly the faces the fonts dir ships — the same set the wasm editor has in its
-/// VFS (which never sees OS fonts). Without it, native and editor pick different
-/// fallback faces for the same uncovered glyph.
+/// A fonts directory whose `MANIFEST.json` sets `"systemFonts": false` keeps
+/// OS fonts out of the degraded tier, so rendering falls back only to the faces
+/// shipped in the fonts directory for deterministic cross-platform results.
 fn manifest_allows_system_fonts(manifest: &serde_json::Value) -> bool {
     manifest.get("systemFonts").and_then(|v| v.as_bool()) != Some(false)
 }
@@ -718,9 +689,8 @@ fn settle_generic_families(db: &mut fontdb::Database) {
 /// configuration again.
 ///
 /// This is the cross-canvas isolation half of the per-canvas install: without it, a
-/// canvas whose text needs no catalog would keep rendering against the PREVIOUS
-/// canvas's fonts, which is the same silent-substitution failure in the other
-/// direction. `moda-py` calls this whenever it restores its default text host.
+/// canvas whose text needs no catalog would keep rendering against the previous
+/// canvas's fonts. Callers invoke this when restoring the default text host.
 pub fn uninstall_engine() {
     *engine_slot().write().expect("degraded engine slot") = None;
 }
@@ -790,8 +760,8 @@ impl DegradedEngine {
         Self::from_db_with_aliases_and_bytes(db, aliases, catalog_bytes)
     }
 
-    /// Build from in-memory font blobs (the wasm editor's VFS catalog TTFs —
-    /// no filesystem). Same FontSystem construction as [`DegradedEngine::load`].
+    /// Build from in-memory font blobs (no filesystem). Same `FontSystem`
+    /// construction as [`DegradedEngine::load`].
     pub fn from_font_data(fonts: Vec<Vec<u8>>) -> DegradedEngine {
         let mut db = fontdb::Database::new();
         db.load_system_fonts(); // no-op on wasm32; native symmetry
@@ -801,19 +771,15 @@ impl DegradedEngine {
         Self::from_db(db)
     }
 
-    /// Build from SHARED font handles (the wasm editor's VFS `Arc`s). Identical
-    /// to [`from_font_data`] — `load_font_data(v)` is `load_font_source(
-    /// Source::Binary(Arc::new(v)))` — but the fontdb SHARES the VFS allocation
-    /// instead of copying every TTF/OTF a second time into the engine.
+    /// Build from shared in-memory font handles (`Arc<Vec<u8>>`). Identical to
+    /// [`from_font_data`] without copying each TTF/OTF buffer a second time.
     pub fn from_font_sources(sources: Vec<std::sync::Arc<Vec<u8>>>) -> DegradedEngine {
         Self::from_font_sources_with_aliases(sources, HashMap::new())
     }
 
-    /// [`from_font_sources`] plus catalog family aliases — the wasm editor
-    /// derives them from its in-memory MANIFEST.json via
-    /// [`manifest_family_aliases`] so bracket-named catalog TTFs ("Inter" →
-    /// name-table "Inter 24pt") resolve to the same face `@font-face` binds,
-    /// exactly like the filesystem lane's [`DegradedEngine::load`].
+    /// [`from_font_sources`] plus catalog family aliases derived from an
+    /// in-memory `MANIFEST.json` via [`manifest_family_aliases`], matching
+    /// [`DegradedEngine::load`].
     pub fn from_font_sources_with_aliases(
         sources: Vec<std::sync::Arc<Vec<u8>>>,
         family_aliases: HashMap<String, String>,
@@ -892,51 +858,8 @@ impl DegradedEngine {
         engine
     }
 
-    /// This engine's fonts as a fontdb for SVG `<text>` (resvg lays out SVG images' text through it):
-    /// the same faces and CSS generic families this engine shapes with, plus each catalog family alias
-    /// ("Inter" for a face named "Inter 24pt") as an extra family name on its faces, so an SVG asking
-    /// for a catalog family by its catalog name finds the face text nodes draw with.
-    pub fn svg_font_database(&self) -> fontdb::Database {
-        let inner = self.inner.lock().expect("degraded engine");
-        let mut db = inner.font_system.db().clone();
-        let mut aliased = Vec::new();
-        for face in db.faces() {
-            let extra: Vec<String> = inner
-                .family_aliases
-                .iter()
-                .filter(|(catalog, drawn)| {
-                    face.families
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case(drawn))
-                        && !face
-                            .families
-                            .iter()
-                            .any(|(n, _)| n.eq_ignore_ascii_case(catalog))
-                })
-                .map(|(catalog, _)| catalog.clone())
-                .collect();
-            if !extra.is_empty() {
-                aliased.push((face.id, extra));
-            }
-        }
-        for (id, extra) in aliased {
-            let Some(mut info) = db.face(id).cloned() else {
-                continue;
-            };
-            db.remove_face(id);
-            info.families.extend(
-                extra
-                    .into_iter()
-                    .map(|n| (n, fontdb::Language::English_UnitedStates)),
-            );
-            db.push_face_info(info);
-        }
-        db
-    }
-
-    /// This engine's process-unique id: a cache of anything it drew (the GPU emoji
-    /// textures) keys on it, so a swapped-in engine (the wasm editor rebuilds one on
-    /// every font install, e.g. once the colour emoji face arrives) draws afresh.
+    /// This engine's process-unique id: caches of rendered outputs (such as GPU
+    /// emoji textures) key on it so a swapped-in engine draws afresh.
     pub fn id(&self) -> u64 {
         self.id
     }
@@ -986,9 +909,8 @@ impl DegradedEngine {
         loaded
     }
 
-    /// `getRichTextCanvasLogicalSize` (textSizing.ts:18-29): intrinsic
-    /// content size at the node's wrap width, plus 6px horizontal texture
-    /// padding each side. Returns (width_logical, height_logical).
+    /// Intrinsic content size at the node's wrap width, plus 6px horizontal
+    /// texture padding each side. Returns `(width_logical, height_logical)`.
     pub fn canvas_logical_size(&self, spec: &TextNodeSpec) -> (f64, f64) {
         self.font_paragraphs(&spec.html)
             .map_or((0., 0.), |paragraphs| self.logical_size(spec, &paragraphs))
@@ -1180,17 +1102,17 @@ impl DegradedEngine {
             recording.origin_y = margin_px as f64 / scale;
         }
 
-        // Layout (canvas2dRichTextRenderer.ts:165-198): lines align in the node's box ([`RasterGeometry`]). They
-        // WRAP at the node's own wrap width, never wider: wrapping at the texture (the widest line plus 12px of
-        // padding) pulled a word up onto a line the box can't hold (a box fitted to its text re-wrapped —
-        // docs/qa/text-editing.md).
+        // Layout: lines align in the node's box (`RasterGeometry`). They wrap
+        // at the node's own wrap width, never wider: wrapping at the texture
+        // (the widest line plus 12px of padding) would pull a word up onto a
+        // line the box can't hold when shrink-wrapped.
         let wrap_width = geometry.wrap_width;
         let mut per_para: Vec<Vec<Line>> = Vec::with_capacity(paragraphs.len());
         for para in &paragraphs {
             per_para.push(layout_para_canvas2d(&mut inner, para, wrap_width, spec.line_height_policy));
         }
 
-        // Draw walk (canvas2dRichTextRenderer.ts:203-386).
+        // Draw walk.
         let default = default_style();
         let mut y = margin_px as f64 / scale;
         let para_spacing = spec.paragraph_spacing.max(0.0);
@@ -1208,9 +1130,7 @@ impl DegradedEngine {
             // (UAX #9's W/N rules are paragraph-scoped — a European number
             // after Arabic stays in the RTL run even when a wrap puts it at a
             // line start). `None` for LTR-only paragraphs keeps the draw walk
-            // byte-identical. The TS twin is `utils/richtext/bidiLayout.ts`
-            // (`computeParagraphBidiIfRtl` + `computeVisualLine` in
-            // `canvas2dRichTextRenderer.ts`) — keep in lockstep.
+            // unchanged.
             let para_text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
             let para_bidi = crate::bidi_visual::paragraph_bidi_if_rtl(&para_text, para.direction.rtl);
             // Bytes consumed by earlier lines (the wrap only drops whitespace);
@@ -1806,7 +1726,14 @@ impl DegradedEngine {
                 let css_tabs = paragraph.tab_stops.as_ref().is_some_and(|stops| stops.is_css());
                 let mut resolved = Vec::new();
                 for run in std::mem::take(&mut paragraph.runs) {
-                    let Some(families) = fonts.families(&run.style.font_family).filter(|_| run.style.emoji.is_none()) else {
+                    let unresolved_colour_emoji = self.emoji_fonts.is_some()
+                        && run.style.emoji.is_none()
+                        && crate::emoji::split_text_into_segments(&run.text).into_iter().any(|segment| {
+                            matches!(segment, crate::emoji::Segment::Emoji(cluster) if !crate::emoji::regional_pair(&cluster))
+                        });
+                    let Some(families) = fonts.families(&run.style.font_family)
+                        .filter(|_| run.style.emoji.is_none() && !unresolved_colour_emoji)
+                    else {
                         resolved.push(run);
                         continue;
                     };
@@ -1987,8 +1914,7 @@ impl DegradedEngine {
     }
 }
 
-/// `layoutListParagraph` (layoutList.ts:6-22) / `layoutParagraph` dispatch —
-/// the Canvas2D loop (canvas2dRichTextRenderer.ts:180-198).
+/// Dispatch list vs. plain paragraph layout for the degraded lane.
 fn layout_para_canvas2d(
     inner: &mut EngineInner,
     para: &Paragraph,
@@ -2025,7 +1951,7 @@ fn layout_para_canvas2d(
     }
 }
 
-/// `measureParagraphsIntrinsicSize` (`utils/richtext/intrinsicSize.ts`).
+/// Measure intrinsic width and height across paragraphs.
 fn measure_paragraphs_intrinsic_size(
     inner: &mut EngineInner,
     paragraphs: &[Paragraph],
@@ -2283,9 +2209,8 @@ fn load_catalog_fonts_from_manifest(
 }
 
 /// The filesystem-free twin of [`load_catalog_fonts`]'s alias derivation, for
-/// hosts whose catalog lives behind a byte reader instead of a directory (the
-/// wasm editor's VFS: `moda_text::host::read_file_bytes`). Walks the
-/// MANIFEST.json `keys.*` entries, parses each `ttfPath`'s bytes in a scratch
+/// hosts whose catalog lives behind a byte reader (`moda_text::host::read_file_bytes`).
+/// Walks the MANIFEST.json `keys.*` entries, parses each `ttfPath`'s bytes in a scratch
 /// fontdb, and returns lowercased catalog family → the face's actual
 /// name-table family for every entry whose names differ (opsz-bracketed
 /// releases). Same first-entry-wins rule as [`load_catalog_fonts`] — pinned
@@ -2452,11 +2377,10 @@ impl EngineInner {
         w
     }
 
-    /// Letter-spaced width: spacing after EVERY grapheme, the last one
-    /// included, as the vector lane places it (`glyphPlacement.ts`) and as
-    /// `draw_segment_text` advances. This used to add it between graphemes
-    /// only (`measureTextWithLetterSpacing`), but the wrap measures a line
-    /// word by word, so each word and each space lost its trailing gap: with
+    /// Letter-spaced width: spacing after every grapheme, the last one
+    /// included, matching the vector lane and `draw_segment_text`. Adding it
+    /// only between graphemes breaks word-by-word wrapping because each word
+    /// and each space loses its trailing gap: with
     /// tracking wider than a space (`letter-spacing: 6px` at 20 px) the word
     /// gap came out narrower than the letter gaps and the words ran together.
     fn measure_canvas2d(&mut self, text: &str, style: &InlineStyle) -> f64 {
@@ -2473,9 +2397,8 @@ impl EngineInner {
         width
     }
 
-    /// `getCanvasFontMetrics` (canvasFontMetrics.ts:14-29): fontBoundingBox
-    /// ascent/descent of the STYLED font via the 'HMygjpq' sample — the
-    /// requested font's metrics, never the fallback's (spike §4).
+    /// Font bounding-box ascent/descent of the styled font via the `'HMygjpq'`
+    /// sample — using the requested font's metrics, never a fallback face's.
     fn canvas_font_metrics(&mut self, style: &InlineStyle) -> (f64, f64) {
         let (a1, d1) = self.canvas_font_box_em(style).unwrap_or((0.82, 0.18)); // ts fallback ratios
         (a1 * style.font_size, d1 * style.font_size)
@@ -2558,10 +2481,10 @@ impl FontMetricsProvider for ProviderRef<'_> {
     }
 }
 
-/// Draw one segment at (x, baseline) logical px — `drawTextWithLetterSpacing`
-/// (utils/canvas/text.ts:3-31): whole-run shaping at spacing 0, else
-/// per-grapheme placement (kerning/ligatures break, copy the behavior). A segment is one direction (`bidi_visual`
-/// splits a line at level changes); a right-to-left one (its first strong character) runs from its right edge, so
+/// Draw one segment at `(x, baseline)` logical px: whole-run shaping at
+/// spacing 0, else per-grapheme placement (kerning/ligatures break). A segment
+/// is one direction (`bidi_visual` splits a line at level changes); a
+/// right-to-left one (its first strong character) runs from its right edge, so
 /// its graphemes are placed left to right in reverse and a Hebrew word keeps its letter order.
 #[allow(clippy::too_many_arguments)]
 fn draw_segment_text(
@@ -2731,8 +2654,8 @@ fn glyph_raster_key(glyph: &cosmic_text::LayoutGlyph, x: f32, baseline_y: f32, s
     (key, px, below as i32 - up)
 }
 
-/// Colour emoji faces, most preferred first. The bundled Noto face leads so native renders
-/// and exports draw the same artwork as the wasm editor, whose fontdb has no OS fonts.
+/// Colour emoji faces, most preferred first. The bundled Noto face leads so
+/// renders draw consistent emoji artwork across platforms.
 const COLOR_EMOJI_FAMILIES: [&str; 3] = ["Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji"];
 
 /// The first of [`COLOR_EMOJI_FAMILIES`] this font system holds.
@@ -2789,8 +2712,7 @@ fn script_fallback_spans(db: &fontdb::Database, text: &str, attrs: &Attrs, list:
 /// `attrs` over `text`, with each emoji grapheme (an image-lane cluster by the vector lane's own rule,
 /// `emoji::split_text_into_segments`) set in the colour emoji face. Through cosmic-text's coverage fallback an
 /// emoji took the first face that maps it: on Linux GNU FreeSerif's monochrome outline (🔥) and its boxed letters
-/// for a flag's regional indicators, on a Mac Apple Color Emoji, where the vector lane and the wasm editor draw
-/// the bundled Noto artwork.
+/// for a flag's regional indicators, or macOS Apple Color Emoji instead of the bundled Noto artwork.
 fn attrs_list_for(font_system: &FontSystem, text: &str, attrs: &Attrs) -> AttrsList {
     let mut list = AttrsList::new(&settle_weight(font_system.db(), attrs.clone()));
     script_fallback_spans(font_system.db(), text, attrs, &mut list);
@@ -3007,7 +2929,7 @@ impl Canvas {
             let rgb = [color[0], color[1], color[2]];
             // Associate the CSS brush before narrowing it to the precision of
             // a material return. Coverage then multiplies either kind of brush.
-            let associated = if !conversion.decode && !conversion.encode && conversion.matrix.is_none() {
+            let associated = if conversion.is_identity() {
                 rgb.map(|v| (v * opacity) as f32)
             } else {
                 conversion.apply(rgb.map(|v| v as f32)).map(|v| v * opacity as f32)
@@ -3121,6 +3043,53 @@ mod tests {
         let mut engine = DegradedEngine::from_db(db);
         engine.emoji_fonts = Some(EmojiFonts::new(Default::default(), true));
         assert!(engine.resolve_emoji("", "©️").is_none());
+    }
+
+    #[test]
+    fn authored_font_list_reports_missing_colour_emoji_instead_of_monochrome_coverage() {
+        let root = fixtures_root();
+        let catalog = std::sync::Arc::new(crate::catalog::Catalog::from_catalog_json(&serde_json::json!({
+            "platform_fonts": [{
+                "family_name": "sans",
+                "variants": [{"weight": 400, "style": "normal", "ttf_url": "sans.ttf"}]
+            }]
+        })));
+        let files = HashMap::from([(
+            "sans.ttf".to_string(),
+            "crates/vork-std/tests/fonts/LiberationSans-Regular.ttf".to_string(),
+        )]);
+        let lists = serde_json::json!({"list0": ["sans"]});
+        let manifest_files = serde_json::json!({"sans.ttf": {}});
+        let authored = std::sync::Arc::new(
+            crate::authored_fonts::AuthoredFonts::load(&root, catalog, &files, &lists, &manifest_files).unwrap(),
+        );
+        let mut engine = DegradedEngine::from_authored(authored, false);
+        engine.emoji_fonts = Some(EmojiFonts::new(Default::default(), true));
+        let err = engine
+            .layout_json(&spec("<p><span style='font-family:list0;font-size:40px'>A🙂B</span></p>", 400., 200.))
+            .unwrap_err();
+        assert_eq!(err, r#"no font draws "🙂" in colour; supply a colour emoji font or install one"#);
+    }
+
+    #[test]
+    fn emoji_probe_fixture_resolves_all_canvas_emoji_sequences_without_system_fonts() {
+        let mut db = fontdb::Database::new();
+        let ids = db.load_font_source(fontdb::Source::Binary(std::sync::Arc::new(
+            include_bytes!("../tests/fonts/colour/Emoji.ttf").to_vec(),
+        )));
+        let mut engine = DegradedEngine::from_db(db);
+        let lists = HashMap::from([("emoji".into(), vec![(0, ids[0])])]);
+        engine.emoji_fonts = Some(EmojiFonts::new(lists, true));
+        for cluster in ["🙂", "👨‍👩‍👧‍👦", "👍🏽", "🇺🇸", "1️⃣", "©️"] {
+            let shaped = engine
+                .resolve_emoji("emoji", cluster)
+                .unwrap_or_else(|| panic!("Emoji.ttf must resolve {cluster:?}"));
+            let raster = engine.emoji_raster(&shaped, shaped.ppem(40.)).expect("rasterized");
+            assert!(
+                raster.image.rgba.chunks_exact(4).any(|px| px[3] > 100),
+                "{cluster:?} produced no opaque pixels"
+            );
+        }
     }
 
     #[test]
@@ -3243,32 +3212,8 @@ mod tests {
         assert_eq!(han.end, 4);
     }
 
-    /// #1761: a run the vector lane declines (Fraunces with a `⑩` nothing on that lane covers) draws on this tier,
-    /// SVG images lay their `<text>` out with the engine's faces, generic families included, and a
-    /// catalog family asked for by its catalog name finds the face its alias names.
-    #[test]
-    fn svg_font_database_carries_the_engines_faces_and_aliases() {
-        let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../moda-engine/tests/fixtures/fonts/noto-sans/NotoSans-Regular.ttf");
-        let bytes = std::sync::Arc::new(std::fs::read(font).unwrap());
-        let mut aliases = HashMap::new();
-        aliases.insert("house sans".to_string(), "Noto Sans".to_string());
-        let engine = DegradedEngine::from_font_sources_with_aliases(vec![bytes], aliases);
-        let db = engine.svg_font_database();
-        let names: Vec<&str> = db
-            .faces()
-            .flat_map(|f| f.families.iter().map(|(n, _)| n.as_str()))
-            .collect();
-        assert!(names.contains(&"Noto Sans"), "{names:?}");
-        assert!(names.contains(&"house sans"), "{names:?}");
-        // The generic sans family names a face the database has (the engine's settled pick, or an
-        // OS default that is present).
-        let sans = db.family_name(&fontdb::Family::SansSerif);
-        assert!(names.contains(&sans), "{sans} in {names:?}");
-    }
-
-    /// `layout_json` reports the lines the tier draws, and they wrap at the NODE's width, not the padded
-    /// texture's: a box fitted to its widest line keeps its lines (docs/qa/text-editing.md, shrink-wrap).
+    /// `layout_json` reports the lines the tier draws, and they wrap at the node's width, not the padded
+    /// texture's: a shrink-wrapped box fitted to its widest line keeps its lines.
     /// Thai has no spaces between words: lines break at the dictionary's word boundaries, never inside a word
     /// (it broke per character: "ร้า|น", "ครอบครัวต|ลอด").
     #[test]
@@ -3477,13 +3422,12 @@ mod tests {
         uninstall_engine();
     }
 
-    /// The symmetric coverage check for the OTHER font system.
+    /// The symmetric coverage check for the other font system.
     ///
-    /// moda-py validates its TextHost against `materialized.resolved` and then builds
-    /// this engine from the same dir at a LATER moment. A concurrent same-key writer
-    /// can replace the dir with a partial snapshot in between, so the host passes while
-    /// the engine quietly loads fewer faces — and caching that pair as clean pins the
-    /// substitution for every later render of the canvas. This is what lets the caller
+    /// A host can validate its `TextHost` and then build this engine from the
+    /// same directory at a later moment; if a concurrent writer replaces the
+    /// directory in between, the host passes while this engine loads fewer faces.
+    /// Checking coverage here catches that mismatch before caching.
     /// notice.
     ///
     /// Three cases, because the interesting one is the key that is simply ABSENT: a
@@ -3997,12 +3941,10 @@ mod tests {
         assert!(r.rgba.chunks_exact(4).any(|p| p[3] > 250 && p[0] < 5 && p[1] < 5 && p[2] < 5));
     }
 
-    /// Build a DegradedEngine from the bundled fallback set + catalog TTFs WITH
-    /// NO system fonts — the exact fontdb the wasm editor's `from_font_data`
-    /// path produces (`load_system_fonts` is a no-op on wasm32). This is the
-    /// only configuration that proves the bundled NotoColorEmoji.ttf (not a
-    /// macOS Apple-Color-Emoji system face) carries the color emoji, and that a
-    /// non-catalog display alias gets a coherent fallback face.
+    /// Build a `DegradedEngine` from the bundled fallback set + catalog TTFs
+    /// with no system fonts, proving that the bundled `NotoColorEmoji.ttf`
+    /// carries color emoji and that non-catalog display aliases get a coherent
+    /// fallback face.
     fn wasm_like_engine() -> DegradedEngine {
         let mut db = fontdb::Database::new();
         // Bundled fallback set in MANIFEST order (NotoColorEmoji LAST), then

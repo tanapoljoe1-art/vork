@@ -39,9 +39,8 @@ public Varying software_surface(uint object,uint primitive,float4 raster,float2 
                 }
                 continue;
             }
-            let index=hit_vertex_index<FragmentGeometry>(g,r,primitive*3u+corner);
-            var row=index;
-            if(compact) row/=g.load(g.word(r),g.word(r+1u)+1u);
+            let row = compact ? hit_point_row_vertex<FragmentGeometry>(g, r, primitive * 3u + corner).x
+                              : hit_vertex_index<FragmentGeometry>(g, r, primitive * 3u + corner);
             let at=base+row*stride;
             var p=hit_vec3<FragmentGeometry>(g,buffer,at);
             var n=hit_vec3<FragmentGeometry>(g,buffer,at+next);

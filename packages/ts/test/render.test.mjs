@@ -5,6 +5,7 @@ import {mkdtemp, mkdir, writeFile, readFile, rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 
 test('render preserves exposure and warnings', async () => {
  const directory=await mkdtemp(join(tmpdir(),'vork-sdk-report-'));
@@ -40,10 +41,35 @@ fs.writeFileSync(process.env.VORK_ARGS_CAPTURE, JSON.stringify(process.argv.slic
 fs.writeFileSync(process.argv.at(-1), '{"warnings":[]}');
 `);
   const module=new URL('../dist/index.js',import.meta.url).href;
-  const source=`import {render} from ${JSON.stringify(module)}; render('shot.json',{out:${JSON.stringify(output)},gpuMemoryMiB:768,at:0.5,set:{fps:'30000/1001'}});`;
+  const source=`import {render} from ${JSON.stringify(module)}; render('shot.json',{out:${JSON.stringify(output)},gpuMemoryMiB:768,at:'1/24',set:{fps:'30000/1001'}});`;
   execFileSync(process.execPath,['--input-type=module','-e',source],{env:{...process.env,VORK_BIN:executable,VORK_ARGS_CAPTURE:capture}});
   assert.deepEqual(JSON.parse(await readFile(capture,'utf8')),
-   ['render','shot.json','--gpu-memory-mib','768','--out',output,'--at','0.5','--set','fps="30000/1001"','--report-file']);
+   ['render','shot.json','--gpu-memory-mib','768','--out',output,'--at','1/24','--set','fps="30000/1001"','--report-file']);
+ } finally {await rm(directory,{recursive:true,force:true});}
+});
+
+test('render, session and export types accept numeric and rational string at-times', async () => {
+ const directory=await mkdtemp(join(tmpdir(),'vork-sdk-at-types-'));
+ try {
+  const source=join(directory,'at-times.mts');
+  const entry=JSON.stringify(fileURLToPath(new URL('../dist/index.js',import.meta.url)));
+  await writeFile(source,`import type {RenderOptions, SessionRenderOptions, ExportOptions} from ${entry};
+const renderNumeric: RenderOptions = {out:'a.png', at:0.5};
+const renderRational: RenderOptions = {out:'a.png', at:'1/24'};
+const sessionNumeric: SessionRenderOptions = {out:'a.png', at:0.5};
+const sessionRational: SessionRenderOptions = {out:'a.png', at:'1/24'};
+const exportNumeric: ExportOptions = {out:'a.glb', at:0.5};
+const exportRational: ExportOptions = {out:'a.glb', at:'1/24'};
+// @ts-expect-error at accepts number or string only
+const badRender: RenderOptions = {out:'a.png', at:true};
+// @ts-expect-error at accepts number or string only
+const badSession: SessionRenderOptions = {out:'a.png', at:true};
+// @ts-expect-error at accepts number or string only
+const badExport: ExportOptions = {out:'a.glb', at:true};
+void [renderNumeric, renderRational, sessionNumeric, sessionRational, exportNumeric, exportRational, badRender, badSession, badExport];
+`);
+  execFileSync(process.execPath,[fileURLToPath(new URL('../node_modules/typescript/bin/tsc',import.meta.url)),
+   '--noEmit','--strict','--skipLibCheck','--target','ES2022','--module','NodeNext',source],{stdio:'pipe'});
  } finally {await rm(directory,{recursive:true,force:true});}
 });
 

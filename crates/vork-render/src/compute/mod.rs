@@ -2,6 +2,10 @@
 //! and the simulation cursor share one lock, so frame slots cannot race state.
 #[path = "compute_tick_order.rs"]
 mod tick_order;
+#[path = "instance_bridge.rs"]
+mod instance_bridge;
+#[path = "instance_shutter.rs"]
+pub(crate) mod instance_shutter;
 #[path = "compute_snapshot.rs"]
 mod snapshot;
 use crate::buffers::{AttributeBinding, ProgramBuffers};
@@ -12,7 +16,6 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write as _, sync::{Arc, Mutex}
 
 #[path = "compute_sim_status.rs"]
 mod sim_status;
-pub(crate) use sim_status::rigid_failure_reason;
 
 pub(crate) type InputSampler<'a> = dyn FnMut(&mut wgpu::CommandEncoder, ComputeSchedule, &vork_time::Request) -> Result<()> + 'a;
 
@@ -27,8 +30,7 @@ fn finite4(v:vec4<f32>)->bool {return all((bitcast<vec4<u32>>(v) & vec4<u32>(0x7
 
 pub(crate) struct PreparedProgram {
     pub artifact:vork_slang::ComputeProgram,
-    active_bindings: std::sync::OnceLock<BTreeSet<u32>>,
-    wgsl_body_len: usize,
+    portable_wgsl: String,
     native_template: String,
     #[cfg(test)]
     pub header:String,
@@ -43,15 +45,23 @@ pub(crate) struct PreparedProgram {
     lineage:blake3::Hash,
     used:BTreeSet<u32>,
     writable_pages:BTreeSet<u32>,
+    atomic_columns: Option<BTreeSet<usize>>,
     layout:Vec<[u32;4]>,
     binding_records: usize,
     uniform_layout: bool,
     contiguous: bool,
     implicit:Vec<GeometryInputBinding>,
+    active_bindings: BTreeSet<u32>,
     stop_buffer: Option<String>,
     transaction_writes: Option<BTreeSet<String>>,
 }
 impl PreparedProgram {
+    pub(super) fn column_is_atomic(&self, column: usize, writable: bool, ty: v2::BufferType) -> bool {
+        writable
+            && matches!(ty, v2::BufferType::U32 | v2::BufferType::F32)
+            && self.atomic_columns.as_ref().is_none_or(|cols| cols.contains(&column))
+    }
+
     fn storage_writes(&self, scene: &v2::Scene, material: &v2::Material) -> Vec<String> {
         if let Some(writes) = &self.transaction_writes {
             return writes.iter().cloned().collect();
@@ -71,14 +81,6 @@ impl PreparedProgram {
         Ok(())
     }
 
-    fn active_bindings(&self, shader: &str) -> Result<&BTreeSet<u32>> {
-        if let Some(active) = self.active_bindings.get() {
-            return Ok(active);
-        }
-        let active = used_compute_bindings(shader)?;
-        Ok(self.active_bindings.get_or_init(|| active))
-    }
-
     fn dispatch_shader(&self) -> Result<(String, Vec<(u32, Option<bool>)>, BTreeSet<u32>)> {
         let mut shader = self.artifact.wgsl.clone();
         let mut types = vec![(0, None), (1, None), (2, (!self.uniform_layout).then_some(true))];
@@ -88,7 +90,7 @@ impl PreparedProgram {
             types.push((self.input_binding, Some(true)));
             self.add_input_binding(&mut shader)?;
         }
-        let active = self.active_bindings(&shader)?;
+        let active = self.active_bindings.clone();
         if active.contains(&(self.input_binding + 1)) {
             types.push((self.input_binding + 1, Some(false)));
         }
@@ -98,26 +100,63 @@ impl PreparedProgram {
     }
 }
 pub(crate) type Prepared=std::collections::BTreeMap<(String,Option<String>),std::sync::Arc<PreparedProgram>>;
-/// Use the same shader and explicit binding layout that installation gives the driver.
-pub(crate) fn warm_rigid_pipelines(r: &Renderer, prepared: &Prepared) -> Result<()> {
-    let jobs: Vec<_> = prepared.iter().collect();
-    programs::parallel_map(&jobs, |&((name, _), unit)| {
+/// Build deduplicated, budget-checked explicit-layout pipelines in parallel for
+/// every eligible non-query compute pass. Shared by setup warmup and install.
+fn build_explicit_pipelines<'a, K>(
+    r: &Renderer,
+    entries: impl IntoIterator<Item = (K, &'a str, &'a PreparedProgram)>,
+) -> Result<std::collections::HashMap<K, wgpu::ComputePipeline>>
+where
+    K: Eq + std::hash::Hash + Clone + Send + Sync,
+{
+    let mut fixed = std::collections::BTreeMap::new();
+    for (key, name, unit) in entries {
+        if !unit.artifact.queries.is_empty() {
+            continue;
+        }
+        // Layout and scalar values live in each dispatch's bindings.
+        // Equal shader text and binding types can share the driver pipeline.
         let (shader, types, _) = unit.dispatch_shader()?;
-        pipeline_layout_explicit(r, &shader, name, &types, "vork_entry");
-        Ok(())
-    })?;
+        if types.iter().filter(|(_, ty)| ty.is_some()).count() > storage_budget(r, unit.uniform_layout) as usize {
+            continue; // Installation reports the pass and its complete layout below.
+        }
+        fixed.entry((shader, types)).or_insert_with(Vec::new).push((key, name));
+    }
+    let fixed: Vec<_> = fixed.into_iter().collect();
+    let mut pipelines = std::collections::HashMap::new();
+    for (aliases, pipeline) in programs::parallel_map(&fixed, |((shader, types), aliases)| {
+        Ok((aliases.clone(), pipeline_layout_explicit(r, shader, aliases[0].1, types, "vork_entry")))
+    })? {
+        for (key, _) in aliases {
+            pipelines.insert(key, pipeline.clone());
+        }
+    }
+    Ok(pipelines)
+}
+
+/// Use the same deduplicated, budget-checked shader and explicit binding layout
+/// that installation gives the driver.
+pub(crate) fn warm_explicit_pipelines(r: &Renderer, prepared: &Prepared) -> Result<()> {
+    build_explicit_pipelines(
+        r,
+        prepared.iter().map(|((name, scope), unit)| {
+            ((name.as_str(), scope.as_deref()), name.as_str(), unit.as_ref())
+        }),
+    )?;
     Ok(())
 }
 
 /// Reflection needs logical records before install. The provisional host layout
-/// is already a witness if every dispatch fits its stage budget.
+/// is already a witness if every dispatch fits its stage budget and growable
+/// history columns already match runtime growth's page split.
 pub(crate) fn admit_seed<T>(
     r: &Renderer, scene: &v2::Scene, base: &std::path::Path, seed: &mut crate::buffers::SeedBuffers,
     sources: &[Option<&v2::Node>], packed: &BTreeSet<String>,
     reserve: impl Fn(&crate::buffers::SeedBuffers) -> Result<T>,
 ) -> Result<(Prepared,T)> {
     use crate::buffers_storage_planner::{self as planner, Column, Pass};
-    let compile = |attrs: &ProgramBuffers| prepare_with_packed(r, scene, base, Some(attrs), sources, packed);
+    let cache = PrepareCache::default();
+    let compile = |attrs: &ProgramBuffers| prepare_with_packed_cached(r, scene, base, Some(attrs), sources, packed, &cache);
     let prepared = compile(&seed.declarations)?;
     // Count the first undo generation alongside seed/initial/previous pages.
     // Use the same reflected stores as the transaction manifest; columns with
@@ -135,14 +174,42 @@ pub(crate) fn admit_seed<T>(
             let binding = &seed.declarations.bindings[name];
             bytes.checked_add(u64::from(binding.count) * u64::from(binding.width) * 4)
         }).context("simulation seed undo size overflow")?;
-        let bytes = seed.storage_bytes()?.checked_mul(3)
+        let bytes = seed.storage_bytes()?.checked_mul(seed_page_copies(scene))
             .and_then(|bytes| bytes.checked_add(undo)).context("simulation seed phase size overflow")?;
-        admit_simulation_memory(&r.device, bytes, "smoke seed grid", "install and replay first tick")?;
+        admit_simulation_memory(&r.device, bytes, "tiled volume seed grid", "install and replay first tick")?;
     }
     let Some(sim) = scene.simulation.as_ref().filter(|s| s.repeats.iter().any(|r| r.grow.is_some())) else {
         return Ok((prepared, reserve(seed)?));
     };
-    let cheap_fit = prepared.values().all(|shader| {
+    // Derive growable history columns from exact compiled reflection and active
+    // previous bindings (matching Compute::install and Placement::reserve).
+    let mut grow_history = BTreeSet::new();
+    for ((name, scope), shader) in &prepared {
+        if scope.is_some() || shader.artifact.previous_columns.is_empty() { continue; }
+        let active_previous: BTreeSet<u32> = shader.implicit.iter()
+            .filter_map(|input| match input.input {
+                GeometryInput::Previous(page) if shader.active_bindings.contains(&input.binding) => Some(page),
+                _ => None,
+            })
+            .collect();
+        for (i, (_, buf_name)) in scene.materials[name].buffer_inputs().enumerate() {
+            if shader.artifact.previous_columns.contains(&(i as u32))
+                && seed.declarations.bindings[buf_name].spans.iter().any(|span| active_previous.contains(&span.page))
+            {
+                grow_history.insert(buf_name.as_str());
+            }
+        }
+    }
+    let mut history_pages = BTreeSet::new();
+    let mut non_history_pages = BTreeSet::new();
+    for grow in sim.repeats.iter().filter_map(|repeat| repeat.grow.as_ref()) {
+        for name in &grow.buffers {
+            let pages = if grow_history.contains(name.as_str()) { &mut history_pages } else { &mut non_history_pages };
+            pages.extend(seed.declarations.bindings[name].spans.iter().map(|span| span.page));
+        }
+    }
+    let needs_history_split = !history_pages.is_disjoint(&non_history_pages);
+    let cheap_fit = !needs_history_split && prepared.values().all(|shader| {
         let upper = shader.used.len() + shader.implicit.len() + query_storage_bindings(shader)
             + usize::from(!shader.uniform_layout) + usize::from(!shader.artifact.inputs.fields.is_empty()) + 1;
         upper <= storage_budget(r, shader.uniform_layout) as usize
@@ -155,57 +222,85 @@ pub(crate) fn admit_seed<T>(
         }
     }
     let separates_state = scene.frame_reads_simulation();
-    let mut names = Vec::new();
-    let mut by_name = BTreeMap::new();
-    let mut columns = Vec::new();
-    let mut classes = BTreeMap::new();
-    for (arena, grow) in sim.repeats.iter().filter_map(|repeat| repeat.grow.as_ref()).enumerate() {
-        for name in &grow.buffers {
-            let binding = &seed.declarations.bindings[name];
-            let key = (arena, separates_state && scene.is_simulation_state(name),
-                r.device.features().contains(wgpu::Features::SHADER_FLOAT32_ATOMIC) && scene.buffers[name].element_type == v2::BufferType::F32);
-            let next = classes.len();
-            let class = *classes.entry(key).or_insert(next);
-            by_name.insert(name.as_str(), columns.len());
-            names.push(name.as_str());
-            columns.push(Column { class, size: u64::from(binding.count) * u64::from(binding.width),
-                alignment: 1, current: Vec::new(), previous: Vec::new() });
-        }
-    }
-    let mut passes = Vec::new();
-    let mut pass_names = Vec::new();
-    let mut fits = true;
-    for ((name, scope), shader) in &prepared {
-        if scope.is_some() { continue; }
-        let (_, types, active) = shader.dispatch_shader()?;
-        let slots = storage_budget(r, shader.uniform_layout) as usize;
-        let fixed = types.iter().filter(|(_, kind)| kind.is_some()).count() - shader.used.len()
-            + query_storage_bindings(shader) - shader.implicit.iter().filter(|input|
-                active.contains(&input.binding) && matches!(input.input, GeometryInput::Previous(_))).count();
-        let mut current = BTreeSet::new();
-        let mut previous = BTreeSet::new();
-        let mut fixed_current = BTreeSet::new();
-        let mut fixed_previous = BTreeSet::new();
-        for (i, (_, name)) in scene.materials[name].buffer_inputs().enumerate() {
-            let history = shader.artifact.previous_columns.contains(&(i as u32));
-            if let Some(&index) = by_name.get(name.as_str()) {
-                columns[index].current.push(passes.len());
-                if history { columns[index].previous.push(passes.len()); }
+    let floats = r.device.features().contains(wgpu::Features::SHADER_FLOAT32_ATOMIC);
+    let build_plan = |declarations: &ProgramBuffers, split_history: bool| -> Result<_> {
+        let mut names = Vec::new();
+        let mut by_name = BTreeMap::new();
+        let mut columns = Vec::new();
+        let mut classes = BTreeMap::new();
+        for (arena, grow) in sim.repeats.iter().filter_map(|repeat| repeat.grow.as_ref()).enumerate() {
+            let mut groups: BTreeMap<(bool, bool), Vec<&str>> = BTreeMap::new();
+            for name in &grow.buffers {
+                let kind = (
+                    separates_state && scene.is_simulation_state(name),
+                    floats && scene.buffers[name].element_type == v2::BufferType::F32,
+                );
+                groups.entry(kind).or_default().push(name.as_str());
             }
-            for span in &seed.declarations.bindings[name].spans {
-                current.insert(span.page);
-                if history { previous.insert(span.page); }
-                if !by_name.contains_key(name.as_str()) {
-                    fixed_current.insert(span.page);
-                    if history { fixed_previous.insert(span.page); }
+            for (kind, members) in groups {
+                for name in members {
+                    let binding = &declarations.bindings[name];
+                    let has_history = split_history && grow_history.contains(name);
+                    let next = classes.len();
+                    let class = *classes.entry((arena, kind, has_history)).or_insert(next);
+                    by_name.insert(name, columns.len());
+                    names.push(name);
+                    columns.push(Column {
+                        class,
+                        size: u64::from(binding.count) * u64::from(binding.width),
+                        alignment: 1,
+                        current: Vec::new(),
+                        previous: Vec::new(),
+                    });
                 }
             }
         }
-        fits &= fixed + current.len() + previous.len() <= slots;
-        passes.push(Pass { fixed: fixed + fixed_current.len() + fixed_previous.len(), slots });
-        pass_names.push(name);
-    }
-    if fits && !cheap_fit {
+        let mut passes = Vec::new();
+        let mut pass_names = Vec::new();
+        let mut fits = true;
+        for ((name, scope), shader) in &prepared {
+            if scope.is_some() { continue; }
+            let (_, types, active) = shader.dispatch_shader()?;
+            let slots = storage_budget(r, shader.uniform_layout) as usize;
+            let fixed = types.iter().filter(|(_, kind)| kind.is_some()).count() - shader.used.len()
+                + query_storage_bindings(shader) - shader.implicit.iter().filter(|input|
+                    active.contains(&input.binding) && matches!(input.input, GeometryInput::Previous(_))).count();
+            let active_previous: BTreeSet<u32> = shader.implicit.iter()
+                .filter_map(|input| match input.input {
+                    GeometryInput::Previous(page) if active.contains(&input.binding) => Some(page),
+                    _ => None,
+                })
+                .collect();
+            let mut current = BTreeSet::new();
+            let mut previous = BTreeSet::new();
+            let mut fixed_current = BTreeSet::new();
+            let mut fixed_previous = BTreeSet::new();
+            for (i, (_, buf_name)) in scene.materials[name].buffer_inputs().enumerate() {
+                let history = shader.artifact.previous_columns.contains(&(i as u32))
+                    && declarations.bindings[buf_name].spans.iter().any(|span| active_previous.contains(&span.page));
+                if let Some(&index) = by_name.get(buf_name.as_str()) {
+                    columns[index].current.push(passes.len());
+                    if history { columns[index].previous.push(passes.len()); }
+                }
+                for span in &declarations.bindings[buf_name].spans {
+                    current.insert(span.page);
+                    if history { previous.insert(span.page); }
+                    if !by_name.contains_key(buf_name.as_str()) {
+                        fixed_current.insert(span.page);
+                        if history { fixed_previous.insert(span.page); }
+                    }
+                }
+            }
+            fits &= fixed + current.len() + previous.len() <= slots;
+            passes.push(Pass { fixed: fixed + fixed_current.len() + fixed_previous.len(), slots });
+            pass_names.push(name);
+        }
+        Ok((names, columns, passes, pass_names, classes.len(), fits))
+    };
+    let mut split_history = !history_pages.is_empty();
+    let (mut names, mut columns, mut passes, mut pass_names, mut class_count, fits) =
+        build_plan(&seed.declarations, split_history)?;
+    if fits && !needs_history_split && !cheap_fit {
         match reserve(seed) {
             Ok(handles) => return Ok((prepared, handles)),
             Err(error) if contacts::AllocationRefused::verdict(&error, &r.device).is_none() => return Err(error),
@@ -214,25 +309,50 @@ pub(crate) fn admit_seed<T>(
     }
     let device = r.device.limits();
     let limit = (device.max_storage_buffer_binding_size.min(device.max_buffer_size) / 4).min(u32::MAX.into());
-    let (_, admitted) = planner::place_with_reservation(&columns, &passes, limit, planner::MAX_STORAGE_PLAN_BACKTRACK_ATTEMPTS, |witness| {
-        let candidate = (|| {
-            seed.repack(&names, witness)?;
-            let programs = compile(&seed.declarations)?;
-            Ok((programs, reserve(seed)?))
-        })();
-        if let Err(error) = &candidate && let Some(verdict) = contacts::AllocationRefused::verdict(error, &r.device) {
-            return Err(verdict);
+    let try_place = |seed: &mut crate::buffers::SeedBuffers, names: &[&str], columns: &[Column], passes: &[Pass]| {
+        planner::place_with_reservation(columns, passes, limit, planner::MAX_STORAGE_PLAN_BACKTRACK_ATTEMPTS, |witness| {
+            let candidate = (|| {
+                seed.repack(names, witness)?;
+                let programs = compile(&seed.declarations)?;
+                Ok((programs, reserve(seed)?))
+            })();
+            if let Err(error) = &candidate && let Some(verdict) = contacts::AllocationRefused::verdict(error, &r.device) {
+                return Err(verdict);
+            }
+            Ok(candidate)
+        })
+    };
+    let placed = match try_place(seed, &names, &columns, &passes) {
+        Err(planner::Failure::Slots { .. }) if split_history => {
+            // Tight storage-binding budgets fall back to sharing pages between
+            // history and non-history columns, matching Placement::reserve.
+            split_history = false;
+            if fits && !cheap_fit {
+                match reserve(seed) {
+                    Ok(handles) => return Ok((prepared, handles)),
+                    Err(error) if contacts::AllocationRefused::verdict(&error, &r.device).is_none() => return Err(error),
+                    Err(_) => {}
+                }
+            }
+            let rebuilt = build_plan(&seed.declarations, false)?;
+            names = rebuilt.0;
+            columns = rebuilt.1;
+            passes = rebuilt.2;
+            pass_names = rebuilt.3;
+            class_count = rebuilt.4;
+            try_place(seed, &names, &columns, &passes)
         }
-        Ok(candidate)
-    })
-        .map_err(|error| match error {
-            planner::Failure::Slots { pass, requested, limit: slots } =>
-                grow_stage_error(pass_names[pass], requested, slots,
-                    columns.iter().filter(|c| c.current.contains(&pass)).map(|c| c.size * 4).sum(),
-                    limit * 4, classes.len()),
-            planner::Failure::PlanningBudget => contacts::PlanningExhausted { columns: columns.len() }.into(),
-            other => anyhow::anyhow!("simulation seed placement: {other:?}"),
-        })?;
+        other => other,
+    };
+    let _ = split_history;
+    let (_, admitted) = placed.map_err(|error| match error {
+        planner::Failure::Slots { pass, requested, limit: slots } =>
+            grow_stage_error(pass_names[pass], requested, slots,
+                columns.iter().filter(|c| c.current.contains(&pass)).map(|c| c.size * 4).sum(),
+                limit * 4, class_count),
+        planner::Failure::PlanningBudget => contacts::PlanningExhausted { columns: columns.len() }.into(),
+        other => anyhow::anyhow!("simulation seed placement: {other:?}"),
+    })?;
     admitted
 }
 
@@ -249,24 +369,40 @@ pub(crate) fn admit_tiled_volume_seeds(r: &Renderer, scene: &v2::Scene) -> Resul
         columns.extend(&grow.buffers);
     }
     if columns.is_empty() { return Ok(()); }
-    let owner = format!("smoke domain {}", domains.join(", "));
+    let owner = format!("tiled volume domain {}", domains.join(", "));
     let mut bytes = 0u64;
     for name in columns {
         let buffer = scene.buffers.get(name).with_context(|| format!("{owner}: missing seed column {name}"))?;
         let elements = buffer.len().with_context(|| format!("{owner}: missing element count for {name}"))? as u64;
         let size = elements.checked_mul(buffer.element_type.width() as u64 * 4)
-            .context("smoke seed column size overflow")?;
-        crate::gpu_memory::storage_binding(&r.device.limits(), name, size, "reduce smoke domain resolution")?;
-        bytes = bytes.checked_add(size).context("smoke seed size overflow")?;
+            .context("tiled volume seed column size overflow")?;
+        crate::gpu_memory::storage_binding(&r.device.limits(), name, size, "reduce volume domain resolution")?;
+        bytes = bytes.checked_add(size).context("tiled volume seed size overflow")?;
     }
     // Seed packing overlaps decoded words. Compute installation retains the
-    // live seed, replay initial state and previous placement pose concurrently.
-    let host = bytes.checked_mul(2).context("smoke host seed size overflow")?;
-    let device = bytes.checked_mul(3).context("smoke device seed size overflow")?;
+    // live seed and replay initial state, plus previous pose for computed instances.
+    let host = bytes.checked_mul(2).context("tiled volume host seed size overflow")?;
+    let device = bytes.checked_mul(seed_page_copies(scene)).context("tiled volume device seed size overflow")?;
     let host_budget = crate::subdivision::host_budget();
     ensure!(host <= host_budget,
         "{owner} needs at least {host} host bytes to decode and pack seed columns, with {host_budget} available; reduce domain resolution");
     admit_simulation_memory(&r.device, device, &owner, "install seed columns")
+}
+
+fn seed_page_copies(scene: &v2::Scene) -> u64 {
+    let mut placement = false;
+    scene.visit_space_nodes(|node, _| placement |= scene.places_instances(node));
+    2 + u64::from(placement)
+}
+
+fn placement_history_pages(device: &wgpu::Device, pages: &[wgpu::Buffer]) -> Vec<wgpu::Buffer> {
+    pages.iter().map(|page| crate::gpu_memory::buffer(device, &wgpu::BufferDescriptor {
+        label: Some("requested previous placement pose"),
+        size: page.size(),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
+            | if cfg!(test) { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
+        mapped_at_creation: false,
+    })).collect()
 }
 
 fn admit_simulation_memory(device: &wgpu::Device, bytes: u64, owner: &str, phase: &str) -> Result<()> {
@@ -282,7 +418,13 @@ fn admit_simulation_memory(device: &wgpu::Device, bytes: u64, owner: &str, phase
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_with_packed(r:&Renderer,source:&v2::Scene,base:&std::path::Path,attributes:Option<&ProgramBuffers>,sources:&[Option<&v2::Node>],packed:&BTreeSet<String>)->Result<Prepared> {
+    let cache = PrepareCache::default();
+    prepare_with_packed_cached(r, source, base, attributes, sources, packed, &cache)
+}
+
+fn prepare_with_packed_cached(r:&Renderer,source:&v2::Scene,base:&std::path::Path,attributes:Option<&ProgramBuffers>,sources:&[Option<&v2::Node>],packed:&BTreeSet<String>,cache:&PrepareCache)->Result<Prepared> {
     if !source.programs.values().any(|program|program.is_compute()) {return Ok(Default::default());}
     let named=attributes.context("compute requires named buffers")?;
     let recorded = source.take_destinations();
@@ -331,12 +473,13 @@ pub(crate) fn prepare_with_packed(r:&Renderer,source:&v2::Scene,base:&std::path:
             jobs.push((name, Some(geometry), buffers, material, &source.programs[&material.program]));
         }
     }
-    // The input and artifact cache locks coalesce identical requests while
-    // independent programs prepare on the same workers.
+    // Precompute simulation lookup tables and deduplicate identical program
+    // compilations, write reflections, and binding validations across stages.
+    let sim_index = PrepareSimIndex::new(source);
     let mut prepared: Prepared = programs::parallel_map(&jobs, |&(name, geometry, buffers, material, program)| {
         let shape = geometry.map(|name| &source.geometry[name]);
         let packed = geometry.is_some_and(|name| packed.contains(name));
-        let compiled = prepare_program(r, source, base, named, buffers, shape, packed, material, program)?;
+        let compiled = prepare_program(r, source, base, named, buffers, shape, packed, material, program, &sim_index, cache)?;
         Ok(((name.clone(), geometry.cloned()), compiled))
     })?.into_iter().collect();
     for (program, shape) in global_shapes {
@@ -400,8 +543,10 @@ pub(crate) fn stage_declarations(scene:&v2::Scene, material:&v2::Material)->Resu
     if !program.is_compute() {return Ok(Default::default());}
     let mut header=String::new();
     let inputs = compute_inputs(scene, material);
-    if scene.programs.get(&material.program).and_then(|program| program.bundled_compute.as_deref()) == Some("sim/rigid_sample_collider") {
-        header.push_str("Geometry collider_for_lane(Geometry first,uint lane); bool distinct_colliders();\n");
+    for (alias, input) in &material.inputs {
+        if matches!(input, v2::Input::Geometries(_)) {
+            writeln!(header, "uint {alias}_count(); Geometry {alias}_at(uint i);")?;
+        }
     }
     for input in inputs.iter().filter(|input| !input.adapter_only) {
         let ComputeBinding { alias, kind, access } = &input.current;
@@ -409,7 +554,7 @@ pub(crate) fn stage_declarations(scene:&v2::Scene, material:&v2::Material)->Resu
         input.current.declare_read_only_writes(&mut header)?;
         let writable = *access == ComputeAccess::Writable;
         if writable {
-            if alias=="fluid_status" {header.push_str("#define VORK_FLUID_STATUS_BOUND 1\n");}
+            writeln!(header,"#define VORK_BOUND_{alias} 1")?;
             writeln!(header,"void {alias}_store(uint i,{ty} value);")?;
             if program.stop_output.as_ref() == Some(input.alias) {
                 header.push_str("void publish_stop(uint value);\n");
@@ -453,7 +598,7 @@ pub(crate) fn stage_declarations(scene:&v2::Scene, material:&v2::Material)->Resu
         header.push_str("extern static const uint geometry_attribute_count; extern static const uint geometry_vertex_capacity; uint geometry_vertex_count(); uint geometry_source_vertex(uint i);\n");
     }
     header.push_str("uint geometry_vertex_count(Geometry g); uint geometry_object_id(Geometry g); uint geometry_source_vertex_load(Geometry g,uint i); uint geometry_triangle_count(Geometry g); float3 geometry_POSITION_load(Geometry g,uint i); float3 geometry_NORMAL_load(Geometry g,uint i); uint3 geometry_triangle_load(Geometry g,uint i); float3 geometry_to_world(Geometry g,float3 p); float3 geometry_relative_translation(Geometry g,float3 origin,float3 residual); float3 geometry_direction_to_world(Geometry g,float3 direction); float3 geometry_rest_position(Geometry g,uint i); float3 geometry_skin_point(Geometry g,uint joint,float3 p);\n");
-    header.push_str("float3 _vork_geometry_tick_end_position(Geometry g,uint i); float3 _vork_geometry_tick_end_direction(Geometry g,float3 direction);\n");
+    header.push_str("float3 _vork_geometry_tick_end_position(Geometry g,uint i); float3 _vork_geometry_tick_end_direction(Geometry g,float3 direction); bool _vork_geometry_sample_area_face(Geometry g,float3 u,out uint face);\n");
     Ok(header)
 }
 
@@ -464,6 +609,7 @@ struct BindingTable {
     records: Vec<[u32; 4]>,
     spans: Vec<[u32; 4]>,
     geometry_slots: Vec<[u32; 4]>,
+    geometry_records: Vec<usize>,
 }
 
 impl BindingTable {
@@ -509,6 +655,12 @@ impl BindingTable {
             if record[1] != 0 {
                 record[0] = record[0].checked_add(base).context("compute span table too large")?;
             }
+        }
+        let geometry_base: u32 = self.records.len().checked_add(self.spans.len())
+            .context("compute binding table too large")?.try_into()?;
+        for index in self.geometry_records {
+            self.records[index][2] = self.records[index][2].checked_add(geometry_base)
+                .context("compute geometry slot table too large")?;
         }
         self.records.append(&mut self.spans);
         self.records.append(&mut self.geometry_slots);
@@ -573,15 +725,33 @@ uint vork_column_atomic(uint record, uint word, uint op, uint value, uint desire
 }
 "#;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ColumnWrites {
     any: BTreeSet<usize>,
+    atomic: BTreeSet<usize>,
     unclassified: bool,
 }
-fn reflected_writes(program: &PreparedProgram) -> Result<ColumnWrites> {
-    let mut shader = program.artifact.wgsl.clone();
-    program.add_input_binding(&mut shader)?;
-    if !program.artifact.queries.is_empty() {
+const REFLECTION_PAGE_STUBS: &str = r#"
+@group(7) @binding(0) var<storage,read> vork_reflect_words:array<vec4<u32>>;
+fn vork_binding_record(i:u32)->vec4<u32>{return vork_reflect_words[i];}
+fn vork_binding_address(i:u32,word:u32)->vec2<u32>{return vork_reflect_words[i+word].xy;}
+fn vork_page_read(a:vec2<u32>)->u32{return vork_reflect_words[a.y].x;}
+fn vork_previous_read(a:vec2<u32>,column:u32)->u32{return vork_reflect_words[a.y].x;}
+fn vork_geometry_read(a:vec2<u32>)->u32{return vork_reflect_words[a.y].x;}
+fn vork_page_write(a:vec2<u32>,v:u32){}
+fn vork_page_atomic(a:vec2<u32>,op:u32,v:u32,desired:u32)->u32{return vork_reflect_words[a.y].x;}
+"#;
+fn reflected_writes_portable(
+    portable_wgsl: &str,
+    has_inputs: bool,
+    has_queries: bool,
+) -> Result<ColumnWrites> {
+    let mut shader = portable_wgsl.to_owned();
+    shader.push_str(REFLECTION_PAGE_STUBS);
+    if has_inputs {
+        shader.push_str("fn vork_material_word(i:u32)->u32{return vork_reflect_words[i].x;}\n");
+    }
+    if has_queries {
         // Only the entry's buffer effects matter. The native trace provider
         // supplies this renderer intrinsic when it links the executable.
         shader.push_str("fn vork_trace_field(o:vec3<f32>,d:vec3<f32>,lo:f32,hi:f32,mask:u32,object:u32,field:u32)->vec4<f32>{return vec4<f32>();}\n");
@@ -617,6 +787,30 @@ fn column_write_records(
         }
     }
 
+    // Recognize wrapper functions (`fn _vork_foo_address(w) -> vec2<u32>`) that
+    // forward a literal record index to `vork_binding_address`.
+    let mut addr_wrappers: BTreeMap<Handle<Function>, usize> = BTreeMap::new();
+    for (handle, function) in module.functions.iter() {
+        let mut found = None;
+        let mut multiple = false;
+        visit(&function.body, &mut |callee_h, arguments, _| {
+            if module.functions[callee_h].name.as_deref() == Some("vork_binding_address") {
+                if let Expression::Literal(Literal::U32(record)) = &function.expressions[arguments[0]] {
+                    if found.replace(*record as usize).is_some() {
+                        multiple = true;
+                    }
+                } else {
+                    multiple = true;
+                }
+            } else {
+                multiple = true;
+            }
+        });
+        if !multiple && let Some(record) = found {
+            addr_wrappers.insert(handle, record);
+        }
+    }
+
     let entry = module.entry_points.iter().find(|entry| entry.name == "vork_entry")
         .context("simulation compute entry missing")?;
     let mut result = ColumnWrites::default();
@@ -634,15 +828,25 @@ fn column_write_records(
                         addresses.insert(value, *record as usize);
                     }
                 }
-                Some("vork_page_write" | "vork_page_atomic") => {
+                Some("vork_page_write") => {
                     if let Some(&record) = addresses.get(&arguments[0]) {
                         result.any.insert(record);
                     } else {
                         result.unclassified = true;
                     }
                 }
+                Some("vork_page_atomic") => {
+                    if let Some(&record) = addresses.get(&arguments[0]) {
+                        result.any.insert(record);
+                        result.atomic.insert(record);
+                    } else {
+                        result.unclassified = true;
+                    }
+                }
                 _ => {
-                    if visited.insert(handle) {
+                    if let (Some(value), Some(&record)) = (value, addr_wrappers.get(&handle)) {
+                        addresses.insert(value, record);
+                    } else if visited.insert(handle) {
                         pending.push(callee);
                     }
                 }
@@ -672,34 +876,51 @@ fn query_storage_bindings(prepared: &PreparedProgram) -> usize {
     if prepared.artifact.queries.is_empty() { 0 } else { crate::compute_trace::scalar_storage_bindings() }
 }
 
+struct PrepareSimIndex<'a> {
+    init: std::collections::HashSet<&'a str>,
+    grow_buffers: std::collections::HashSet<&'a str>,
+}
+
+impl<'a> PrepareSimIndex<'a> {
+    fn new(scene: &'a v2::Scene) -> Self {
+        let mut init = std::collections::HashSet::new();
+        let mut grow_buffers = std::collections::HashSet::new();
+        if let Some(sim) = &scene.simulation {
+            init.extend(sim.init.iter().map(String::as_str));
+            for block in &sim.repeats {
+                if let Some(grow) = &block.grow {
+                    grow_buffers.extend(grow.buffers.iter().map(String::as_str));
+                }
+            }
+        }
+        Self { init, grow_buffers }
+    }
+}
+
+#[derive(Default)]
+struct PrepareCache {
+    compiled: Mutex<std::collections::HashMap<(blake3::Hash, std::path::PathBuf), (vork_slang::InputIdentity, vork_slang::ComputeProgram)>>,
+    effects: Mutex<std::collections::HashMap<blake3::Hash, ColumnWrites>>,
+    active_bindings: Mutex<std::collections::HashMap<blake3::Hash, BTreeSet<u32>>>,
+}
+
 fn prepare_program(r:&Renderer,scene:&v2::Scene,base:&std::path::Path,named:&ProgramBuffers,
-    attributes:&ProgramBuffers,geometry:Option<&v2::Geometry>,packed:bool,material:&v2::Material,program:&v2::Program)->Result<std::sync::Arc<PreparedProgram>> {
-    let result = prepare_program_inner(r,r.device.features(),scene,base,named,attributes,geometry,packed,material,program).map(std::sync::Arc::new);
+    attributes:&ProgramBuffers,geometry:Option<&v2::Geometry>,packed:bool,material:&v2::Material,program:&v2::Program,
+    sim_index:&PrepareSimIndex<'_>,cache:&PrepareCache)->Result<std::sync::Arc<PreparedProgram>> {
+    let result = prepare_program_inner(r,r.device.features(),scene,base,named,attributes,geometry,packed,material,program,sim_index,cache).map(std::sync::Arc::new);
     let Some(role) = program.sim_callback else { return result; };
-    let signature = match role {
-        v2::SimCallback::SmokeSource => "public SmokeRate source(Cell c, Inputs i)",
-        v2::SimCallback::SmokeModifier => "public SmokeValues modifier(Cell c, SmokeRate rate, Inputs i)",
-        v2::SimCallback::SmokeForce => "public float3 force(Cell c, Inputs i)",
-        v2::SimCallback::RigidForce => "public float3 force(Point p, Inputs i)",
-    };
+    let signature = role.contract().signature;
     result.with_context(||format!("{}: program {} must export {signature}",material.program,
         program.callback_origin.as_deref().unwrap_or(&material.program)))
 }
 
-fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,base:&std::path::Path,named:&ProgramBuffers,attributes:&ProgramBuffers,geometry:Option<&v2::Geometry>,packed:bool,material:&v2::Material,program:&v2::Program)->Result<PreparedProgram> {
+fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,base:&std::path::Path,named:&ProgramBuffers,attributes:&ProgramBuffers,geometry:Option<&v2::Geometry>,packed:bool,material:&v2::Material,program:&v2::Program,sim_index:&PrepareSimIndex<'_>,cache:&PrepareCache)->Result<PreparedProgram> {
     let name = &material.program;
-            let inputs = compute_inputs(source, material);
+            let buffer_inputs = compute_inputs(source, material);
             let pages = |buffer: &String| attributes.bindings[buffer].spans.iter().map(|span| span.page);
-            let used: BTreeSet<_> = inputs.iter().flat_map(|input| pages(input.buffer)).collect();
-            let writes = || inputs.iter().filter(|input| input.current.access == ComputeAccess::Writable);
+            let used: BTreeSet<_> = buffer_inputs.iter().flat_map(|input| pages(input.buffer)).collect();
+            let writes = || buffer_inputs.iter().filter(|input| input.current.access == ComputeAccess::Writable);
             let writable_pages: BTreeSet<_> = writes().flat_map(|input| pages(input.buffer)).collect();
-            let atomic_pages: BTreeSet<_> = writes()
-                .filter(|input| matches!(input.current.kind, v2::BufferType::U32 | v2::BufferType::F32))
-                .flat_map(|input| pages(input.buffer)).collect();
-            let float_pages: Option<BTreeSet<_>> = features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC).then(|| {
-                writes().filter(|input| input.current.kind == v2::BufferType::F32)
-                    .flat_map(|input| pages(input.buffer)).collect()
-            });
             let mut header = String::from(CONTEXT_BINDINGS);
             #[cfg(test)]
             match ACCESSOR_REVISION.load(std::sync::atomic::Ordering::Relaxed) {
@@ -713,8 +934,9 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
             if simulation_operation {
                 header.push_str(COLUMN_WRITE_ACCESSORS);
             }
+            let in_init = sim_index.init.contains(name.as_str());
             let mut stop_buffer = None;
-            for input in &inputs {
+            for input in &buffer_inputs {
                 let buffer = input.buffer;
                 let ComputeBinding { alias: binding, kind, access } = &input.current;
                 let record = table.add(&attributes.bindings[buffer], input.dims, &used)?;
@@ -731,7 +953,7 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
                 let writable = *access == ComputeAccess::Writable;
                 // Init observes the seed count even when its demand has admitted a
                 // longer addressable span. Grow declarations are contiguous.
-                let grow_init = source.simulation.as_ref().is_some_and(|s| s.init.contains(name) && s.repeats.iter().filter_map(|r| r.grow.as_ref()).any(|g| g.buffers.iter().any(|b| b == buffer)));
+                let grow_init = in_init && sim_index.grow_buffers.contains(buffer.as_str());
                 let bound = if grow_init {
                     format!("(vork_binding_record({}u).w / {}u)", record + 1, kind.width())
                 } else { format!("{binding}_count") };
@@ -744,7 +966,7 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
                     };
                     writeln!(header,"void _vork_{binding}_store(uint word,uint value) {{{store};}}")?;
                     atomic_accessors(&mut header,binding,*kind,write_record,&bound)?;
-                    if binding=="fluid_status" {header.push_str("#define VORK_FLUID_STATUS_BOUND 1\n");}
+                    writeln!(header,"#define VORK_BOUND_{binding} 1")?;
                 }
                 bounded_element_accessors(&mut header, binding, *kind, writable, &bound)?;
                 if program.stop_output.as_ref() == Some(input.alias) {
@@ -755,7 +977,7 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
             let mut implicit = if program.sim_callback.is_some() {
                 Vec::new()
             } else {
-                for (column, input) in inputs.iter().enumerate() {
+                for (column, input) in buffer_inputs.iter().enumerate() {
                     let Some(previous) = &input.previous else { continue; };
                     let alias = &input.current.alias;
                     let name = &previous.alias;
@@ -777,22 +999,21 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
             lineage.update(blake3::hash(text.as_bytes()).as_bytes());
             let mut compiler=vork_slang::Compiler::discover();
             let text = if let Some(role) = program.sim_callback {
-                use v2::SimCallback::*;
                 compiler = compiler.with_sim_callback(&text, &readers)?;
-                let adapter = match role {
-                    SmokeSource => include_str!("../../../../libraries/sim/smoke/adapters/source.slang"),
-                    SmokeModifier => include_str!("../../../../libraries/sim/smoke/adapters/modifier.slang"),
-                    SmokeForce => include_str!("../../../../libraries/sim/smoke/adapters/force.slang"),
-                    RigidForce => include_str!("../../../../libraries/sim/rigid/adapters/force.slang"),
-                };
-                if role == RigidForce { adapter.to_owned() } else {
-                    let define = if material.inputs.contains_key("__vork_sim_high") { "#define SMOKE_OPEN\n" } else { "" };
-                    let text = format!("{define}{}\n{adapter}", include_str!("../../../../libraries/sim/smoke/adapters/context.slang"));
-                    if material.inputs.contains_key("__vork_sim_keys") {
+                let hook = role.contract();
+                if let Some(context) = hook.context {
+                    let mut prefix = String::new();
+                    for &(binding, define) in context.define_if_bound {
+                        if material.inputs.contains_key(binding) {
+                            prefix.push_str(define);
+                        }
+                    }
+                    let text = format!("{prefix}{}\n{}", context.source, hook.adapter);
+                    if material.inputs.contains_key(context.tile_binding) {
                         let lanes = program.dispatch.context("missing tile dispatch")?.threads()[0] / 512;
-                        vork_std::sim::sparse_source(&text,lanes)
+                        vork_std::sim::sparse_source(&text, lanes)
                     } else { text }
-                }
+                } else { hook.adapter.to_owned() }
             } else { text };
             let key = blake3::hash(
                 format!(
@@ -803,8 +1024,34 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
                 )
                 .as_bytes(),
             );
-            let abi=programs::abi();
-            let inputs=programs::bound_program_identity(&r.disk_cache,&compiler,&abi,&text,&origin,&header)?;
+            let cached_compile = cache.compiled.lock().unwrap().get(&(key, origin.clone())).cloned();
+            let (inputs, mut artifact) = if let Some(pair) = cached_compile {
+                pair
+            } else {
+                let abi=programs::abi();
+                let inputs=programs::bound_program_identity(&r.disk_cache,&compiler,&abi,&text,&origin,&header)?;
+                let compiler=compiler.with_identity(&inputs);
+                let artifact: vork_slang::ComputeProgram = programs::cached(
+                    r,
+                    key,
+                    &compiler,
+                    &abi, &text, &origin,
+                    |compiler| {
+                        compiler.compile_compute_with_reflection(
+                            &text,
+                            &origin,
+                            &header,
+                            constants::PROGRAM_WORKGROUP,
+                            |reflect| programs::cached_proof(
+                                &r.disk_cache, blake3::hash(b"compute-input-layout-v2"),
+                                compiler, &abi, &text, &origin, |compiler| reflect(compiler),
+                            ),
+                        )
+                    },
+                )?;
+                cache.compiled.lock().unwrap().insert((key, origin.clone()), (inputs.clone(), artifact.clone()));
+                (inputs, artifact)
+            };
             lineage.update(blake3::hash(text.as_bytes()).as_bytes());
             // The compiler's input identity covers its version, prelude, the
             // generated accessors and every bundled module the program reads.
@@ -817,47 +1064,81 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
                 serde_json::to_writer(&mut lineage, &path)?;
                 lineage.update(fingerprint);
             }
-            let compiler=compiler.with_identity(&inputs);
-            let mut artifact: vork_slang::ComputeProgram = programs::cached(
-                r,
-                key,
-                &compiler,
-                &abi, &text, &origin,
-                |compiler| {
-                    compiler.compile_compute_with_reflection(
-                        &text,
-                        &origin,
-                        &header,
-                        constants::PROGRAM_WORKGROUP,
-                        |reflect| programs::cached_proof(
-                            &r.disk_cache, blake3::hash(b"compute-input-layout-v2"),
-                            compiler, &abi, &text, &origin, |compiler| reflect(compiler),
-                        ),
-                    )
-                },
-            )?;
-    // Compiler integration can change the lowered program with identical inputs.
-    // Record the logical translation before the device page layout is appended.
-    if simulation_operation {
-        let logical_program = if artifact.queries.is_empty() { &artifact.wgsl } else { &artifact.slang };
-        lineage.update(blake3::hash(logical_program.as_bytes()).as_bytes());
-    }
+            // Compiler integration can change the lowered program with identical inputs.
+            // Record the logical translation before the device page layout is appended.
+            if simulation_operation {
+                let logical_program = if artifact.queries.is_empty() { &artifact.wgsl } else { &artifact.slang };
+                lineage.update(blake3::hash(logical_program.as_bytes()).as_bytes());
+            }
     let history_pages: BTreeSet<_> = material.buffer_inputs().map(|(_, name)| name).enumerate()
         .filter(|(column,_)| artifact.previous_columns.contains(&(*column as u32)))
         .flat_map(|(_,name)| attributes.bindings[name].spans.iter().map(|span|span.page))
         .collect();
     implicit.retain(|entry| !matches!(entry.input, GeometryInput::Previous(page) if !history_pages.contains(&page)));
+    // Pack surviving previous-state bindings densely right after current pages,
+    // matching DispatchBindings::materialize so growth reuses compiled pipelines.
+    let mut next_previous = used.len() as u32 + 4;
+    for entry in &mut implicit {
+        if matches!(entry.input, GeometryInput::Previous(_)) {
+            entry.binding = next_previous;
+            next_previous += 1;
+        }
+    }
+    let portable_wgsl = artifact.wgsl.clone();
+    let has_wgsl_atomics = portable_wgsl.contains("vork_page_atomic(");
+    let effects = if simulation_operation || has_wgsl_atomics {
+        let wgsl_hash = blake3::hash(portable_wgsl.as_bytes());
+        let cached = cache.effects.lock().unwrap().get(&wgsl_hash).cloned();
+        let effects = if let Some(effects) = cached {
+            effects
+        } else {
+            let effects = reflected_writes_portable(
+                &portable_wgsl,
+                !artifact.inputs.fields.is_empty(),
+                !artifact.queries.is_empty(),
+            )?;
+            cache.effects.lock().unwrap().insert(wgsl_hash, effects.clone());
+            effects
+        };
+        Some(effects)
+    } else {
+        None
+    };
+    let atomic_columns: Option<BTreeSet<usize>> = if !has_wgsl_atomics {
+        if !artifact.queries.is_empty() && artifact.slang.contains("vork_page_atomic(") {
+            None
+        } else {
+            Some(BTreeSet::new())
+        }
+    } else if let Some(effects) = effects.as_ref().filter(|e| !e.unclassified) {
+        Some(effects.atomic.iter().map(|record| record / 2).collect())
+    } else {
+        None
+    };
+    let column_atomic = |index: usize, input: &ComputeInput<'_>| {
+        input.current.access == ComputeAccess::Writable
+            && matches!(input.current.kind, v2::BufferType::U32 | v2::BufferType::F32)
+            && atomic_columns.as_ref().is_none_or(|cols| cols.contains(&index))
+    };
+    let atomic_pages: BTreeSet<_> = buffer_inputs.iter().enumerate()
+        .filter(|&(index, input)| column_atomic(index, input))
+        .flat_map(|(_, input)| pages(input.buffer)).collect();
+    let float_pages: Option<BTreeSet<_>> = features.contains(wgpu::Features::SHADER_FLOAT32_ATOMIC).then(|| {
+        buffer_inputs.iter().enumerate()
+            .filter(|&(index, input)| column_atomic(index, input) && input.current.kind == v2::BufferType::F32)
+            .flat_map(|(_, input)| pages(input.buffer)).collect()
+    });
     let mut physical = ComputePages::new(&used,&writable_pages,&atomic_pages,&implicit,uniform_layout,contiguous);
     physical.error_binding = input_binding+1;
     if let Some(float_pages) = float_pages {
         physical.float_pages = used.iter().enumerate().filter_map(|(slot,page)|float_pages.contains(page).then_some(slot)).collect();
     }
-    let wgsl_body_len = artifact.wgsl.len();
-    artifact.wgsl.push_str(&physical.wgsl(&layout[..binding_records]));
+    artifact.wgsl = physical.link_wgsl(&portable_wgsl, &layout[..binding_records]);
+    let allow_native_float_atomics = r.adapter_info.backend != wgpu::Backend::Metal;
     let native_header = if artifact.queries.is_empty() {
         String::new()
     } else {
-        let native_pages = physical.slang();
+        let native_pages = physical.slang(allow_native_float_atomics);
         let native_pages = if !simulation_operation {
             native_pages
         } else {
@@ -873,15 +1154,31 @@ fn prepare_program_inner(r:&Renderer,features:wgpu::Features,source:&v2::Scene,b
         header.replacen(vork_slang::COMPUTE_PAGE_INTERFACE,
             &format!("#define VORK_NATIVE_COMPUTE_PAGES\n{}", vork_slang::COMPUTE_PAGE_INTERFACE), 1)
     };
-    let mut prepared = PreparedProgram {artifact,active_bindings: Default::default(),wgsl_body_len,native_template,#[cfg(test)] header,#[cfg(test)] native_pages:physical.slang(),native_header,origin,identity:inputs,#[cfg(test)] key,lineage:lineage.finalize(),used,writable_pages,layout,binding_records,uniform_layout,contiguous,implicit,input_binding,stop_buffer, transaction_writes:None};
-    if simulation_operation {
-        let effects = reflected_writes(&prepared)?;
-        if !effects.unclassified {
-            prepared.transaction_writes = Some(material.buffer_inputs().enumerate()
-                .filter(|(index, _)| effects.any.contains(&(index * 2 + 1)))
-                .map(|(_, (_, name))| name.clone()).collect());
+    let active_bindings = {
+        let mut dispatch_wgsl = artifact.wgsl.clone();
+        if !artifact.inputs.fields.is_empty() {
+            writeln!(dispatch_wgsl, "@group(0) @binding({input_binding}) var<storage,read> vork_compute_inputs:array<u32>; fn vork_material_word(i:u32)->u32{{return vork_compute_inputs[i];}}")?;
         }
-    }
+        let hash = blake3::hash(dispatch_wgsl.as_bytes());
+        let cached = cache.active_bindings.lock().unwrap().get(&hash).cloned();
+        if let Some(active) = cached {
+            active
+        } else {
+            let active = used_compute_bindings(&dispatch_wgsl)?;
+            cache.active_bindings.lock().unwrap().insert(hash, active.clone());
+            active
+        }
+    };
+    let transaction_writes = if simulation_operation
+        && let Some(effects) = effects.as_ref().filter(|e| !e.unclassified)
+    {
+        Some(material.buffer_inputs().enumerate()
+            .filter(|(index, _)| effects.any.contains(&(index * 2 + 1)))
+            .map(|(_, (_, name))| name.clone()).collect())
+    } else {
+        None
+    };
+    let prepared = PreparedProgram {artifact,portable_wgsl,native_template,#[cfg(test)] header,#[cfg(test)] native_pages:physical.slang(allow_native_float_atomics),native_header,origin,identity:inputs,#[cfg(test)] key,lineage:lineage.finalize(),used,writable_pages,atomic_columns,layout,binding_records,uniform_layout,contiguous,implicit,active_bindings,input_binding,stop_buffer,transaction_writes};
     Ok(prepared)
 }
 
@@ -891,9 +1188,7 @@ pub(crate) fn predecessor_geometries(prepared: &Prepared) -> Result<BTreeSet<Str
     for ((_, geometry), program) in prepared {
         let Some(geometry) = geometry else { continue; };
         if program.implicit.is_empty() {continue;}
-        let mut shader = program.artifact.wgsl.clone();
-        program.add_input_binding(&mut shader)?;
-        let used = program.active_bindings(&shader)?;
+        let used = &program.active_bindings;
         if program.implicit.iter().any(|binding| used.contains(&binding.binding)
             && matches!(binding.input, GeometryInput::Predecessor(_))) {
             names.insert(geometry.clone());
@@ -902,27 +1197,31 @@ pub(crate) fn predecessor_geometries(prepared: &Prepared) -> Result<BTreeSet<Str
     Ok(names)
 }
 /// Named tables use the same reflected entry bindings as predecessor columns.
-pub(crate) fn reference_geometries(scene: &v2::Scene, prepared: &Prepared) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+pub(crate) fn reference_geometries(scene: &v2::Scene, prepared: &Prepared) -> Result<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> {
     let mut names = BTreeSet::new();
     let mut rest_positions = BTreeSet::new();
+    let mut surface_areas = BTreeSet::new();
     for ((program_name, _), program) in prepared {
         if program.implicit.is_empty() {continue;}
-        let mut shader = program.artifact.wgsl.clone();
-        program.add_input_binding(&mut shader)?;
-        let used = program.active_bindings(&shader)?;
+        let used = &program.active_bindings;
         if program.implicit.iter().any(|binding| used.contains(&binding.binding)
             && matches!(binding.input, GeometryInput::Reference(_))) {
             let targets = scene.materials.get(program_name).into_iter()
-                .flat_map(|material| material.inputs.values()).filter_map(|input| match input {
-                    v2::Input::Geometry(binding) => Some(binding.geometry.clone()), _ => None,
-                });
+                .flat_map(|material| material.inputs.values()).flat_map(|input| match input {
+                    v2::Input::Geometry(binding) => std::slice::from_ref(&binding.geometry),
+                    v2::Input::Geometries(binding) => binding.geometries.as_slice(),
+                    _ => &[],
+                }).cloned();
             if program.artifact.reads_rest_positions {
                 rest_positions.extend(targets.clone());
+            }
+            if program.artifact.reads_surface_area {
+                surface_areas.extend(targets.clone());
             }
             names.extend(targets);
         }
     }
-    Ok((names, rest_positions))
+    Ok((names, rest_positions, surface_areas))
 }
 pub(crate) fn writes_instance_attributes(scene: &v2::Scene, node: &v2::Node, columns: &[&str]) -> bool {
     scene.writes_instance_attributes(node, columns)
@@ -976,6 +1275,8 @@ struct TileKind {
     shutter: bool,
 }
 
+#[path = "collider_motion.rs"]
+pub(crate) mod collider_motion;
 struct Dispatch {
     tile_kinds: Vec<[usize; 2]>,
     rebind: Option<contacts::DispatchBindings>,
@@ -987,6 +1288,10 @@ struct Dispatch {
     queries: bool,
     pipeline: wgpu::ComputePipeline,
     tiles: Vec<(wgpu::BindGroup, [u32; 3])>,
+    indirect: Option<(usize, u64)>,
+    sync_indirect: Vec<(usize, u64, usize, u64)>,
+    gate_read: Option<usize>,
+    gate_check: Option<(usize, u32)>,
     schedule: ComputeSchedule,
     inputs: Option<(wgpu::Buffer, Vec<u32>, Option<programs::InputAnimation>)>,
     name: String,
@@ -1016,6 +1321,8 @@ pub(crate) struct Compute {
     geometry_inputs: Option<crate::geometry_sampling::Inputs>,
     trace: Option<crate::compute_trace::Queries>,
     dispatches: Vec<Dispatch>,
+    indirect_buffers: Vec<wgpu::Buffer>,
+    indirect_gates: Vec<(usize, u64, wgpu::Buffer)>,
     dispatch_indices: std::collections::HashMap<String, Vec<usize>>,
     geometry_scopes: Vec<GeometryScope>,
     pub(crate) material_buffer_copies: Vec<install::MaterialBufferCopy>,
@@ -1053,7 +1360,8 @@ pub(crate) struct Compute {
     frames: u32,
     pub(crate) cursor: Mutex<Cursor>,
     instances: Vec<Instance>,
-    rigid_upper: crate::rigid_publication::Upper,
+    computed_draws: Vec<bool>,
+    pose_shutter: instance_shutter::Upper,
     /// Installed copies from retained source ranges to object-owned material rows.
     material_attributes: Vec<AttributeColumn>,
     attribute_pipeline: Option<wgpu::ComputePipeline>,
@@ -1069,6 +1377,14 @@ pub(crate) struct Compute {
 // written after their submission completes, at most two at a time.
 const CHECKPOINT_INTERVAL: u32 = 64;
 const PASSING_CHECKPOINTS: usize = 2;
+/// Bounded in-memory GPU scrub cache for interactive timeline scrubbing across
+/// session renders, covering both disk-checkpointed and GPU-only simulations.
+const SCRUB_CACHE_MAX_ENTRIES: usize = 16;
+const SCRUB_CACHE_MAX_BYTES: u64 = 256 << 20;
+const SCRUB_CACHE_FINE_BYTES: u64 = 16 << 20;
+const SCRUB_CACHE_FINE_STRIDE: u32 = 16;
+const FRAME_SCRUB_CACHE_MAX_ENTRIES: usize = 16;
+const FRAME_SCRUB_CACHE_STRIDE: u32 = 4;
 
 pub(crate) struct Checkpoint {
     pub buffers: Vec<wgpu::Buffer>,
@@ -1110,6 +1426,11 @@ struct ResidentSnapshot {
     payload: crate::residency::Cache<wgpu::Buffer>,
     arena_rows: Vec<u32>,
 }
+struct FrameScrubSnapshot {
+    frame: u32,
+    payload: crate::residency::Cache<wgpu::Buffer>,
+    bytes: u64,
+}
 
 #[derive(Default)]
 pub(crate) struct Cursor {
@@ -1133,8 +1454,10 @@ pub(crate) struct Cursor {
     executor: Option<SubmissionExecutor>,
     simulation: Option<u32>,
     simulation_dirty: bool,
-    smoke_column_work: BTreeMap<(i32, usize), u64>,
+    collider_column_work: BTreeMap<(i32, usize), u64>,
     resident: std::collections::VecDeque<ResidentSnapshot>,
+    scrub_cache: std::collections::VecDeque<ResidentSnapshot>,
+    frame_scrub_cache: std::collections::VecDeque<FrameScrubSnapshot>,
     pub(crate) requested: std::collections::BTreeMap<u32,usize>,
     placement_history: std::collections::BTreeMap<ComputeTimeKey, crate::residency::Cache<wgpu::Buffer>>,
     retention_stride: Option<u32>,
@@ -1413,7 +1736,7 @@ type ReceiptWord=(usize,u64,u64);
 struct ColliderClock {
     budget: ReceiptWord,
     speeds: Vec<(ReceiptWord,String)>,
-    column_candidates: u32,
+    column_budget: Option<v2::ColliderColumnBudget>,
 }
 struct SubstepControl {
     collider: Option<ColliderClock>,
@@ -1518,6 +1841,13 @@ impl PoseIntervals {
     }
 }
 
+pub(crate) struct PiggybackReceipt<'a> {
+    pub copies: &'a [(wgpu::Buffer, u64, u64, u64)],
+    pub staging: &'a wgpu::Buffer,
+    pub bytes: Vec<u8>,
+    pub captured: bool,
+}
+
 struct RepeatStop {
     words: Vec<(usize, u64, u64)>,
     equals: u32,
@@ -1537,7 +1867,14 @@ impl RepeatStop {
         Ok(Self { words, equals, demand_words, readbacks })
     }
 
-    fn submit(&self, compute: &Compute, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, receipt: bool) -> Option<RepeatRead<'_>> {
+    fn submit<'a, 'b>(
+        &'a self,
+        compute: &Compute,
+        encoder: &mut wgpu::CommandEncoder,
+        cursor: &Cursor,
+        receipt: bool,
+        piggyback: Option<&'a mut PiggybackReceipt<'b>>,
+    ) -> Option<RepeatRead<'a, 'b>> {
         let readback = self.readbacks.as_ref()?;
         for (index, &word) in self.words.iter().enumerate() {
             let (buffer, offset, _) = cursor.contact_storage.range(&compute.pages, word);
@@ -1554,22 +1891,33 @@ impl RepeatStop {
         encoder.map_buffer_on_submit(readback, wgpu::MapMode::Read, .., move |result| {
             let _ = send.send(result);
         });
+        let piggyback = piggyback.map(|p| {
+            for (page, offset, start, size) in p.copies {
+                encoder.copy_buffer_to_buffer(page, *offset, p.staging, *start, *size);
+            }
+            let (ptx, pready) = std::sync::mpsc::channel();
+            encoder.map_buffer_on_submit(p.staging, wgpu::MapMode::Read, .., move |result| {
+                let _ = ptx.send(result);
+            });
+            (p, pready)
+        });
         let next = compute.device.create_command_encoder(&Default::default());
         let serial = crate::command_finish::Segments::submit(&compute.queue, std::mem::replace(encoder, next));
-        Some(RepeatRead { readback, serial, ready, stop_words: self.words.len(), include_demands })
+        Some(RepeatRead { readback, serial, ready, stop_words: self.words.len(), include_demands, piggyback })
     }
 }
 
-struct RepeatRead<'a> {
+struct RepeatRead<'a, 'b> {
     readback: &'a wgpu::Buffer,
     stop_words: usize,
     include_demands: bool,
     serial: wgpu::SubmissionIndex,
     ready: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    piggyback: Option<(&'a mut PiggybackReceipt<'b>, std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>)>,
 }
 
-impl RepeatRead<'_> {
-    fn matches(&self, compute: &Compute, equals: u32, storage: &mut contacts::Generation, demands: &mut Option<Vec<(usize,u32)>>) -> Result<bool> {
+impl RepeatRead<'_, '_> {
+    fn matches(&mut self, compute: &Compute, equals: u32, storage: &mut contacts::Generation, demands: &mut Option<Vec<(usize,u32)>>) -> Result<bool> {
         crate::gpu_memory::wait(&compute.device, &compute.queue, &compute.errors, Some(self.serial.clone()))?;
         self.ready.recv()??;
         let mapped = self.readback.get_mapped_range(..);
@@ -1578,14 +1926,26 @@ impl RepeatRead<'_> {
         if done && self.include_demands {
             *demands = Some(storage.check_demands(compute, rows));
         }
+        if let Some((piggyback, pready)) = self.piggyback.as_mut() {
+            pready.recv()??;
+            if done {
+                let pmapped = piggyback.staging.get_mapped_range(..);
+                piggyback.bytes.clear();
+                piggyback.bytes.extend_from_slice(&pmapped);
+                piggyback.captured = true;
+            }
+        }
         Ok(done)
     }
 }
 
-impl Drop for RepeatRead<'_> {
+impl Drop for RepeatRead<'_, '_> {
     fn drop(&mut self) {
         // Release the mapped receipt before the next decision reuses its staging buffer.
         self.readback.unmap();
+        if let Some((piggyback, _)) = self.piggyback.as_ref() {
+            piggyback.staging.unmap();
+        }
     }
 }
 
@@ -1611,7 +1971,7 @@ impl ReplayUpload {
 
 #[path = "compute_submission_cost.rs"]
 mod submission_cost;
-use submission_cost::SubmissionCost;
+use submission_cost::{KindEstimate, SubmissionCost};
 
 /// Start the queue promptly after a dependency leaves it idle. Size the next
 /// launch from work actually recorded between receipts; a repeat maximum is
@@ -1658,7 +2018,7 @@ impl ReceiptPacing {
 /// replay callbacks finish through Segments synchronously (simulation views stream),
 /// so this includes native validation and queue publication, not just recording.
 struct SubmissionExecutor {
-    estimates: Vec<Option<f64>>,
+    estimates: Vec<Option<KindEstimate>>,
     batch: SubmissionCost,
     samples: [SubmissionCost; REPLAY_SLOTS],
     #[cfg(test)]
@@ -1679,21 +2039,45 @@ struct SubmissionExecutor {
     observations: Vec<f64>,
     retry_after: u32,
     started: std::time::Instant,
+    dense_gates: Vec<(u32, u32)>,
 }
+fn dense_gate_active(mask: u32, flags: u32, slot: u32) -> bool {
+    if slot == 105 {
+        return (flags & 4) != 0;
+    }
+    let (band, colour) = if slot >= 72 {
+        (2, slot - 72)
+    } else {
+        (slot / 33, slot % 33)
+    };
+    let band_ok = match band {
+        0 => true,
+        1 => (flags & 2) != 0,
+        _ => (flags & 4) != 0,
+    };
+    band_ok && if colour == 32 { (flags & 1) != 0 } else { (mask & (1u32 << colour)) != 0 }
+}
+
 impl SubmissionExecutor {
     fn new(tick_ms: Option<f64>) -> Self {Self {estimates:Vec::new(),batch:Default::default(),samples:Default::default(),
-        #[cfg(test)] tick_sample:None, #[cfg(test)] measuring_tick:false, submission_ms:tick_ms,timer:None,interval_replay:None,pacing:Default::default(),timing:false,queued_tiles:0,ticks:0,target:1,unit_cpu_ms:None,best_target:1,warming_up:true,observations:Vec::new(),retry_after:0,started:std::time::Instant::now()}}
+        #[cfg(test)] tick_sample:None, #[cfg(test)] measuring_tick:false, submission_ms:tick_ms,timer:None,interval_replay:None,pacing:Default::default(),timing:false,queued_tiles:0,ticks:0,target:1,unit_cpu_ms:None,best_target:1,warming_up:true,observations:Vec::new(),retry_after:0,started:std::time::Instant::now(),dense_gates:Vec::new()}}
     fn invalidate_generation(&mut self) {
         self.estimates.clear();
         for sample in &mut self.samples { sample.clear(); }
         // If a restore is encoded after live tiles, force their submission
         // before admitting replacement work. Ignore that interval on retirement.
         self.batch.clear();
-        if self.queued_tiles > 0 { self.batch.estimated_ms = f64::INFINITY; }
+        if self.queued_tiles > 0 { self.batch.force_cut(); }
         self.submission_ms = None;
         self.pacing = ReceiptPacing::default();
         #[cfg(test)]
         if self.measuring_tick { self.tick_sample = Some(TickSample::default()); }
+    }
+
+    fn gate_active(&self, gate: Option<(usize, u32)>) -> bool {
+        let Some((gate_idx, slot)) = gate else { return true; };
+        let (mask, flags) = self.dense_gates.get(gate_idx).copied().unwrap_or((u32::MAX, u32::MAX));
+        dense_gate_active(mask, flags, slot)
     }
 
     fn execute(&mut self, compute: &Compute, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, run: &DispatchRun,
@@ -1702,15 +2086,30 @@ impl SubmissionExecutor {
         let mut tiles = run.dispatches.iter().flat_map(|&(index, count)|
             (0..count).map(move |tile| (index, tile))).peekable();
         while tiles.peek().is_some() {
+            while let Some(&(index, _)) = tiles.peek() {
+                if !self.gate_active(compute.dispatches[index].gate_check) {
+                    tiles.next();
+                    continue;
+                }
+                break;
+            }
+            if tiles.peek().is_none() { break; }
             let previous_ms = self.batch.estimated_ms;
             let count = {
                 if self.queued_tiles == 0 { self.start_submission(compute, encoder)?; }
                 let room = self.pacing.limit.saturating_sub(self.queued_tiles);
+                let mut stop_after_gate = false;
                 let count = tiles.clone().take(room).take_while(|&(index, tile)| {
+                    if stop_after_gate { return false; }
                     let dispatch = &compute.dispatches[index];
+                    if !self.gate_active(dispatch.gate_check) { return false; }
                     let kind = dispatch.tile_kinds[tile][usize::from(run.shutter)];
                     let estimate = self.estimates.get(kind).copied().flatten().filter(|_| self.timing);
-                    self.batch.admit(kind, estimate)
+                    let ok = self.batch.admit(kind, estimate);
+                    if ok && dispatch.gate_read.is_some() && tile + 1 == dispatch.tiles.len() {
+                        stop_after_gate = true;
+                    }
+                    ok
                 }).count();
                 if count == 0 {
                     #[cfg(feature = "frame-profile")]
@@ -1730,6 +2129,7 @@ impl SubmissionExecutor {
                 credit.total_ms = self.batch.estimated_ms;
             }
             let mut work = tiles.by_ref().take(count).peekable();
+            let mut read_gate = None;
             while let Some((index, tile)) = work.next() {
                 let dispatch = &compute.dispatches[index];
                 if tile == 0 {
@@ -1756,7 +2156,12 @@ impl SubmissionExecutor {
                     if dispatch.queries {compute.trace.as_ref().unwrap().bind(&mut pass);}
                     let (bind, groups) = &cursor.contact_storage.tiles.get(&index).unwrap_or(&dispatch.tiles)[tile];
                     pass.set_bind_group(if dispatch.queries {1} else {0}, bind, &[]);
-                    pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                    if let Some((buf_idx, byte_offset)) = dispatch.indirect {
+                        pass.dispatch_workgroups_indirect(&compute.indirect_buffers[buf_idx], byte_offset);
+                    } else {
+                        pass.dispatch_workgroups(groups[0], groups[1], groups[2]);
+                    }
+                    if (!dispatch.sync_indirect.is_empty() || dispatch.gate_read.is_some()) && tile + 1 == dispatch.tiles.len() { break; }
                     let Some(&(next, tile)) = work.peek() else { break };
                     let needs_copy = match inputs {
                         DispatchInputs::Uploaded(page, _) => page.inputs[next].is_some(),
@@ -1766,10 +2171,43 @@ impl SubmissionExecutor {
                     work.next();
                     current = (next, tile);
                 }
+                drop(pass);
+                let last = &compute.dispatches[current.0];
+                if current.1 + 1 == last.tiles.len() {
+                    for &(page, src_offset, dst_idx, bytes) in &last.sync_indirect {
+                        encoder.copy_buffer_to_buffer(&compute.pages[page], src_offset, &compute.indirect_buffers[dst_idx], 0, bytes);
+                    }
+                    if let Some(gate_idx) = last.gate_read {
+                        read_gate = Some(gate_idx);
+                    }
+                }
             }
             self.queued_tiles += count;
             self.pacing.tiles = self.pacing.tiles.saturating_add(count);
-            if self.batch.estimated_ms > constants::SAMPLE_GROUP_GPU_MS / 4. {
+            if let Some(gate_idx) = read_gate {
+                self.end_submission(encoder, compute.timestamp_period);
+                let (page, byte_offset, readback) = &compute.indirect_gates[gate_idx];
+                encoder.copy_buffer_to_buffer(&compute.pages[*page], *byte_offset, readback, 0, 8);
+                let (send, ready) = std::sync::mpsc::channel();
+                encoder.map_buffer_on_submit(readback, wgpu::MapMode::Read, .., move |result| {
+                    let _ = send.send(result);
+                });
+                let next = compute.device.create_command_encoder(&Default::default());
+                let serial = crate::command_finish::Segments::submit(&compute.queue, std::mem::replace(encoder, next));
+                crate::gpu_memory::wait(&compute.device, &compute.queue, &compute.errors, Some(serial))?;
+                ready.recv()??;
+                let words = {
+                    let mapped = readback.get_mapped_range(..);
+                    let s = bytemuck::cast_slice::<u8, u32>(&mapped);
+                    (s[0], s[1])
+                };
+                readback.unmap();
+                self.pacing.receipt();
+                if self.dense_gates.len() <= gate_idx {
+                    self.dense_gates.resize(gate_idx + 1, (u32::MAX, u32::MAX));
+                }
+                self.dense_gates[gate_idx] = words;
+            } else if self.batch.estimated_ms > constants::SAMPLE_GROUP_GPU_MS / 4. {
                 #[cfg(feature = "frame-profile")]
                 crate::frame_profile::count(if self.batch.estimated_ms.is_infinite() { "sim_unknown" } else { "sim_oversize" }, 1);
                 self.cut(encoder, compute.timestamp_period, boundary);
@@ -1970,7 +2408,9 @@ struct Instance {
     node: usize,
     draw: usize,
     trs: [Option<AttributeBinding>; 3],
-    rigid: Option<crate::rigid_publication::Pose>,
+    velocity: Option<AttributeBinding>,
+    velocity_elapsed: Option<u64>,
+    shutter_pose: Option<instance_shutter::Pose>,
     ids: Option<AttributeBinding>,
     capacity: u32,
     count: Option<AttributeBinding>,
@@ -1985,8 +2425,8 @@ pub(crate) struct Slot {
     binds: Vec<wgpu::BindGroup>,
     groups: u32,
     width: u32,
-    objects: Vec<std::ops::Range<u32>>,
-    rigid_upper: Option<wgpu::Buffer>,
+    parent_offsets: std::collections::HashMap<u32, u64>,
+    pose_upper: Option<wgpu::Buffer>,
 }
 impl Compute {
     #[cfg(test)]
@@ -1997,6 +2437,12 @@ impl Compute {
     }
 
     pub(crate) fn has_trace_snapshot(&self) -> bool { self.trace.is_some() }
+
+    pub(crate) fn set_candidate_allowance(&self, r: &Renderer, allowance: u32) {
+        if let Some(trace) = &self.trace {
+            trace.set_candidate_allowance(r, allowance);
+        }
+    }
 
     #[cfg(test)]
     pub(crate) fn test_install(r:&Renderer,source:&v2::Scene,base:&std::path::Path,attributes:Option<&ProgramBuffers>,sources:&[Option<&v2::Node>],roots:&[install::MeshRoot],draws:&[install::Draw],rate:vork_time::Time,duration:impl Into<vork_time::Clock>)->Result<Option<Self>> {
@@ -2051,6 +2497,7 @@ impl Compute {
             let Some(v2::Node { kind: v2::NodeKind::Mesh { geometry, .. }, .. }) = sources[root.node] else { continue; };
             let geometry_name = geometry.clone();
             let geometry = &source.geometry[&geometry_name];
+            if !crate::computed_geometry::dynamic(source, geometry) { continue; }
             let names: BTreeSet<String> = geometry.buffer_dependencies().cloned().collect();
             let (programs, state) = geometry_solver_dependencies(source, names.clone());
             if !programs.is_empty() && programs.is_subset(&global_programs) {
@@ -2068,9 +2515,8 @@ impl Compute {
         }
         if !geometry_scopes.is_empty() { crate::command_finish::Segments::submit(&r.queue, copy); }
         let mut initial = Vec::new();
-        let mut previous = Vec::new();
         let mut encoder = r.device.create_command_encoder(&Default::default());
-        for (index, page) in pages.iter().enumerate() {
+        for page in &pages {
             let buffer = crate::gpu_memory::buffer(
                 &r.device,
                 &wgpu::BufferDescriptor {
@@ -2082,19 +2528,13 @@ impl Compute {
             );
             encoder.copy_buffer_to_buffer(page, 0, &buffer, 0, page.size());
             initial.push(buffer);
-            if index < attributes.storage.len() { previous.push(crate::gpu_memory::buffer(
-                &r.device,
-                &wgpu::BufferDescriptor {
-                    label: Some("requested previous placement pose"),
-                    size: page.size(),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST
-                        | if cfg!(test) { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
-                    mapped_at_creation: false,
-                },
-            )); }
         }
         let mut previous_state = PreviousState::default();
         let mut dispatches = Vec::new();
+        let mut indirect_buffers = Vec::new();
+        let mut indirect_sources: BTreeMap<String, (usize, u64, usize, u64)> = BTreeMap::new();
+        let mut indirect_gates: Vec<(usize, u64, wgpu::Buffer)> = Vec::new();
+        let mut indirect_gate_map: BTreeMap<String, usize> = BTreeMap::new();
         let mut endpoint_readers = BTreeSet::new();
         let mut kinds = std::collections::HashMap::new();
         let mut identity = blake3::Hasher::new();
@@ -2141,7 +2581,7 @@ impl Compute {
         // Reuse the installed draw sources; no second scene-tree walk or capacity registry.
         for node in sources.iter().flatten() {
             if let v2::NodeKind::Mesh { instances: Some(inst), .. } = &node.kind {
-                for key in ["TRANSLATION", "ROTATION", "SCALE"] {
+                for key in ["TRANSLATION", "ROTATION", "SCALE", "velocity"] {
                     if let Some(name) = inst.attributes.get(key) { placement_sources.insert(name.clone()); }
                 }
                 placement_sources.extend(inst.count.iter().chain(inst.ids.iter()).cloned());
@@ -2166,39 +2606,17 @@ impl Compute {
             shape.as_ref().filter(|_| prepared.contains_key(&(name.clone(), None)))
                 .map(|shape| (name.clone(), shape.clone()))).collect();
         programs.sort_by_key(|(_, material, _, _, _)| &material.program);
-        // Rigid kernels with explicit bindings can build their pipelines before
-        // buffer installation. Each worker uses the ordinary driver cache.
-        let mut fixed = std::collections::BTreeMap::new();
-        for &(name, _, program, _, scope) in &programs {
-            if scope.is_some() || !program.bundled_compute.as_deref().is_some_and(|p| p.starts_with("sim/rigid_")) {
-                continue;
-            }
-            let unit = &prepared[&(name.clone(), None)];
-            if unit.implicit.is_empty() && unit.artifact.queries.is_empty() {
-                // Layout and scalar values live in each dispatch's bindings.
-                // Equal shader text and binding types can share the driver pipeline.
-                let (shader, types, _) = unit.dispatch_shader()?;
-                if types.iter().filter(|(_, ty)| ty.is_some()).count() > storage_budget(r, unit.uniform_layout) as usize {
-                    continue; // Installation reports the pass and its complete layout below.
-                }
-                fixed.entry((shader, types)).or_insert_with(Vec::new).push(name);
-            }
-        }
-        let fixed: Vec<_> = fixed.into_iter().collect();
-        let mut fixed_pipelines = std::collections::HashMap::new();
-        for (aliases, pipeline) in programs::parallel_map(&fixed, |((shader, types), aliases)| {
-            Ok((aliases.clone(), pipeline_layout_explicit(r, shader, aliases[0], types, "vork_entry")))
-        })? {
-            for name in aliases {
-                fixed_pipelines.insert(name.clone(), pipeline.clone());
-            }
-        }
+        // Kernels with explicit bindings can share and build their pipelines in
+        // parallel before buffer installation. Each worker uses the driver cache.
+        let fixed_pipelines = build_explicit_pipelines(
+            r,
+            programs.iter().filter_map(|&(name, _, _, _, scope_index)| {
+                let key = (name.clone(), scope_index.map(|index| geometry_scopes[index].geometry.clone()));
+                prepared.get(&key).map(|unit| (key, name.as_str(), unit.as_ref()))
+            }),
+        )?;
         let mut sim_receipts = Vec::new();
-        let smoke_projects: BTreeSet<_> = source.simulation.iter().flat_map(|sim| &sim.solvers)
-            .filter(|record| record.library == "sim/smoke")
-            .filter_map(|record| record.options.get("name").and_then(serde_json::Value::as_str))
-            .map(|name| format!("{name}_project"))
-            .collect();
+        let mut empty_reference: Option<wgpu::Buffer> = None;
         let controls: BTreeSet<_> = source.simulation.iter().flat_map(|sim| &sim.repeats)
             .filter_map(|block| block.substeps.as_deref()).collect();
         let mut control_words = BTreeMap::<String,BTreeSet<(usize,u64,u64)>>::new();
@@ -2206,14 +2624,8 @@ impl Compute {
         for (name, material, program, attributes, scope_index) in programs {
             let receipt = if let Some(role) = program.sim_callback {
                 Some(sim_status::Kind::Callback(role))
-            } else if program.bundled_compute.as_deref() == Some("sim/rigid_clock")
-                && matches!(material.inputs.get("operation"), Some(v2::Input::Number(v)) if *v == 2.) {
-                Some(sim_status::Kind::Rigid)
-            } else if smoke_projects.contains(name)
-                && material.inputs.contains_key(vork_std::sim::OPEN_FLOOR_STATUS) {
-                Some(sim_status::Kind::SmokeOpenFloor)
             } else {
-                None
+                program.sim_receipt.map(sim_status::Kind::Receipt)
             };
             if let Some(kind) = receipt {
                 sim_receipts.push(sim_status::Receipt::new(source,attributes,name,material,program,kind)?);
@@ -2222,16 +2634,89 @@ impl Compute {
                 .dispatch
                 .context("compute dispatch required")?
                 .threads();
+            let replay_meta = vork_scene::libraries::simulation::replay(program.bundled_compute.as_deref());
+            let scope = scope_index.map(|index| &geometry_scopes[index]);
+            let mut gate_read = None;
+            let mut gate_check = None;
+            let indirect = if let Some(ind) = replay_meta.indirect {
+                let gate_idx = if let Some((gate_alias, gate_word)) = ind.gate {
+                    if let Some(v2::Input::Buffer(v2::BufferBinding { buffer: gate_buf, .. })) = material.inputs.get(gate_alias) {
+                        let binding = attributes.bindings.get(gate_buf.as_str())
+                            .with_context(|| format!("compute {name}: unknown gate buffer {gate_buf}"))?;
+                        ensure!(binding.spans.len() == 1, "indirect gate buffer {gate_buf} must be contiguous");
+                        let span = &binding.spans[0];
+                        let page = scope.map_or(span.page as usize, |scope| scope.pages[span.page as usize]);
+                        let byte_offset = (u64::from(span.offset) + u64::from(gate_word)) * 4;
+                        ensure!(u64::from(gate_word) + 2 <= u64::from(span.count) * u64::from(binding.width),
+                            "indirect gate word {gate_word} exceeds {gate_buf}");
+                        let idx = *indirect_gate_map.entry(gate_buf.clone()).or_insert_with(|| {
+                            let idx = indirect_gates.len();
+                            indirect_gates.push((page, byte_offset, r.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("compute indirect gate readback"),
+                                size: 8,
+                                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                                mapped_at_creation: false,
+                            })));
+                            idx
+                        });
+                        Some(idx)
+                    } else { None }
+                } else { None };
+                let slot = material.inputs.get(ind.slot_input).and_then(|v| match v {
+                    v2::Input::Number(n) if *n >= 0.0 && (*n as u64) < 0xffff => Some(*n as u64),
+                    _ => None,
+                });
+                if let Some(slot) = slot {
+                    let Some(v2::Input::Buffer(v2::BufferBinding { buffer: buf_name, .. })) = material.inputs.get(ind.buffer) else {
+                        anyhow::bail!("compute {name}: missing indirect dispatch buffer {}", ind.buffer);
+                    };
+                    let binding = attributes.bindings.get(buf_name.as_str())
+                        .with_context(|| format!("compute {name}: unknown indirect buffer {buf_name}"))?;
+                    ensure!(binding.spans.len() == 1, "indirect dispatch buffer {buf_name} must be contiguous");
+                    let span = &binding.spans[0];
+                    let page = scope.map_or(span.page as usize, |scope| scope.pages[span.page as usize]);
+                    let byte_offset = u64::from(span.offset) * 4;
+                    let byte_len = u64::from(span.count) * u64::from(binding.width) * 4;
+                    let slot_offset = slot.checked_mul(12).context("indirect slot overflow")?;
+                    ensure!(slot_offset + 12 <= byte_len, "indirect slot {slot} exceeds {buf_name} ({byte_len} bytes)");
+                    let &mut (_, _, buf_idx, _) = indirect_sources.entry(buf_name.clone()).or_insert_with(|| {
+                        let idx = indirect_buffers.len();
+                        indirect_buffers.push(r.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("compute indirect dispatch args"),
+                            size: byte_len,
+                            usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                        (page, byte_offset, idx, byte_len)
+                    });
+                    if (slot < 66 || (72..=105).contains(&slot)) && let Some(g) = gate_idx {
+                        gate_check = Some((g, slot as u32));
+                    }
+                    Some((buf_idx, slot_offset))
+                } else {
+                    if let Some((input_name, value)) = ind.gate_read_on
+                        && matches!(material.inputs.get(input_name), Some(v2::Input::Number(n)) if *n == value)
+                    {
+                        gate_read = gate_idx;
+                    }
+                    None
+                }
+            } else {
+                None
+            };
             let groups = [
                 threads[0].div_ceil(constants::PROGRAM_WORKGROUP),
                 threads[1],
                 threads[2],
             ];
-            let tiles = dispatch_tiles(
-                groups,
-                r.device.limits().max_compute_workgroups_per_dimension,
-            );
-            let scope = scope_index.map(|index| &geometry_scopes[index]);
+            let tiles = if indirect.is_some() {
+                vec![([1, 1, 1], [0, 0, 0, u32::MAX])]
+            } else {
+                dispatch_tiles(
+                    groups,
+                    r.device.limits().max_compute_workgroups_per_dimension,
+                )
+            };
             let prepared=prepared.get(&(name.clone(),scope.map(|scope|scope.geometry.clone())))
                 .with_context(||format!("compute {name}: missing prepared geometry context"))?;
             let artifact=&prepared.artifact;
@@ -2288,7 +2773,13 @@ impl Compute {
                     GeometryInput::Predecessor(page) => geometry_object
                         .and_then(|object| geometry_inputs.as_ref().and_then(|inputs| inputs.page(*object,page)))
                         .unwrap_or(&initial[page as usize]).clone(),
-                    GeometryInput::Reference(_) => geometry_inputs.as_ref().and_then(|inputs|inputs.reference.as_ref()).context("geometry reference table was not installed")?.buffer.clone(),
+                    GeometryInput::Reference(_) => match geometry_inputs.as_ref().and_then(|inputs| inputs.reference.as_ref()) {
+                        Some(table) => table.buffer.clone(),
+                        None if crate::geometry_reference::targets(material).next().is_none() => empty_reference
+                            .get_or_insert_with(|| init(&r.device, "empty geometry reference table", bytemuck::bytes_of(&0u32), wgpu::BufferUsages::STORAGE))
+                            .clone(),
+                        None => anyhow::bail!("geometry reference table was not installed"),
+                    },
                     GeometryInput::Previous(local_page) => {
                         let page = scope.map_or(local_page as usize, |scope| scope.pages[local_page as usize]);
                         let snapshot = previous_state.bind(r, &pages, page).clone();
@@ -2322,12 +2813,10 @@ impl Compute {
             let group=if query_program {1} else {0};
             let pipeline=if query_program {trace.as_ref().unwrap().pipeline(&r.device, &r.compiler, &r.disk_cache, prepared, &prepared.native_header, &types,
                 (program.schedule == Some(ComputeSchedule::Simulation)).then_some(&mut identity))?}
-                else if let Some(pipeline) = fixed_pipelines.remove(name) {pipeline}
+                else if let Some(pipeline) = fixed_pipelines.get(&(name.clone(), scope.map(|scope| scope.geometry.clone()))).cloned() {pipeline}
                 else {pipeline_layout_explicit(r,&shader,name,&types,"vork_entry")};
             {
-                let mut values = material.inputs.iter().filter(|(key, value)| !matches!(value, v2::Input::Buffer(_))
-                    && !(program.bundled_compute.as_deref() == Some("sim/rigid_sample_collider")
-                        && key.starts_with("collider_") && matches!(value, v2::Input::Geometry(_))))
+                let mut values = material.inputs.iter().filter(|(_, value)| !matches!(value, v2::Input::Buffer(_) | v2::Input::Geometries(_)))
                     .map(|(key, value)| Ok((key.clone(), serde_json::to_value(value)?)))
                     .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
                 let replay = vork_scene::libraries::simulation::replay(program.bundled_compute.as_deref());
@@ -2376,7 +2865,9 @@ impl Compute {
                 let storage_binding = rebind.is_some().then_some(dispatches.len());
                 for &(groups, mut offset) in &tiles {
                     // Y and Z dispatch exactly. Only X rounds up to the workgroup size.
-                    offset[3] = threads[0] - offset[0];
+                    if indirect.is_none() {
+                        offset[3] = threads[0] - offset[0];
+                    }
                     let active_x = offset[3].min(groups[0].saturating_mul(constants::PROGRAM_WORKGROUP));
                     let next = kinds.len();
                     let kind = TileKind { pipeline: pipeline.clone(), threads, groups, active_x,
@@ -2440,15 +2931,20 @@ impl Compute {
                     writes,
                     pipeline: pipeline.clone(),
                     tiles: bindings,
+                    indirect,
+                    sync_indirect: Vec::new(),
+                    gate_read,
+                    gate_check,
                     schedule: program.schedule.context("compute schedule required")?,
                     inputs: input.map(|input| (input, words, animation)),
                 });
             }
         }
         let mut instances = Vec::new();
-        let rigid_groups = crate::rigid_publication::groups(source);
-        let mut rigid_upper = crate::rigid_publication::Upper::new();
-        let mut rigid_poses = BTreeMap::new();
+        let pose_groups = vork_std::sim::published_pose_groups(source);
+        let mut pose_shutter = instance_shutter::Upper::new();
+        let mut shutter_poses = BTreeMap::new();
+        let mut velocity_elapseds = BTreeMap::new();
         for (i, draw) in draws.iter().enumerate() {
             let root = &roots[draw.object as usize];
             if let Some(node @ ::vork_scene::v2::Node {
@@ -2483,18 +2979,48 @@ impl Compute {
                         count.as_ref().is_none_or(|b| b.count == 1 && b.width == 1),
                         "instance count requires exactly one u32"
                     );
-                    let rigid = rigid_poses.entry(root.node).or_insert_with(|| {
-                        if inst.take.is_some() {
-                            return Some(rigid_upper.add_archive(root.node, &attributes.bindings[&inst.attributes["POSITION"]]));
+                    let shutter_pose = shutter_poses.entry(root.node).or_insert_with(|| {
+                        if takes.as_ref().is_some_and(|t| t.has_pose_archive(root.node)) {
+                            return Some(pose_shutter.add_archive(root.node, &attributes.bindings[&inst.attributes["POSITION"]]));
                         }
-                        inst.attributes.get("TRANSLATION").and_then(|name| rigid_groups.get(name))
+                        inst.attributes.get("TRANSLATION").and_then(|name| pose_groups.get(name))
                             .filter(|group| inst.attributes.get("ROTATION") == Some(&group.rotation)
                                 && inst.attributes.get("POSITION") == Some(&group.centre)
                                 && inst.attributes.get("turn") == Some(&group.turn))
-                            .and_then(|group| rigid_upper.add(group, attributes))
+                            .and_then(|group| pose_shutter.add(group, attributes))
                     }).clone();
+                    let velocity = if shutter_pose.is_none() && trs[0].is_some() {
+                        inst.attributes
+                            .get("velocity")
+                            .and_then(|name| attributes.bindings.get(name))
+                            .filter(|binding| binding.width == 3)
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    let velocity_elapsed = if velocity.is_some() {
+                        let mut sources = Vec::new();
+                        if let Some(name) = inst.attributes.get("TRANSLATION") {
+                            sources.push(name.clone());
+                        }
+                        if let Some(name) = inst.attributes.get("velocity") {
+                            sources.push(name.clone());
+                        }
+                        if let Some(name) = &inst.count {
+                            sources.push(name.clone());
+                        }
+                        Some(
+                            *velocity_elapseds
+                                .entry(root.node)
+                                .or_insert_with(|| pose_shutter.add_velocity(sources)),
+                        )
+                    } else {
+                        None
+                    };
                     instances.push(Instance {
-                        rigid,
+                        shutter_pose,
+                        velocity,
+                        velocity_elapsed,
                         node: root.node,
                         draw: i,
                         trs,
@@ -2514,11 +3040,16 @@ impl Compute {
                 }
             }
         }
+        let previous = if instances.is_empty() {
+            Vec::new()
+        } else {
+            placement_history_pages(&r.device, &attributes.storage)
+        };
         // Only TRS and membership participate in the object bridge. In
         // particular a cloth/particle solver's unrelated dense scratch must
         // not be copied for every shutter sample's historical placement.
         let mut placement_ranges: Vec<_> = instances.iter()
-            .flat_map(|instance| instance.trs.iter().flatten().chain(instance.count.iter()).chain(instance.ids.iter()))
+            .flat_map(|instance| instance.trs.iter().flatten().chain(instance.velocity.iter()).chain(instance.count.iter()).chain(instance.ids.iter()))
             .flat_map(|binding| binding.spans.iter().map(move |span|
                 (span.page as usize, u64::from(span.offset)*4,
                  u64::from(span.count)*u64::from(binding.width)*4)))
@@ -2539,7 +3070,7 @@ impl Compute {
             .filter(|d| d.samples_position && d.schedule == ComputeSchedule::Frame)
             .flat_map(|d| &d.writes).collect();
         let mut simulation_ranges = Vec::new();
-        let mut exposure_ranges: BTreeMap<_, _> = rigid_upper.receipt_ranges()
+        let mut exposure_ranges: BTreeMap<_, _> = pose_shutter.receipt_ranges()
             .map(|range| (range, (false, true))).collect();
         let install_sources: BTreeSet<_> = dispatches.iter().filter(|d| d.schedule == ComputeSchedule::Install)
             .flat_map(|d| &d.writes).collect();
@@ -2559,10 +3090,10 @@ impl Compute {
                 public_buffers.extend(instances.attributes.values().chain(instances.ids.iter()).chain(instances.count.iter()));
             }
         }
-        // Only the recorded solver can invoke these kernels. The clock initializes
+        // Only the recorded solver can invoke these kernels. The solver initializes
         // these columns before their first use on every attempt; ask admits the
-        // same set as unreadable (Scene::rigid_attempt_scratch).
-        let rigid_scratch = source.rigid_attempt_scratch()?;
+        // same set as unreadable (Scene::attempt_scratch).
+        let attempt_scratch = source.attempt_scratch()?;
         let tick_writes: BTreeSet<_> = source.simulation.iter().flat_map(|sim| dispatches.iter().filter(|d| sim.steps.contains(&d.name)))
             .flat_map(|d| d.storage_writes.iter().map(move |name| (d.scope, name))).collect();
         let init_writes: BTreeSet<_> = source.simulation.iter()
@@ -2602,7 +3133,7 @@ impl Compute {
                     !binding.spans.is_empty()
                         && binding.spans.iter().all(|span| scope.pages[span.page as usize] >= global_pages)
                 });
-                if owns_pages && simulated && !recorded && !rigid_scratch.contains(name.as_str()) {
+                if owns_pages && simulated && !recorded && !attempt_scratch.contains(name.as_str()) {
                     let pages = scope.map(|scope| scope.pages.as_slice());
                     let mut add = |previous| snapshot_columns.push(snapshot::Column::new(scope_index, name,
                         source.buffers[name].element_type, source.buffers[name].dims, binding, pages, previous));
@@ -2626,7 +3157,7 @@ impl Compute {
                             size_bytes: range.2,
                         });
                     }
-                    if !varies || rigid_scratch.contains(name.as_str()) { continue; }
+                    if !varies || attempt_scratch.contains(name.as_str()) { continue; }
                     let geometry = scope.is_some_and(|scope| scope.outputs.contains(name));
                     let frame = material.is_some() || (frame_readers.contains(name) && (scope.is_none() || geometry));
                     if geometry || frame {
@@ -2700,10 +3231,12 @@ impl Compute {
             let mut reservations = std::collections::BTreeMap::new();
             for (_, material, program) in source.compute_materials() {
                 let name = &material.program;
-                if sim.steps.contains(name) && program.bundled_compute.as_deref() == Some("sim/sparse_reserve_rows") {
+                if sim.steps.contains(name)
+                    && let Some(demand) = vork_scene::libraries::simulation::replay(program.bundled_compute.as_deref()).row_reservation
+                {
                     ensure!(program.dispatch.is_some_and(|d| d.threads() == [64, 1, 1]),
                         "row reservation requires a single 64-thread group");
-                    let (_, count) = material.buffer_inputs().find(|(input, _)| *input == "required")
+                    let (_, count) = material.buffer_inputs().find(|(input, _)| *input == demand)
                         .context("row reservation requires a demand buffer")?;
                     let arena = arenas.iter().position(|arena| &arena.name == count)
                         .context("row reservation requires a matching grow declaration")?;
@@ -2732,7 +3265,12 @@ impl Compute {
                     let words=control_words.get(name).context("substeps requires a bound control buffer")?;
                     let count=sim.repeats.iter().find(|repeat|repeat.substeps.as_ref()==Some(name))
                         .and_then(|repeat|repeat.grow.as_ref()).map(|grow|&grow.count);
-                    let statuses=source.geometry.values().filter(|g|count.is_some() && g.tile_grid.as_ref().map(|grid|&grid.count)==count)
+                    let statuses=source.geometry.values().filter(|g|count.is_some() && (
+                        g.tile_grid.as_ref().map(|grid|&grid.count)==count
+                        || g.status.as_ref().is_some_and(|status|
+                            runs.ranges.iter().flat_map(|(_,range,_)| &sim.steps[range.clone()])
+                                .any(|pass| dispatches.iter().any(|d| d.name == *pass && d.storage_writes.contains(&status.buffer))))
+                    ))
                         .filter_map(|g|g.status.as_ref()).map(|status|{
                             let span=&attributes.bindings[&status.buffer].spans[0];
                             ((span.page as usize,u64::from(span.offset)*4,4),status.message.clone())
@@ -2759,11 +3297,23 @@ impl Compute {
                             speeds.push((second_word(column)?, b.geometry.clone()));
                         }
                     }
-                    let column_candidates = source.solver_ownership.smoke_column_candidates.get(name).copied().unwrap_or(0);
-                    let collider=budget.map(|budget|ColliderClock {budget,speeds,column_candidates});
+                    let column_budget = source.solver_ownership.collider_column_budgets.get(name).copied();
+                    let collider=budget.map(|budget|ColliderClock {budget,speeds,column_budget});
                     SubstepControl::new(&r.device,words.iter().copied().collect(),statuses,collider)
                 }).transpose()?;
                 tick_runs.push((runs, stop, control));
+            }
+        }
+        if !indirect_sources.is_empty() {
+            for dispatch in &mut dispatches {
+                if dispatch.indirect.is_some() { continue; }
+                for name in &dispatch.storage_writes {
+                    if let Some(&entry) = indirect_sources.get(name) {
+                        if !dispatch.sync_indirect.contains(&entry) {
+                            dispatch.sync_indirect.push(entry);
+                        }
+                    }
+                }
             }
         }
         let mut dispatch_indices = std::collections::HashMap::<_, Vec<_>>::new();
@@ -2774,6 +3324,10 @@ impl Compute {
         // disk key has neither, so keep replay checkpoints local to this install.
         let recorded_inputs = takes.as_ref().is_some_and(|takes|
             crate::take_playback::simulation_bindings(source).any(|name| takes.has_destination(name)));
+        let mut computed_draws = vec![false; draws.len()];
+        for instance in &instances {
+            computed_draws[instance.draw] = true;
+        }
         let result = Self {
             published_contact_ranges,
             immutable_tick_demands, init_can_grow, init_ranges: init_ranges.into_iter().collect(), transaction_ranges,
@@ -2785,6 +3339,8 @@ impl Compute {
             geometry_inputs,
             trace,
             dispatches,
+            indirect_buffers,
+            indirect_gates,
             geometry_scopes,
             material_buffer_copies,
             previous_state,
@@ -2823,7 +3379,8 @@ impl Compute {
             frames,
             cursor: Mutex::new(Cursor::default()),
             instances,
-            rigid_upper,
+            computed_draws,
+            pose_shutter,
             material_attributes: Vec::new(),
             attribute_pipeline: None,
             bridge: None,
@@ -2883,6 +3440,11 @@ impl Compute {
     pub(crate) fn geometry_time_key(&self,sources:&[String],time:impl Into<vork_time::Request>)->Result<ComputeTimeKey> {
         self.time_key(&time.into(), |d| d.writes.iter().any(|n| sources.contains(n)))
     }
+    /// Whether a request's key (`time_key`) changes only with the simulation
+    /// tick: no frame-scheduled program and no recorded take adds to it.
+    pub(crate) fn keys_follow_ticks(&self) -> bool {
+        self.takes.is_none() && !self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame)
+    }
     pub(crate) fn request_key(&self,time:&vork_time::Request)->Result<ComputeTimeKey> {
         self.time_key(time, |_| true)
     }
@@ -2911,33 +3473,76 @@ impl Compute {
         simulation_shutter_sample(sim, time)
     }
 
-    pub(crate) fn rigid_shutter_sample(
+    /// Sub-tick elapsed seconds for velocity-extrapolated point or instanced
+    /// particle geometry whose buffers are listed in `sources`.
+    pub(crate) fn point_shutter_elapsed(
+        &self,
+        sources: &[String],
+        time: &vork_time::Request,
+    ) -> Result<f32> {
+        if let Some(takes) = &self.takes {
+            if let Some(elapsed) = takes.sub_tick_elapsed(sources, time)? {
+                return Ok(elapsed);
+            }
+        }
+        let sim_writes = self.simulation.is_some()
+            && self.dispatches.iter().any(|d| {
+                d.schedule == ComputeSchedule::Simulation
+                    && d.writes.iter().any(|n| sources.contains(n))
+            })
+            && !self.dispatches.iter().any(|d| {
+                d.schedule == ComputeSchedule::Frame
+                    && d.writes.iter().any(|n| sources.contains(n))
+            });
+        if sim_writes {
+            return Ok(self.volume_shutter_sample(time)?.map_or(0.0, |sample| sample.elapsed));
+        }
+        Ok(0.0)
+    }
+
+    pub(crate) fn instance_shutter_sample(
         &self, time: &vork_time::Request,
     ) -> Result<Option<SimulationShutterSample>> {
-        if self.rigid_upper.has_live() {
+        if self.pose_shutter.has_live() {
             return self.volume_shutter_sample(time);
         }
         Ok(None)
     }
 
-    pub(crate) fn capture_rigid_upper(&self, encoder: &mut wgpu::CommandEncoder, slot: &Slot) {
-        if let Some(upper) = &slot.rigid_upper {
-            self.rigid_upper.capture(&self.pages, encoder, upper);
+    pub(crate) fn instance_velocity_shutter(
+        &self,
+        time: &vork_time::Request,
+        previous: &vork_time::Request,
+    ) -> Result<Vec<(u64, [f32; 2])>> {
+        self.pose_shutter
+            .velocity
+            .iter()
+            .map(|slot| {
+                let current = self.point_shutter_elapsed(&slot.sources, time)?;
+                let prev = self.point_shutter_elapsed(&slot.sources, previous)?;
+                Ok((slot.offset, [current, prev]))
+            })
+            .collect()
+    }
+
+    pub(crate) fn capture_instance_shutter(&self, encoder: &mut wgpu::CommandEncoder, slot: &Slot) {
+        if let Some(upper) = &slot.pose_upper {
+            self.pose_shutter.capture(&self.pages, encoder, upper);
         }
     }
 
-    pub(crate) fn has_rigid_take(&self) -> bool {
-        !self.rigid_upper.archive.is_empty()
+    pub(crate) fn has_instance_take_shutter(&self) -> bool {
+        !self.pose_shutter.archive.is_empty()
     }
 
-    pub(crate) fn stage_rigid_take_upper(
+    pub(crate) fn stage_instance_take_shutter(
         &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, slot: &Slot,
         time: &vork_time::Request, enabled: bool,
     ) -> Result<()> {
-        if self.has_rigid_take() {
-            self.takes.as_ref().context("missing rigid take playback")?.rigid_upper(
-                time, enabled, &self.rigid_upper.archive, &self.device, encoder,
-                slot.rigid_upper.as_ref().context("missing rigid shutter storage")?,
+        if self.has_instance_take_shutter() {
+            self.takes.as_ref().context("missing instanced take playback")?.instance_shutter_upper(
+                time, enabled, &self.pose_shutter.archive, &self.device, encoder,
+                slot.pose_upper.as_ref().context("missing instanced shutter storage")?,
             )?;
             if enabled {
                 cursor.publish_placement();
@@ -3044,7 +3649,7 @@ impl Compute {
         !self.instances.is_empty()
     }
     pub(crate) fn computed_draw(&self, draw: usize) -> bool {
-        self.instances.iter().any(|i| i.draw == draw)
+        self.computed_draws.get(draw).copied().unwrap_or(false)
     }
     fn inputs(&self, encoder: &mut wgpu::CommandEncoder, dispatch: &Dispatch, time: f32) {
         if let Some((input, words, Some(animation))) = &dispatch.inputs {
@@ -3133,32 +3738,22 @@ impl Compute {
         }
         run
     }
-    fn collider_intervals(&self, sim: &v2::Simulation, step: u32) -> Result<BTreeMap<usize,PoseIntervals>> {
-        let mut result = BTreeMap::new();
-        let Some(geometry) = &self.geometry_inputs else { return Ok(result) };
-        let mut pose_changes = BTreeMap::new();
-        for (section,(run,_,control)) in self.tick_runs.iter().enumerate() {
-            if control.is_none() { continue; }
-            let mut edges=BTreeSet::new();
-            let mut resets=BTreeMap::<_,BTreeSet<usize>>::new();
-            for name in run.ranges.iter().flat_map(|(_, range, _)| &sim.steps[range.clone()]) {
-                for &index in self.dispatch_indices.get(name).into_iter().flatten() {
-                    let Some((nodes,_))=&self.dispatches[index].collider_pose else {continue};
-                    let lo=substep_time(sim,step,0,1).exact()?;
-                    let hi=substep_time(sim,step,1,1).exact()?;
-                    for (time,jump) in geometry.collider_events(nodes,&mut pose_changes,lo.value(),hi.value())? {
-                        if jump { resets.entry(time.clone()).or_default().insert(index); }
-                        if &time < hi.value() { edges.insert(time); }
-                    }
-                }
-            }
-            if !edges.is_empty() || !resets.is_empty() {
-                edges.insert(substep_time(sim,step,0,1).exact()?.value().clone());
-                edges.insert(substep_time(sim,step,1,1).exact()?.value().clone());
-                result.insert(section,PoseIntervals {edges:edges.into_iter().collect(),resets});
-            }
-        }
-        Ok(result)
+    fn sample_tick_colliders(&self, sim: &v2::Simulation, step: u32)
+        -> Result<(BTreeMap<usize, PoseIntervals>, Vec<collider_motion::Upload>)>
+    {
+        let Some(geometry) = &self.geometry_inputs else { return Ok((BTreeMap::new(), Vec::new())) };
+        let lo = substep_time(sim, step, 0, 1).exact()?;
+        let hi = substep_time(sim, step, 1, 1).exact()?;
+        let sections = self.tick_runs.iter().enumerate().filter_map(|(section, (run, _, control))| {
+            control.as_ref()?;
+            let targets: Vec<_> = run.ranges.iter()
+                .flat_map(|(_, range, _)| &sim.steps[range.clone()])
+                .flat_map(|name| self.dispatch_indices.get(name).into_iter().flatten())
+                .filter_map(|&index| self.dispatches[index].collider_pose.as_ref().map(|(nodes, _)| (index, nodes)))
+                .collect();
+            Some((section, targets))
+        });
+        collider_motion::sample_tick(geometry, &lo, &hi, sections, &self.device)
     }
 
     fn subdivision_pages(&self,sim:&v2::Simulation,step:u32,total:u32,limit:u64,
@@ -3185,7 +3780,8 @@ impl Compute {
         let clock_words=if part.is_some() {7} else {4};
         let mut words_per_tick=clock_words;
         let mut inputs=vec![None;self.dispatches.len()];
-        for (index,dispatch) in self.dispatches.iter().enumerate().filter(|(_,d)|names.contains(&d.name)) {
+        let name_set: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+        for (index,dispatch) in self.dispatches.iter().enumerate().filter(|(_,d)|name_set.contains(d.name.as_str())) {
             if let Some((_,words,animation))=&dispatch.inputs
                 && (animation.is_some() || dispatch.collider_pose.is_some() || dispatch.display_frame.is_some()) {
                 inputs[index]=Some((words_per_tick as u64*4,words.len() as u64*4));
@@ -3449,7 +4045,7 @@ impl Compute {
         }
         self.plan_requests(cursor,times.iter().chain(&previous).chain(solver_only).cloned())
     }
-    fn placement_history_buffer(&self, cursor: &Cursor) -> Option<wgpu::Buffer> {
+    fn placement_history_buffer(&self) -> Option<wgpu::Buffer> {
         let size=self.placement_ranges.iter().map(|range|range.2).sum::<u64>();
         if size==0 || size>self.device.limits().max_buffer_size {return None;}
         let headroom = crate::residency::gpu_headroom(&self.device);
@@ -3487,7 +4083,7 @@ impl Compute {
     pub(crate) fn retain_placement_history(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: &vork_time::Request) -> Result<()> {
         let key=self.request_key(time)?;
         if cursor.placement_history.get(&key).is_some_and(|cache|cache.is_resident()) {return Ok(());}
-        if let Some(buffer)=self.placement_history_buffer(cursor) {self.save_placement_history(encoder,cursor,key,buffer);}
+        if let Some(buffer)=self.placement_history_buffer() {self.save_placement_history(encoder,cursor,key,buffer);}
         Ok(())
     }
     pub(crate) fn restore_placement_history(&self, encoder: &mut wgpu::CommandEncoder, cursor: &Cursor, time: &vork_time::Request) -> Result<bool> {
@@ -3511,7 +4107,7 @@ impl Compute {
             if cursor.placement_history.get(&key).is_some_and(|cache|cache.is_resident()) {continue;}
             // A residency miss falls back at the consumer, without first doing
             // an unretainable historical replay in this preparation pass.
-            let Some(buffer)=self.placement_history_buffer(cursor) else {continue;};
+            let Some(buffer)=self.placement_history_buffer() else {continue;};
             let saved=self.advance_submitting(&mut encoder, cursor, &time, true)?;
             if checkpoint.is_none() {*checkpoint=saved;}
             self.save_placement_history(&mut encoder,cursor,key,buffer);
@@ -3548,7 +4144,7 @@ impl Compute {
         sample: Option<&mut InputSampler<'_>>,
         observe: impl FnMut(&mut wgpu::CommandEncoder,u32),
     ) -> Result<Option<Checkpoint>> {
-        self.advance_paged_sampling(encoder,cursor,time,true,constants::SCENE_BUFFER_PAGE_BYTES as u64,boundary,sample,observe,None)
+        self.advance_paged_sampling(encoder,cursor,time,true,constants::SCENE_BUFFER_PAGE_BYTES as u64,boundary,sample,observe,None,None)
     }
     /// Independent recordings submit at replay budget boundaries.
     fn submit(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -3565,19 +4161,32 @@ impl Compute {
     pub(crate) fn advance_submitting(&self, encoder: &mut wgpu::CommandEncoder,
         cursor: &mut Cursor, time: impl Into<vork_time::Request>, run_frames: bool) -> Result<Option<Checkpoint>> {
         self.advance_paged_sampling(encoder, cursor, time, run_frames, constants::SCENE_BUFFER_PAGE_BYTES as u64,
-            |encoder| self.submit(encoder), None, |_, _| {}, None)
+            |encoder| self.submit(encoder), None, |_, _| {}, None, None)
+    }
+    /// Resolve a declared arena column to the current committed allocation.
+    pub(crate) fn take_column(&self, seed: (usize, u64, u64)) -> (wgpu::Buffer, u64, u64) {
+        let cursor = self.cursor.lock().unwrap();
+        let (buffer, offset, bytes) = cursor.contact_storage.range(&self.pages, seed);
+        (buffer.clone(), offset, bytes)
     }
     /// During pre-roll, the archived solver state precedes every frame program.
     /// Advancing to frame zero here would run the entire pre-roll before the
     /// caller could validate its first committed tick.
     pub(crate) fn advance_take(
         &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor,
-        time: &vork_time::Request, rigid_statuses: Option<&BTreeSet<String>>,
+        time: &vork_time::Request, suppressed_statuses: Option<&BTreeSet<String>>,
+    ) -> Result<()> {
+        self.advance_take_with_receipt(encoder, cursor, time, suppressed_statuses, None)
+    }
+    pub(crate) fn advance_take_with_receipt(
+        &self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor,
+        time: &vork_time::Request, suppressed_statuses: Option<&BTreeSet<String>>,
+        piggyback: Option<&mut PiggybackReceipt<'_>>,
     ) -> Result<()> {
         // Publishing samples each tick in order. The scratch island columns
         // exist on the committed live pages and are absent from checkpoints.
         self.advance_paged_sampling(encoder, cursor, time, time.numeric()? >= 0., constants::SCENE_BUFFER_PAGE_BYTES as u64,
-            |encoder| self.submit(encoder), None, |_, _| {}, rigid_statuses)?;
+            |encoder| self.submit(encoder), None, |_, _| {}, suppressed_statuses, piggyback)?;
         Ok(())
     }
     fn advance_paged(
@@ -3585,7 +4194,36 @@ impl Compute {
         time: impl Into<vork_time::Request>, upload_page_bytes: u64,
         boundary: impl FnMut(&mut wgpu::CommandEncoder),
     ) -> Result<Option<Checkpoint>> {
-        self.advance_paged_sampling(encoder,cursor,time,true,upload_page_bytes,boundary,None,|_,_| {},None)
+        self.advance_paged_sampling(encoder,cursor,time,true,upload_page_bytes,boundary,None,|_,_| {},None,None)
+    }
+    #[cfg(test)]
+    pub(crate) fn area_rebuilds(&self) -> usize {
+        self.geometry_inputs.as_ref().map_or(0, |inputs| inputs.area_rebuilds())
+    }
+    #[cfg(test)]
+    pub(crate) fn advance_to_tick(&self, r: &Renderer, sim: &v2::Simulation, tick: u32) -> Result<()> {
+        let mut cursor = self.cursor.lock().unwrap();
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        self.advance(&mut encoder, &mut cursor, vork_time::Request::Tick(tick, sim.t0.clone(), sim.dt.clone()))?;
+        crate::command_finish::Segments::submit(&r.queue, encoder);
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn read_scope_column(&self, r: &Renderer, name: &str) -> Result<Vec<u32>> {
+        let scope = self.geometry_scopes.iter()
+            .find(|scope| scope.buffers.bindings.contains_key(name))
+            .with_context(|| format!("missing compute scope binding {name}"))?;
+        let binding = &scope.buffers.bindings[name];
+        let mut out = Vec::with_capacity((binding.count * binding.width) as usize);
+        for span in &binding.spans {
+            out.extend(read_words(
+                r,
+                &self.pages[scope.pages[span.page as usize]],
+                u64::from(span.offset) * 4,
+                (span.count * binding.width) as usize,
+            )?);
+        }
+        Ok(out)
     }
     fn sample_inputs(&self, encoder: &mut wgpu::CommandEncoder, cursor: &mut Cursor, time: &vork_time::Request) -> Result<()> {
         if let Some(takes) = self.takes.as_ref().filter(|takes| takes.canonical_inputs) {
@@ -3607,7 +4245,8 @@ impl Compute {
         mut boundary: impl FnMut(&mut wgpu::CommandEncoder),
         mut sample: Option<&mut InputSampler<'_>>,
         mut observe: impl FnMut(&mut wgpu::CommandEncoder,u32),
-        rigid_statuses: Option<&BTreeSet<String>>,
+        suppressed_statuses: Option<&BTreeSet<String>>,
+        mut piggyback: Option<&mut PiggybackReceipt<'_>>,
     ) -> Result<Option<Checkpoint>> {
         let time=time.into();
         let sample_key = run_frames.then(|| self.request_key(&time)).transpose()?;
@@ -3636,7 +4275,7 @@ impl Compute {
         let mut checkpoint = None;
         if !run_frames || !self.frame_reads_simulation {
             self.advance_simulation(encoder, cursor, &time, upload_page_bytes,
-                &mut boundary, &mut sample, &mut observe, &mut checkpoint, rigid_statuses)?;
+                &mut boundary, &mut sample, &mut observe, &mut checkpoint, suppressed_statuses, piggyback.as_deref_mut())?;
         }
         if !run_frames || !self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame) {
             finish_replay(cursor, encoder, &mut boundary);
@@ -3644,18 +4283,47 @@ impl Compute {
             return Ok(checkpoint);
         }
         let frame=nominal_frame(&time,self.rate,self.frames)?;
+        let frame_dirty = self.frame_reads_simulation && cursor.simulation_dirty;
+        if frame_dirty {
+            cursor.frame_scrub_cache.clear();
+        }
+        #[cfg(test)]
+        let legacy_shutter = cursor.test_legacy_shutter;
+        #[cfg(not(test))]
+        let legacy_shutter = false;
+        // Caller-supplied InputSampler callbacks inject external inputs outside
+        // the scrub cache's determinism key, so bypass cache reads and writes.
+        let allow_frame_scrub = sample.is_none() && !legacy_shutter;
 
-        let rewinding = cursor.frame.is_some_and(|last| frame < last);
+        let rewinding = frame_dirty || cursor.frame.is_some_and(|last| frame < last);
         if rewinding {
-            for range in &self.frame_ranges {
-                let (source, start) = range.installed.as_ref().map_or((&self.initial[range.page], range.offset), |seed| (seed, 0));
-                encoder.copy_buffer_to_buffer(source, start, &self.pages[range.page], range.offset, range.bytes);
+            if allow_frame_scrub
+                && let Some(restored) = self.restore_frame_scrub(encoder, cursor, frame)
+            {
+                for name in &self.frame_sources { cursor.publish_source(name); }
+                if self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame && d.writes_placement) {
+                    cursor.publish_placement();
+                }
+                cursor.frame = Some(restored);
+            } else {
+                for range in &self.frame_ranges {
+                    let (source, start) = range.installed.as_ref().map_or((&self.initial[range.page], range.offset), |seed| (seed, 0));
+                    encoder.copy_buffer_to_buffer(source, start, &self.pages[range.page], range.offset, range.bytes);
+                }
+                for name in &self.frame_sources { cursor.publish_source(name); }
+                if self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame && d.writes_placement) {
+                    cursor.publish_placement();
+                }
+                cursor.frame = None;
             }
+        } else if allow_frame_scrub
+            && let Some(restored) = self.restore_frame_scrub_ahead(encoder, cursor, frame)
+        {
             for name in &self.frame_sources { cursor.publish_source(name); }
             if self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Frame && d.writes_placement) {
                 cursor.publish_placement();
             }
-            cursor.frame = None;
+            cursor.frame = Some(restored);
         }
         let start = cursor.frame.map_or(0, |f| f + 1);
         // Growth rebinds existing tiles without changing their order or count.
@@ -3672,7 +4340,7 @@ impl Compute {
                 // The frame pass reads the completed state on the same queue,
                 // including when a replay boundary submits the last tick.
                 self.advance_simulation(encoder, cursor, &frame_time, upload_page_bytes,
-                    &mut boundary, &mut sample, &mut observe, &mut checkpoint, rigid_statuses)?;
+                    &mut boundary, &mut sample, &mut observe, &mut checkpoint, suppressed_statuses, piggyback.as_deref_mut())?;
             }
             self.sample_inputs(encoder, cursor, &frame_time)?;
             if let Some(sample) = sample.as_mut() {
@@ -3688,12 +4356,15 @@ impl Compute {
                 if cursor.measure_tick { finish_replay(cursor, encoder, &mut boundary); }
             }
             cursor.frame = Some(step);
+            if allow_frame_scrub && step > 0 && (step % FRAME_SCRUB_CACHE_STRIDE == 0 || step == frame) {
+                self.save_frame_scrub(encoder, cursor, step);
+            }
         }
         if self.frame_reads_simulation {
             // Direct render consumers and sample-time geometry producers still
             // see the solver at the actual request, including its approached side.
             self.advance_simulation(encoder, cursor, &time, upload_page_bytes,
-                &mut boundary, &mut sample, &mut observe, &mut checkpoint, rigid_statuses)?;
+                &mut boundary, &mut sample, &mut observe, &mut checkpoint, suppressed_statuses, piggyback.as_deref_mut())?;
         }
         // A shutter sample sees the same predecessor as its nominal frame. Keep
         // the nominal result for replay so visiting extra samples never integrates
@@ -3743,7 +4414,8 @@ impl Compute {
         sample: &mut Option<&mut InputSampler<'_>>,
         observe: &mut impl FnMut(&mut wgpu::CommandEncoder, u32),
         checkpoint: &mut Option<Checkpoint>,
-        rigid_statuses: Option<&BTreeSet<String>>,
+        suppressed_statuses: Option<&BTreeSet<String>>,
+        mut piggyback: Option<&mut PiggybackReceipt<'_>>,
     ) -> Result<()> {
         if let Some(sim) = &self.simulation {
             let target = simulation_tick(sim, time)?;
@@ -3753,7 +4425,7 @@ impl Compute {
                 return Ok(());
             }
             let status = self.sim_receipts.iter().map(|receipt| {
-                if receipt.rigid_status().is_some_and(|name| rigid_statuses.is_some_and(|names| names.contains(name))) {
+                if receipt.take_suppressed_status().is_some_and(|name| suppressed_statuses.is_some_and(|names| names.contains(name))) {
                     Ok(None)
                 } else {
                     receipt.reserve(&self.device)
@@ -3765,18 +4437,27 @@ impl Compute {
                     if let Some(buffer) = buffer { receipt.collect(encoder, buffer); }
                 }
             };
+            if cursor.simulation_dirty {
+                cursor.scrub_cache.clear();
+                if self.frame_reads_simulation {
+                    cursor.frame_scrub_cache.clear();
+                }
+            }
+            let cache_scrub = suppressed_statuses.is_none() && sample.is_none();
+            let allow_scrub = cache_scrub && !cursor.simulation_dirty;
             let resident = cursor.resident.iter()
+                .chain(cursor.scrub_cache.iter().filter(|_| allow_scrub))
                 .filter(|entry| entry.tick <= target && entry.payload.is_resident())
                 .map(|entry| entry.tick).max().unwrap_or(0);
             let live = cursor.simulation.filter(|&tick| tick <= target).unwrap_or(0);
             let seek_disk = |cursor: &mut Cursor, encoder: &mut wgpu::CommandEncoder, tick, minimum| {
-                rigid_statuses.is_none().then(|| self.seek_disk(cursor, encoder, tick, minimum)).flatten()
+                cache_scrub.then(|| self.seek_disk(cursor, encoder, tick, minimum)).flatten()
             };
             let restored = seek_disk(cursor, encoder, target, live.max(resident))
-                .or_else(|| self.restore_resident(encoder, cursor, target))
+                .or_else(|| self.restore_resident(encoder, cursor, target, allow_scrub))
                 .or_else(|| (resident > live).then(|| seek_disk(cursor, encoder, resident, live)).flatten());
             if let Some(tick) = restored {
-                cursor.smoke_column_work.clear();
+                cursor.collider_column_work.clear();
                 cursor.simulation_dirty = false;
                 for name in &sim.state { cursor.publish_source(name); }
                 if self.dispatches.iter().any(|d| d.schedule == ComputeSchedule::Simulation && d.writes_placement) {
@@ -3797,7 +4478,7 @@ impl Compute {
                     sample(encoder, ComputeSchedule::Install, &vork_time::Request::Tick(0, sim.t0.clone(), sim.dt.clone()))?;
                 }
                 self.rewind_seed(cursor,encoder,sim,boundary)?;
-                cursor.smoke_column_work.clear();
+                cursor.collider_column_work.clear();
             }
             self.retain_resident(encoder,cursor,cursor.simulation.unwrap_or(0));
             // Seeks keep a checkpoint at the target and others along the way.
@@ -3806,6 +4487,7 @@ impl Compute {
             let requested = (target.saturating_sub(start) >= CHECKPOINT_INTERVAL)
                 .then_some(target / CHECKPOINT_INTERVAL * CHECKPOINT_INTERVAL);
             let stride = self.checkpoint_stride(cursor, target);
+            let scrub_stride = self.scrub_stride(cursor);
             let mut group = self.take_executor(cursor);
             let mut upload: Option<ReplayUpload>=None;
             // Growth, repeat receipts, and input sampling can fail or request
@@ -3838,12 +4520,12 @@ impl Compute {
                     upload=Some(self.replay_upload(sim,&sim.steps,false,step,target.min(step.saturating_add(count)),upload_page_bytes)?);
                 }
                 let page=upload.as_ref().unwrap();
-                if !cursor.smoke_column_work.is_empty() {
+                if !cursor.collider_column_work.is_empty() {
                     let left = substep_time(sim, step, 0, 1);
                     let frame = i32::try_from(left.exact()?.scale(&self.rate.exact()).floor())?;
-                    cursor.smoke_column_work = cursor.smoke_column_work.split_off(&(frame, 0));
+                    cursor.collider_column_work = cursor.collider_column_work.split_off(&(frame, 0));
                 }
-                let mut poses=self.collider_intervals(sim,step)?;
+                let (mut poses, motion) = self.sample_tick_colliders(sim, step)?;
                 let mut subdivisions=BTreeMap::<usize,Vec<ReplayUpload>>::new();
                 for (&section,intervals) in &poses {
                     subdivisions.insert(section,self.subdivision_pages(sim,step,intervals.count()?,
@@ -3861,6 +4543,11 @@ impl Compute {
                     let mut passing = (saved.is_none() && (step + 1) % stride == 0 && self.checkpoint_writer_free())
                         .then(|| self.reserve_snapshot(cursor, step + 1)).flatten();
                     let committed = transaction.attempt(cursor, encoder, |transaction, cursor, encoder| {
+                        for upload in &motion {
+                            if let Some(need)=upload.record(self,cursor,encoder)? {
+                                return Ok((vec![need],(resident,saved,passing)));
+                            }
+                        }
                         encoder.copy_buffer_to_buffer(&page.buffer,page.offset(step),&self.tick,0,16);
                         let receipt = !self.arenas.is_empty() &&
                             !(self.immutable_tick_demands && cursor.contact_storage.demands_fit);
@@ -3904,8 +4591,8 @@ impl Compute {
                             let sample_time=|i|poses.get(&section).map_or_else(||substep_time(sim,step,i,count),|plan|plan.endpoint(i));
                             let left=sample_time(index);
                             let right=sample_time(index+1);
-                            if let Some(collider) = control.as_ref().and_then(|c| c.collider.as_ref())
-                                && collider.column_candidates != 0
+                            if let Some(budget) = control.as_ref().and_then(|c| c.collider.as_ref()).and_then(|c| c.column_budget)
+                                && budget.candidates != 0
                             {
                                 let rate = self.rate.exact();
                                 let frame = i32::try_from(left.exact()?.scale(&rate).floor())?;
@@ -3916,13 +4603,13 @@ impl Compute {
                                 let first = ((start - &t0) / &dt).floor().to_integer();
                                 let last = ((end - t0) / dt).ceil().to_integer();
                                 let nominal = u64::try_from(last - first)?.max(1);
-                                let limit = nominal.saturating_mul(u64::from(vork_std::sim::SMOKE_COLLIDER_COLUMN_LIMIT));
+                                let limit = nominal.saturating_mul(u64::from(budget.per_tick_limit));
                                 // Keep attempted work outside the tick transaction. A numerical
                                 // retry restores the GPU state but still spends this frame's budget.
-                                let used = cursor.smoke_column_work.entry((frame, section)).or_default();
-                                let next = used.saturating_add(u64::from(collider.column_candidates));
+                                let used = cursor.collider_column_work.entry((frame, section)).or_default();
+                                let next = used.saturating_add(u64::from(budget.candidates));
                                 ensure!(next <= limit,
-                                    "smoke collider column work exceeds {limit} candidate visits in display frame {frame}; use a simpler closed collision proxy or set VORK_EXPERIMENTAL=1");
+                                    "collider column work exceeds {limit} candidate visits in display frame {frame}; use a simpler closed collision proxy or set VORK_EXPERIMENTAL=1");
                                 *used = next;
                             }
                             let iterations = runs.iterations;
@@ -3979,7 +4666,7 @@ impl Compute {
                                         #[cfg(feature = "frame-profile")]
                                         let _span = crate::frame_profile::span("sim_stop_receipt");
                                         group.end_submission(encoder, self.timestamp_period);
-                                        if let Some(read) = stop.submit(self, encoder, cursor, receipt) {
+                                        if let Some(mut read) = stop.submit(self, encoder, cursor, receipt, piggyback.as_deref_mut()) {
                                             let done = read.matches(self, stop.equals, &mut cursor.contact_storage, &mut certified_demands)?;
                                             group.pacing.receipt();
                                             if done { break; }
@@ -4041,7 +4728,7 @@ impl Compute {
                             }
                             let pages=self.subdivision_pages(sim,step,total,upload_page_bytes,poses.get(&retry.section))?;
                             subdivisions.insert(retry.section,pages);
-                            transaction=contacts::Transaction::begin(self,cursor,encoder,contacts::Operation::Tick(step))?;
+                            transaction.restart_subdivided_tick();
                         }
                     }
                     // An early growth receipt can leave the suffix recorded.
@@ -4058,6 +4745,9 @@ impl Compute {
                 observe(encoder,step+1);
                 if let Some(buffer) = resident {
                     self.commit_resident(encoder, cursor, step + 1, buffer);
+                }
+                if cache_scrub && (step + 1) % scrub_stride == 0 {
+                    self.save_scrub_snapshot(encoder, cursor, step + 1);
                 }
                 if let Some(saved) = saved {
                     self.copy_snapshot(cursor, encoder, &saved);
@@ -4081,6 +4771,9 @@ impl Compute {
                 { group.measuring_tick = false; }
             }
             cursor.contact_storage.publish(encoder,self);
+            if cache_scrub && target > start {
+                self.save_scrub_snapshot(encoder, cursor, target);
+            }
             report(encoder);
             cursor.executor=Some(group);
             cursor.simulation = Some(target);
@@ -4158,9 +4851,9 @@ impl Compute {
         ensure!(words*4 <= u64::from(r.device.limits().max_storage_buffer_binding_size), "instance identity table exceeds storage binding capacity");
         let errors=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("compute placement receipt and identity tables"),size:words*4,usage:wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
         let error_readback=r.device.create_buffer(&wgpu::BufferDescriptor {label:Some("compute placement errors readback"),size:8,usage:wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
-        let rigid_upper = (self.rigid_upper.words > 1).then(|| r.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("upper rigid shutter poses"),
-            size: self.rigid_upper.words * 4,
+        let pose_upper = (self.pose_shutter.words > 1).then(|| r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("upper instanced shutter poses"),
+            size: self.pose_shutter.words * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         }));
@@ -4180,7 +4873,7 @@ impl Compute {
             entries.push(entry((count * 2 + 2) as u32, output.as_entire_binding()));
             entries.push(entry((count * 2 + 3) as u32, indices.as_entire_binding()));
             entries.push(entry((count * 2 + 4) as u32, errors.as_entire_binding()));
-            if let Some(upper) = &rigid_upper {
+            if let Some(upper) = &pose_upper {
                 entries.push(entry((count * 2 + 5) as u32, upper.as_entire_binding()));
             }
             map = map_pipeline.as_ref().map(|p| (p.clone(), r.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4192,17 +4885,19 @@ impl Compute {
                 entries: &entries,
             }));
         }
+        let mut parent_offsets = std::collections::HashMap::with_capacity(self.instances.len());
+        for (index, i) in self.instances.iter().enumerate() {
+            parent_offsets
+                .entry(s.draws[i.draw].instances.start)
+                .or_insert((index * std::mem::size_of::<Object>()) as u64);
+        }
         Ok(Slot {
-            parents, errors, error_readback, map, rigid_upper,
+            parents, errors, error_readback, map, pose_upper,
             pipeline: pipeline.clone(),
             binds,
             groups: *groups,
             width: (*groups).min(r.device.limits().max_compute_workgroups_per_dimension),
-            objects: self
-                .instances
-                .iter()
-                .map(|i| s.draws[i.draw].instances.clone())
-                .collect(),
+            parent_offsets,
         })
     }
     pub(crate) fn prepare_bridge(
@@ -4230,10 +4925,10 @@ impl Compute {
         let mut code = String::from(FINITE_WGSL);
         let count = self.named_pages;
         let storage_limit=crate::pipelines::scalar_storage_limit(&r.device.limits(),r.adapter_info.backend==wgpu::Backend::Metal,0);
-        let rigid = self.rigid_upper.words > 1;
-        let bindings = 2 * count as u32 + 5 + u32::from(rigid);
-        ensure!(self.rigid_upper.words * 4 <= u64::from(r.device.limits().max_storage_buffer_binding_size),
-            "rigid shutter pose storage exceeds device binding size");
+        let has_shutter_pose = self.pose_shutter.words > 1;
+        let bindings = 2 * count as u32 + 5 + u32::from(has_shutter_pose);
+        ensure!(self.pose_shutter.words * 4 <= u64::from(r.device.limits().max_storage_buffer_binding_size),
+            "instanced shutter pose storage exceeds device binding size");
         ensure!(
             bindings <= storage_limit,
             crate::gpu_memory::device_limit("compute instance bridge", format_args!("{bindings} storage bindings"), format_args!("{} storage bindings",storage_limit), "reduce compute buffer pool size or the number of named buffers")
@@ -4261,194 +4956,55 @@ impl Compute {
             "@group(0) @binding({}) var<storage,read> source_indices:array<u32>;",
             count * 2 + 3
         )?;
-        let mut indices: Vec<u32> = self
-            .instances
-            .iter()
-            .flat_map(|instance| {
-                instance
-                    .indices
-                    .iter()
-                    .zip(draws[instance.draw].instances.clone())
-                    .flat_map(|(&source, object)| {
-                        [source, objects[object as usize].opacity[1] as u32, objects[object as usize].metadata[2]]
-                    })
-            })
-            .collect();
-        // Draws can partition one instance table by animation phase. The
-        // previous row's draw owns its sampled parent at the previous time.
-        let mut parents_by_node = std::collections::BTreeMap::new();
-        for (parent, instance) in self.instances.iter().enumerate().filter(|(_,i)|i.ids.is_some()) {
-            let base = *parents_by_node.entry(instance.node).or_insert_with(|| {
-                let base = indices.len();
-                indices.resize(base + instance.capacity as usize, parent as u32);
-                base
-            });
-            for &row in &instance.indices { indices[base + row as usize] = parent as u32; }
-        }
-        let indices = init(
-            &r.device,
-            "compute source instance indices",
-            bytemuck::cast_slice(&indices),
-            wgpu::BufferUsages::STORAGE,
-        );
         writeln!(code,"@group(0) @binding({}) var<storage,read_write> placement_errors:array<atomic<u32>>;",count*2+4)?;
-        if rigid {
-            writeln!(code, "@group(0) @binding({}) var<storage,read> rigid_upper:array<u32>;", count*2+5)?;
-            code.push_str(crate::rigid_publication::SHADER);
+        if has_shutter_pose {
+            writeln!(code, "@group(0) @binding({}) var<storage,read> pose_upper:array<u32>;", count*2+5)?;
+            code.push_str(instance_shutter::SHADER);
         }
-        let mut mapping = String::new();
-        let mut next_table = 2u64;
-        let mut tables = std::collections::BTreeMap::new();
-        if self.instances.iter().any(|i| i.ids.is_some()) { code.push_str(crate::row_identity::HASH); }
-        let mut offset = 0;
-        for instance in &self.instances {
-            // Pose/material grouping partitions the original transform domain.
-            writeln!(
-                code,
-                "fn source_{}(i:u32)->u32 {{ return source_indices[({offset}u+i)*3u]; }}",
-                instance.draw
-            )?;
-            offset += instance.indices.len();
-            if let Some(pose) = &instance.rigid {
-                pose.shader(&mut code, instance.draw)?;
-            }
-            for previous in [false, true] {
-                let prefix = if previous { "previous" } else { "current" };
-                if let Some(ids) = &instance.ids {
-                    writeln!(code,"fn id_{prefix}_{}(row:u32)->u32 {{",instance.draw)?;
-                    for span in &ids.spans {
-                        writeln!(code,"if(row>={}u && row<{}u) {{return {prefix}_{}[{}u+row-{}u];}}",span.first,span.first+span.count,span.page,span.offset,span.first)?;
-                    }
-                    code.push_str("return 0u;}\n");
-                }
-                for (column, binding) in instance.trs.iter().enumerate() {
-                    if let Some(binding) = binding {
-                        writeln!(code,"fn load_{prefix}_draw_{}_{}(word:u32)->f32 {{",instance.draw,column)?;
-                        for span in &binding.spans {
-                            let first = span.first * binding.width;
-                            let end = (span.first + span.count) * binding.width;
-                            writeln!(code,"if(word >= {first}u && word < {end}u) {{ return bitcast<f32>({prefix}_{}[{}u+word-{first}u]); }}",span.page,span.offset)?;
-                        }
-                        code.push_str("return 0.; }\n");
-                    }
-                }
-                let vector = |column:usize,width:u32,default:&str| {
-                    if instance.trs[column].is_none() { return default.to_owned(); }
-                    format!("vec{width}<f32>({})",(0..width).map(|component|
-                        format!("load_{prefix}_draw_{}_{}(i*{width}u+{component}u)",instance.draw,column)).collect::<Vec<_>>().join(","))
-                };
-                let t=vector(0,3,"vec3<f32>(0.)");
-                let q=vector(1,4,"vec4<f32>(0.,0.,0.,1.)");
-                let scale=vector(2,3,"vec3<f32>(1.)");
-                let pose = if !previous && instance.rigid.is_some() {
-                    format!("let posed=rigid_pose_{}(i,seed_t,normalize(raw_q)); if(!posed.valid) {{ atomicOr(&placement_errors[0],2u); return mat4x4<f32>(vec4(1.,0.,0.,0.),vec4(0.,1.,0.,0.),vec4(0.,0.,1.,0.),vec4(0.,0.,0.,1.)); }} let t=posed.origin; let q=posed.rotation;", instance.draw)
-                } else {
-                    "let t=seed_t; let q=normalize(raw_q);".to_string()
-                };
-                writeln!(code,"fn matrix_{prefix}_{}(i:u32)->mat4x4<f32> {{
-                    let seed_t={t}; let raw_q={q}; let s={scale};
-                    let q_length=dot(raw_q,raw_q);
-                    if(!finite3(seed_t) || !finite3(s) || !finite4(raw_q) || !finite_f32(q_length) || !(abs(q_length-1.)<=0.001)) {{
-                        atomicOr(&placement_errors[0],2u);
-                        return mat4x4<f32>(vec4(1.,0.,0.,0.),vec4(0.,1.,0.,0.),vec4(0.,0.,1.,0.),vec4(0.,0.,0.,1.));
-                    }}
-                    {pose}
-                    let x=q.x; let y=q.y; let z=q.z; let w=q.w;
-                    return mat4x4<f32>(
-                        vec4<f32>(vec3<f32>(1.-2.*(y*y+z*z),2.*(x*y+w*z),2.*(x*z-w*y))*s.x,0.),
-                        vec4<f32>(vec3<f32>(2.*(x*y-w*z),1.-2.*(x*x+z*z),2.*(y*z+w*x))*s.y,0.),
-                        vec4<f32>(vec3<f32>(2.*(x*z+w*y),2.*(y*z-w*x),1.-2.*(x*x+y*y))*s.z,0.),
-                        vec4<f32>(t,1.)); }}",instance.draw)?;
-            }
-        }
-        writeln!(code, "fn update(i:u32) {{")?;
-        let mut groups = 1;
-        let mut id_offset = 0;
-        for (parent_index, instance) in self.instances.iter().enumerate() {
-            let draw = &draws[instance.draw];
-            let capacity = draw.instances.end - draw.instances.start;
-            groups = groups.max(capacity.div_ceil(constants::PROGRAM_WORKGROUP));
-            let identity = instance.indices.iter().copied().eq(0..capacity);
-            let source_live = instance
-                .count
-                .as_ref()
-                .map(|b| {
-                    let sp = &b.spans[0];
-                    format!(
-                        "min(current_{}[{}u],{}u)",
-                        sp.page, sp.offset, instance.capacity
-                    )
-                })
-                .unwrap_or(format!("{}u", instance.capacity));
-            if let Some(binding)=&instance.count {
-                let span=&binding.spans[0];
-                writeln!(code,"if(i==0u && current_{}[{}u]>{}u) {{ atomicOr(&placement_errors[0],1u); }}",span.page,span.offset,instance.capacity)?;
-            }
-            let previous_live=source_live.replace("current_","previous_");
-            let prior = if instance.ids.is_some() {
-                let slots = 2*u64::from(instance.capacity).next_power_of_two();
-                groups = groups.max(instance.capacity.div_ceil(constants::PROGRAM_WORKGROUP));
-                let first = !tables.contains_key(&instance.node);
-                let table_base = *tables.entry(instance.node).or_insert_with(|| {
-                    let base = next_table;
-                    next_table += 2*(slots+1);
-                    base
-                });
-                if first { for (prefix, live, base) in [("previous",&previous_live,table_base),("current",&source_live,table_base+slots+1)] {
-                    let read = format!("id_{prefix}_{}",instance.draw);
-                    let claim = crate::row_identity::claim("placement_errors",base,slots,live,&format!("{read}(entry-1u)"),"atomicOr(&placement_errors[0],4u);");
-                    writeln!(mapping,"if(row<{live}) {{let id={read}(row);{claim}}}")?;
-                }}
-                let other = format!("id_previous_{}(entry-1u)",instance.draw);
-                let lookup = crate::row_identity::lookup("placement_errors",table_base,slots,&previous_live,&other,"prior=entry-1u;");
-                format!("var prior=0xffffffffu;if(source<{source_live}) {{let id=id_current_{}(source);{lookup}}}",instance.draw)
-            } else { "let prior=source;".into() };
-            let birth_pose = if instance.ids.is_some() { "mat3x4<f32>()" } else { "value.model" };
-            let previous_parent = parents_by_node.get(&instance.node)
-                .map_or_else(|| "parent".into(), |base| format!("parents[source_indices[{base}u+prior]]"));
-            let live = if identity {
-                format!("min({source_live},{capacity}u)")
-            } else {
-                format!("{capacity}u")
-            };
-            writeln!(
-                code,
-                "if(i < {capacity}u) {{ let o={}u+i; let parent=parents[{parent_index}u]; var value:GpuObject; value.opacity=vec2(parent.opacity.x,f32(source_indices[({id_offset}u+i)*3u+1u])); value.material_index=parent.material_index.x; value.metadata=parent.metadata.xy; value.reserved=source_indices[({id_offset}u+i)*3u+2u]; let source=source_{}(i); value.padding=vec2(parent.material_index.y,source); if(source >= {source_live}) {{ value.metadata.y=0u; }} var model=parent.model; if(source < {source_live}) {{ model=parent.model * matrix_current_{}(source); }} if(!finite4(model[0]) || !finite4(model[1]) || !finite4(model[2]) || !finite4(model[3])) {{ atomicOr(&placement_errors[0],2u); value.metadata.y=0u; model=mat4x4<f32>(vec4(1.,0.,0.,0.),vec4(0.,1.,0.,0.),vec4(0.,0.,1.,0.),vec4(0.,0.,0.,1.)); }} value.model=affine_rows(model); value.next_model=affine_rows(model); value.previous_model={birth_pose}; {prior} if(source < {source_live} && prior < {previous_live}) {{ value.previous_model=affine_rows({previous_parent}.previous_model * matrix_previous_{}(prior)); }} let det=dot(model[0].xyz,cross(model[1].xyz,model[2].xyz)); if(!finite_f32(det)) {{ atomicOr(&placement_errors[0],2u); }} if(det==0. || !finite_f32(det)) {{ value.metadata.y=0u; }} objects[o]=value; if(i==0u) {{ commands[{}u].instances={live}; }} }}",
-                draw.instances.start, instance.draw, instance.draw, instance.draw, instance.draw
-            )?;
-            id_offset += instance.indices.len();
-        }
-        let width = groups.min(r.device.limits().max_compute_workgroups_per_dimension);
-        writeln!(
-            code,
-            "}}\n@compute @workgroup_size({0}) fn vork_entry(@builtin(workgroup_id) group:vec3<u32>, @builtin(local_invocation_index) lane:u32) {{ let g=group.y*{width}u+group.x; if(g<{groups}u) {{ update(g*{0}u+lane); }} }}",
-            constants::PROGRAM_WORKGROUP
-        )?;
+        let (records, groups, has_ids) = instance_bridge::records(&self.instances, draws, objects)?;
+        ensure!(records.len() as u64 * 4 <= u64::from(r.device.limits().max_storage_buffer_binding_size),
+            "instance placement table exceeds storage binding capacity");
+        let indices = init(&r.device, "instance placement table", bytemuck::cast_slice(&records), wgpu::BufferUsages::STORAGE);
+        instance_bridge::shader(&mut code, count, has_shutter_pose)?;
         let mut types = vec![Some(true); count * 2 + 1];
         types.extend([Some(false), Some(false), Some(true), Some(false)]);
-        if rigid { types.push(Some(true)); }
+        if has_shutter_pose { types.push(Some(true)); }
         let pipeline = pipeline_layout(r, &code, "compute instance bridge", &types, "vork_entry");
-        let map = if mapping.is_empty() {None} else {
-            writeln!(code,"@compute @workgroup_size({0}) fn map_ids(@builtin(workgroup_id) g:vec3<u32>,@builtin(local_invocation_index) lane:u32) {{let row=(g.y*{width}u+g.x)*{0}u+lane;{mapping}}}",constants::PROGRAM_WORKGROUP)?;
-            Some(pipeline_layout(r,&code,"map instance identities",&types,"map_ids"))
-        };
+        let map = has_ids.then(|| pipeline_layout(r, &code, "map instance identities", &types, "map_ids"));
         Ok((map, pipeline, groups, indices))
     }
 }
 impl Slot {
     pub(crate) fn parent_offset(&self, object: usize) -> Option<u64> {
-        self.objects
-            .iter()
-            .position(|range| range.start == object as u32)
-            .map(|index| (index * std::mem::size_of::<Object>()) as u64)
+        u32::try_from(object)
+            .ok()
+            .and_then(|object| self.parent_offsets.get(&object).copied())
     }
-    pub(crate) fn set_rigid_weight(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, weight: f32) {
-        let Some(upper) = &self.rigid_upper else { return; };
+    pub(crate) fn set_instance_shutter_weight(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, weight: f32) {
+        let Some(upper) = &self.pose_upper else { return; };
         if weight == 0. {
             encoder.clear_buffer(upper, 0, Some(4));
         } else {
-            let parameter = init(device, "rigid shutter weight", &weight.to_le_bytes(), wgpu::BufferUsages::COPY_SRC);
+            let parameter = init(device, "instanced shutter weight", &weight.to_le_bytes(), wgpu::BufferUsages::COPY_SRC);
             encoder.copy_buffer_to_buffer(&parameter, 0, upper, 0, 4);
+        }
+    }
+    pub(crate) fn set_instance_velocity_shutter(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        slots: &[(u64, [f32; 2])],
+    ) {
+        let Some(upper) = &self.pose_upper else { return; };
+        for &(offset, pair) in slots {
+            let words = [pair[0].to_bits(), pair[1].to_bits()];
+            let staging = init(
+                device,
+                "instanced velocity shutter",
+                bytemuck::cast_slice(&words),
+                wgpu::BufferUsages::COPY_SRC,
+            );
+            encoder.copy_buffer_to_buffer(&staging, 0, upper, offset * 4, 8);
         }
     }
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -4633,3 +5189,44 @@ include!("../compute_unit_tests.rs");
 #[cfg(test)]
 #[path = "../gi_field_budget_tests.rs"]
 mod gi_field_budget_tests;
+
+#[cfg(test)]
+mod dense_gate_tests {
+    use super::dense_gate_active;
+
+    #[test]
+    fn dense_gate_filters_warm_impact_and_push_bands_by_colour_and_flags() {
+        let mask = (1u32 << 0) | (1u32 << 5);
+        // No overflow (bit 0), no impact (bit 1), no push (bit 2).
+        assert!(dense_gate_active(mask, 0, 0));
+        assert!(dense_gate_active(mask, 0, 5));
+        assert!(!dense_gate_active(mask, 0, 1));
+        assert!(!dense_gate_active(mask, 0, 32));
+        assert!(!dense_gate_active(mask, 0, 33));
+        assert!(!dense_gate_active(mask, 0, 72));
+        assert!(!dense_gate_active(mask, 0, 104));
+        assert!(!dense_gate_active(mask, 0, 105));
+
+        // Impact flag (bit 1) activates only physical/capture band (33..=65).
+        assert!(dense_gate_active(mask, 2, 33));
+        assert!(dense_gate_active(mask, 2, 33 + 5));
+        assert!(!dense_gate_active(mask, 2, 33 + 1));
+        assert!(!dense_gate_active(mask, 2, 65));
+        assert!(!dense_gate_active(mask, 2, 72));
+        assert!(!dense_gate_active(mask, 2, 105));
+
+        // Push flag (bit 2) activates push_prep (105) and active colours in 72..=103.
+        assert!(dense_gate_active(mask, 4, 105));
+        assert!(dense_gate_active(mask, 4, 72));
+        assert!(dense_gate_active(mask, 4, 72 + 5));
+        assert!(!dense_gate_active(mask, 4, 72 + 1));
+        assert!(!dense_gate_active(mask, 4, 104));
+        assert!(!dense_gate_active(mask, 4, 33));
+
+        // Overflow flag (bit 0) activates colour 32 in whichever bands are enabled.
+        assert!(dense_gate_active(mask, 1 | 4, 32));
+        assert!(!dense_gate_active(mask, 1 | 4, 65));
+        assert!(dense_gate_active(mask, 1 | 4, 104));
+        assert!(dense_gate_active(mask, 1 | 2 | 4, 65));
+    }
+}

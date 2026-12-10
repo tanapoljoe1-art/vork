@@ -18,29 +18,22 @@ void smoke_pressure(ComputeContext ctx,int colour,float relaxation) {
         float highWeight=w*(p[a]+1==SMOKE_DIMS[a] ? smoke_aperture(p,a,true) : smoke_aperture(p+e,a,false));
 #ifdef SMOKE_OPEN
         // Ambient pressure lives on the boundary face, half a cell away.
-        if (p[a] == 0 && (smoke_flags(p)&(1u<<a))==0u) diagonal += 2.*lowWeight;
-        if (p[a] + 1 == SMOKE_DIMS[a] && (smoke_flags(p)&(16u<<a))==0u) diagonal += 2.*highWeight;
+        if (p[a] == 0 && !smoke_wall(p,a) && (smoke_flags(p)&(1u<<a))==0u) diagonal += 2.*lowWeight;
+        if (p[a] + 1 == SMOKE_DIMS[a] && !smoke_wall(p+e,a) && (smoke_flags(p)&(16u<<a))==0u) diagonal += 2.*highWeight;
 #endif
-#if defined(SMOKE_SPARSE_PRESSURE) && defined(SPARSE_FIXED_DIRECTORY)
-        // In a complete directory the adjacent row is a fixed coarse stride.
-        // Crossing its face also wraps the local coordinate from seven to zero.
-        uint3 coarseStride = uint3(1u,page_dims.x,page_dims.x*page_dims.y);
-        uint stride = 1u << (3u * uint(a));
-        uint local = (id >> (3u * uint(a))) & 7u;
-        uint across = coarseStride[a]*512u - 7u*stride;
-        if (p[a] > 0 && (smoke_flags(p)&(1u<<a))==0u) {
-            sum += lowWeight * pressure_load(id - (local == 0u ? across : stride)); diagonal += lowWeight;
-        }
-        if (p[a]+1 < SMOKE_DIMS[a] && (smoke_flags(p+e)&(1u<<a))==0u) {
-            sum += highWeight * pressure_load(id + (local == 7u ? across : stride)); diagonal += highWeight;
-        }
-#elif defined(SMOKE_SPARSE_PRESSURE)
+#ifdef SMOKE_SPARSE_PRESSURE
         uint slot = (id >> 9) * 6u + 2u * uint(a);
         uint local = (id >> (3u * uint(a))) & 7u;
         uint low = sparse_face_index(id,uint(a),false,local == 0u ? neighbours_load(slot) : 0u);
         uint high = sparse_face_index(id,uint(a),true,local == 7u ? neighbours_load(slot+1u) : 0u);
 #ifndef SPARSE_COMPLETE_TILES
         if (p[a]+1 >= SMOKE_DIMS[a]) high = 0xffffffffu;
+#endif
+#ifdef SMOKE_AMBIENT_EDGE
+        // The first missing cell centre holds ambient pressure. Its zero
+        // contributes to the diagonal at a full cell spacing on either side.
+        if (low==0xffffffffu && p[a]>0 && (smoke_flags(p)&(1u<<a))==0u) diagonal+=lowWeight;
+        if (high==0xffffffffu && p[a]+1<SMOKE_DIMS[a] && (smoke_flags(p+e)&(1u<<a))==0u) diagonal+=highWeight;
 #endif
         if (low != 0xffffffffu && (smoke_flags(p)&(1u<<a))==0u) {
             sum += lowWeight * pressure_load(low); diagonal += lowWeight;

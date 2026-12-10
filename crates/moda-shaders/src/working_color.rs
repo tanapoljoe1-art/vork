@@ -27,47 +27,9 @@
 //! a host that sets a working colour does not author them.
 use std::borrow::Cow;
 
-/// One colour conversion: the sRGB transfer decoded, a change of primaries, the sRGB transfer encoded. Each
-/// step is there or not. The transfer is the extended one (linear below zero, the power curve above one), so
-/// signed and extended-range colour passes.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Conversion {
-    pub decode: bool,
-    /// The columns of the matrix between the two encodings' linear light; `None` between the same primaries.
-    pub matrix: Option<[[f32; 3]; 3]>,
-    pub encode: bool,
-}
-impl Conversion {
-    /// One unassociated colour converted.
-    pub fn apply(&self, mut rgb: [f32; 3]) -> [f32; 3] {
-        if self.decode {
-            rgb = rgb.map(|v| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
-        }
-        if let Some(m) = self.matrix {
-            let v = rgb;
-            rgb = std::array::from_fn(|row| m[0][row] * v[0] + m[1][row] * v[1] + m[2][row] * v[2]);
-        }
-        if self.encode {
-            rgb = rgb.map(|v| if v <= 0.0031308 { 12.92 * v } else { 1.055 * v.powf(1. / 2.4) - 0.055 });
-        }
-        rgb
-    }
-    /// The conversion as the WGSL function `fn <name>(c: vec3<f32>) -> vec3<f32>`, of unassociated colour.
-    pub fn wgsl(&self, name: &str) -> String {
-        let mut body = String::new();
-        if self.decode {
-            body.push_str("  v = select(pow(max((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4)), v / 12.92, v <= vec3<f32>(0.04045));\n");
-        }
-        if let Some(m) = self.matrix {
-            let column = |c: [f32; 3]| format!("vec3<f32>({:?}, {:?}, {:?})", c[0], c[1], c[2]);
-            body.push_str(&format!("  v = mat3x3<f32>({}, {}, {}) * v;\n", column(m[0]), column(m[1]), column(m[2])));
-        }
-        if self.encode {
-            body.push_str("  v = select(1.055 * pow(max(v, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), v * 12.92, v <= vec3<f32>(0.0031308));\n");
-        }
-        format!("fn {name}(c: vec3<f32>) -> vec3<f32> {{\n  var v = c;\n{body}  return v;\n}}\n")
-    }
-}
+/// One colour conversion (`vork_scene::v2::ColorConversion`): the sRGB transfer decoded, a change of primaries,
+/// the sRGB transfer encoded.
+pub use vork_scene::v2::ColorConversion as Conversion;
 
 /// The encoding an engine blends in, as its two conversions with sRGB.
 #[derive(Clone, Copy, Debug, PartialEq)]

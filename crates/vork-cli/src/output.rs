@@ -16,8 +16,20 @@ pub fn line(args: std::fmt::Arguments<'_>) -> anyhow::Result<()> {
     writeln!(std::io::stdout().lock(), "{args}").map_err(error)
 }
 
+pub fn json(value: &impl serde::Serialize) -> anyhow::Result<()> {
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    serde_json::to_writer(&mut stdout, value).map_err(|e| match e.io_error_kind() {
+        Some(kind) => error(std::io::Error::new(kind, e)),
+        None => anyhow::Error::new(e),
+    })?;
+    stdout.write_all(b"\n").and_then(|_| stdout.flush()).map_err(error)
+}
+
 /// Admission diagnostics include the same remedy on both command surfaces.
 pub fn diagnostic(error: &anyhow::Error) -> String {
+    if let Some(message) = error.downcast_ref::<crate::ask::AskDiagnostic>() {
+        return message.to_string();
+    }
     let mut text = vork_render::failure::diagnostic(error);
     if vork_render::failure::raster_refused(error) {
         text.push_str(r#", e.g. --profile std/path or a session render with "profile":"std/path""#);

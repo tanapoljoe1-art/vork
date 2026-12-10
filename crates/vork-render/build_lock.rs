@@ -141,4 +141,30 @@ impl RendererPackages {
             }
         }
     }
+
+    pub fn hash_package_closure(&self, root_name: &str, hash: &mut blake3::Hasher) {
+        let root = self
+            .lock
+            .package
+            .iter()
+            .position(|p| p.name == root_name && p.source.is_none())
+            .unwrap_or_else(|| panic!("workspace {root_name} package"));
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![root];
+        while let Some(i) = pending.pop() {
+            if visited.insert(i) {
+                for edge in &self.lock.package[i].dependencies {
+                    pending.push(self.lock.resolve(edge));
+                }
+            }
+        }
+        let mut ordered: Vec<_> = visited.into_iter().collect();
+        ordered.sort_by_key(|&i| {
+            let p = &self.lock.package[i];
+            (&p.name, &p.version, &p.source)
+        });
+        for i in ordered {
+            self.lock.package[i].hash(hash);
+        }
+    }
 }

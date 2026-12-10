@@ -55,7 +55,7 @@ def simulate(name, geometry, colliders, bodies, seconds, work, gravity=None, hz=
              + [{"type": "mesh", "name": key, "geometry": key, **({"translation": at} if at else {})}
                 for key, (_, at) in geometry.items()],
              "geometry": {"piece": PIECE, **{key: g for key, (g, _) in geometry.items()}}}
-    options = {"name": "rig", "dt": f"1/{hz}", "body": bodies, "collider": colliders}
+    options = {"name": "rig", "dt": 1 / hz, "body": bodies, "collider": colliders}
     if gravity is not None:
         options["gravity"] = gravity
     scene = json.loads(subprocess.check_output([VORK, "sim", "rigid", "-"],

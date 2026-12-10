@@ -70,7 +70,7 @@ impl Composition {
 fn default_view(space: Space) -> NameOr<Material> {
     NameOr::Inline(Material {
         program: match space { Space::World => "std/agx", Space::Canvas => "std/standard" }.into(),
-        inputs: Table::new(), double_sided: true, priority: 0, extinction_majorant: None, opacity: None,
+        inputs: Table::new(), double_sided: true, priority: 0, extinction_majorant: None, opacity: None, lightgroup: None,
     })
 }
 
@@ -619,7 +619,7 @@ impl Scene {
     /// The view this scene's picture passes through: its own composition's, or the world default.
     pub fn view(&self) -> NameOr<Material> {
         if self.render.settings.studio_clay.is_some() && !self.is_canvas() {
-            return NameOr::Inline(Material { program: "std/standard".into(), inputs: Table::new(), double_sided: true, priority: 0, opacity: None, extinction_majorant: None });
+            return NameOr::Inline(Material { program: "std/standard".into(), inputs: Table::new(), double_sided: true, priority: 0, opacity: None, extinction_majorant: None, lightgroup: None });
         }
         self.composition.as_ref().map_or_else(|| default_view(Space::World), Composition::local_view)
     }
@@ -706,7 +706,7 @@ impl Scene {
                 for (input, value) in &material.inputs {
                     let at = format!("composition.compositor[{index}]: input {input}");
                     match value {
-                        Input::Channel(binding) => ensure!(binding.channel == KernelChannel::Color,
+                        Input::Channel(binding) => ensure!(binding.channel == KernelChannel::Color && binding.resolve.is_none(),
                             "{at}: channel {} is a 3D world's; a 2D canvas has color", binding.channel.token()),
                         Input::Coverage(_) => bail!("{at}: object coverage requires a 3D world"),
                         Input::Aov(binding) => bail!("{at}: AOV {} is a 3D world's; a 2D canvas has color", binding.aov),

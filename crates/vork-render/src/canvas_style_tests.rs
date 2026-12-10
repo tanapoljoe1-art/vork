@@ -272,6 +272,10 @@
 
     #[test]
     fn dense_text_recolour_reuses_glyph_geometry() -> Result<()> {
+        run_with_stable_assets(dense_text_recolour_fixture)
+    }
+
+    fn dense_text_recolour_fixture() -> Result<()> {
         let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("../vork-std/tests/fonts/LiberationSans-Regular.ttf");
         let names: Vec<_> = (0..4096).map(|i| format!("label{i}")).collect();
         let nodes: Vec<_> = names.iter().map(|name| json!({

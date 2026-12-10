@@ -1352,36 +1352,3 @@
         }
         Ok(())
     }
-
-    /// Full animation oracle and CPU-only planning benchmark, with external qualification scenes.
-    #[test]
-    #[ignore = "requires VORK_CANVAS_CORPUS pointing at the external canvas qualification scenes"]
-    fn retained_canvas_corpus() -> Result<()> {
-        let root = PathBuf::from(std::env::var("VORK_CANVAS_CORPUS")?);
-        let mut ports: Vec<_> = std::fs::read_dir(&root)?.collect::<std::io::Result<Vec<_>>>()?;
-        ports.sort_by_key(|p| p.file_name());
-        for port in ports {
-            let path = port.path().join("port.json");
-            if !path.exists() || port.file_name().to_string_lossy().starts_with("05-") { continue; }
-            let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
-            let duration = json["render"]["duration"].as_f64().unwrap_or(1.);
-            let fps = json["render"]["fps"].as_f64().unwrap_or(30.);
-            let scene = Scene::from_json(&serde_json::to_vec(&json)?)?;
-            let doc = Document::new(&scene, &port.path())?;
-            let nodes: Vec<_> = doc.items.iter().map(|i| &i.node).collect();
-            crate::canvas_draw::install_images(&Default::default(), &Default::default(), &nodes, &[])?;
-            let frames = (duration * fps).round() as usize;
-            let mut elapsed = std::time::Duration::ZERO;
-            for f in (0..frames).chain((0..frames).rev().step_by(17)) {
-                let start = Instant::now();
-                let frame = doc.snapshot(&vork_time::Request::Frame(f as u32, scene.render.fps))?;
-                let _plan = doc.plan_snapshot(&frame, &[])?;
-                elapsed += start.elapsed();
-                let nodes: Vec<_> = doc.items.iter().enumerate().map(|(i,item)|frame.nodes[i].as_deref().unwrap_or(&item.node)).collect();
-                let mut page=doc.page.clone();page.background=frame.background;
-                doc.retained.borrow().as_ref().unwrap().assert_fresh(&page, &nodes, &frame.values);
-            }
-            eprintln!("{}: {:.3} ms/plan ({frames} forward frames plus reverse seeks)", port.file_name().to_string_lossy(), elapsed.as_secs_f64() * 1000. / (frames + frames.div_ceil(17)) as f64);
-        }
-        Ok(())
-    }

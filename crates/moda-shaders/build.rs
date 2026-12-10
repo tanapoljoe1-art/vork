@@ -1,8 +1,7 @@
-//! moda-shaders build gate (M0a).
+//! moda-shaders build gate.
 //!
-//! 1. naga-validates EVERY extracted `wgsl/*.wgsl` module (parse + full
-//!    validation). A failing module fails the build — this is the standing CI
-//!    gate from PLAN §4.1 / DECISION S9.
+//! 1. naga-validates every `wgsl/*.wgsl` module (parse + full validation).
+//!    A failing module fails the build.
 //! 2. Generates `modules_gen.rs` embedding every module via `include_str!` so
 //!    the engine consumes byte-identical shader text at runtime.
 //! 3. Splices shared snippets: a line `// #include "<name>.wgsl"` is replaced
@@ -35,14 +34,14 @@ fn main() {
     );
 
     let mut paths: Vec<PathBuf> = fs::read_dir(&wgsl_dir)
-        .unwrap_or_else(|e| panic!("missing {} ({e}) — run `npx tsx native-renderer/tools/extract-wgsl/extract.ts` first", wgsl_dir.display()))
+        .unwrap_or_else(|e| panic!("missing WGSL directory {} ({e})", wgsl_dir.display()))
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|ext| ext == "wgsl"))
         .collect();
     paths.sort();
     assert!(
         !paths.is_empty(),
-        "no .wgsl modules found in {} — run the extractor first",
+        "no .wgsl modules found in {}",
         wgsl_dir.display()
     );
 
@@ -219,46 +218,60 @@ fn pattern_field_type(module: &naga::Module, handle: naga::Handle<naga::Type>) -
 /// primaries and encode (Display P3's numbers), and one that only decodes and encodes (a linear space on
 /// sRGB's primaries).
 fn working_samples() -> [(&'static str, working_color::WorkingColor); 2] {
-    use working_color::{Conversion, WorkingColor};
+    use vork_scene::v2::WorkingColorSpace as S;
+    use working_color::WorkingColor;
     [
         ("encoded, other primaries", WorkingColor {
-            from_srgb: Conversion { decode: true, matrix: Some([[0.82246196, 0.03319418, 0.01708263], [0.17753806, 0.96680583, 0.07239744], [0., 0., 0.9105199]]), encode: true },
-            to_srgb: Conversion { decode: true, matrix: Some([[1.22494018, -0.04205693, -0.01963755], [-0.22494021, 1.04205692, -0.07863605], [0., 0., 1.09827363]]), encode: true },
+            from_srgb: S::Srgb.conversion(S::DisplayP3),
+            to_srgb: S::DisplayP3.conversion(S::Srgb),
         }),
         ("linear, the same primaries", WorkingColor {
-            from_srgb: Conversion { decode: true, matrix: None, encode: false },
-            to_srgb: Conversion { decode: false, matrix: None, encode: true },
+            from_srgb: S::Srgb.conversion(S::LinearRec709),
+            to_srgb: S::LinearRec709.conversion(S::Srgb),
         }),
     ]
 }
 
-/// Splice shared includes and the generated stroke-depth declaration.
-/// Includes don't nest.
+/// Splice shared includes (allowing nested once-only includes) and the generated stroke-depth declaration.
 fn expand_includes(source: &str, include_dir: &Path, id: &str, stroke_depth: &str) -> Option<String> {
     const DIRECTIVE: &str = "// #include \"";
     if !source.lines().any(|l| l.trim().starts_with(DIRECTIVE)) {
         return None;
     }
-    let mut out = String::with_capacity(source.len() * 2);
-    for line in source.split_inclusive('\n') {
-        let Some(rest) = line.trim().strip_prefix(DIRECTIVE) else {
-            out.push_str(line);
-            continue;
-        };
-        let name = rest
-            .strip_suffix('"')
-            .unwrap_or_else(|| panic!("[{id}] malformed include: {}", line.trim()));
-        if name == "stroke-depth.wgsl" {
-            out.push_str(stroke_depth);
-        } else {
-            let snippet_path = include_dir.join(name);
-            let snippet = fs::read_to_string(&snippet_path)
-                .unwrap_or_else(|e| panic!("[{id}] include {} ({e})", snippet_path.display()));
-            out.push_str(snippet.trim_end_matches('\n'));
-        }
-        if line.ends_with('\n') {
-            out.push('\n');
+    fn expand_into(
+        source: &str,
+        include_dir: &Path,
+        id: &str,
+        stroke_depth: &str,
+        included: &mut std::collections::HashSet<String>,
+        out: &mut String,
+    ) {
+        for line in source.split_inclusive('\n') {
+            let Some(rest) = line.trim().strip_prefix(DIRECTIVE) else {
+                out.push_str(line);
+                continue;
+            };
+            let name = rest
+                .strip_suffix('"')
+                .unwrap_or_else(|| panic!("[{id}] malformed include: {}", line.trim()));
+            if !included.insert(name.to_owned()) {
+                continue;
+            }
+            if name == "stroke-depth.wgsl" {
+                out.push_str(stroke_depth);
+            } else {
+                let snippet_path = include_dir.join(name);
+                let snippet = fs::read_to_string(&snippet_path)
+                    .unwrap_or_else(|e| panic!("[{id}] include {} ({e})", snippet_path.display()));
+                expand_into(snippet.trim_end_matches('\n'), include_dir, id, stroke_depth, included, out);
+            }
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
         }
     }
+    let mut out = String::with_capacity(source.len() * 2);
+    let mut included = std::collections::HashSet::new();
+    expand_into(source, include_dir, id, stroke_depth, &mut included, &mut out);
     Some(out)
 }

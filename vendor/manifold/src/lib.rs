@@ -265,6 +265,11 @@ impl Solid {
     }
 
     pub fn combine(inputs: &[Self], operation: Operation) -> Result<Self, String> {
+        let refs: Vec<&Self> = inputs.iter().collect();
+        Self::combine_refs(&refs, operation)
+    }
+
+    pub fn combine_refs(inputs: &[&Self], operation: Operation) -> Result<Self, String> {
         if inputs.len() < 2 {
             return Err("a boolean needs at least two operands".into());
         }

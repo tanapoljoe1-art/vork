@@ -126,6 +126,12 @@ mod tests {
         assert!(!writes_p(&simulation));
         simulation["materials"]["look"]["program"] = json!("step");
         assert!(writes_p(&simulation));
+        // A simulation pass reads non-state buffers read-only (with or without a simulation block).
+        let mut non_state = simulation.clone();
+        non_state["simulation"]["state"] = json!(["q"]);
+        assert!(!writes_p(&non_state));
+        non_state.as_object_mut().unwrap().remove("simulation");
+        assert!(!writes_p(&non_state));
         simulation["programs"]["step"]["sim_callback"] = json!("rigid_force");
         assert!(!writes_p(&simulation));
         simulation["materials"]["look"]["inputs"] = json!({"__vork_sim_acceleration":{"buffer":"p"}});

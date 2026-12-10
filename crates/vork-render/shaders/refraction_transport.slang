@@ -31,25 +31,17 @@ import loop_bound;
 // Sampled secondary lighting uses physical source connections. Explicit LTC
 // keeps main's filtered map approximation at the actual receiver, never the
 // camera slot's coverage offsets (which belong to a different surface).
-struct RefractionShadows<V:IVariant,P:IProgram> : IShadows {
-#ifdef VORK_NATIVE_CURVES
-    static float3 curve_origin(uint object,uint strand,float3 world,float3 error,float3 outward,float3 direction) {
-        return RasterShadows<V>.curve_origin(object,strand,world,error,outward,direction);
-    }
-#endif
-    static const bool probe_rays=true;
-    static bool probe_visible(float3 world,float3 normal,float3 error,float3 probe) {return RasterShadows<V>.probe_visible(world,normal,error,probe);}
+struct RefractionShadowScene<V:IVariant> : IHitShadowScene {
+    static RaytracingAccelerationStructure scene() {return ray_scene;}
+    static RayGeometry geometry() {return ReceiverGeometry(ray_alpha,ray_hit_buffers);}
+    static uint sample_count() {return RasterShadows<Unspecialized>.sample_count();}
     static const bool subsurface=V.subsurface;
-    static uint integration_count(uint index,out float3 normalization) {let count=index==0xffffffffu ? sample_count() : 1u;normalization=float3(float(count));return count;}
-    static float3 integration_sample(uint tap,inout uint index,inout float3 world) {if(index==0xffffffffu) {index=tap;}return float3(1.);}
-    static uint sample_count() {return RasterShadows<V>.sample_count();}
-    static float thickness(uint object,float3 world,float3 direction) {return RasterShadows<V>.thickness(object,world,direction);}
-    static float3 visibility_direction(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {
-        return visibility_by_lobe(world,normal,record,light,direction,distance,error,index,count,fibre).diffuse;
-    }
-    override static RasterShadowVisibility visibility_by_lobe(float3 world,float3 normal,LightValues record,uint light,float3 direction,float distance,float3 error,uint index,uint count,bool fibre=false) {return hit_shadow_direction<P,ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),ray_scene,ray_alpha,light,world,normal,error,direction,distance,index,count);}
-    override static bool rough_sheet_direct() {return true;}
-}
+};
+#if defined(VORK_PROBES) && defined(VORK_RAY_BINDINGS)
+typealias RefractionShadows<V:IVariant,P:IProgram> = HitShadows<V,P,RefractionShadowScene<V>,false,false,true>;
+#else
+typealias RefractionShadows<V:IVariant,P:IProgram> = HitShadows<V,P,RefractionShadowScene<V>,false,false,false>;
+#endif
 DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 direction,float2 pixel,uint event,uint only_object=0xffffffffu) {
     RayDesc ray;ray.Origin=origin;ray.Direction=direction;ray.TMin=0.;ray.TMax=REG_FP32_MAX;
     RayQuery<RAY_FLAG_NONE> query;
@@ -59,8 +51,11 @@ DielectricHit refraction_boundary<V:IVariant,P:IProgram>(float3 origin,float3 di
     // tie keeps the lower (object, primitive): the same surface every frame.
     // Every triangle is a candidate here, so the choice never depends on order.
     DielectricHit h={};h.t=-1.;
+    let candidate_limit=ray_query_candidate_allowance();
+    var progress=ray_query_progress(candidate_limit);
     for(uint trips=0u;query.Proceed();trips++) {
-        if(loop_exhausted(trips,REG_RAY_QUERY_CANDIDATE_ALLOWANCE,REG_LOOP_SITE_REFRACTION_QUERY)) {h.t=-1.;return h;}
+        if(ray_query_exhausted(trips,candidate_limit,REG_LOOP_SITE_REFRACTION_QUERY,progress)) {h.t=-1.;return h;}
+        ray_query_observe(progress,trips,query.CandidateInstanceIndex(),query.CandidatePrimitiveIndex());
         if(query.CandidateType()!=CANDIDATE_NON_OPAQUE_TRIANGLE) {continue;}
         let candidate=RayIntersection(query.CandidateInstanceIndex(),query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics());
         if(only_object!=0xffffffffu && candidate.instance_custom_data!=only_object) continue;
@@ -107,7 +102,7 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
     var incoming_origin=camera_origin;var incoming_event=REG_RAY_CAMERA;
     DielectricHit current_hit={};current_hit.t=-1.;
     if(V.has_solid_transmission && N>1u) {
-        let error=surface_position_error(primary.object,primary.world);
+        let error=boundary_search_error<ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),identity,primary.world,surface_position_error(primary.object,primary.world),tables);
         let interval=error+abs(direction)*boundary_distance_error(error,facet,direction);
         if(boundary_contact_possible<ReceiverGeometry>(ReceiverGeometry(ray_alpha,ray_hit_buffers),identity,primary.world,interval,tables)) current_hit=refraction_boundary<V,P>(camera_origin,direction,pixel,REG_RAY_CAMERA,primary.object);
     }
@@ -136,7 +131,8 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
         // The closure is already relative to this incident medium. Its normal
         // faces the incident side, so the forward evaluator must not invert it.
         relative.front_facing=true;
-        let site=hit_site(v,coordinates,geometric,seed,sample_index,true);
+        var site=hit_site(v,coordinates,geometric,seed,sample_index,true);
+        if(!s.front_facing && solid) site.shadow_offset=float4(0.);
         float3 scattering;float3 indirect_scattering;
         // Continuation replaces this glossy baseline at every transmitting
         // interface. Omit the estimate instead of computing and subtracting it,
@@ -180,7 +176,7 @@ float3 refraction_transport<V:IVariant,P:IProgram,R:IRefractionReceiver,let N:ui
             if(path_roulette(sampler)>survive) {occupancy.clear();return radiance;}
             throughput/=survive;
         }
-        var origin=surface_ray_origin(v.world,error,geometric,outgoing);
+        var origin=surface_ray_origin(v.world,error+boundary_changes.contact_error,geometric,outgoing);
         direction=outgoing;
         let next_event=false_hit ? incoming_event : sample.event;
         let remaining=REG_REFRACTION_WALK_STEPS-skipped_hits-interfaces;

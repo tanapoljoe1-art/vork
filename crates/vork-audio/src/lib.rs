@@ -181,7 +181,7 @@ impl Source {
         Self::open_optional(path)?.context("audio: file has no audio stream")
     }
     /// An implicit soundtrack is absent when the file has no audio stream.
-    pub fn open_optional(path: &Path) -> Result<Option<Self>> {
+    fn open_optional(path: &Path) -> Result<Option<Self>> {
         Self::open_revision(vork_media::MediaRevision::open(path)?)
     }
 
@@ -220,27 +220,25 @@ impl Source {
         let Some(audio) = &streams.audio else {
             return Ok(None);
         };
-        let channels = audio["channels"].as_u64().context("audio: missing channel count")?;
+        let channels = audio.channels.context("audio: missing channel count")?;
         ensure!(
             matches!(channels, 1 | 2),
             "audio: {channels} channels are not built yet; use mono or stereo"
         );
-        let mut source = Self::new(revision.clone(), SAMPLE_RATE, channels as u32, None);
-        if let Some(video) = streams.video.as_ref()
-            .filter(|stream| stream["disposition"]["attached_pic"].as_u64() != Some(1))
-        {
-            let tick = |stream: &serde_json::Value| -> Result<f64> {
-                let (num, den) = stream["time_base"].as_str().and_then(|base| base.split_once('/'))
+        let mut source = Self::new(revision.clone(), SAMPLE_RATE, channels, None);
+        if let Some(video) = streams.video.as_ref().filter(|stream| !stream.attached_pic) {
+            let tick = |time_base: Option<&str>| -> Result<f64> {
+                let (num, den) = time_base.and_then(|base| base.split_once('/'))
                     .context("audio: missing stream time base")?;
                 let (num, den) = (num.parse::<u32>()?, den.parse::<u32>()?);
                 ensure!(num > 0 && den > 0, "audio: invalid stream time base");
                 Ok(f64::from(num) / f64::from(den))
             };
             source.picture = Some(PictureTimeline {
-                origin: revision.first_picture_pts()? as f64 * tick(video)?,
-                duration: video["duration"].as_str().and_then(|duration| duration.parse::<f64>().ok())
+                origin: revision.first_picture_pts()? as f64 * tick(video.time_base.as_deref())?,
+                duration: video.duration.as_deref().and_then(|duration| duration.parse::<f64>().ok())
                     .filter(|duration| duration.is_finite() && *duration > 0.),
-                tolerance: tick(audio)? + 1. / f64::from(SAMPLE_RATE),
+                tolerance: tick(audio.time_base.as_deref())? + 1. / f64::from(SAMPLE_RATE),
             });
         }
         Ok(Some((source, None)))

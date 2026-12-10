@@ -343,4 +343,237 @@ mod tests {
         }
         assert!(super::diffusion_ranges(u32::MAX).is_err());
     }
+
+    /// Packing large radii/albedos into FP16 records, projecting probes far beyond
+    /// the image (past int32 range), zero-radius channels and degenerate camera
+    /// depths must all stay finite in screen-space Burley diffusion.
+    #[test]
+    #[ignore = "requires pinned Slang and Vulkan (lavapipe works)"]
+    fn diffusion_large_radius_and_extreme_projection_stay_finite() -> crate::Result<()> {
+        use crate::*;
+        let r=Renderer::new()?;
+        let initialize=r#"import decoupled_slots;import subsurface_capture;
+[[vk::binding(0,0)]] RWStructuredBuffer<uint> records;
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let layout=SlotLayout(8u,64u);
+    var rec=DiffusionReceiver(float3(1.,.5,.25),float3(.2,.1,.05),float3(1e6,5e5,2.5e5),float3(1e6,.5,.25),float3(0.,0.,-1.),1.,1.);
+    if (id.x==1u) {rec.radius=float3(65504.);rec.albedo=float3(1.);}
+    if (id.x==2u) {rec.light=float3(1e27);rec.radius=float3(65504.,0.,0.);rec.albedo=float3(1.);}
+    if (id.x==3u) {rec.radius=float3(10.);rec.albedo=float3(1.);rec.position=float3(0.,0.,0.);}
+    if (id.x==4u) {rec.radius=float3(10.);rec.albedo=float3(1.);rec.position=float3(0.,0.,-1e-35);}
+    store_diffusion(records,layout.diffusion(layout.dense(id.x,0u)),rec);
+}"#;
+        let source=r#"import vork_constants;import subsurface_diffusion;import subsurface_capture;import decoupled_slots;
+[[vk::binding(0,0)]] StructuredBuffer<uint> slots;
+[[vk::binding(1,0)]] StructuredBuffer<uint> records;
+[[vk::binding(2,0)]] RWStructuredBuffer<float4> result;
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    let layout=SlotLayout(8u,64u);let at=layout.first(slots,id.x);
+    let loaded=load_diffusion(records,layout.diffusion(at));
+    let ortho=id.x<3u;
+    let projection=id.x==1u ? float2(1e6) : float2(2.);
+    float3 c,a;
+    diffuse(slots,records,layout,at,int2(id.x,0),uint2(8u,1u),projection,ortho,16u,0u,c,a);
+    result[id.x*3u]=float4(loaded.radius,loaded.albedo.x);
+    result[id.x*3u+1u]=float4(c,0.);
+    result[id.x*3u+2u]=float4(a,0.);
+}"#;
+        let init_entries=[pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:false})];
+        let init_pipeline=medium::test_pipeline(&r,initialize,&medium::Native::default(),&init_entries,(1,1,1))?;
+        let entries=[
+            pipelines::buffer_entry(0,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:true}),
+            pipelines::buffer_entry(1,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:true}),
+            pipelines::buffer_entry(2,wgpu::ShaderStages::COMPUTE,wgpu::BufferBindingType::Storage{read_only:false})];
+        let (pipeline,errors)=medium::test_loop_pipeline(&r,source,&medium::Native::default(),&entries,(1,1,1))?;
+        let stride=constants::VISIBILITY_KEY_WORDS+64u32.div_ceil(32);
+        let mut slots=vec![0u32;(8*(constants::VISIBILITY_SLOTS*stride+1)+1) as usize];
+        for pixel in 0..8 {slots[(pixel*constants::VISIBILITY_SLOTS*stride) as usize]=1;}
+        let input=gpu_memory::buffer_init(&r.device,"extreme diffusion slots",bytemuck::cast_slice(&slots),wgpu::BufferUsages::STORAGE);
+        let capture=r.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:8*u64::from(constants::VISIBILITY_SLOTS*constants::VISIBILITY_DIFFUSION_WORDS)*4,usage:wgpu::BufferUsages::STORAGE,mapped_at_creation:false});
+        let init_bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&init_pipeline.get_bind_group_layout(0),entries:&[entry(0,capture.as_entire_binding())]});
+        let output_bytes=5*3*16;
+        let output=r.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:output_bytes,usage:wgpu::BufferUsages::STORAGE|wgpu::BufferUsages::COPY_SRC,mapped_at_creation:false});
+        let readback=r.device.create_buffer(&wgpu::BufferDescriptor{label:None,size:output_bytes,usage:wgpu::BufferUsages::MAP_READ|wgpu::BufferUsages::COPY_DST,mapped_at_creation:false});
+        let bind=r.device.create_bind_group(&wgpu::BindGroupDescriptor{label:None,layout:&pipeline.get_bind_group_layout(0),entries:&[entry(0,input.as_entire_binding()),entry(1,capture.as_entire_binding()),entry(2,output.as_entire_binding()),entry(3,errors.as_entire_binding())]});
+        let mut encoder=r.device.create_command_encoder(&Default::default());
+        {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&init_pipeline);pass.set_bind_group(0,&init_bind,&[]);pass.dispatch_workgroups(5,1,1);}
+        {let mut pass=encoder.begin_compute_pass(&Default::default());pass.set_pipeline(&pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(5,1,1);}
+        encoder.copy_buffer_to_buffer(&output,0,&readback,0,output_bytes);let submission=r.queue.submit([encoder.finish()]);
+        let(tx,rx)=std::sync::mpsc::channel();readback.map_async(wgpu::MapMode::Read,..,move|v|{let _=tx.send(v);});
+        r.device.poll(wgpu::PollType::Wait{submission_index:Some(submission),timeout:None})?;rx.recv()??;
+        let mapped=readback.get_mapped_range(..);let values:&[[f32;4]]=bytemuck::cast_slice(&mapped);
+        assert_eq!(values[0],[65504.,65504.,65504.,65504.],"store_diffusion must clamp radius and albedo to finite binary16");
+        assert_eq!(values[6],[65504.,0.,0.,1.],"zero-radius channels must remain zero");
+        for case in 0..5 {
+            let loaded=values[case*3];let color=values[case*3+1];let ambient=values[case*3+2];
+            assert!(loaded.iter().all(|v|v.is_finite()),"case {case} loaded: {loaded:?}");
+            assert!(color.iter().all(|v|v.is_finite()),"case {case} color: {color:?}");
+            assert!(ambient.iter().all(|v|v.is_finite()),"case {case} ambient: {ambient:?}");
+        }
+        r.errors.check()?;Ok(())
+    }
+
+    /// Valid std/final scenes with huge subsurface_radius, high anisotropy, tiny
+    /// ortho_scale or bright lights must produce finite scene-linear radiance.
+    #[test]
+    #[ignore = "requires pinned Slang and Vulkan (lavapipe works)"]
+    fn large_radius_final_renders_finite() -> crate::Result<()> {
+        use crate::*;
+        let r=Renderer::new()?;
+        let cases=[
+            (1_000_000.0_f64, [1.0, 0.5, 0.25], 0.0_f64, 2.5_f64, 3.0_f64),
+            (1e37_f64, [1.0, 0.5, 0.0], 1.0_f64, 1e-4_f64, 3.0_f64),
+            (1.0_f64, [1.0, 0.5, 0.25], 0.0_f64, 2.5_f64, 1e6_f64),
+        ];
+        for (radius,scale,anisotropy,ortho_scale,light_energy) in cases {
+            let mut scene: vork_scene::v2::Scene=vork_scene::v2::from_test_value(serde_json::json!({
+                "version":2,
+                "render":{"resolution":[16,16],"background":[0,0,0]},
+                "buffers":{
+                    "p":{"type":"vec3","data":[[-2,-2,0],[2,-2,0],[2,2,0],[-2,2,0]]},
+                    "n":{"type":"vec3","data":[[0,0,1],[0,0,1],[0,0,1],[0,0,1]]},
+                    "i":{"type":"u32","data":[0,1,2,0,2,3]}
+                },
+                "geometry":{"slab":{"attributes":{"POSITION":"p","NORMAL":"n"},"indices":"i"}},
+                "materials":{"sss":{"inputs":{
+                    "base_color":[0.7,0.3,0.075],
+                    "subsurface_weight":0.9,
+                    "subsurface_color":[1.0,0.45,0.15],
+                    "subsurface_radius":radius,
+                    "subsurface_radius_scale":scale,
+                    "subsurface_scatter_anisotropy":anisotropy,
+                    "specular_roughness":0.32
+                }}},
+                "nodes":[
+                    {"name":"camera","type":"camera","translation":[0,0,5],"material":{"program":"std/camera","inputs":{
+                        "projection":"ortho","ortho_scale":ortho_scale,"clip_start":0.01,"clip_end":30
+                    }}},
+                    {"name":"slab","type":"mesh","geometry":"slab","materials":["sss"]},
+                    {"name":"key","type":"light","shape":"point","translation":[0.5,0.0,1.0],"energy":light_energy},
+                    {"name":"world","type":"light","shape":"environment","color":[0.2,0.2,0.2]}
+                ]
+            }))?;
+            scene.render.settings=vork_scene::Settings::for_test_profile("std/final", vork_scene::v2::RenderSettings {
+                samples:std::num::NonZeroU32::new(8),
+                ..Default::default()
+            });
+            let installed=r.install(scene,Path::new("."))?;
+            assert!(installed.plan.effects.subsurface,"std/final must activate subsurface diffusion");
+            let mut slot=installed.create_frame_slot(&r,ReadbackPrecision::Float)?;
+            slot.submit_outputs(&installed,&r,0.,ReadbackOutputs{float:FloatOutputs{color:true,..Default::default()},..Default::default()})?;
+            let pixels=slot.collect(&r)?.linear_rgba.unwrap();
+            assert!(pixels.iter().all(|p|p.iter().all(|v|v.is_finite())),"non-finite pixel for radius={radius}, g={anisotropy}, ortho_scale={ortho_scale}, energy={light_energy}");
+            assert!(pixels.iter().any(|p|p[0]>0.),"expected lit subsurface pixels for radius={radius}");
+        }
+        r.errors.check()?;Ok(())
+    }
+
+    /// Both overloads of subsurface_transmission share one transport equation:
+    /// precomputing dielectric_ior before dielectric_interface matches the
+    /// original closure's transmission while preserving the narrow path transfer.
+    #[test]
+    #[ignore = "requires pinned Slang and Vulkan (lavapipe works)"]
+    fn subsurface_transmission_precomputed_ior_matches_closure() -> crate::Result<()> {
+        use crate::*;
+        let r = test_renderer()?;
+        let source = r#"
+import subsurface_transport;
+import dielectric_interface;
+import closure;
+[[vk::binding(0,0)]] RWStructuredBuffer<float4> result;
+[shader("compute")][numthreads(1,1,1)] void numerical_test(uint3 id:SV_DispatchThreadID) {
+    float iors[4] = {1.0, 1.5, 1.8, 2.4};
+    float spec_weights[4] = {0.0, 1.0, 0.5, 1.0};
+    float base_weights[4] = {1.0, 0.8, 0.9, 0.7};
+    float sss_weights[4] = {1.0, 0.7, 0.6, 0.85};
+    float metalness[4] = {0.0, 0.2, 0.1, 0.0};
+    float thickness[4] = {0.25, 0.8, 1.5, 0.4};
+    uint k = id.x;
+    Closure original = {};
+    original.base_weight = base_weights[k];
+    original.base_color = float3(0.9, 0.6, 0.3);
+    original.base_metalness = metalness[k];
+    original.specular_weight = spec_weights[k];
+    original.specular_ior = iors[k];
+    original.subsurface_weight = sss_weights[k];
+    original.subsurface_color = float3(0.9, 0.5, 0.25);
+    original.subsurface_radius = 1.0;
+    original.subsurface_radius_scale = float3(1.0, 0.7, 0.4);
+    original.subsurface_scatter_anisotropy = 0.2;
+    let normal = float3(0., 0., 1.);
+    let view = normalize(float3(0.4, 0.0, 0.9));
+    let incident = normalize(float3(-0.5, 0.0, -0.8660254));
+    let original_ior = dielectric_ior(original);
+    let direct = subsurface_transmission(original, normal, view, incident, thickness[k]);
+    let precomputed = subsurface_transmission(original, normal, view, incident, thickness[k], original_ior);
+    let submerged = dielectric_interface(original, 1.33, original.specular_ior, original.specular_ior / 1.33);
+    let narrowed = subsurface_transmission(submerged, normal, view, incident, thickness[k], original_ior);
+    let mutated = subsurface_transmission(submerged, normal, view, incident, thickness[k]);
+    result[k * 4u + 0u] = float4(direct, 0.);
+    result[k * 4u + 1u] = float4(precomputed, 0.);
+    result[k * 4u + 2u] = float4(narrowed, 0.);
+    result[k * 4u + 3u] = float4(mutated, 0.);
+}
+"#;
+        let entries = [pipelines::buffer_entry(
+            0,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::BufferBindingType::Storage { read_only: false },
+        )];
+        let pipeline = medium::test_pipeline(&r, source, &medium::Native::default(), &entries, (1, 1, 1))?;
+        let byte_size = (16 * 16) as u64;
+        let output = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[entry(0, output.as_entire_binding())],
+        });
+        let mut encoder = r.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(4, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&output, 0, &readback, 0, byte_size);
+        let submission = r.queue.submit([encoder.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback.map_async(wgpu::MapMode::Read, .., move |v| { let _ = tx.send(v); });
+        r.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })?;
+        rx.recv()??;
+        let mapped = readback.get_mapped_range(..);
+        let values: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        for case in 0..4 {
+            let direct = values[case * 4];
+            let precomputed = values[case * 4 + 1];
+            let narrowed = values[case * 4 + 2];
+            let mutated = values[case * 4 + 3];
+            for ch in 0..3 {
+                assert!(direct[ch] > 0.0 && direct[ch].is_finite(), "case {case} ch {ch}: {direct:?}");
+                assert_eq!(precomputed[ch], direct[ch], "case {case} ch {ch}: precomputed != direct");
+                assert_eq!(narrowed[ch], direct[ch], "case {case} ch {ch}: narrowed != direct");
+            }
+            // Non-unit dielectric interface (case >= 1) changes dielectric_ior(submerged),
+            // proving the precomputed original_ior overload actually controls the Fresnel factor.
+            if case >= 1 {
+                assert!(
+                    (mutated[0] - direct[0]).abs() > 1e-3,
+                    "case {case}: expected mutated interface IOR to differ from original: direct={direct:?}, mutated={mutated:?}"
+                );
+            }
+        }
+        r.errors.check()?;
+        Ok(())
+    }
 }

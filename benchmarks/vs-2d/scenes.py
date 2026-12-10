@@ -6,8 +6,8 @@ import subprocess
 INPUTS = Path(__file__).resolve().parent / "inputs"
 
 REAL = {
-    "hello-world": "bench/scoreboard/workflows/ports/01-hello-world/port.json",
-    "vertical-bars": "bench/scoreboard/workflows/ports/02-bar-chart/port.json",
+    "hello-world": "bench/corpus/2d-workflows/ports/01-hello-world/port.json",
+    "vertical-bars": "bench/corpus/2d-workflows/ports/02-bar-chart/port.json",
     "slack-thread": "bench/realistic/slack-thread/scene.json",
     "wiki-growth": "bench/realistic/wiki-growth/scene.json",
 }

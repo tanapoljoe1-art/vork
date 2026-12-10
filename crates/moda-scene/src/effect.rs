@@ -1,12 +1,9 @@
-//! Effect stacks (E-M.7, docs/roadmap/design-editor/data-model-audit.md
-//! §2.2): the typed `Effect` a node's `effects` list holds, and the helpers
+//! Effect stacks: the typed `Effect` a node's `effects` list holds, and the helpers
 //! the renderers read it through.
 //!
-//! The mirror of `packages/editor/src/core/scene/effect.ts` (the authority
-//! for the JSON shape). One list replaced the flat drop shadow
-//! (`shadow*`), the flat inner shadow (`innerShadow*`), `backgroundBlur`,
-//! `layerBlur`, `shaderEffects[]` and the rich-text `effects[]` (whose
-//! `enabled` flag is now `visible`).
+//! One unified `effects` list holds drop shadows, inner shadows, layer blur, noise,
+//! texture, feather, filter shadows, backdrop effects, and rich-text/glow/echo/extrude
+//! effects.
 //!
 //! Every entry has an `id` and `visible` (absent = visible; only a strict
 //! `false` hides it). Order is back to front. A node draws every visible
@@ -14,9 +11,6 @@
 //! backdrop effect, stacked in list order ([`backdrops_json`]; the filter
 //! kinds' params are `crate::backdrop_kinds`), but ONE layer blur: the first
 //! visible one ([`layer_blur`]).
-//!
-//! `tests/flat_paint_keys.rs` fails when any file in the renderer crates
-//! names one of the flat keys this model replaced.
 
 use serde::{Deserialize, Serialize};
 use crate::value::{Map, Value};
@@ -135,7 +129,7 @@ impl InnerShadow {
     }
 }
 
-/// Figma's progressive blur (`ProgressiveBlur` in TS): the radius ramps
+/// Progressive blur: the radius ramps
 /// from `start_radius` at `start` to the blur's `radius` at `end`, along the
 /// start→end line, constant beyond either point. The points are fractions of
 /// the node's bounds (0..1).
@@ -187,7 +181,7 @@ impl RadiusBlur {
     }
 }
 
-/// Figma's noise (`NoiseEffect` in TS): cells of `size` output px over the
+/// Noise effect: cells of `size` output px over the
 /// node's own pixels, each painting at a ramp of its random value, more of
 /// them as `density` rises (`layer-filter-noise.wgsl`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -222,7 +216,7 @@ impl Noise {
     }
 }
 
-/// Figma's texture (`TextureEffect` in TS): a grain that displaces the
+/// Texture effect: a grain that displaces the
 /// node's own pixels by up to `radius` canvas px.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -309,7 +303,7 @@ pub struct Dither {
     pub pixel_size: Option<f64>,
 }
 
-/// What an effect draws. Tagged by `type` (kebab-case, as in TS).
+/// What an effect draws, tagged by kebab-case `type`.
 ///
 /// `Shader`, `Glow`, `InnerGlow`, `Echo` and `Extrude` keep their params as stored JSON:
 /// their readers (`shader_effects`, `moda-text`) parse them.
@@ -336,7 +330,7 @@ pub enum EffectKind {
     Glaze(Map),
     Displace(Map),
     Grade(Map),
-    // The adjustment kinds (adjustment-layers.md): schema-driven too (`crate::backdrop_kinds::ADJUSTMENT_KINDS`).
+    // Adjustment kinds: schema-driven via `crate::backdrop_kinds::ADJUSTMENT_KINDS`.
     Levels(Map),
     Curves(Map),
     BrightnessContrast(Map),
@@ -527,7 +521,7 @@ pub fn inner_shadow_draws(s: &InnerShadow) -> bool {
         && (s.blur > 0.0 || s.spread.unwrap_or(0.0) != 0.0 || !s.offset.is_zero())
 }
 
-/// JS truthiness of a colour value (a non-empty string or a variable
+/// Truthiness of a colour value (a non-empty string or a variable
 /// reference object).
 fn color_truthy(v: &Value) -> bool {
     match v {
@@ -619,41 +613,6 @@ pub fn layer_blur(node: &RawNode) -> Option<RadiusBlur> {
         })
 }
 
-/// Whether a backdrop effect changes any pixel (`backdropIsActive`).
-pub fn backdrop_is_active(e: &Effect) -> bool {
-    if !e.is_visible() {
-        return false;
-    }
-    match &e.kind {
-        EffectKind::BackgroundBlur(b) => b.is_active(),
-        EffectKind::Pixelate(p) => p.pixel_size > 0.0,
-        EffectKind::Dither(d) => d.pixel_size.unwrap_or(1.0) > 0.0,
-        EffectKind::Glass(g) => {
-            g.frost > 0.0
-                || (g.refraction > 0.0 && g.depth > 0.0)
-                || g.light_intensity > 0.0
-                || (g.dispersion > 0.0 && g.depth > 0.0)
-        }
-        EffectKind::Grain(m)
-        | EffectKind::Vignette(m)
-        | EffectKind::Glaze(m)
-        | EffectKind::Displace(m)
-        | EffectKind::Grade(m)
-        | EffectKind::Levels(m)
-        | EffectKind::Curves(m)
-        | EffectKind::BrightnessContrast(m)
-        | EffectKind::HueSaturation(m)
-        | EffectKind::ColorBalance(m)
-        | EffectKind::Vibrance(m)
-        | EffectKind::Invert(m)
-        | EffectKind::Desaturate(m)
-        | EffectKind::GradientMap(m)
-        | EffectKind::ChannelMixer(m)
-        => crate::backdrop_kinds::kind(e.type_name()).is_some_and(|k| k.is_active(m)),
-        _ => false,
-    }
-}
-
 /// Whether the node has a layer blur that changes any pixel.
 pub fn has_active_layer_blur(node: &RawNode) -> bool {
     layer_blur(node).is_some_and(|b| b.is_active())
@@ -722,38 +681,6 @@ pub fn has_active_layer_filter(node: &RawNode) -> bool {
         || !noise_effects(node).is_empty()
         || texture(node).is_some()
         || feather(node).is_some()
-}
-
-/// The raw JSON of the node's visible glow / echo / extrude entries, back to
-/// front (what the text effect passes draw).
-pub fn text_effects_json(node: &RawNode) -> Vec<&Map> {
-    node_effects_json(node)
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.get("type").and_then(Value::as_str),
-                Some("glow" | "echo" | "extrude")
-            ) && is_visible_json(e)
-        })
-        .filter_map(Value::as_object)
-        .collect()
-}
-
-/// Write a node's effect list (`effects` is removed when empty).
-pub fn set_effects(node: &mut Map, effects: Vec<Effect>) {
-    if effects.is_empty() {
-        node.remove("effects");
-    } else {
-        node.insert(
-            "effects".into(),
-            crate::value::to_value(effects).expect("effects serialize"),
-        );
-    }
-}
-
-/// Remove every effect from a node.
-pub fn clear_effects(node: &mut Map) {
-    node.remove("effects");
 }
 
 #[cfg(test)]

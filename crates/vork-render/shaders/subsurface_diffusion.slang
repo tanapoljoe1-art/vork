@@ -6,13 +6,17 @@ import decoupled_slots;
 void diffuse_range(StructuredBuffer<uint> slots, StructuredBuffer<uint> records, SlotLayout layout, uint at, int2 p, uint2 size, float2 projection, bool orthographic, uint budget, uint phase, uint begin, uint end, inout float3 sum, inout float3 ambient_sum, inout float3 weights, out float3 color, out float3 ambient) {
     let c=load_diffusion(records,layout.diffusion(at));let object=slots[at];let d=c.radius;
     let max_d=max(d.r,max(d.g,d.b));color=float3(0.);ambient=float3(0.);
-    if (max_d<=0.) {return;}
-    let pixels_per_meter=float2(size)*abs(projection)*.5/select(orthographic,1.,-c.position.z);
+    if (!(max_d>0.) || !all(isfinite(d))) {return;}
+    let depth=select(orthographic,1.,-c.position.z);
+    if (!(depth>0.) || !isfinite(depth)) {return;}
+    let pixels_per_meter=float2(size)*abs(projection)*.5/depth;
+    let max_ppm=max(pixels_per_meter.x,pixels_per_meter.y);
+    if (!(max_ppm>0.) || !all(isfinite(pixels_per_meter))) {return;}
     // One complete integral at the retained receiver. More exposure samples
     // increase density even when decoupled shading runs only once.
     let count=REG_SUBSURFACE_BASE_PROBES+budget;
     var sequence=sample_2d_sequence(uint2(p)+uint2(0u,phase*size.y),begin,count,REG_SAMPLING_STREAM_SUBSURFACE);
-    let footprint=.5/max(pixels_per_meter.x,pixels_per_meter.y);
+    let footprint=.5/max_ppm;
     for (uint i=begin;i<end;i++) {
         let u=sample_2d_next(sequence);
         // Invert F(r)=1-(exp(-r/d)+3*exp(-r/(3d)))/4.
@@ -32,9 +36,9 @@ void diffuse_range(StructuredBuffer<uint> slots, StructuredBuffer<uint> records,
     }
     if (end<count) {return;}
     // Diffusion vanishes continuously below the represented pixel footprint.
-    let resolved=smoothstep(float3(0.),float3(1.),d*max(pixels_per_meter.x,pixels_per_meter.y));
-    color=(sum/max(weights,float3(1e-20))-c.light)*c.albedo*resolved;
-    ambient=(ambient_sum/max(weights,float3(1e-20))-c.ambient)*c.albedo*resolved;
+    let resolved=smoothstep(float3(0.),float3(1.),min(d*max_ppm,float3(1.)));
+    color=select(resolved>float3(0.),(sum/max(weights,float3(1e-20))-c.light)*c.albedo*resolved,float3(0.));
+    ambient=select(resolved>float3(0.),(ambient_sum/max(weights,float3(1e-20))-c.ambient)*c.albedo*resolved,float3(0.));
 }
 
 // Numerical callers can still evaluate the same complete integral in one call.

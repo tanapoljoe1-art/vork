@@ -17,17 +17,16 @@ pub struct PathSegment {
     pub arc_length: f64,
 }
 
-/// `BASE_DASH_STROKE_WIDTH` (:160).
+/// Reference stroke width against which dash patterns are scaled.
 pub const BASE_DASH_STROKE_WIDTH: f64 = 2.0;
 
-/// `scaleDashPattern` (:166-169).
+/// Scale a dash pattern proportionally to `stroke_width / BASE_DASH_STROKE_WIDTH`.
 pub fn scale_dash_pattern(dash_pattern: &[f64], stroke_width: f64) -> Vec<f64> {
     let scale = stroke_width / BASE_DASH_STROKE_WIDTH;
     dash_pattern.iter().map(|v| v * scale).collect()
 }
 
-/// Odd-length patterns are doubled (SVG semantics; tessellator :235 and
-/// lineToPath :1044).
+/// Odd-length dash patterns are doubled (SVG semantics).
 pub fn normalize_dash_pattern(scaled: Vec<f64>) -> Vec<f64> {
     if scaled.len() % 2 == 0 {
         scaled
@@ -38,7 +37,7 @@ pub fn normalize_dash_pattern(scaled: Vec<f64>) -> Vec<f64> {
     }
 }
 
-/// `quadraticBezierAt` (:326-337).
+/// Evaluate a quadratic Bezier at parameter `t`.
 pub fn quadratic_at(p0: Pt, cp: Pt, p1: Pt, t: f64) -> Pt {
     let mt = 1.0 - t;
     [
@@ -569,12 +568,8 @@ pub fn build_elbowed_path_segments(all_points: &[Pt], corner_radius: f64) -> Vec
 }
 
 // ---------------------------------------------------------------------------
-// M4b — text-gap carving primitives (De Casteljau splits + arc-length
-// sub-path extraction). Ports of `utils/lineToPath.ts`:
-// `splitCubicBezier` (:744-775), `splitQuadraticBezier` (:782-799),
-// `subdivideCubic` (:808-837), `subdivideQuadratic` (:842-864),
-// `extractSubSegment` (:872-941), `extractPathSegmentsByArcLength`
-// (:953-975).
+// Text-gap carving primitives (De Casteljau splits + arc-length sub-path
+// extraction).
 // ---------------------------------------------------------------------------
 
 /// A cubic Bezier as (p0, cp1, cp2, p1).
@@ -586,8 +581,8 @@ fn lerp_pt(a: Pt, b: Pt, t: f64) -> Pt {
     [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]
 }
 
-/// `splitCubicBezier` (:744-775): De Casteljau split at `t`;
-/// first covers [0, t], second covers [t, 1].
+/// Split a cubic Bezier at `t` via De Casteljau subdivision;
+/// first covers `[0, t]`, second covers `[t, 1]`.
 pub fn split_cubic(p0: Pt, cp1: Pt, cp2: Pt, p1: Pt, t: f64) -> (Cubic, Cubic) {
     let q0 = lerp_pt(p0, cp1, t);
     let q1 = lerp_pt(cp1, cp2, t);

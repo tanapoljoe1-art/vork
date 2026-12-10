@@ -25,14 +25,12 @@ const PATH_COLUMNS: &[&str] = &[
     "RadianceB",
     "PreviousPdf",
     "LightGroups",
-    "TotalDiffuseDepth",
-    "GlossyTransmissionDepth",
+    "BounceDepths",
     "FilmFlags",
     "TransparentCount",
     "OpticalCount",
     "Interface",
     "CameraIor",
-    "Crossing",
     "CameraBoundarySlots",
     "BoundarySlots",
     "CommitSlots",
@@ -45,8 +43,10 @@ const PATH_COLUMNS: &[&str] = &[
     "ClosestSlots",
     "UnsortedSlots",
     "SurfaceSlots",
-    "WalkExitSlots",
+    "AuthoredSlots",
+    "AuthoredIndex",
     "ConnectionMask",
+    "ConnectionGroups",
     "WalkExitOrBlendLimit",
     "MissSlots",
     "LampLikelihood",
@@ -152,7 +152,24 @@ enum RoundField {
 
 const ROUND_PRIMARY: &[&str] = &["CLOSEST", "SURFACE", "MISS", "FINISH"];
 const ROUND_MEDIUM: &[&str] = &["MEDIUM_RESOLVE", "MEDIUM_SOURCE"];
-const ROUND_COMPUTE: &[&str] = &["COMPUTE_SURFACE", "COMPUTE_WALK_EXIT"];
+const ROUND_COMPUTE: &[&str] = &[
+    "COMPUTE_SURFACE",
+    "COMPUTE_WALK_EXIT",
+    "COMPUTE_AUTHORED",
+    "COMPUTE_WALK_EXIT_AUTHORED",
+    "COMPUTE_SHADOW_SHADE",
+    "COMPUTE_CAMERA_BOUNDARY",
+    "COMPUTE_SAMPLED_SOURCE",
+    // Shared by stage 27 (opaque_endpoints, solids == 0) and stage 28
+    // (BOUNDARY_CONTACT_STAGE, solids > 1), which both use QUEUE_OPAQUE_ENDPOINT.
+    "COMPUTE_OPAQUE_ENDPOINT",
+    "COMPUTE_REGION_PREFIX",
+    "COMPUTE_BOUNDARY",
+    "COMPUTE_COMMIT",
+    "COMPUTE_ATTENUATE",
+    "COMPUTE_MISS",
+    "COMPUTE_FINISH",
+];
 
 const ROUND_HEADER: &[RoundField] = &[
     RoundField::Dispatch(ROUND_PRIMARY),
@@ -161,7 +178,7 @@ const ROUND_HEADER: &[RoundField] = &[
     RoundField::Dispatch(&[
         "SHADOW_SHADE", "BOUNDARY", "COMMIT", "CAMERA_BOUNDARY", "ATTENUATE",
         "WALK", "WALK_EXIT", "SAMPLED_SOURCE", "LIT_RECEIVER", "OPAQUE_ENDPOINT",
-        "FIBRE", "FIRST_OUTPUT",
+        "FIBRE", "FIRST_OUTPUT", "AUTHORED_SURFACE", "WALK_EXIT_AUTHORED",
     ]),
     RoundField::Dispatch(ROUND_MEDIUM),
     RoundField::Dispatch(ROUND_COMPUTE),
@@ -240,22 +257,26 @@ const STAGE_MARKERS: &[(&str, u32)] = &[
     ("RECORD_LIT", 8),
     ("CAMERA_BOUNDARY", 13),
     ("WALK_EXIT", 19),
+    ("WALK_EXIT_PHOTON_GATHER", 21),
     ("RESUME_LIT", 30),
     ("ADMIT_CATCHER", 31),
     ("WALK_EXIT_SOURCES", 40),
     ("WALK_EXIT_OPTICS", 45),
+    ("WALK_EXIT_AUTHORED", 59),
+    ("REFILL_CAMERA", 61),
+    ("RESET_ROUND", 62),
 ];
 
 const DISPATCH_DIMENSIONS: &[&str] = &["X", "Y", "Z"];
 const DISPATCH_WORDS: u32 = DISPATCH_DIMENSIONS.len() as u32;
-const REGION_TABLES: &[&str] = &["COUNTS", "SCATTER"];
+const REGION_TABLES: &[&str] = &["COUNTS", "SCATTER", "AUTHORED"];
 const RESULT_WORDS: u32 = 3;
 const FIXED_HEADER_WORDS: u32 = 48;
 const CATCHER_DISPATCH: u32 = FIXED_HEADER_WORDS - DISPATCH_WORDS;
 const GAUSSIAN_SOURCE_PLANES: u32 = 2;
 const GUIDE_ALBEDO_PLANES: u32 = 4;
 const GUIDE_NORMAL_PLANES: u32 = 3;
-const BUILTIN_SURFACE_WIDTH: u32 = 512;
+const BUILTIN_SURFACE_WIDTH: u32 = 128;
 const _: () = assert!(BUILTIN_SURFACE_WIDTH.is_power_of_two());
 const FLAT_LAMP_CAPACITY: u32 = 16;
 
@@ -369,6 +390,9 @@ fn constants(mut emit: impl FnMut(&str, u32)) {
         ("DISPATCH_WORDS", DISPATCH_WORDS),
         ("FIXED_HEADER_WORDS", FIXED_HEADER_WORDS),
         ("CATCHER_DISPATCH", CATCHER_DISPATCH),
+        ("STREAM_CURSOR", 0),
+        ("STREAM_LIMIT", 1),
+        ("STREAM_REFILL_DISPATCH", 4),
         ("BUILTIN_SURFACE_WIDTH", BUILTIN_SURFACE_WIDTH),
         ("FLAT_LAMP_CAPACITY", FLAT_LAMP_CAPACITY),
         ("FLAT_LAMP_SEARCH_STEP", FLAT_LAMP_CAPACITY / 2),
@@ -400,6 +424,7 @@ fn constants(mut emit: impl FnMut(&str, u32)) {
         ("FIELD_SOURCE_WORDS", width(FIELD_SOURCE)),
         ("FIBRE_WORDS", width(FIBRE)),
         ("PANE_WORDS", 18),
+        ("THIN_SHEET_WORDS", 96),
         ("FLIGHT_PLANES", plane_count(FLIGHT_PLANES, "HitPointZ")),
         (
             "MEDIUM_FLIGHT_PLANES",
@@ -500,7 +525,7 @@ pub fn slang() -> String {
                 }
                 name.push(ch.to_ascii_uppercase());
             }
-            if offset == 0 && record != "CONNECTION" {
+            if offset == 0 && record != "CONNECTION" && record != "BLOCKER" {
                 writeln!(source, "#define {name}(base) base").unwrap();
             } else {
                 writeln!(source, "#define {name} {offset}u").unwrap();
@@ -571,7 +596,22 @@ const UNIFORM: &[(&str, &str, &str)] = &[
         "uint4",
         "Total connection terms, round RNG offset, optional camera end, first round header.",
     ),
+    (
+        "light_groups",
+        "uint4",
+        "Active light group count, film_pixels base plane, material_words table base, crypto sample base.",
+    ),
+    (
+        "path_passes",
+        "uint4",
+        "Path pass flags, lighting_base, variance_base|(denoise_guides_base<<16), extra_guides_base|(catcher_stride<<16).",
+    ),
     ("authored_flight", "uint4", ""),
+    (
+        "vm_materials",
+        "uint4",
+        "Material bytecode VM header table base in material_words.",
+    ),
 ];
 
 pub fn uniform_rust() -> String {
@@ -606,18 +646,11 @@ pub fn uniform_slang() -> String {
             "metal_dispatch" => {
                 source.push_str("#if defined(VORK_METAL) && defined(VORK_QUEUED_PATH)\n")
             }
-            "authored_flight" => source.push_str(
-                "#if defined(VORK_STAGED_PROPAGATION) || defined(VORK_PHOTON_CAUSTICS)\n",
-            ),
             _ => {}
         }
         writeln!(source, "    {ty} {name};").unwrap();
         match name {
             "metal_dispatch" => source.push_str("#endif\n"),
-            "authored_flight" => source.push_str(concat!(
-                "#ifdef VORK_PHOTON_CAUSTICS\n    float4 photon_aperture;\n#endif\n",
-                "#else\n    property uint4 authored_flight {get {return uint4(0u);}}\n#endif\n",
-            )),
             _ => {}
         }
     }
@@ -639,7 +672,13 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("OPEN_LIGHTING", 17, true),
     ("LIT_TERMS", 18, true),
     ("PANE_RECORDS", 19, false),
+    ("WALK_RECORDS", 20, false),
+    ("SAMPLED_SOURCES", 21, false),
+    ("LAMP_REPLAY", 22, false),
+    ("THIN_SHEET_RECORDS", 23, false),
     ("PHOTON_PASS", 24, false),
+    ("PHOTON_CAUSTICS", 25, false),
+    ("SHADOW_SKIP_SOLIDS", 26, false),
     ("CAMERA_EXTERIOR", 31, false),
     ("OUTPUT_DEPTH", 0, false),
     ("OUTPUT_IDS", 1, false),
@@ -649,12 +688,17 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("CATCHER_PASS", 5, false),
     ("CATCHER_FILM", 6, false),
     ("PROCEDURAL_HITS", 7, false),
+    ("OUTPUT_MOTION", 8, false),
+    ("OUTPUT_INLINE_CONTROLS", 9, false),
     ("CAMERA_ENVIRONMENT_SLOT", 13, true),
     ("ADAPTIVE", 0, false),
     ("RANDOM_WALK", 1, false),
     ("REFLECTING_LIT", 2, false),
     ("LIT_PHASE", 3, false),
     ("BUILTIN_GRID", 4, false),
+    ("STREAM_REFILL", 5, false),
+    ("DIRECT_ACCUMULATE", 6, false),
+    ("DIRECT_GUIDES", 7, false),
     ("CAMERA_CONTAINMENT", 0, false),
     ("HAS_MEDIA", 1, false),
     ("LOCAL_WALK_QUERY", 2, false),
@@ -662,6 +706,10 @@ const UNIFORM_FLAGS: &[(&str, u32, bool)] = &[
     ("VOLUME_SOURCES", 3, false),
     ("REFLECTIVE_CAUSTICS", 0, false),
     ("REFRACTIVE_CAUSTICS", 1, false),
+    ("PASS_LIGHTING", 0, false),
+    ("PASS_VARIANCE", 1, false),
+    ("PASS_DENOISE_GUIDES", 2, false),
+    ("PASS_EXTRA_GUIDES", 3, false),
 ];
 
 fn uniform_flags(mut emit: impl FnMut(&str, u32)) {
@@ -683,15 +731,14 @@ fn uniform_masks(mut emit: impl FnMut(&str, u32)) {
             .unwrap()
             .1
     };
-    let controls = mask("OUTPUT_DEPTH") | mask("OUTPUT_IDS") | mask("OUTPUT_NORMALS");
+    let controls = mask("OUTPUT_DEPTH")
+        | mask("OUTPUT_IDS")
+        | mask("OUTPUT_NORMALS")
+        | mask("OUTPUT_MOTION");
     emit("OUTPUT_CONTROLS", controls);
     emit(
         "OUTPUT_CONTROLS_AND_HOLDOUT",
         controls | mask("OUTPUT_HOLDOUT"),
-    );
-    emit(
-        "REFLECTING_LIT_PHASES",
-        mask("REFLECTING_LIT") | mask("LIT_PHASE"),
     );
     emit("BATCH_AOV_ADDRESS", !mask("BATCH_AOV_OFFSET"));
 }

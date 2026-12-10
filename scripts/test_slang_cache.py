@@ -133,6 +133,30 @@ for _ in range(20):
             compiler.write_bytes(b'different compiler')
             self.assertNotEqual(before, cache.toolchain(compiler))
 
+    def test_wrapped_and_plain_installations_share_compiler_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plain, wrapped = root / 'plain', root / 'wrapped'
+            for install in (plain, wrapped):
+                (install / 'bin').mkdir(parents=True)
+                (install / 'lib').mkdir()
+                (install / 'bin/gfx.slang').write_bytes(b'module gfx;')
+                (install / 'lib/libslang.so').write_bytes(b'slang-lib')
+            (plain / 'bin/slangc').write_bytes(b'native-slangc')
+            (plain / 'bin/slangd').write_bytes(b'language-server')
+            (wrapped / 'bin/slangc').write_bytes(b'#!/usr/bin/python3\nwrapper\n')
+            (wrapped / 'bin/slangc.real').write_bytes(b'native-slangc')
+            os.link(wrapped / 'bin/slangc.real', wrapped / 'bin/slang-codegen')
+
+            plain_id = cache.toolchain(cache.identity_compiler(plain / 'bin/slangc'))
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('VORK_BUILD_REAL_SLANGC', None)
+                wrapped_no_env_id = cache.toolchain(cache.identity_compiler(wrapped / 'bin/slangc'))
+            with patch.dict(os.environ, {'VORK_BUILD_REAL_SLANGC': str(wrapped / 'bin/slangc.real')}):
+                wrapped_env_id = cache.toolchain(cache.identity_compiler(wrapped / 'bin/slangc'))
+            self.assertEqual(plain_id, wrapped_no_env_id)
+            self.assertEqual(plain_id, wrapped_env_id)
+
     def test_native_library_key_ignores_rustc_only_libraries(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -149,7 +173,7 @@ for _ in range(20):
     @unittest.skipUnless(os.environ.get('VORK_SLANGC'), 'requires pinned Slang')
     def test_real_capture_shadowing_relocation_flags_and_corruption(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary); store = root / 'store'; compiler = Path(os.environ['VORK_SLANGC'])
+            root = Path(temporary).resolve(); store = root / 'store'; compiler = Path(os.environ['VORK_SLANGC'])
             roots = [root / name for name in ('one', 'two spaces')]
             for work in roots:
                 work.mkdir(); (work / 'include').mkdir(); (work / 'src').mkdir()

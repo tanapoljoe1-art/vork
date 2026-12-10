@@ -3,7 +3,11 @@ mod output;
 mod paint_reads;
 pub use paint_reads::{PaintInput, PaintRead, PaintReads, PaintRole};
 pub use image_plan::{CompositeReads, sampled_compositor_images, trace_compositor};
-pub use output::{ColorConversion, OutputDestination, OutputDisplay, WorkingColorSpace};
+pub use output::{
+    ColorConversion, LUMINANCE_REC709, OutputDestination, OutputDisplay, SRGB_DECODE_CURVE,
+    SRGB_ENCODE_CUTOFF, WorkingColorSpace, linear_to_srgb, linear_to_srgb_f64, luminance_rec709,
+    luminance_rec709_f64, srgb_to_linear, srgb_to_linear_f64,
+};
 pub use vork_time::Time;
 pub mod animation;
 mod buffer_words;
@@ -19,6 +23,9 @@ pub use resources::ResourceRead;
 mod image_plan;
 pub mod light;
 pub mod material;
+mod sim_callback;
+mod sim_receipt;
+pub use sim_receipt::{ReceiptContract, ReceiptDiagnostic, SimReceipt};
 pub mod node;
 mod node_index;
 use node_index::NodeIndex;
@@ -95,11 +102,20 @@ pub struct Scene {
     paint_reads: std::sync::OnceLock<PaintReads>,
     #[serde(skip)]
     take_destinations: std::sync::OnceLock<std::collections::BTreeSet<String>>,
+    #[serde(skip)]
+    simulation_state_set: std::sync::OnceLock<std::collections::HashSet<String>>,
+    #[serde(skip)]
+    written_buffers: std::sync::OnceLock<std::collections::HashSet<String>>,
+    /// Solver admission result from document load; cleared on any mutation via `fields_mut`.
+    #[serde(skip)]
+    admitted_solvers: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Clone for Scene {
     fn clone(&self) -> Self {
-        self.clone_with(self.nodes.clone(), self.animation.clone())
+        let mut copy = self.clone_with(self.nodes.clone(), self.animation.clone());
+        copy.admitted_solvers = self.admitted_solvers.clone();
+        copy
     }
 }
 
@@ -152,6 +168,24 @@ impl Scene {
         })
     }
 
+    /// Every authored `lightgroup` name across light nodes and materials (excluding reserved `"ungrouped"`).
+    pub fn light_groups(&self) -> std::collections::BTreeSet<String> {
+        let mut groups = std::collections::BTreeSet::new();
+        let mut pending = self.nodes.iter().collect::<Vec<_>>();
+        while let Some(node) = pending.pop() {
+            pending.extend(&node.children);
+            if let NodeKind::Light { lightgroup: Some(group), .. } = &node.kind {
+                groups.insert(group.clone());
+            }
+        }
+        for material in self.materials.values() {
+            if let Some(group) = &material.lightgroup {
+                groups.insert(group.clone());
+            }
+        }
+        groups
+    }
+
     /// Recorded buffers are inputs shared by all solver scopes. Cache the
     /// ownership lookup for the many geometry and material consumers at install.
     pub fn take_destinations(&self) -> &std::collections::BTreeSet<String> {
@@ -170,7 +204,19 @@ impl Scene {
     /// or a compute material binding it writable. [`document_writes`] applies
     /// the same rule to a document that has not loaded.
     pub fn writes_buffer(&self, buffer: &str) -> bool {
-        self.take_destinations().contains(buffer) || self.compute_writes_buffer(buffer, |_| true)
+        self.written_buffers.get_or_init(|| {
+            let mut written: std::collections::HashSet<String> = self.take_destinations().iter().cloned().collect();
+            for (_, material, program) in self.compute_materials() {
+                for (alias, bound) in material.buffer_inputs() {
+                    if (program.sim_callback.is_some() || !self.solver_ownership.reads(&material.program, bound))
+                        && program.binding_writes(alias, self.is_simulation_state(bound))
+                    {
+                        written.insert(bound.clone());
+                    }
+                }
+            }
+            written
+        }).contains(buffer)
     }
 
     /// Whether a compute material selected by the consumer writes this buffer.
@@ -181,19 +227,19 @@ impl Scene {
                 bound == buffer && program.binding_writes(alias, self.is_simulation_state(buffer))))
     }
 
-    /// Rigid solver columns that hold no state between ticks: the recorded
-    /// solver initializes them before first use on every attempt, so they are
-    /// left out of checkpoints. A column some other consumer observes (a
-    /// material outside the rigid units, a geometry or instance column, a take)
-    /// is kept. Install's checkpoint columns and ask's admission both use this.
-    pub fn rigid_attempt_scratch(&self) -> Result<std::collections::BTreeSet<String>> {
+    /// Solver columns that hold no state between ticks: the recorded solver
+    /// initializes them before first use on every attempt, so they are left out
+    /// of checkpoints. A column some other consumer observes (a material outside
+    /// the solver's units, a geometry or instance column, a take) is kept.
+    /// Install's checkpoint columns and ask's admission both use this.
+    pub fn attempt_scratch(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut scratch = BTreeMap::new();
         for (occurrence, material, program) in self.compute_materials() {
-            let Some(owner) = self.solver_ownership.rigid_materials.get(occurrence) else { continue; };
+            let Some(owner) = self.solver_ownership.solver_materials.get(occurrence) else { continue; };
             let Some(unit) = program.bundled_compute.as_deref() else { continue; };
-            for &alias in crate::libraries::rigid_attempt_scratch(unit) {
+            for &alias in crate::libraries::attempt_scratch(unit) {
                 let Some(Input::Buffer(binding)) = material.inputs.get(alias) else {
-                    bail!("rigid program {unit}: attempt scratch {alias} requires a buffer binding");
+                    bail!("compute program {unit}: attempt scratch {alias} requires a buffer binding");
                 };
                 scratch.insert(binding.buffer.clone(), owner);
             }
@@ -203,7 +249,7 @@ impl Scene {
         }
         for name in self.take_destinations() { scratch.remove(name); }
         for (occurrence, material) in &self.materials {
-            let owner = self.solver_ownership.rigid_materials.get(occurrence);
+            let owner = self.solver_ownership.solver_materials.get(occurrence);
             for input in material.inputs.values() {
                 let name = match input {
                     Input::Buffer(binding) => &binding.buffer,
@@ -306,6 +352,9 @@ impl Scene {
             },
             paint_reads: Default::default(),
             take_destinations: Default::default(),
+            simulation_state_set: Default::default(),
+            written_buffers: Default::default(),
+            admitted_solvers: None,
             omitted_delivery: self.omitted_delivery,
             export_snapshot: self.export_snapshot.clone(),
         }
@@ -320,7 +369,9 @@ impl Scene {
     }
 
     pub fn is_simulation_state(&self, buffer: &str) -> bool {
-        self.simulation.as_ref().is_some_and(|sim| sim.state.iter().any(|name| name == buffer))
+        self.simulation_state_set.get_or_init(|| {
+            self.simulation.iter().flat_map(|sim| sim.state.iter().cloned()).collect()
+        }).contains(buffer)
     }
 
     /// Frame bindings to simulation-owned buffers expose only reads, and so
@@ -364,8 +415,34 @@ impl Scene {
     pub fn fields_mut(&mut self) -> &mut SceneFields {
         self.paint_reads.take();
         self.take_destinations.take();
+        self.simulation_state_set.take();
+        self.written_buffers.take();
+        self.admitted_solvers = None;
         &mut self.fields
     }
+
+    /// Mutable access to render settings without invalidating solver admission.
+    #[doc(hidden)]
+    pub fn render_mut(&mut self) -> &mut Render {
+        &mut self.fields.render
+    }
+
+    #[doc(hidden)]
+    pub fn set_admitted_solvers(&mut self, admitted: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.admitted_solvers = Some(admitted);
+    }
+
+    #[doc(hidden)]
+    pub fn admitted_solvers(&self) -> Option<&std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        self.admitted_solvers.as_ref()
+    }
+}
+
+/// Per-substep collider column work budget declared by a simulation solver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColliderColumnBudget {
+    pub candidates: u32,
+    pub per_tick_limit: u32,
 }
 
 /// The buffers and passes of the scene's recorded solvers. Outside its record
@@ -378,30 +455,16 @@ impl Scene {
 pub struct SolverOwnership {
     pub buffers: std::collections::BTreeSet<String>,
     pub programs: std::collections::BTreeSet<String>,
-    /// Material occurrence to rigid solver name, from admitted expansions.
-    pub rigid_materials: BTreeMap<String, String>,
-    /// Smoke tick-control buffer to the admitted candidate visits per column.
-    pub smoke_column_candidates: BTreeMap<String, u32>,
+    /// Material occurrence to owning solver name, from admitted expansions.
+    pub solver_materials: BTreeMap<String, String>,
+    /// Tick-control buffer to admitted per-substep collider column work budget.
+    pub collider_column_budgets: BTreeMap<String, ColliderColumnBudget>,
 }
 
 impl SolverOwnership {
     /// Whether the binding is outside the solver that supplies the buffer.
     fn reads(&self, program_name: &str, buffer: &str) -> bool {
         self.buffers.contains(buffer) && !self.programs.contains(program_name)
-    }
-}
-
-impl SimCallback {
-    fn writes_binding(self, alias: &str) -> bool {
-        let Some(slot) = alias.strip_prefix("__vork_sim_") else {
-            return false;
-        };
-        slot == "status" || match self {
-            Self::SmokeSource => slot == "rates",
-            Self::SmokeModifier => matches!(slot, "density" | "temperature" | "out_fuel"),
-            Self::SmokeForce => matches!(slot, "v2" | "high2"),
-            Self::RigidForce => slot == "acceleration",
-        }
     }
 }
 
@@ -1516,9 +1579,11 @@ mod standard_defaults_tests {
 }
 
 pub use constants::{
-    ENVIRONMENT_COLOR, LIGHT_TEMPERATURE_MAX, LIGHT_TEMPERATURE_MIN, OUTPUT_CHANNELS,
-    RENDER_SAMPLES, MOTION_BLUR_SHUTTER,
+    ENVIRONMENT_COLOR, LIGHTGROUP_UNGROUPED, LIGHT_TEMPERATURE_MAX, LIGHT_TEMPERATURE_MIN,
+    OUTPUT_CHANNELS, PATH_PASS_CHANNELS, RENDER_SAMPLES, MOTION_BLUR_SHUTTER, is_reserved_aov_name,
+    is_valid_lightgroup_name,
 };
+pub use validate::format_known_lightgroups;
 
 #[cfg(test)]
 mod light_link_tests {
@@ -1539,6 +1604,102 @@ mod light_link_tests {
             error.contains("light_link_tags entry") && error.contains("valid names"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn lightgroup_validation_and_compositor_channel_migration() {
+        // Valid lightgroup on light, environment, emitting material, and compositor channel bindings.
+        let good = json!({
+            "version": 2,
+            "render": {"aovs": [{"name": "ink", "type": "value"}]},
+            "composition": {"space": "3d", "compositor": ["relight"]},
+            "programs": {"comp": {"source": "import vork; struct Inputs { Image key; Image rest; Image mask; }; float4 composite(CompositeContext c, Inputs i) { return compositor_load(i.key, int2(0)) + compositor_load(i.rest, int2(0)) + compositor_load(i.mask, int2(0)); }"}},
+            "materials": {
+                "neon": {"program": "std/openpbr", "lightgroup": "sign", "inputs": {"emission_luminance": 5.0}},
+                "relight": {"program": "comp", "inputs": {
+                    "key": {"channel": "lightgroup:key"},
+                    "rest": {"channel": "lightgroup:ungrouped"},
+                    "mask": {"channel": "aov:ink", "resolve": "coverage"}
+                }}
+            },
+            "nodes": [
+                {"type": "camera"},
+                {"type": "light", "name": "k", "shape": "point", "lightgroup": "key"},
+                {"type": "light", "name": "w", "shape": "environment", "lightgroup": "sky"}
+            ]
+        });
+        let scene: Scene = crate::v2::from_test_value(good).unwrap();
+        scene.validate().unwrap();
+        let groups: Vec<_> = scene.light_groups().into_iter().collect();
+        assert_eq!(groups, vec!["key", "sign", "sky"]);
+
+        // Reserved "ungrouped" on authored source refuses.
+        let bad_ungrouped = json!({
+            "version": 2,
+            "nodes": [{"type": "camera"}, {"type": "light", "shape": "point", "lightgroup": "ungrouped"}]
+        });
+        let err = crate::v2::from_test_value::<Scene>(bad_ungrouped).unwrap().validate().unwrap_err().to_string();
+        assert!(err.contains("ungrouped") && err.contains("reserved"), "{err}");
+
+        // Invalid grammar refuses.
+        let bad_name = json!({
+            "version": 2,
+            "nodes": [{"type": "camera"}, {"type": "light", "shape": "point", "lightgroup": "1bad"}]
+        });
+        assert!(crate::v2::from_test_value::<Scene>(bad_name).unwrap().validate().is_err());
+
+        // Environment light with material that also sets lightgroup refuses.
+        let conflict = json!({
+            "version": 2,
+            "programs": {"sky": {"source": "import vork; struct Inputs {}; float3 environment(EnvironmentContext c, Inputs i) { return float3(1); }"}},
+            "materials": {"sky_mat": {"program": "sky", "lightgroup": "sky"}},
+            "nodes": [{"type": "camera"}, {"type": "light", "shape": "environment", "material": "sky_mat"}]
+        });
+        let err = crate::v2::from_test_value::<Scene>(conflict).unwrap().validate().unwrap_err().to_string();
+        assert!(err.contains("move lightgroup to the light node"), "{err}");
+
+        // Retired compositor {"aov": ...} binding refuses pointing to {"channel": "aov:..."}.
+        let old_comp = json!({
+            "version": 2,
+            "render": {"aovs": [{"name": "ink", "type": "value"}]},
+            "composition": {"space": "3d", "compositor": ["c"]},
+            "programs": {"p": {"source": "import vork; struct Inputs { Image ink; }; float4 composite(CompositeContext c, Inputs i) { return compositor_load(i.ink, int2(0)); }"}},
+            "materials": {"c": {"program": "p", "inputs": {"ink": {"aov": "ink"}}}},
+            "nodes": [{"type": "camera"}]
+        });
+        let err = crate::v2::from_test_value::<Scene>(old_comp).unwrap().validate().unwrap_err().to_string();
+        assert!(err.contains("retired") && err.contains("aov:ink"), "{err}");
+
+        // Unknown lightgroup in compositor channel refuses naming known groups.
+        let unknown_lg = json!({
+            "version": 2,
+            "composition": {"space": "3d", "compositor": ["c"]},
+            "programs": {"p": {"source": "import vork; struct Inputs { Image x; }; float4 composite(CompositeContext c, Inputs i) { return compositor_load(i.x, int2(0)); }"}},
+            "materials": {"c": {"program": "p", "inputs": {"x": {"channel": "lightgroup:missing"}}}},
+            "nodes": [{"type": "camera"}, {"type": "light", "shape": "point", "lightgroup": "key"}]
+        });
+        let err = crate::v2::from_test_value::<Scene>(unknown_lg).unwrap().validate().unwrap_err().to_string();
+        assert!(err.contains("unknown lightgroup") && err.contains("key") && err.contains("ungrouped"), "{err}");
+
+        // Reserved AOV names refuse.
+        for name in ["noisy_image", "lightgroup_key", "CryptoObject00", "crypto_object"] {
+            let bad_aov = json!({"version": 2, "render": {"aovs": [{"name": name, "type": "value"}]}, "nodes": [{"type": "camera"}]});
+            assert!(crate::v2::from_test_value::<Scene>(bad_aov).unwrap().validate().is_err(), "{name}");
+        }
+
+        // render.cryptomatte_levels accepts even integers 2..=16 (default 6) and refuses invalid values.
+        let default_scene: Scene = crate::v2::from_test_value(json!({"version": 2, "nodes": [{"type": "camera"}]})).unwrap();
+        assert_eq!(default_scene.render.cryptomatte_levels, constants::CRYPTOMATTE_LEVELS);
+        for valid in [2u32, 4, 6, 8, 12, 16] {
+            let s: Scene = crate::v2::from_test_value(json!({"version": 2, "render": {"cryptomatte_levels": valid}, "nodes": [{"type": "camera"}]})).unwrap();
+            s.validate().unwrap();
+            assert_eq!(s.render.cryptomatte_levels, valid);
+        }
+        for invalid in [0u32, 1, 3, 5, 7, 17, 18] {
+            let s: Scene = crate::v2::from_test_value(json!({"version": 2, "render": {"cryptomatte_levels": invalid}, "nodes": [{"type": "camera"}]})).unwrap();
+            let err = s.validate().unwrap_err().to_string();
+            assert!(err.contains("cryptomatte_levels"), "{invalid}: {err}");
+        }
     }
 }
 

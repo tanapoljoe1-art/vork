@@ -13,12 +13,12 @@ DIST = Path(__file__).resolve().parents[1] / 'dist'
 RELEASE_MANIFEST = 'vork-release.json'
 
 
-def archive_inputs():
-    return json.loads((DIST / 'archive-inputs.json').read_text(encoding='utf-8'))
+def archive_inputs(dist_dir=DIST):
+    return json.loads((Path(dist_dir) / 'archive-inputs.json').read_text(encoding='utf-8'))
 
 
-def example_payload():
-    return parse_example_payload((DIST / 'example-payload.txt').read_text(encoding='utf-8'))
+def example_payload(dist_dir=DIST):
+    return parse_example_payload((Path(dist_dir) / 'example-payload.txt').read_text(encoding='utf-8'))
 
 
 def export_targets(exports):
@@ -95,13 +95,13 @@ def stage_library_inputs(binary, source_root, stage):
     return [path.as_posix() for path in paths]
 
 
-def registry_runtime(tree, platform):
+def registry_runtime(tree, platform, *, dist_dir=DIST):
     """Select the same files for registry assembly and byte verification."""
     tree = tree.resolve()
-    inputs = archive_inputs()
+    inputs = archive_inputs(dist_dir)
     runtime_paths = {Path(entry['destination']) for entry in inputs if entry.get('registry_runtime')}
     archive_only = {Path(entry['destination']) for entry in inputs if not entry.get('registry_runtime')}
-    archive_only.update(Path(Path(name).parts[0]) for name in example_payload())
+    archive_only.update(Path(Path(name).parts[0]) for name in example_payload(dist_dir))
     # These paths are generated during packaging, along with any platform
     # signing metadata and pipeline seeds sealed into the shader directory.
     executables = native_executables(platform)
@@ -146,3 +146,39 @@ def registry_runtime(tree, platform):
     for name in redundant_library_names(runtime):
         del runtime[name]
     return runtime
+
+
+# Ship what vork runs plus every upstream notice. vork drives slangc only for
+# Metal, SPIR-V and WGSL, so Slang's LLVM (CPU/host targets only), language
+# server, interpreter, GFX, headers and docs stay out. Standard modules and the
+# GLSL module stay: authored programs may import them. The SPIR-V optimizer stays where Vulkan runs.
+# OIDN keeps every runtime library (all device backends and built-in models)
+# and drops its sample tools, headers, CMake files and manuals.
+NOTICES = ['LICENSE', 'LICENSES', 'third-party-notices']
+SLANG = {
+    'darwin-arm64': NOTICES + ['vork-build.json', 'bin/slangc', 'lib/libslang-compiler.0.*.dylib', 'lib/libslang-glsl-module-*.dylib', 'lib/slang-standard-module-*'],
+    'linux-x64': NOTICES + ['bin/slangc', 'lib/libslang-compiler.so.*', 'lib/libslang-glsl-module-*.so', 'lib/libslang-glslang-*.so', 'lib/slang-standard-module-*'],
+    'windows-x64': NOTICES + ['bin/slangc.exe', 'bin/slang-compiler.dll', 'bin/slang-glsl-module.dll', 'bin/slang-glslang.dll', 'bin/slang-standard-module-*'],
+}
+OIDN_NOTICES = ['vork-oidn.json', 'doc/LICENSE.txt', 'doc/third-party-programs*.txt']
+OIDN = {
+    'darwin-arm64': OIDN_NOTICES + ['lib/*.dylib'],
+    'linux-x64': OIDN_NOTICES + ['lib/*.so*'],
+    'windows-x64': OIDN_NOTICES + ['bin/*.dll'],
+}
+
+
+def copy_selected(source, destination, patterns):
+    for pattern in patterns:
+        matches = sorted(source.glob(pattern))
+        if not matches:
+            raise ValueError(f'{source} has no {pattern}')
+        for f in matches:
+            target = destination / f.relative_to(source)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if f.is_symlink():
+                target.symlink_to(f.readlink())
+            elif f.is_dir():
+                shutil.copytree(f, target, symlinks=True, ignore=shutil.ignore_patterns('._*'))
+            else:
+                shutil.copy2(f, target)

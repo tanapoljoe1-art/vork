@@ -1,8 +1,7 @@
-//! Line-level UAX #9 visual reordering of layout segments — the native twin of
-//! `utils/richtext/bidiLayout.ts` (`computeVisualLine` /
-//! `computeVisualDecorationRects`), used by the cosmic-text Degraded lane
-//! (`crate::degraded`), the only native lane that renders RTL scripts (the
-//! vector/MSDF lanes decline complex-script nodes — `crate::complex_script`).
+//! Line-level UAX #9 visual reordering of layout segments, used by the
+//! cosmic-text Degraded lane (`crate::degraded`), the only native lane that
+//! renders RTL scripts (the vector/MSDF lanes decline complex-script nodes —
+//! `crate::complex_script`).
 //!
 //! WHY: the shared layout core wraps in LOGICAL order and emits one segment
 //! per word group / space / style run (`crate::wrap`), and the draw walk
@@ -15,8 +14,8 @@
 //! The fix is display-only and enters at the line-assembly seam. UAX #9's W/N
 //! rules are PARAGRAPH-scoped (W2 turns a European number after Arabic into AN
 //! even across a line wrap), so the resolution is per paragraph
-//! ([`paragraph_bidi_if_rtl`], at the paragraph's base level —
-//! `crate::paragraph_direction`, as `bidiLayout.ts`; alignment is separate, so an
+//! ([`paragraph_bidi_if_rtl`], at the paragraph's base level via
+//! `crate::paragraph_direction`; alignment is separate, so an
 //! unaligned all-Arabic paragraph stays left) with L1/L2 applied per line (`visual_runs` over the line's
 //! byte range). [`visual_line`] maps a wrapped line's segments back to their
 //! paragraph ranges ([`match_line_segment_ranges`]), splits them into
@@ -25,13 +24,7 @@
 //! piece's `start_x` in visual run order. Wrapping, line breaking, alignment
 //! (`line_start_x` still comes from the logical `measure_line_width`),
 //! intrinsic sizing, and glyph emission are untouched — an LTR-only paragraph
-//! short-circuits to `None` and the draw walk is byte-identical.
-//!
-//! Known v1 divergence from the TS twin: bidi-js iterates UTF-16 code units
-//! and defaults astral surrogate halves to class L, so a pictographic emoji
-//! between two RTL words stays an LTR island there; `unicode-bidi` resolves
-//! real char classes (ON — the emoji reorders with the surrounding neutral
-//! run). Both are strictly better than the pre-fix behavior (no reordering).
+//! short-circuits to `None` and the draw walk is unchanged.
 
 use crate::decorations::{decoration_rect_for, trim_widths, DecorationRect};
 use crate::measure::TextMeasurer;
@@ -60,8 +53,8 @@ pub struct VisualLine {
 
 /// Paragraph-level UBA resolution for the line-assembly reorder, or `None`
 /// when it can never reorder anything: no RTL-relevant code points, or every
-/// resolved level is even (all-LTR). `rtl`: the paragraph's base direction. The TS twin is
-/// `bidiLayout.ts::computeParagraphBidiIfRtl`. Callers resolve the paragraph
+/// resolved level is even (all-LTR). `rtl`: the paragraph's base direction.
+/// Callers resolve the paragraph
 /// ONCE and feed each wrapped line its ranges — per-line resolution would
 /// mis-order digits/Latin at line starts (UAX #9's W/N rules are
 /// paragraph-scoped).
@@ -93,7 +86,7 @@ pub fn paragraph_bidi_if_rtl(text: &str, rtl: bool) -> Option<unicode_bidi::Bidi
 /// ever drops whitespace and U+200B (collapsed spaces and explicit break points), so a mismatch is
 /// healed by skipping those characters; anything else returns `None` and the caller
 /// draws the rest of the paragraph in logical order (defensive — should not
-/// happen). Mirror of `bidiLayout.ts::matchLineSegmentRanges`.
+/// happen).
 pub fn match_line_segment_ranges(
     para_text: &str,
     segments: &[LineSegment],
@@ -141,8 +134,7 @@ fn piece_style(seg: &LineSegment, range: &std::ops::Range<usize>, start: usize, 
 /// splits, or a failed consistency check (defensive — logical order is always
 /// safe).
 ///
-/// Segments are split at embedding-level boundaries
-/// (`bidiLayout.ts::splitTextByEmbeddingLevel` semantics — exact level, not
+/// Segments are split at embedding-level boundaries (exact level, not
 /// parity: level-2 digits and level-0 Latin both render LTR but sit on
 /// opposite sides of an RTL run), so every emitted piece stays contiguous
 /// under the UAX #9 L2 reversals; L1/L2 run per line via
@@ -328,8 +320,7 @@ fn piece_text(text: &str, rtl: bool) -> String {
         .collect()
 }
 
-/// Underline/strikethrough rects for a visually reordered line — the native
-/// twin of `bidiLayout.ts::computeVisualDecorationRects`. The shared helpers
+/// Underline/strikethrough rects for a visually reordered line. The shared helpers
 /// (`crate::decorations`) accumulate x in LOGICAL order, wrong for a reordered
 /// line; this builds the same rect model from the already-assigned visual
 /// positions instead: visually-adjacent decorated pieces merge into one rect

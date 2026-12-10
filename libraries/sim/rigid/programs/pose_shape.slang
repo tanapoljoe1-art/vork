@@ -1,5 +1,5 @@
-// Immutable shape rows use local metres relative to the centre of mass.
-// Assign a lane to each body so every world feature has exactly one writer.
+// Track pose stability for witness caching and refresh world-space inverse inertia.
+// Collision vertices and normals stay in shared local-space shape tables.
 struct Inputs { uint fixed_start = 0; };
 
 float3 rotateVector(float4 q, float3 v) {
@@ -24,18 +24,8 @@ void compute(ComputeContext ctx, Inputs inputs) {
     // Fixed rows are posed during initialization, before the first pair cache exists.
     pose_unchanged_store(body, fixed || unchanged ? 1 : 0);
     if (unchanged) return;
-    posed_position_store(body,centre);
-    posed_rotation_store(body,q);
-    uint start = vertex_start_load(body);
-    for (uint i = 0; i < vertex_count_load(body); ++i) {
-        uint row = start + i;
-        vertex_store(row, centre + rotateVector(q, local_vertex_load(row)));
-    }
-    start = face_start_load(body);
-    for (uint i = 0; i < face_count_load(body); ++i) {
-        uint row = start + i;
-        face_normal_store(row, rotateVector(q, local_normal_load(row)));
-    }
+    posed_position_store(body, centre);
+    posed_rotation_store(body, q);
     inverse_inertia_x_store(body, inverseColumn(body, q, float3(1,0,0)));
     inverse_inertia_y_store(body, inverseColumn(body, q, float3(0,1,0)));
     inverse_inertia_z_store(body, inverseColumn(body, q, float3(0,0,1)));

@@ -1,130 +1,198 @@
 sim/smoke advances smoke and fire on a sparse MAC grid with 8³-cell tiles. `vork help smoke` shows this page.
 vork sim smoke accepts {"scene": SCENE, "options": OPTIONS} as inline JSON, a file path, or - for stdin.
 SCENE is the scene object itself ({"version":2,...}), never a path: a path or - reads the whole argument.
-Large buffers are written to content-named binary sidecars in the working directory.
-Use --output FILE to write the JSON reply and its sidecar beside FILE.
+Relative resource paths resolve against the request FILE's folder, or the current working directory for stdin (-) and inline JSON.
+Without --output, large buffers are written to content-named binary sidecars in the working directory.
+Use --output FILE to write the {"scene":...,"result":...} reply with resource paths rebased once relative to FILE's directory and its sidecar beside FILE. To chain a saved reply, pass a request file in its folder, run from its folder, or chain stdout replies until the final --output.
+Save reply["scene"] as its own JSON file in the same directory to render (see vork help sim/rigid).
 It returns scene and result.added, the resource names grouped by kind.
-name prefixes each resource. domain.origin is the minimum corner in metres.
-domain.size is the full extent in metres; domain.resolution is three cell counts,
-at least two per axis with cubic cells. The default box is one metre at 32³.
-dt is seconds per tick (scene clock or 1/240); seed is a unitless u32 (scene seed or 1).
-source takes {rate: [density/s, kelvin/s, fuel/s]} or a list at the same inlet.
-Rates add. The default is [0.9,2880,1]. radius is the inlet Gaussian width in metres (0.1); its peak is one radius above the floor.
-cooling_rate (1.6/s) and burn_rate (4/s) control cooling and fuel consumption.
-The stock law ignites fuel above 300 K excess, with full burn strength at 600 K excess.
-Aim for about 0.5–2 fuel concentration (unitless) at the source.
-soot_yield (0.35) sets soot density added per unit of fuel burned by the stock law.
-turbulence (0.8 m/s²) scales lateral acceleration; buoyancy (0.003 m/s²/K) lifts hot gas.
-extinction (1.6/m per unit density) sets attenuation. The default medium uses blackbody
-colour for hot soot and burning gas, with unit intensity at 1500 K per unit emissivity.
-An explicit emission RGB triple selects the original cubic heat response in radiance per metre. Use std/path for the volume.
-For saturated orange and yellow flames, set composition.view.program to "std/standard"; AgX can turn bright blackbody reds pink.
-The generated volume node and medium are read-only. To change the look, bind your own
-medium material to the volume node's materials (vork help programs).
-To separate flame licks from their smoke:
-  Tie soot emission to soot absorption (Kirchhoff): both scale with density, so thick soot glows and thin wake stays dark.
-  Scale brightness by P(T)/P(1500 K), P(T) = 1/(exp(14388/(λ_µm·T))-1) at one wavelength near 0.58 µm, T = 293.15 + temperature.
-  Soot emission per metre = soot absorption × that ratio × your strength at 1500 K, coloured by std.color blackbody(T).
-  Use no ignition mask or temperature cutoff; cooling soot then fades smoothly into rolling smoke.
-  Add burning gas weighted by the stock flame channel. A custom modifier publishes zero flame, and its final fuel cannot
-  tell a fresh burn from an exhausted hot cell, so a mask built from fuel and temperature is only an artistic approximation.
-std/path cost grows with the medium's extinction bound, which grows with soot absorption over the whole box;
-soot thick enough to show licks also absorbs its own glow, so firelight on nearby surfaces dims.
-The recorded solver starts with ambient air. Use source to inject density, excess
-temperature and fuel. The generated carrier buffers follow the active tile layout.
-The volume carries density, temperature, fuel, flame and velocity. Velocity is
-cell-centred in domain axes, in metres per second. Fuel is unburned concentration.
-flame is normalized fuel burned per second. A custom modifier has zero measured flame.
-boundary is closed by default. Closed walls carry no normal flow. Soot and fuel change
-through sources and reaction. Open faces admit ambient air and discharge gas.
-For stock fire use boundary:"closed" and expansion:0.
-boundary:"open" opens all six faces, including the floor. To block inflow from below,
-use collider:["floor_slab"] with a closed box spanning the floor. Put its top between the floor
-plane and the first row of cell centres (less than half a cell above the floor), and its bottom
-at least one cell below. The slab must cross the plane to cover the floor faces.
-expansion (0) is fractional volume generated per unit stock fuel burned. Positive
-expansion requires boundary open. Temperature is excess kelvin above 293.15 K.
-The pressure solve sets open-face normal speed. Incoming ambient gas carries zero tangential momentum.
-A collider moving through a closed box leaves a trapped circulation, and a plume does not re-form; use open for smoke in a room.
-collider takes a list of scene node names for closed, consistently oriented triangle meshes.
-A lone stationary mesh collider is experimental in 0.9.0 and requires VORK_EXPERIMENTAL=1.
-For a lone mesh, stable admission requires a certified, changing translation. Dense meshes
-that exceed the following admission limits also require the switch.
-Moving meshes must fit 512 candidate triangles per projected cell column. Stationary mesh unions
-fit 64 slice edges and 128 interior sweep events per face. Use a simpler closed collision proxy
-if the check cannot certify a mesh or its motion. Substeps and retries share a per-frame allowance
-of 512 candidate visits per column for each nominal simulation tick that intersects the frame.
-Overlapping moving colliders can count the same part of a face twice, even when they move at the same velocity.
-Use a collision proxy with the internal overlap removed.
-Every render replays the simulation, and replays diverge across GPU models. Before rendering chunks
-on several machines, publish a take (vork help take) and render the chunks from it.
-Seeking replays fixed ticks from the nearest checkpoint on disk. Renders and asks save checkpoints
-along a long replay when they can: spaced to fit the disk budget, and skipped while two are still being
-written. A later look usually replays a short stretch, with no fixed bound. With a collider that is
-imported, rigged, unnamed, played from a take or placed by a program, checkpoints stay in memory
-for one process.
-vork ask reads any state buffer at a time (element order under SOLVER, Storage).
-Exhaustive setup warms smoke.
-Bind a scene program with {"program":"name"} in source, modifier or force.
-Each module imports sim and declares a public struct Inputs with public fields.
-Override fields on the scheduled material in result.added.materials. Omitted fields keep their Slang initializer or default to zero.
-  public SmokeRate source(Cell c, Inputs i) returns density, temperature and fuel per second.
-  public SmokeValues modifier(Cell c, SmokeRate rate, Inputs i) returns updated scalars.
-  public float3 force(Cell c, Inputs i) returns acceleration in m/s² at an interior face.
-Sources read post-advection cells. Their rates add in list order before the law runs once.
-In thin source cells, a temperature target is steadier than a constant heat rate.
-The temperature rate can be negative to cool hot cells. Density and fuel rates
-must be nonnegative. Invalid channels warn and the other channels still contribute.
-For example, with a source mask skin in 0..1, return this SmokeRate:
-  float heat = c.dt > 0. ? (900. - c.temperature) * min(60., 1. / c.dt) : 0.;
-  return {2. * skin, heat * skin, 2. * skin};
-The 900 K excess is a source target; stock combustion adds 1500 K per unit of fuel burned.
-Use max(heat, 0.) for a heat-only source that leaves cooling to the solver.
-An empty list supplies zero rate. A modifier replaces cooling and combustion.
-A force replaces buoyancy. The solver integrates its normal component over c.dt.
-A tick retries from its committed state if a face moves farther than one cell.
-Callbacks see the shorter interval and its physical time. The published flame is
-the integrated burn divided by the whole tick duration.
+
+Unified recipe — pass `domain: {center, size, voxel_size}` (metres) and `sources` (an ordered list):
+  {"name":"fire","dt":0.008333333333333333,
+   "domain":{"center":[0,1.0,0],"size":[1.28,2.0,1.28],"voxel_size":0.04},
+   "sources":[
+     {"shape":"sphere","center":[0,0.2,0],"radius":0.18,"field":"density","operation":"add","value":1.0},
+     {"shape":"sphere","center":[0,0.2,0],"radius":0.18,"field":"temperature","operation":"add","value":3000},
+     {"shape":"sphere","center":[0,0.2,0],"radius":0.18,"field":"fuel","operation":"add","value":1.5}],
+   "buoyancy":0.003,"cooling_rate":1.6,"burn_rate":4.0,
+   "shaping":{"turbulence":{"swirl_size":0.5,"amplitude":1.2,"threshold_field":"density","threshold":0.01}},
+   "look":{"extinction":1.6}}
+Omit the fuel source for smoke-only (defaults to non-emissive smoke); include a fuel source for fire (defaults to the blackbody fire medium).
+
+Options:
+  name: prefixes each generated resource.
+  domain: {center, size, voxel_size} in metres. Each axis of size must be an integral multiple of
+    voxel_size with at least two cells. Default: center [0,0.5,0], size [1,1,1], voxel_size 0.03125 (32³).
+  dt: seconds per tick as a number or fraction string such as "1/96" (defaults to the scene clock or 1/240).
+  seed: unitless u32 (defaults to the scene seed or 1).
+  sources: ordered list of sphere emitters and/or custom Slang callbacks (default []).
+    Sphere: {shape:"sphere", center, radius, region?, field, operation, value, blend_rate?}.
+      field: "density", "temperature" (excess K above 293.15 K), "fuel" (unitless), or "velocity" (m/s, sampled at faces).
+      operation: "add" (units/s), "maximum" (target), or "blend_to_target" (target + blend_rate in 1/s).
+      region: "volume" (default; weight falls from 1 to 0 by smoothstep inside radius) or "surface"
+        (thin shell one cell wide on each side of the sphere surface: weight saturate(1 - |distance|/voxel_size)).
+        On "surface", velocity maximum injects a directional jet weighted by min(1, dt·|U|/(2·voxel_size))
+        along value, supplying missing speed without damping transverse eddies; pair with density and
+        temperature maximum for rolling plumes.
+    Callback: {"program":"name"} declaring public SmokeRate source(Cell c, Inputs i).
+  shaping: {turbulence?, disturbance?, shredding?, sharpening?, vorticity?}.
+    turbulence: {swirl_size, amplitude, threshold_field, threshold} — large-scale 5-octave curl-noise acceleration (swirl_size in m, amplitude in m/s², threshold_field "density" or "temperature", threshold).
+    disturbance (1.0): small-scale (~3·voxel_size) boundary- and shear-gated curl breakup (Houdini GasDisturb); 0 disables.
+    shredding (1.0 with fuel/callbacks, 0.0 for smoke-only): temperature-gradient flame tearing, vertical buoyancy shredding and baroclinic roll (Houdini GasShred); 0 disables.
+    sharpening (0.25, in [0, 1]): overshoot-free isotropic 26-neighbor TVD anti-diffusion on density after advection (Houdini GasSharpen); 0 disables.
+    vorticity (3.4): vorticity confinement strength restoring small-scale roll; 0 disables.
+  buoyancy (0.003 m/s²/K): lifts hot gas; dense smoke sinks at 0.5 m/s² per unit density.
+  cooling_rate (1.6/s): retains exp(-cooling_rate·dt) of excess temperature each substep.
+  dissipation (0/s): exponential density decay with thin-tail evaporation; 0 conserves mass.
+  viscosity (0 m²/s): unconditionally stable kinematic velocity diffusion; 0 is inviscid.
+  burn_rate (4/s): ignites fuel above 300 K excess, with full burn strength at 600 K excess.
+    Aim for about 0.5–2 fuel concentration at the source.
+  soot_yield (0.35): soot density added per unit of fuel burned.
+  expansion (0): fractional volume generated per unit fuel burned. Positive expansion requires an open boundary.
+  look: {extinction?, emission?}.
+    extinction (1.6/m per unit density) sets attenuation.
+    When emission is omitted, simulations with fuel or callbacks use the blackbody fire medium (Kirchhoff
+    thermal soot radiation scaled by a 0.58 µm Planck ratio normalized at 1500 K, plus reaction-front emission
+    on the flame channel), and smoke-only simulations use [0,0,0]. An explicit emission RGB triple
+    selects the cubic heat response in radiance per metre. Use std/path for the volume.
+    For saturated orange and yellow flames, set composition.view.program to "std/standard"; AgX can turn bright blackbody reds pink.
+  boundary: "open", "closed", or {x_min, x_max, y_min, y_max, z_min, z_max} (each "open" or "closed").
+    Default: y_min "closed", other five faces "open". Closed walls carry no normal flow; open faces admit
+    ambient air and discharge gas. Opening y_min under stock fire without a floor collider is held back
+    behind VORK_EXPERIMENTAL=1; keep y_min closed or add a floor collider spanning y_min.
+  collider: list of scene node names for closed, consistently oriented triangle meshes.
+  modifier / force: {"program":"name"} custom Slang callbacks (composable with sources).
+
+Look customization:
+  The generated volume node and medium are read-only, except the volume node's render-look
+  fields (materials, light_link_tags, visibility flags, pass_index, is_holdout, is_shadow_catcher).
+  To change the shading, bind your own medium material to the volume node's materials (vork help programs).
+  To separate flame licks from their smoke:
+    Tie soot emission to soot absorption (Kirchhoff): both scale with density, so thick soot glows and thin wake stays dark.
+    Scale brightness by P(T)/P(1500 K), P(T) = 1/(exp(14388/(λ_µm·T))-1) at one wavelength near 0.58 µm, T = 293.15 + temperature.
+    Soot emission per metre = soot absorption × that ratio × your strength at 1500 K, coloured by std.color blackbody(T).
+    Use no ignition mask or temperature cutoff; cooling soot then fades smoothly into rolling smoke.
+    Add burning gas weighted by the stock flame channel. A custom modifier publishes zero flame, and its final fuel cannot
+    tell a fresh burn from an exhausted hot cell, so a mask built from fuel and temperature is only an artistic approximation.
+  std/path cost grows with the medium's extinction bound, which grows with soot absorption over the whole box;
+  soot thick enough to show licks also absorbs its own glow, so firelight on nearby surfaces dims.
+
+Colliders and playback:
+  The volume carries density, temperature, fuel, flame and velocity (cell-centred in domain axes, m/s).
+  Fuel is unburned concentration. flame is normalized fuel burned per second. A custom modifier has zero measured flame.
+  A collider moving through a closed box leaves a trapped circulation, and a plume does not re-form; use open faces for smoke in a room.
+  Collision meshes must fit 512 candidate triangles per projected cell column. Stationary mesh unions
+  fit 64 slice edges and 128 interior sweep events per face. Use a simpler closed collision proxy
+  if the check cannot certify a mesh or its motion. Substeps and retries share a per-frame allowance
+  of 512 candidate visits per column for each nominal simulation tick that intersects the frame.
+  Translation uses swept face area. For deformation, wall velocity uses four points across
+  the face at each of two times per substep. A deforming sliver between all samples can
+  contribute coverage but zero prescribed flux. Refine the grid to resolve the section,
+  or reduce dt to resolve its passage across a face.
+  Overlapping moving colliders can count the same part of a face twice, even when they move at the same velocity.
+  Use a collision proxy with the internal overlap removed.
+  Every render replays the simulation, and replays diverge across GPU models. Before rendering chunks
+  on several machines, publish a take (vork help take) and render the chunks from it.
+  Seeking replays fixed ticks from the nearest checkpoint on disk. Renders and asks save checkpoints
+  along a long replay when they can: spaced to fit the disk budget, and skipped while two are still being
+  written. A later look usually replays a short stretch, with no fixed bound. With a collider that is
+  imported, rigged, unnamed, played from a take or placed by a program, checkpoints stay in memory
+  for one process.
+  vork ask reads any state buffer at a time (element order under SOLVER, Storage).
+  Exhaustive setup warms smoke.
+
+Custom callbacks:
+  Bind a scene program with {"program":"name"} inside sources, modifier or force.
+  Each module imports sim and declares a public struct Inputs with public fields.
+  Override fields on the scheduled material in result.added.materials. Omitted fields keep their Slang initializer or default to zero.
+    public SmokeRate source(Cell c, Inputs i) returns density, temperature and fuel per second.
+    public SmokeValues modifier(Cell c, SmokeRate rate, Inputs i) returns updated scalars.
+    public float3 force(Cell c, Inputs i) returns acceleration in m/s² at an interior face.
+  Callback structs:
+    Cell { float3 position; float3 velocity; float time; float dt; float density; float temperature;
+           float fuel; float3 origin; float3 cell_size; uint3 dims; }
+    SmokeRate { float density; float temperature; float fuel; }
+    SmokeValues { float density; float temperature; float fuel; }
+  Sources read post-advection cells. Callback rates add in list order before the stock law runs once.
+  In thin source cells, a temperature target is steadier than a constant heat rate.
+  The temperature rate can be negative to cool hot cells. Density and fuel rates
+  must be nonnegative. Invalid channels warn and the other channels still contribute.
+  For example, with a source mask skin in 0..1, return this SmokeRate:
+    float heat = c.dt > 0. ? (900. - c.temperature) * min(60., 1. / c.dt) : 0.;
+    return {2. * skin, heat * skin, 2. * skin};
+  The 900 K excess is a source target; stock combustion adds 1500 K per unit of fuel burned.
+  Use max(heat, 0.) for a heat-only source that leaves cooling to the solver.
+  A modifier replaces cooling and combustion (any scalar sphere sources feed into its rate argument).
+  A force replaces stock buoyancy, curl turbulence and vorticity confinement (velocity sphere sources still apply before it).
+  A tick retries from its committed state if a face moves farther than its CFL limit.
+  Callbacks see the shorter interval and its physical time. The published flame is
+  the integrated burn divided by the whole tick duration.
 
 SOLVER (the current solver; this block changes with it)
-Tiles: with the stock source, each tick keeps only the tiles holding smoke, heat, fuel
-or motion, the inlet's tiles and a margin. A custom source, modifier or force keeps
+Tiles: with sphere sources only, each tick keeps only the tiles holding smoke, heat, fuel
+or motion, the source tiles and a margin. A custom source, modifier or force callback keeps
 every tile. Density, temperature, fuel and flame sit at cell centres; velocity is
 staggered (each cell owns its low face per axis). Walls and colliders block normal
-flow and let flow slide along them. There is no viscosity term.
+flow and let flow slide along them. Optional kinematic viscosity diffuses face velocities before forces.
 Each tick runs these passes in order (names in simulation.steps, prefixed by name):
-  support passes (stock source only): mark and lay out the active tiles.
-  advect: semi-Lagrangian. Trace each cell centre and face back over dt with a
-    midpoint (second-order) step, then read the old field there with a limited
-    linear remap (minmod slopes), so values never overshoot their neighbours.
-    All three scalars and the velocity move this way.
-  sources (stock law, or clear_rates, source_N, modifier with callbacks): the stock
-    inlet is a Gaussian of radius on the floor centre that wobbles slowly; it adds
-    rate·dt. The stock law decays temperature at cooling_rate (open boundaries also
-    decay density at 0.08/s and fuel at 0.2/s); above 300 K fuel burns at up to
-    burn_rate (full at 600 K), and each burned unit adds soot_yield density and
-    1500 K. Heat fades within 12% of the side walls and ceiling. A modifier
-    replaces this whole law.
-  forces: stock acceleration is up buoyancy·temperature, down 0.1 m/s² per unit
-    density, and a fixed sinusoidal lateral swirl (period about 2π·radius, drifting
-    with time), scaled by turbulence and by how much smoke is in the cell. It is
-    not noise. A force callback replaces all of it.
-  divergence (less expansion·flame), then pressure/pressure_black pairs:
-    The solver runs a fixed 24 red-black SOR pairs (relaxation 1.5) per tick,
-    starting from zero pressure. Fast flow can remain slightly compressible.
-    project: subtract the pressure gradient from the face velocities.
+  support passes (sparse mode only): mark and lay out the active tiles.
+  advect + advect_correct: two-pass limited semi-Lagrangian MC-MacCormack advection (Selle et al. 2008).
+    advect traces each cell centre and MAC face back over dt with a midpoint (second-order)
+    step and limited linear remap, while transporting dual staggered rest-coordinate
+    displacements (rest0, rest1) for sub-voxel render detail. advect_correct applies the
+    reverse-trace error correction and reverts to the forward remap wherever a corrected
+    component would leave its 2×2×2 donor extrema, preserving sharp filaments and vortices
+    with near-zero mass drift.
+  sources (or clear_rates, [sphere_rates], source_N, modifier with callbacks): applies
+    isotropic 26-neighbor TVD density sharpening (shaping.sharpening) and density dissipation, cools
+    temperature at cooling_rate, applies callback rates and sphere sources, and when
+    fuel or callbacks are active burns fuel above 300 K (full at 600 K), adding
+    soot_yield density, 1500 K per unit burned, and optional expansion dilution.
+    A modifier callback replaces this whole law.
+  plume_curl + forces (stock forces): computes density- and temperature-gated cell-centred
+    vorticity (including moving-collider cut-face velocities and wake halos) in scratch columns,
+    applies optional Padé-stable kinematic viscosity, velocity sphere sources, Boussinesq buoyancy
+    (buoyancy·temperature - 0.5·density), 5-octave Froude-scaled 3D divergence-free curl-noise
+    turbulence (shaping.turbulence), boundary- and shear-gated small-scale disturbance
+    (shaping.disturbance), temperature-gradient baroclinic shredding (shaping.shredding),
+    viscous tangential drag beside moving colliders, and vorticity confinement
+    (shaping.vorticity, default 3.4).
+    A force callback replaces stock forces (after any velocity sphere sources).
+  divergence (less expansion·flame), then pressure projection:
+    Uniform open-air collider-free domains with resolution divisible by 8 and > 8 tiles
+    run a 2-level sparse multigrid solve (restrict, 24 coarse red-black SOR pairs,
+    prolong, 8 fine tiled red-black SOR pairs); other domains run 24 red-black SOR
+    pairs (relaxation 1.5). project subtracts the pressure gradient from face velocities.
   centre_velocity: cell-centred velocity for the renderer (motion blur).
-No vorticity confinement; add it in two parts. Simulation programs after the solver's
-last step bind its buffers read-only (loads, no stores) and write your own buffers: for
-example the curl of NAME_velocity_centred, then the confinement force. The force callback
-reads that force through an input bound on NAME_forces and adds it. Steps between the
-solver's own steps are refused.
-Render: geometry NAME_volume and material NAME_medium. Absorption is extinction·0.25
-per unit density and scattering extinction·0.75 (anisotropy 0.15).
+  fine Wavelet-Turbulence band (domains with resolution >= 8 per axis and <= 131,072 fine tiles,
+    running in a disjoint repeat block once per outer tick after coarse substeps finish):
+    wavelet_energy extracts coarse high-pass velocity, vorticity, Kelvin-Helmholtz density-edge
+    shear, baroclinic flame torque, and moving-collider wake speed (damped by grid Reynolds number
+    when viscosity > 0) into dead coarse rhs scratch;
+    fine_prepare_support/mark_support/tile_count/tile_offsets/tile_scatter allocate 8³ fine tiles
+    (h/2) strictly around visible material and inlets; fine_velocity synthesizes the 3-octave
+    Kolmogorov analytically divergence-free velocity u_coarse + u_wavelet driven by dual-rest
+    coordinates (zero fine pressure solve); fine_advect + fine_advect_correct run two-pass
+    MC-MacCormack advection with Selle et al. (2008) extrema revert in fine_velocity; and
+    fine_sources evaluates sharpening, dissipation, sources, cooling, combustion, and collider
+    clipping directly at h/2.
+Simulation programs after the solver's last step may bind its buffers read-only (loads,
+no stores) and write their own buffers; steps between the solver's own steps are refused.
+Render: geometry NAME_volume and material NAME_medium. When the 2x fine band is active,
+  NAME_volume binds NAME_fine_density, NAME_fine_temperature, NAME_fine_flame, and
+  NAME_fine_velocity (at h/2), while keeping all coarse buffers (NAME_density, etc.) intact for
+  sim/particles and vork ask. Both stock media read the resolved sparse fields directly with
+  tight 1.00x tile extinction majorants and zero per-raymarch noise lookups. For stock smoke,
+  absorption is extinction·0.20 per unit density and scattering extinction·0.80 (anisotropy 0.38).
+  For the blackbody fire medium, soot absorption is extinction·0.54 and scattering extinction·0.46
+  (anisotropy 0.32), plus subtle lean-blue CH* base emission on hot soot-poor burning gas.
 The three scalars are plain advected fields: with your own source, modifier and
 force they can carry anything, for example three dyes sinking in water.
 Storage: state grids are rows of 512 cells, one 8³ tile per row. Cell (x,y,z) is
 element 512·row + x%8 + 8·(y%8) + 64·(z%8) of NAME_density (and the other grids),
 with tile key tx + ntx·(ty + nty·tz), t = cell/8, ntx = ceil(nx/8). With every tile
 kept, row is the key; otherwise NAME_page maps each key to its row (or 4294967295).
+Both sparse and full-domain solvers publish NAME_domain ([origin, cell_size]),
+NAME_shape ([dims]), NAME_page, NAME_density, NAME_temperature, NAME_flame and
+NAME_velocity_centred for reading from sim/particles with field_stencil.
 Cost per tick is about (6 + 2·pairs) passes over the active tiles' cells.

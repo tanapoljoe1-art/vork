@@ -242,6 +242,7 @@ pub(crate) fn omits_simulation_replay(scene: &Scene) -> bool {
             Input::Grid(binding) => reads_state(&binding.grid)
                 && (!omitted_materials.contains(name) || retained_materials.contains(name)),
             Input::Geometry(binding) => state_meshes.contains(binding.geometry.as_str()),
+            Input::Geometries(binding) => binding.geometries.iter().any(|g| state_meshes.contains(g.as_str())),
             _ => false,
         })
     }) && !scene.geometry.values().any(|g| {
@@ -265,7 +266,7 @@ mod tests {
         let request = json!({"scene":{"version":2,"nodes":[{"type":"camera"}]},
             "options":{"name":"fire"}});
         let mut expanded = vork_std::sim::evaluate("smoke", &request.to_string())?["scene"].take();
-        let mut scene: Scene = vork_scene::v2::from_test_value(expanded.clone())?;
+        let mut scene = Scene::from_json(&serde_json::to_vec(&expanded)?)?;
         assert!(omits_simulation_replay(&scene));
 
         let material = serde_json::from_value(json!({"program":"std/openpbr",
@@ -284,15 +285,13 @@ mod tests {
         // An authored init-only program can coexist with generated solver steps.
         let mut mixed = expanded.clone();
         mixed["simulation"]["init"].as_array_mut().unwrap().push(json!("fire_custom"));
-        let mixed: Scene = vork_scene::v2::from_test_value(mixed)?;
-        mixed.validate()?;
+        let mixed = Scene::from_json(&serde_json::to_vec(&mixed)?)?;
         programs::solvers::admit(&mixed, std::path::Path::new("."))?;
         assert!(omits_simulation_replay(&mixed));
         expanded["simulation"]["steps"].as_array_mut().unwrap().push(json!("fire_custom"));
         // The simulation also works as an authored schedule without a solver record.
         expanded["simulation"].as_object_mut().unwrap().remove("solvers");
-        let mut scene: Scene = vork_scene::v2::from_test_value(expanded)?;
-        scene.validate()?;
+        let mut scene = Scene::from_json(&serde_json::to_vec(&expanded)?)?;
         assert!(omits_simulation_replay(&scene));
         scene.fields_mut().materials.insert("reader".into(), serde_json::from_value(json!({
             "program": "std/openpbr", "inputs": {"reader": {"buffer": "custom_result"}}
@@ -319,7 +318,7 @@ mod tests {
                 "inputs":{"mesh":{"geometry":"floor"},"scratch":{"buffer":"scratch"}}}}
         },"options":{"name":"fire"}});
         let value = vork_std::sim::evaluate("smoke", &request.to_string())?;
-        let mut scene: Scene = vork_scene::v2::from_test_value(value["scene"].clone())?;
+        let mut scene = Scene::from_json(&serde_json::to_vec(&value["scene"])?)?;
         let volume_node = scene.nodes.iter().find(|node| {
             matches!(&node.kind, NodeKind::Mesh {geometry, ..}
                 if matches!(scene.geometry[geometry].topology, vork_scene::v2::Topology::Volume))

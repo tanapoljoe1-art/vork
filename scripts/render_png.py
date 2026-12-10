@@ -1,11 +1,12 @@
-"""Read native renderer PNG output for qualification."""
+"""Read and write native renderer PNG output (stdlib only)."""
 from pathlib import Path
 import struct
+import subprocess
 import zlib
 
 
-def read_png(path, expected_size=None):
-    """Decode an 8/16-bit greyscale/RGB(A) PNG to a flat list of RGB triplets (stdlib only)."""
+def read_png_rgb(path, expected_size=None):
+    """Decode an 8/16-bit greyscale/RGB(A) PNG to (width, height, rgb_bytes)."""
     data = Path(path).read_bytes()
     if data[:8] != b'\x89PNG\r\n\x1a\n':
         raise ValueError('invalid PNG signature')
@@ -89,12 +90,97 @@ def read_png(path, expected_size=None):
         rows.append(bytes(line))
         prev = line
     step = depth // 8
-    pixels = []
+    rgb = bytearray(w * h * 3)
+    out = 0
     for line in rows:
+        if channels == 3 and step == 1:
+            rgb[out:out + w * 3] = line
+            out += w * 3
+            continue
         for x in range(w):
-            px = [line[(x * channels + c) * step] for c in range(channels)]
-            pixels.append(tuple(px[:3]) if channels >= 3 else (px[0],) * 3)
-    return pixels
+            base = x * channels * step
+            if channels >= 3:
+                rgb[out] = line[base]
+                rgb[out + 1] = line[base + step]
+                rgb[out + 2] = line[base + 2 * step]
+            else:
+                v = line[base]
+                rgb[out] = rgb[out + 1] = rgb[out + 2] = v
+            out += 3
+    return w, h, bytes(rgb)
+
+
+def read_png(path, expected_size=None):
+    """Decode an 8/16-bit greyscale/RGB(A) PNG to a flat list of RGB triplets (stdlib only)."""
+    _, _, rgb = read_png_rgb(path, expected_size=expected_size)
+    return [(rgb[i], rgb[i + 1], rgb[i + 2]) for i in range(0, len(rgb), 3)]
+
+
+def write_png(path, width, height, rgb):
+    """Write an 8-bit RGB PNG from flat RGB bytes of length width * height * 3 (stdlib only)."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f'invalid PNG dimensions {(width, height)}')
+    raw_rgb = memoryview(rgb)
+    stride = width * 3
+    if len(raw_rgb) != height * stride:
+        raise ValueError(f'expected {height * stride} RGB bytes for {width}x{height}, got {len(raw_rgb)}')
+
+    def chunk(kind, body):
+        return struct.pack('>I', len(body)) + kind + body + struct.pack('>I', zlib.crc32(kind + body) & 0xffffffff)
+
+    scanlines = b''.join(b'\0' + bytes(raw_rgb[y * stride:(y + 1) * stride]) for y in range(height))
+    Path(path).write_bytes(
+        b'\x89PNG\r\n\x1a\n'
+        + chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
+        + chunk(b'IDAT', zlib.compress(scanlines))
+        + chunk(b'IEND', b'')
+    )
+
+
+def read_png_dimensions(path, expected_size=None):
+    """Validate the 24-byte PNG signature + IHDR header and return (width, height)."""
+    path = Path(path)
+    if not path.is_file():
+        raise ValueError(f'{path.name} is missing')
+    with path.open('rb') as stream:
+        header = stream.read(24)
+    if len(header) != 24 or header[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR':
+        raise ValueError(f'{path.name} has no PNG header')
+    width, height = struct.unpack('>II', header[16:])
+    if width <= 0 or height <= 0:
+        raise ValueError(f'{path.name} has invalid PNG dimensions {(width, height)}')
+    if expected_size is not None and (width, height) != expected_size:
+        raise ValueError(f'{path.name} has dimensions {(width, height)}, expected {expected_size}')
+    return width, height
+
+
+def verify_png_ffmpeg(path, expected_size=None, *, runner=None, decode_rgb=False):
+    """Check the 24-byte PNG header and decode the image via ffmpeg.
+
+    When decode_rgb is True, returns (width, height, rgb_bytes); otherwise returns
+    (width, height). Pass runner(argv, *, binary) to run ffmpeg through a suite's
+    command harness (timeout, logging, environment); defaults to subprocess.run.
+    """
+    width, height = read_png_dimensions(path, expected_size=expected_size)
+    if decode_rgb:
+        argv = ('ffmpeg', '-v', 'error', '-xerror', '-threads', '1', '-i', str(path),
+                '-frames:v', '1', '-threads', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-')
+    else:
+        argv = ('ffmpeg', '-v', 'error', '-xerror', '-threads', '1', '-i', str(path),
+                '-f', 'null', '-')
+    if runner is None:
+        result = subprocess.run(argv, capture_output=True)
+        if result.returncode:
+            message = result.stderr.decode(errors='replace').strip()
+            raise ValueError(f'Cannot decode PNG {Path(path).name}: {message}')
+        output = result.stdout
+    else:
+        output = runner(argv, binary=decode_rgb)
+    if decode_rgb:
+        if len(output) != width * height * 3:
+            raise ValueError(f'{Path(path).name} did not decode a complete frame')
+        return width, height, output
+    return width, height
 
 
 def check_composed_usd_frame(path):

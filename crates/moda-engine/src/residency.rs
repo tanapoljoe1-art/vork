@@ -1,22 +1,21 @@
-//! residency.rs — Stage-1 retained-mode engine residency (task #95).
+//! residency.rs — retained-mode engine residency caches.
 //!
 //! All caching here is **keyed by content hashes computed from the re-fed
 //! scene**, so every cache is *self-invalidating by construction*: there are
-//! no invalidation messages to get wrong. Hash discipline (PLAN §2.2):
-//! per-node hashes use **deny-list exclusion, never allow-list inclusion** —
-//! unknown/new props therefore OVER-invalidate (safe, costs a re-compute)
-//! instead of under-invalidating (stale pixels).
+//! no invalidation messages to get wrong. Hash discipline: per-node hashes use
+//! **deny-list exclusion, never allow-list inclusion** — unknown/new props
+//! therefore over-invalidate (safe, costs a re-compute) instead of
+//! under-invalidating (stale pixels).
 //!
-//! Layers (PLAN §1):
+//! Layers:
 //! - R1: `ResidentScene` — parse-once-per-sweep resident hydrated Scene +
 //!   per-node hash maps (geom / text / full).
 //! - R3: per-node tessellation cache (`PlanCaches::tess` / `line_tess`) —
-//!   ONE entry per node, evict-and-replace on GeomKey change. Transform-only
-//!   changes (x/y/rotation/scale*) do NOT re-key (deliberately better than
-//!   the browser, which over-invalidates on x/y — MAP §5.1). `strokeWidth`
-//!   IS in the key (the browser's latent stale-geometry hazard, MAP §5.2).
+//!   one entry per node, evict-and-replace on `GeomKey` change. Transform-only
+//!   changes (`x`/`y`/`rotation`/`scale*`) do not re-key; `strokeWidth` is in
+//!   the key.
 //! - R4: text item cache (full `TextQuadBatch` outcomes keyed by text-hash;
-//!   transform/z/clip patched on hit) + the shaping cache inside moda-text.
+//!   transform/z/clip patched on hit) + the shaping cache inside `moda-text`.
 //! - R6: blend-expansion tessellation rides R3 keyed by source-node hashes.
 
 use std::io::Write as _;
@@ -46,15 +45,8 @@ use crate::seams::{CoveragePlan, TessellatedGeometry};
 
 type FxHasher = rustc_hash::FxHasher;
 
-/// A process-wide sequence keeps generations distinct across resident scenes.
-static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-fn next_generation() -> u64 {
-    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
-
-/// TRANSFORM-ONLY props (PLAN §2.1): model-matrix inputs only — tessellation
-/// and text residency survive changes to these.
+/// Transform-only props: model-matrix inputs only — tessellation and text
+/// residency survive changes to these.
 ///
 /// `unitTransforms` (KineticText) is deliberately NOT here: the per-glyph
 /// transform/opacity are baked into the analytic instance records at build time
@@ -66,10 +58,10 @@ fn next_generation() -> u64 {
 /// is deferred to the slice that ships the emitter, where the perf actually bites.
 const TRANSFORM_ONLY: &[&str] = &["x", "y", "rotation", "scale", "scaleX", "scaleY"];
 
-/// Known PAINT-ONLY props (PLAN §2.1): rebuilt per frame into instance /
-/// uniform data from the resident plan — never tessellation inputs. This is
-/// a DENY list for the geom hash: anything NOT listed here (and not
-/// transform-only) re-keys tessellation, so unknown props over-invalidate.
+/// Known paint-only props: rebuilt per frame into instance / uniform data from
+/// the resident plan — never tessellation inputs. This is a deny list for the
+/// geom hash: anything not listed here (and not transform-only) re-keys
+/// tessellation, so unknown props over-invalidate.
 ///
 /// The paint stacks (`fills`, `strokes`, `textFills`) are hashed through
 /// [`hash_paint_geometry`]: their COLOURS are paint-only, but the fill's
@@ -232,7 +224,7 @@ mod paint_geometry_tests {
     }
 }
 
-/// The three per-node content hashes (PLAN §2.2/§2.3).
+/// The three per-node content hashes (`full`, `geom`, `text`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeHashes {
     /// Hash of the ENTIRE node value (R5 fingerprints, R6 keys).
@@ -473,56 +465,25 @@ pub(crate) fn node_hashes(node: &RawNode) -> NodeHashes {
 }
 
 // ---------------------------------------------------------------------------
-// R1 — resident scene
+// R1 — resident scene (test harness)
 // ---------------------------------------------------------------------------
 
-/// Parse-once-per-sweep residency: the hydrated Scene + per-node hash maps,
-/// keyed by the fxhash of the raw scene JSON. `update` re-parses only when
-/// the JSON content changed; a multi-page sweep re-feeding the same string
-/// hits the resident copy (Stage 0 re-parsed once per page).
-pub struct ResidentScene {
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ResidentScene {
     state: Option<Resident>,
-    /// Advances whenever the resident content changes. Retained plan indexes record this generation.
-    generation: u64,
-    /// rust-edit-incremental-z4: a rolling log of `(generation, node_id)` for every
-    /// node a non-structural `apply_props` touched, newest at the back. Lets the
-    /// render path compute "which nodes changed since generation g" without an O(n)
-    /// scan. Bounded by `DIRTY_LOG_CAP`; when it overflows, the window start rises
-    /// and any plan index older than it falls back (safe).
-    recent_edits: std::collections::VecDeque<(u64, String, bool)>,
-    /// Scale RFC stage C: the generation of the most recent change the retained
-    /// camera plan cannot patch at all — a full `update`/`clear`, a page patch, or
-    /// a patch that failed part-way. Every other change, structural or not, is in
-    /// `recent_edits` with its node ids (`dirty_detail`).
-    last_hard_gen: u64,
-    /// rust-edit-incremental-z4: the oldest generation `recent_edits` still fully
-    /// covers. A plan older than `dirty_window_start_gen` cannot be
-    /// patched from this log and is rebuilt.
-    dirty_window_start_gen: u64,
 }
 
+#[cfg(test)]
 struct Resident {
-
     scene: Scene,
     /// Effective-node hashes (resolved ?? canonical) + transients — exactly
     /// what the plan builder reads through `effective_node`.
     hashes: HashMap<String, NodeHashes>,
 }
 
-impl Default for ResidentScene {
-    fn default() -> Self {
-        ResidentScene {
-            state: None,
-            generation: 0,
-            recent_edits: std::collections::VecDeque::new(),
-            last_hard_gen: 0,
-            dirty_window_start_gen: 0,
-        }
-    }
-}
-
+#[cfg(test)]
 impl ResidentScene {
-
     pub(crate) fn scene(&self) -> Option<&Scene> {
         self.state.as_ref().map(|r| &r.scene)
     }
@@ -531,31 +492,11 @@ impl ResidentScene {
         self.state.as_ref().map(|r| &r.hashes)
     }
 
-    #[cfg(test)]
     pub(crate) fn from_scene(scene: Scene) -> ResidentScene {
-        let mut r = ResidentScene::default();
         let hashes = node_hashes_for_scene(&scene);
-        r.state = Some(Resident {
-
-            scene,
-            hashes,
-
-        });
-        r.generation = next_generation();
-        r.last_hard_gen = r.generation;
-        r.dirty_window_start_gen = r.generation;
-        r
-    }
-
-    pub fn clear(&mut self) {
-        self.state = None;
-        // M1: dropping the resident scene is a content change — bump so a
-        // clear → rebuild cycle never collides with the pre-clear generation.
-        self.generation = next_generation();
-        // rust-edit-incremental-z4: a clear is structural; reset the dirty window.
-        self.last_hard_gen = self.generation;
-        self.recent_edits.clear();
-        self.dirty_window_start_gen = self.generation;
+        ResidentScene {
+            state: Some(Resident { scene, hashes }),
+        }
     }
 }
 
@@ -1384,11 +1325,12 @@ fn fold_render_options_fingerprint(h: &mut FxHasher, opts: &RenderOptions) {
     h.write_u8(opts.working.is_some() as u8);
     if let Some(working) = opts.working {
         for conversion in [working.from_srgb, working.to_srgb] {
-            h.write_u8(conversion.decode as u8);
-            h.write_u8(conversion.encode as u8);
-            h.write_u8(conversion.matrix.is_some() as u8);
-            if let Some(matrix) = conversion.matrix {
-                for coefficient in matrix.into_iter().flatten() {
+            let (decode, matrix, encode) = conversion.steps();
+            h.write_u8(decode as u8);
+            h.write_u8(encode as u8);
+            h.write_u8(matrix.is_some() as u8);
+            if let Some(matrix) = matrix {
+                for coefficient in matrix.to_cols_array() {
                     h.write_u32(coefficient.to_bits());
                 }
             }
@@ -4767,27 +4709,31 @@ mod tests {
     #[test]
     fn render_options_fingerprint_includes_both_colour_conversions() {
         use moda_shaders::working_color::{Conversion, WorkingColor};
-        let conversion = Conversion { decode: true, encode: false, matrix: None };
+        use vork_scene::v2::WorkingColorSpace as S;
+        let conversion = S::Srgb.conversion(S::LinearRec709);
         let working = WorkingColor { from_srgb: conversion, to_srgb: conversion };
         let mut options = RenderOptions { working: Some(working), ..Default::default() };
         let before = options_fingerprint(&options);
-        let matrix = Some([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]);
-        let converted = Conversion { matrix, ..conversion };
+        let p3 = S::Srgb.conversion(S::DisplayP3);
+        let (_, p3_matrix, _) = p3.steps();
+        let converted = Conversion::new(true, p3_matrix, false);
         options.working = Some(WorkingColor { from_srgb: converted, ..working });
         let with_matrix = options_fingerprint(&options);
         assert_ne!(before, with_matrix);
-        options.working.as_mut().unwrap().from_srgb.matrix.as_mut().unwrap()[0][0] = 0.5;
+        let mut tweaked = p3_matrix.unwrap();
+        tweaked.x_axis.x = 0.5;
+        options.working.as_mut().unwrap().from_srgb = Conversion::new(true, Some(tweaked), false);
         assert_ne!(with_matrix, options_fingerprint(&options));
         options.working = Some(WorkingColor { to_srgb: converted, ..working });
         assert_ne!(before, options_fingerprint(&options));
         assert_ne!(with_matrix, options_fingerprint(&options));
         options.working = Some(WorkingColor {
-            from_srgb: Conversion { decode: false, ..conversion },
+            from_srgb: Conversion::IDENTITY,
             ..working
         });
         assert_ne!(before, options_fingerprint(&options));
         options.working = Some(WorkingColor {
-            to_srgb: Conversion { encode: true, ..conversion },
+            to_srgb: Conversion::new(true, None, true),
             ..working
         });
         assert_ne!(before, options_fingerprint(&options));

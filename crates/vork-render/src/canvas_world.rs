@@ -52,7 +52,7 @@ const SHADER: &str = "@group(0) @binding(0) var source: texture_2d<f32>;
     let c = textureLoad(source, vec2<i32>(at.xy), 0);
     if (c.a <= 0.0) { return vec4<f32>(0.0); }
     let e = min(c.rgb / c.a, vec3<f32>(1.0));
-    let linear = select(pow((e + 0.055) / 1.055, vec3<f32>(2.4)), e / 12.92, e <= vec3<f32>(0.04045));
+    let linear = decode_srgb(e);
     return vec4<f32>(linear * c.a, c.a);
 }
 @fragment fn to_world_float(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
@@ -60,7 +60,7 @@ const SHADER: &str = "@group(0) @binding(0) var source: texture_2d<f32>;
     if (c.a <= 0.0) { return vec4<f32>(0.0); }
     // Code values outside [0, 1] decode by the extended transfer: linear below zero, the power curve above one.
     let e = c.rgb / c.a;
-    let linear = select(pow(max((e + 0.055) / 1.055, vec3<f32>(0.0)), vec3<f32>(2.4)), e / 12.92, e <= vec3<f32>(0.04045));
+    let linear = decode_srgb(e);
     // RGBA16F holds magnitudes up to 65504: a brighter component saturates there instead of becoming infinite.
     return vec4<f32>(clamp(linear * c.a, vec3<f32>(-65504.0), vec3<f32>(65504.0)), c.a);
 }";
@@ -85,9 +85,12 @@ impl Convert {
         let device = &renderer.device;
         let mut pipelines = self.pipelines.borrow_mut();
         let pipeline = pipelines.entry((crossing, format)).or_insert_with(|| {
+            let decode = vork_scene::v2::WorkingColorSpace::Srgb
+                .conversion(vork_scene::v2::WorkingColorSpace::LinearRec709)
+                .wgsl("decode_srgb");
             let source = match &self.canvas {
-                Some(function) => format!("{function}{}", SHADER.replace("{canvas}", "to_canvas_encoding(c.rgb)")),
-                None => SHADER.replace("{canvas}", "c.rgb"),
+                Some(function) => format!("{decode}{function}{}", SHADER.replace("{canvas}", "to_canvas_encoding(c.rgb)")),
+                None => format!("{decode}{}", SHADER.replace("{canvas}", "c.rgb")),
             };
             let source = if crossing == Crossing::AssociatedToCanvas {
                 let rgb = if self.canvas.is_some() { "to_canvas_encoding(p.rgb / p.a)" } else { "p.rgb / p.a" };
@@ -161,7 +164,7 @@ impl std::fmt::Display for InterruptedWorld {
 impl std::error::Error for InterruptedWorld {}
 
 pub(crate) struct World {
-    scene: crate::InstalledScene,
+    scene: Box<crate::InstalledScene>,
     slot: crate::residency::Cache<std::sync::Mutex<WorldRecording>>,
     // A delivered prefix owns its camera working set until the next draw or edit.
     prefix: Option<Arc<std::sync::Mutex<WorldRecording>>>,
@@ -170,6 +173,7 @@ pub(crate) struct World {
     history_bytes: u64,
     recording_bytes: Option<u64>,
     pub size: [u32; 2],
+    requested_denoiser: bool,
     /// Copies the viewed world out of the staging planes.
     copy: wgpu::ComputePipeline,
 }
@@ -180,7 +184,12 @@ impl World {
         let variants = crate::pipelines::VariantCompile::Pinned;
         // Session installs reserve privately writable material records, as for a standalone world.
         let previous_resources = crate::programs::session_inputs::current().map(|_| Default::default());
-        let mut installed = *crate::shot::install_world(renderer, scene.clone(), base, crate::InstallOptions { previous_resources, opened: opened.clone(), readback: Default::default(), view_picture: true, request_denoise: true, variants, ..Default::default() })?;
+        let requested_denoiser = scene.render.settings.integrator.denoiser().is_some();
+        let mut install_scene = scene.clone();
+        if requested_denoiser && crate::denoise::ensure_runtime(renderer).is_err() {
+            install_scene.render.settings.disable_denoiser();
+        }
+        let mut installed = crate::shot::install_world(renderer, install_scene, base, crate::InstallOptions { previous_resources, opened: opened.clone(), readback: Default::default(), view_picture: true, request_denoise: true, variants, ..Default::default() })?;
         crate::shot::worker::retain_authored_bindings(&mut installed, scene)?;
         let scene = installed;
         let module = crate::timing::shader_module(&renderer.device, wgpu::ShaderModuleDescriptor {
@@ -200,7 +209,7 @@ impl World {
         });
         let preserve_rays = crate::frame::RayHistory::supports(&scene);
         Ok(Self { scene, prefix: None, slot: crate::residency::Cache::new(&renderer.residency),
-            ray_history: Arc::new(std::sync::Mutex::new(None)), preserve_rays, history_bytes: 0, recording_bytes: None, size, copy })
+            ray_history: Arc::new(std::sync::Mutex::new(None)), preserve_rays, history_bytes: 0, recording_bytes: None, size, requested_denoiser, copy })
     }
     pub(crate) fn plan_edit(&self, old: &vork_scene::Scene, new: &vork_scene::Scene) -> Result<crate::shot::worker::ValueEdit> {
         if old.simulation.is_some() {
@@ -221,20 +230,39 @@ impl World {
         crate::programs::session_inputs::include_installed(self.scene.compiler_inputs.as_ref())
     }
     pub(crate) fn set_request_denoise(&mut self, renderer: &crate::Renderer, settings: &vork_scene::Settings) -> Result<bool> {
+        let requested_denoiser = settings.integrator.denoiser().is_some();
+        let mut effective = std::borrow::Cow::Borrowed(settings);
+        if requested_denoiser && crate::denoise::ensure_runtime(renderer).is_err() {
+            effective.to_mut().disable_denoiser();
+        }
+        let settings = effective.as_ref();
         if self.scene.render.settings.integrator.denoiser() == settings.integrator.denoiser()
             && self.scene.render.settings.reconstruct == settings.reconstruct
-            && self.scene.render.settings.explicit_denoise == settings.explicit_denoise { return Ok(true); }
+            && self.scene.render.settings.explicit_denoise == settings.explicit_denoise {
+            self.requested_denoiser = requested_denoiser;
+            return Ok(true);
+        }
         self.prefix = None;
         self.slot.take();
         self.recording_bytes = None;
-        self.scene.set_request_denoise(renderer, settings)
+        let updated = self.scene.set_request_denoise(renderer, settings)?;
+        if updated { self.requested_denoiser = requested_denoiser; }
+        Ok(updated)
+    }
+    pub(crate) fn warn_delivery_denoise(&self, renderer: &crate::Renderer, window: Option<crate::shot::SampleWindow>) {
+        if self.requested_denoiser && self.scene.render.settings.integrator.denoiser().is_none()
+            && !window.is_some_and(|w| w.denoise == Some(false))
+            && let Err(error) = crate::denoise::ensure_runtime(renderer)
+        {
+            crate::denoise::warn_unavailable(&error);
+        }
     }
     pub(crate) fn resize_view(&mut self, renderer: &crate::Renderer, next: &vork_scene::Scene) -> Result<bool> {
         if self.size == next.render.resolution { return Ok(true); }
         self.prefix = None;
         self.slot.take();
         self.recording_bytes = None;
-        if !self.scene.resize_view(renderer, next)? { return Ok(false); }
+        if !self.scene.resize_view(renderer, next, false)? { return Ok(false); }
         self.size = next.render.resolution;
         Ok(true)
     }
@@ -301,10 +329,15 @@ impl World {
         }), bytes.saturating_sub(shared)))
     }
 
-    pub(crate) fn render_settings(&self, profile: &serde_json::Value, frames: usize) -> serde_json::Value {
+    pub(crate) fn render_settings(
+        &self,
+        profile: &serde_json::Value,
+        frames: usize,
+        sample_window: Option<crate::shot::SampleWindow>,
+    ) -> serde_json::Value {
         let render = self.scene.render();
         let adaptive = self.scene.path.as_ref().is_some_and(|path| path.adaptive());
-        crate::shot::world_render_settings(&render.settings, adaptive, render.resolution, profile, frames)
+        crate::shot::world_render_settings(&render.settings, adaptive, render.resolution, profile, frames, sample_window)
     }
 
     pub(crate) fn warn_view_enclosures(&self, request: &vork_time::Request) {
@@ -407,12 +440,12 @@ impl Drop for Held {
 }
 struct State {
     document: crate::canvas::Document,
-    engine: Option<crate::canvas_draw::Engine>,
+    engine: Option<Box<crate::canvas_draw::Engine>>,
     convert: Convert,
-    worlds: Option<crate::canvas::Pictures>,
+    worlds: Option<Box<crate::canvas::Pictures>>,
 }
 thread_local! {
-    static STATES: RefCell<HashMap<u64, State>> = RefCell::new(HashMap::new());
+    static STATES: RefCell<HashMap<u64, Box<State>>> = RefCell::new(HashMap::new());
 }
 impl Picture {
     /// The picture of canvas node `node`, whose document is `scene`. Its text lays out now, so a canvas that
@@ -422,7 +455,7 @@ impl Picture {
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let picture = Self { opened: opened.clone(), id, node: node.to_string(), world_samples: scene.has_composition_parts().then_some(scene.render.settings.samples), scene: Arc::new(scene), base: Arc::new(base.to_path_buf()), _held: Arc::new(Held(id)) };
         picture.with_state(|state| {
-            state.worlds = Some(crate::canvas::Pictures::new(renderer, &state.document, base, true)?);
+            state.worlds = Some(Box::new(crate::canvas::Pictures::new(renderer, &state.document, base, true)?));
             Ok(())
         })?;
         Ok(picture)
@@ -446,7 +479,7 @@ impl Picture {
             None => {
                 let document = crate::canvas::Document::new_with_paints(&self.scene, &self.base, None, &self.opened)?;
                 document.install_images()?;
-                State { document, engine: None, convert: Convert::default(), worlds: None }
+                Box::new(State { document, engine: None, convert: Convert::default(), worlds: None })
             }
         };
         let result = f(&mut state);
@@ -460,13 +493,13 @@ impl Picture {
         errors: Option<&wgpu::Buffer>) -> Result<Option<crate::canvas::FramePaintErrors>> {
         self.with_state(|state| {
             if state.engine.is_none() {
-                state.engine = Some(crate::canvas_draw::Engine::new_picture(renderer, state.document.float(), state.document.working())?);
+                state.engine = Some(Box::new(crate::canvas_draw::Engine::new_picture(renderer, state.document.float(), state.document.working())?));
             }
             if state.worlds.is_none() {
-                state.worlds = Some(crate::canvas::Pictures::new(renderer, &state.document, &self.base, true)?);
+                state.worlds = Some(Box::new(crate::canvas::Pictures::new(renderer, &state.document, &self.base, true)?));
             }
-            let engine = state.engine.as_ref().expect("made");
-            let worlds = state.worlds.as_ref().expect("installed");
+            let engine = state.engine.as_deref().expect("made");
+            let worlds = state.worlds.as_deref().expect("installed");
             if let Some(samples) = self.world_samples { worlds.set_sample_budget(renderer, samples)?; }
             let (drawn, paints) = state.document.draw_for_world(engine, worlds, renderer, request, errors)?;
             let crossing = if drawn.format() == wgpu::TextureFormat::Rgba16Float { Crossing::ToWorldFloat } else { Crossing::ToWorld };
@@ -498,7 +531,7 @@ mod tests {
         let old = scene(document.clone())?;
         let mut world = World::install(&renderer, &old, Path::new("."), &Default::default())?;
         let request = vork_time::Request::Frame(0, vork_time::Time::integer(24));
-        let window = crate::shot::SampleWindow { first: 0, end: 1, budget: 4 };
+        let window = crate::shot::SampleWindow { first: 0, end: 1, budget: 4, denoise: None };
         world.draw(&renderer, &request, None, Some(window))?;
         let (one_recording, pending) = world.storage(true);
         assert_eq!(pending, 0);
@@ -513,5 +546,68 @@ mod tests {
         assert!(recording.upgrade().is_none(), "one camera recording must fit before the next draw");
         world.draw(&renderer, &request, None, Some(window))?;
         Ok(())
+    }
+
+    #[test]
+    fn nested_world_install_fits_a_1mib_stack() -> Result<()> {
+        // Installing a 3D world containing a 2D canvas containing a nested 3D world
+        // must stay well under a 1 MiB stack even in unoptimized dev/light builds.
+        std::thread::Builder::new()
+            .name("nested-world-stack-check".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| -> Result<()> {
+                let renderer = pollster::block_on(crate::Renderer::create(
+                    crate::DeviceNeeds::ALL,
+                    crate::DeviceMode::Noop(crate::NoopWork::Check { shaders: false }),
+                ))?;
+                let camera = serde_json::json!({
+                    "type": "camera",
+                    "name": "camera",
+                    "translation": [0, 0, 4],
+                    "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 2.0}}
+                });
+                let mut inner_camera = camera.clone();
+                inner_camera["name"] = serde_json::json!("inside_camera");
+                let document = serde_json::json!({
+                    "version": 2,
+                    "render": {"resolution": [8, 8], "camera": "camera", "background": [0, 0, 0]},
+                    "geometry": {
+                        "quad": {
+                            "attributes": {
+                                "POSITION": {"type": "vec3", "data": [[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]]},
+                                "TEXCOORD_0": {"type": "vec2", "data": [[0, 1], [1, 1], [1, 0], [0, 0]]}
+                            },
+                            "indices": {"type": "u32", "data": [0, 1, 2, 0, 2, 3]}
+                        }
+                    },
+                    "materials": {
+                        "screen": {"inputs": {"base_weight": 0, "specular_weight": 0, "emission_color": {"image": "picture"}, "emission_luminance": 1.0}},
+                        "red": {"inputs": {"base_weight": 0, "specular_weight": 0, "emission_color": [1, 0, 0], "emission_luminance": 1.0}}
+                    },
+                    "images": {"picture": {"render": {"root": "ui", "resolution": [8, 8]}}},
+                    "nodes": [
+                        camera,
+                        {"type": "mesh", "geometry": "quad", "materials": ["screen"]},
+                        {
+                            "name": "ui",
+                            "composition": {"space": "2d", "viewBox": [0, 0, 8, 8]},
+                            "children": [{
+                                "name": "world",
+                                "composition": {"space": "3d"},
+                                "children": [
+                                    inner_camera,
+                                    {"type": "mesh", "geometry": "quad", "materials": ["red"]}
+                                ]
+                            }]
+                        }
+                    ]
+                });
+                let mut scene: vork_scene::Scene = vork_scene::v2::from_test_value(document)?;
+                scene.render.settings = vork_scene::Settings::for_test_profile("std/path", Default::default());
+                let _installed = renderer.install_with_options_boxed(scene, Path::new("."), Default::default())?;
+                Ok(())
+            })?
+            .join()
+            .expect("nested world install overflowed or panicked")
     }
 }

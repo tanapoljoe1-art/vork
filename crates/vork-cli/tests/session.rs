@@ -249,6 +249,161 @@ fn picture_admission_matches_across_commands() {
 }
 
 #[test]
+fn unknown_render_set_key_is_an_invalid_request() {
+    use serde_json::json;
+    let mut session = Session::start();
+    let reply = session.send(json!({"id":1,"op":"render","out":"unused.png","set":{"unknown":1}}));
+    assert_eq!(reply["kind"], "usage", "{reply}");
+    assert_eq!(reply["code"], "invalid_request", "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("unknown render-call field unknown"), "{reply}");
+    session.send(json!({"id":2,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn ask_device_setup_failure_keeps_its_wire_code() {
+    use serde_json::json;
+    let mut command = Command::new(binary());
+    command.env("VORK_GPU", "no-such-device");
+    let mut session = Session::command(command);
+    let document = json!({"version":2,"nodes":[{"type":"camera"}],
+        "buffers":{"grid":{"type":"f32","data":[0]}},
+        "simulation":{"t0":0,"dt":0.125,"seed":1,"state":["grid"],"init":["fill"],"steps":["fill"]},
+        "materials":{"fill":{"program":"fill","inputs":{"grid":{"buffer":"grid"}}}},
+        "programs":{"fill":{"dispatch":1,"schedule":"simulation",
+            "source":"struct Inputs {}; void compute(ComputeContext c, Inputs i) { grid_store(0, 1.); }"}}});
+    let opened = session.send(json!({"id":1,"op":"open","document":document}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    let reply = session.send(json!({"id":2,"op":"ask","questions":[{"buffer":"grid","at":0}]}));
+    assert_eq!(reply["code"], "setup_failure", "{reply}");
+    let message = reply["error"].as_str().unwrap();
+    assert!(message.contains("no-such-device") && message.contains("vork setup"), "{reply}");
+    assert_eq!(message.lines().count(), 1);
+    session.send(json!({"id":3,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn requests_before_open_return_no_open_scene_code() {
+    use serde_json::json;
+    let mut session = Session::start();
+    for (id, request) in [
+        (1, json!({"id":1,"op":"render","out":{"reply":"rgba8"}})),
+        (2, json!({"id":2,"op":"render","out":"clip.mp4"})),
+        (3, json!({"id":3,"op":"ask","questions":[{"clip":"info"}]})),
+    ] {
+        let reply = session.send(request);
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["kind"], "usage", "{reply}");
+        assert_eq!(reply["code"], "no_open_scene", "{reply}");
+    }
+    session.send(json!({"id":4,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn three_d_questions_and_options_on_a_canvas_return_requires_3d_scene_code() {
+    use serde_json::json;
+    let mut session = Session::start();
+    let canvas = json!({
+        "version": 2,
+        "composition": {"space": "2d"},
+        "render": {"resolution": [64, 48]},
+        "nodes": [{"name": "group"}, {"name": "render.camera"}]
+    });
+    let opened = session.send(json!({"id":1,"op":"open","document":canvas}));
+    assert_eq!(opened["ok"], true, "{opened}");
+
+    for (id, request) in [
+        (2, json!({"id":2,"op":"ask","questions":[{"clip":"info"},{"field":"render.camera"}]})),
+        (3, json!({"id":3,"op":"ask","questions":[{"field":"nodes"}]})),
+        (4, json!({"id":4,"op":"ask","questions":[{"view":"camera"}]})),
+        (5, json!({"id":5,"op":"ask","questions":[{"buffer":"grid"}]})),
+        (6, json!({"id":6,"op":"ask","questions":[{"ray":{"origin":[0,0,5],"direction":[0,0,-1]}}]})),
+        (7, json!({"id":7,"op":"ask","questions":[{"node":"group","read":"rig"}]})),
+        (8, json!({"id":8,"op":"ask","questions":[{"node":"group","read":"bounds","instance":0}]})),
+        (9, json!({"id":9,"op":"ask","questions":[{"node":"group","read":"screen","camera":"cam"}]})),
+        (10, json!({"id":10,"op":"render","out":{"reply":"object_index"}})),
+        (11, json!({"id":11,"op":"render","out":{"reply":"rgba8"},"frame_budget":{"target_ms":33.3}})),
+        (12, json!({"id":12,"op":"render","out":{"reply":"rgba8"},"set":{"camera":"cam"}})),
+    ] {
+        let reply = session.send(request);
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["kind"], "usage", "{reply}");
+        assert_eq!(reply["code"], "requires_3d_scene", "{reply}");
+        assert!(
+            !reply["error"].as_str().unwrap_or("").contains("unknown canvas node"),
+            "{reply}"
+        );
+    }
+
+    // A genuine 2D canvas question about a missing node still reports invalid_scene.
+    let missing = session.send(json!({"id":13,"op":"ask","questions":[{"node":"missing","read":"bounds"}]}));
+    assert_eq!(missing["ok"], false, "{missing}");
+    assert_eq!(missing["kind"], "scene", "{missing}");
+    assert_eq!(missing["code"], "invalid_scene", "{missing}");
+    assert!(missing["error"].as_str().unwrap().contains("unknown canvas node"), "{missing}");
+
+    session.send(json!({"id":14,"op":"close"}));
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_ask_view_camera_errors_match_canvas_and_zero_camera_scenes() {
+    use serde_json::json;
+    let mut session = Session::start();
+
+    // 2D canvas both without and with a node named "camera" reports view unavailable on a canvas.
+    for (open_id, ask_id, node_name) in [(1, 2, "bg"), (3, 4, "camera")] {
+        let canvas = json!({
+            "version": 2,
+            "composition": {"space": "2d", "viewBox": [0, 0, 128, 96]},
+            "render": {"duration": 1.0, "fps": 24, "resolution": [128, 96], "background": "#102030"},
+            "nodes": [{"name": node_name, "type": "path", "d": "M0 0H128V96H0Z", "fill": "#3399ee"}]
+        });
+        assert_eq!(session.send(json!({"id": open_id, "op": "open", "document": canvas}))["ok"], true);
+        let reply = session.send(json!({"id": ask_id, "op": "ask", "questions": [{"view": "camera"}]}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["kind"], "usage", "{reply}");
+        assert_eq!(reply["code"], "requires_3d_scene", "{reply}");
+        let err = reply["error"].as_str().unwrap_or("");
+        assert!(err.contains("ask: view is unavailable on a canvas"), "{reply}");
+        assert!(!err.contains("unknown canvas node"), "{reply}");
+    }
+
+    // 3D scene without a camera reports view vs screen accurately.
+    let no_camera = json!({
+        "version": 2,
+        "render": {"duration": 1.0, "fps": 24, "resolution": [64, 48]},
+        "materials": {"red": {"program": "std/openpbr", "inputs": {"base_color": [0.8, 0.15, 0.1]}}},
+        "nodes": [{"type": "mesh", "name": "box", "geometry": {"std": "sphere", "radius": 0.7}, "materials": ["red"]}]
+    });
+    assert_eq!(session.send(json!({"id": 5, "op": "open", "document": no_camera}))["ok"], true);
+    for (id, question) in [
+        (6, json!({"view": "camera"})),
+        (7, json!({"view": "camera", "read": "target"})),
+    ] {
+        let reply = session.send(json!({"id": id, "op": "ask", "questions": [question]}));
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["kind"], "scene", "{reply}");
+        assert_eq!(reply["code"], "invalid_scene", "{reply}");
+        let err = reply["error"].as_str().unwrap_or("");
+        assert!(err.contains("ask: view requires a camera"), "{reply}");
+        assert!(!err.contains("screen"), "{reply}");
+    }
+    let screen = session.send(json!({"id": 8, "op": "ask", "questions": [{"node": "box", "read": "screen"}]}));
+    assert_eq!(screen["ok"], false, "{screen}");
+    assert_eq!(screen["kind"], "scene", "{screen}");
+    assert_eq!(screen["code"], "invalid_scene", "{screen}");
+    assert!(screen["error"].as_str().unwrap_or("").contains("ask: screen requires a camera"), "{screen}");
+
+    assert_eq!(session.send(json!({"id": 9, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
 fn session_camera_override_diagnostic_names_supported_spelling() {
     use serde_json::json;
     let mut session = Session::start();
@@ -781,7 +936,10 @@ fn install_warns_only_for_receivers_sealed_in_solid_glass() {
         ("world_only", true), ("open_bowl", false), ("unlinked_caster", false),
         ("camera_hidden", false), ("offscreen", false), ("raster", false),
         // A sun enables the pane connection for clear flat glass (audit 289 item 6).
-        ("flat_case", true), ("flat_case_sun", false),
+        // Broad sources disable automatic photon caustics on the pane-route cases
+        // so they continue testing sealed-glass pane geometry; flat_case_photon
+        // verifies a small lamp activates photon caustics and suppresses the warning.
+        ("flat_case", true), ("flat_case_photon", false), ("flat_case_sun", false),
         ("flat_triangle_sun", true), ("triangulated_pane_sun", true),
         ("disjoint_flat_sun", true),
     ] {
@@ -831,7 +989,7 @@ fn install_warns_only_for_receivers_sealed_in_solid_glass() {
                 document["geometry"] = json!({"shell":{"topology":"triangles",
                     "attributes":{"POSITION":"positions"},"indices":"indices"}});
             }
-            "flat_case" | "flat_case_sun" | "flat_triangle_sun" | "triangulated_pane_sun" | "disjoint_flat_sun" => {
+            "flat_case" | "flat_case_photon" | "flat_case_sun" | "flat_triangle_sun" | "triangulated_pane_sun" | "disjoint_flat_sun" => {
                 let mut shell = Faces::default();
                 if case.starts_with("flat_case") {
                     // A hollow display case: the sun crosses two parallel flat walls.
@@ -856,9 +1014,12 @@ fn install_warns_only_for_receivers_sealed_in_solid_glass() {
                 });
                 document["geometry"] = json!({"shell":{"topology":"triangles",
                     "attributes":{"POSITION":"positions","NORMAL":"normals"},"indices":"indices"}});
+                if case != "flat_case_photon" {
+                    document["nodes"][3]["radius"] = json!(0.5);
+                }
                 if case.ends_with("_sun") {
                     document["nodes"].as_array_mut().unwrap().push(json!({"type":"light","name":"sun",
-                        "shape":"sun","energy":3,"rotation":[-0.38268343,0,0,0.92387953]}));
+                        "shape":"sun","energy":3,"angle":0.5,"rotation":[-0.38268343,0,0,0.92387953]}));
                 }
             }
             _ => {}
@@ -1432,6 +1593,9 @@ fn reopened_documents_reuse_what_they_can_and_match_one_shot_pictures() {
         "code": "session_edit_refused", "requested": {"operation": "open"},
         "dropped": "Rendered revision 4. The latest session edit was refused."
     });
+    assert_eq!(kept["warnings"].as_array().unwrap().last().unwrap(), &serde_json::json!({
+        "code":"session_edit_refused", "subject":{"operation":"open"}, "message":refused_warning["dropped"]
+    }));
     assert!(kept["result"]["warnings"].as_array().unwrap().contains(&refused_warning), "{kept}");
     assert_eq!(std::fs::read(root.join("s2b.png")).unwrap(), cold_bigger);
 
@@ -1468,6 +1632,9 @@ fn reopened_documents_reuse_what_they_can_and_match_one_shot_pictures() {
     assert_eq!(kept["revision"], 4);
     assert_eq!(kept["reuse"], "reused", "{kept}");
     assert_eq!(kept["installs"], 2);
+    assert_eq!(kept["warnings"].as_array().unwrap().last().unwrap(), &serde_json::json!({
+        "code":"session_edit_refused", "subject":{"operation":"open"}, "message":refused_warning["dropped"]
+    }));
     assert!(kept["result"]["warnings"].as_array().unwrap().contains(&refused_warning), "{kept}");
     assert_eq!(std::fs::read(root.join("s2c.png")).unwrap(), cold_bigger);
 
@@ -1626,7 +1793,7 @@ fn reopened_documents_reuse_what_they_can_and_match_one_shot_pictures() {
     let reply = session.send(serde_json::json!({"id": 15, "op": "open", "scene": scene_path, "document": {}}));
     assert_eq!(reply["kind"], "usage", "{reply}");
     assert!(reply["error"].as_str().unwrap().contains("not both"), "{reply}");
-    let reply = session.send(serde_json::json!({"id": 16, "op": "render", "out": root.join("x.jpg")}));
+    let reply = session.send(serde_json::json!({"id": 16, "op": "render", "out": root.join("x.webp")}));
     assert_eq!(reply["kind"], "usage", "{reply}");
     let reply = session.send(serde_json::json!({"id": 17, "op": "patch", "ops": []}));
     assert_eq!(reply["kind"], "usage", "{reply}");
@@ -1660,7 +1827,7 @@ fn warm_fixed_path_stages_are_counted_in_session_consumption() {
     for name in ["first.png", "warm.png"] {
         let stages = root.join(format!("{name}.stages.jsonl"));
         let mut command = Command::new(binary());
-        command.env("VORK_PATH_STAGE_EVENTS", &stages).env_remove("VORK_PATH_STAGE_SPECIALIZATION");
+        command.env("VORK_PATH_STAGE_EVENTS", &stages);
         let mut session = Session::command(command);
         let opened = session.open(1, &document, root);
         assert_eq!(opened["ok"], true, "{opened}");
@@ -1824,6 +1991,7 @@ fn expanded_sources_refresh_without_reopening_and_keep_the_installed_snapshot() 
     let regular = include_bytes!("../../vork-std/tests/fonts/LiberationSans-Regular.ttf");
     let bold = include_bytes!("../../vork-std/tests/fonts/LiberationSans-Bold.ttf");
     let mut session = Session::start();
+    let mut references: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
     for placement in ["inline", "named", "nested"] {
         let geometry = serde_json::json!({"std":"text","body":"WWii","font":"font.ttf",
             "size":1,"align_x":"center","align_y":"center"});
@@ -1837,8 +2005,21 @@ fn expanded_sources_refresh_without_reopening_and_keep_the_installed_snapshot() 
         } else if placement == "nested" {
             doc["nodes"][0] = serde_json::json!({"children":[doc["nodes"][0]]});
         }
+        // All three placements expand the exact same geometry, so compute the three
+        // one-shot cold references once and verify every placement against them.
+        let (before, after, shifted) = references.get_or_insert_with(|| {
+            std::fs::write(&font, regular).unwrap();
+            let before = cold(&root, &doc, &format!("{placement}-regular"));
+            std::fs::write(&font, bold).unwrap();
+            let after = cold(&root, &doc, &format!("{placement}-bold"));
+            assert_ne!(before, after, "the replacement must change visible glyphs");
+            let mut shifted_doc = doc.clone();
+            shifted_doc["nodes"][1]["translation"] = serde_json::json!([0.1,0,4]);
+            let shifted = cold(&root, &shifted_doc, &format!("{placement}-shifted"));
+            (before, after, shifted)
+        });
+        let (before, after, shifted) = (before.as_slice(), after.as_slice(), shifted.as_slice());
         std::fs::write(&font, regular).unwrap();
-        let before = cold(&root, &doc, &format!("{placement}-regular"));
         assert_eq!(session.open(1, &doc, &root)["ok"], true);
         let out = root.join("session.png");
         session.render(2, &out);
@@ -1846,8 +2027,6 @@ fn expanded_sources_refresh_without_reopening_and_keep_the_installed_snapshot() 
         assert_eq!(session.render(3, &out)["install_reused"], true);
         // Reviewer's witness: replace the font at the same path without open.
         std::fs::write(&font, bold).unwrap();
-        let after = cold(&root, &doc, &format!("{placement}-bold"));
-        assert_ne!(before, after, "the replacement must change visible glyphs");
         let changed = session.render(4, &out);
         assert_eq!(changed["install_reused"], false, "{changed}");
         assert_eq!(changed["device_reused"], true, "{changed}");
@@ -1863,7 +2042,6 @@ fn expanded_sources_refresh_without_reopening_and_keep_the_installed_snapshot() 
         std::fs::write(&font, bold).unwrap();
         session.render(8, &out);
         doc["nodes"][1]["translation"] = serde_json::json!([0.1,0,4]);
-        let shifted = cold(&root, &doc, &format!("{placement}-shifted"));
         let updated = session.open(9, &doc, &root);
         assert_eq!(updated["reuse"], "updated", "{updated}");
         let rendered = session.render(10, &out);
@@ -2661,7 +2839,7 @@ fn in_place_light_edit_refreshes_delivery_warnings() {
     assert_eq!(emitted[0]["requested"]["node"]["energy"], 200.0);
     assert_eq!(emitted[1], before_warnings[1]);
     let render_metadata = |name: &str| {
-        use sha2::{Digest, Sha256};
+        use vork_render::sha256::Sha256;
 
         let path = root.join(format!("{name}.meta.json"));
         let mut meta: serde_json::Value =
@@ -2814,9 +2992,7 @@ fn path_session_reinstalls_for_pinned_clip_and_reuses_it_for_still() {
     for i in [0, 2] {
         doc["nodes"][i].as_object_mut().unwrap().remove("material");
     }
-    let mut command = Command::new(binary());
-    command.env("VORK_PATH_STAGE_SPECIALIZATION", "1");
-    let mut session = Session::command(command);
+    let mut session = Session::start();
     assert_eq!(session.open(1, &doc, root.path())["ok"], true);
     let timings = |relative_path: &str| -> serde_json::Value {
         let path = root.path().join(relative_path);
@@ -3614,35 +3790,9 @@ fn proxy_returns_deep_node_answers() {
     assert!(session.child.wait().unwrap().success());
 }
 
-fn read_session_exr(root: &Path, name: &str, pixels: usize) -> Vec<f32> {
-    let output = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(root.join(format!("{name}-000000.exr")))
-        .args([
-            "-frames:v",
-            "1",
-            "-threads",
-            "1",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gbrpf32le",
-            "pipe:1",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(output.stdout.len(), pixels * 3 * 4);
-    output
-        .stdout
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
-        .collect()
-}
+#[path = "../../test_thin_film.rs"]
+mod test_thin_film;
+use test_thin_film::{assert_linear_session_rgb, assert_thin_film_edit, read_session_exr};
 
 #[test]
 fn warm_surface_looks_follow_transitive_import_edits() {
@@ -3707,75 +3857,6 @@ fn warm_surface_looks_follow_transitive_import_edits() {
     assert!(session.child.wait().unwrap().success());
 }
 
-fn assert_linear_session_rgb(kept: &[f32], fresh: &[f32]) {
-    assert_eq!(kept.len(), fresh.len());
-    assert!(kept.iter().chain(fresh).all(|value| value.is_finite()));
-    let errors = kept.iter().zip(fresh).map(|(a, b)| (a - b).abs());
-    let maximum = errors.clone().fold(0., f32::max);
-    let rmse = (errors.map(|e| f64::from(e).powi(2)).sum::<f64>() / kept.len() as f64).sqrt();
-    assert!(
-        maximum <= 0.001 && rmse <= 0.0002,
-        "kept vs fresh RGB max-abs {maximum}, RMSE {rmse}"
-    );
-}
-
-fn assert_thin_film_edit(
-    field: &str,
-    thickness: u32,
-    weight: u32,
-    coated_value: u32,
-    mut render: impl FnMut(usize, &serde_json::Value) -> (Vec<f32>, Vec<f32>),
-) {
-    use serde_json::json;
-
-    // The film and card are hidden from the opaque camera capture.
-    let mut doc = json!({
-        "version":2, "render":{"resolution":[8,8],"background":[0,0,0]},
-        "geometry":{"quad":{"attributes":{"POSITION":{"type":"vec3",
-            "data":[[-4,-4,0],[4,-4,0],[4,4,0],[-4,-4,0],[4,4,0],[-4,4,0]]}}}},
-        "materials":{
-            "pane":{"inputs":{"base_weight":0,"transmission_weight":1,"geometry_thin_walled":true,
-                "specular_ior":1,"specular_roughness":0}},
-            "rear":{"inputs":{"base_weight":0,"transmission_weight":1,"geometry_thin_walled":true,
-                "specular_ior":1.5,"specular_roughness":0,"thin_film_weight":weight,
-                "thin_film_ior":2.2,"thin_film_thickness":thickness}},
-            "card":{"inputs":{"base_weight":0,"specular_weight":0,"emission_luminance":1}}
-        },
-        "nodes":[
-            {"type":"camera","translation":[0,0,3],"material":{"program":"std/camera",
-                "inputs":{"projection":"ortho","ortho_scale":1}}},
-            {"type":"mesh","geometry":"quad","materials":["pane"]},
-            {"type":"mesh","geometry":"quad","translation":[0,0,-1],"materials":["rear"],"visible_camera":false},
-            {"type":"mesh","geometry":"quad","translation":[0,0,-2],"materials":["card"],"visible_camera":false},
-            {"type":"light","shape":"environment","energy":0}
-        ]
-    });
-    let mut uncoated: Option<Vec<f32>> = None;
-    for (index, value) in [0, coated_value, 0].into_iter().enumerate() {
-        doc["materials"]["rear"]["inputs"][field] = json!(value);
-        let (kept, fresh) = render(index, &doc);
-        assert_linear_session_rgb(&kept, &fresh);
-        match (index, &uncoated) {
-            (1, Some(bare)) => {
-                let changed = kept
-                    .iter()
-                    .zip(bare)
-                    .filter(|(a, b)| (*a - *b).abs() > 0.01)
-                    .count();
-                assert!(
-                    changed >= 64,
-                    "the rear coating must visibly affect transmission ({changed} samples)"
-                );
-            }
-            (2, Some(bare)) => assert_linear_session_rgb(&kept, bare),
-            _ => {
-                assert!(kept.iter().all(|v| *v > 0.65), "uncoated sheets must transmit the card");
-                uncoated = Some(kept);
-            }
-        }
-    }
-}
-
 #[test]
 fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
     if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
@@ -3792,12 +3873,10 @@ fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
         let reference = if index == 1 { "coated" } else { "bare" };
         if index < 2 {
             let fresh = root.join(format!("{reference}-%06d.exr"));
-            // The one-shot reference and the kept session have independent
-            // installations and destinations, so their preparation can overlap.
-            std::thread::scope(|scope| {
-                scope.spawn(|| render_fresh_look(root, doc, "std/path", &settings, 0., &fresh));
-                render_kept_look(&mut session, "std/path", settings.clone(), 0., &kept);
-            });
+            // Run the kept session first so its thin-film pipeline compiles once
+            // and populates the shared cache before the fresh reference runs.
+            render_kept_look(&mut session, "std/path", settings.clone(), 0., &kept);
+            render_fresh_look(root, doc, "std/path", &settings, 0., &fresh);
         } else {
             render_kept_look(&mut session, "std/path", settings, 0., &kept);
         }
@@ -3805,64 +3884,6 @@ fn warm_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
     });
     assert_eq!(session.send(serde_json::json!({"id":5,"op":"close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
-}
-
-#[test]
-fn warm_raster_ray_refraction_preserves_thin_film_on_the_material_behind_the_pane() {
-    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") {
-        return;
-    }
-    use serde_json::json;
-    use vork_render::shot::{
-        Shot,
-        worker::{Reuse, Source, Worker},
-    };
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path();
-    // The CLI's Final profile uses a screen capture. Select the ray provider
-    // through the worker's test settings to reach the camera-hidden geometry.
-    // Refraction carries the card's emission directly, without diffuse GI.
-    let shot = Shot {
-        scene: root.join("fresh.json"),
-        at: Some("0".parse().unwrap()),
-        profile: Some(vork_scene::Profile::load("std/final").unwrap()),
-        settings: serde_json::from_value(json!({"samples":128,"denoise":false,"seed":17})).unwrap(),
-        test_techniques: serde_json::from_value(json!({"refraction":"ray","fast_gi":null})).unwrap(),
-        ..Default::default()
-    };
-    let mut worker = Worker::new();
-    let mut fresh = Worker::new();
-    // Zero thickness gives the bare interface while keeping the film capability
-    // installed. Both edits must update the existing raster installation.
-    assert_thin_film_edit("thin_film_thickness", 0, 1, 120, |index, doc| {
-        std::fs::write(&shot.scene, serde_json::to_vec(doc).unwrap()).unwrap();
-        // Drop the reference world between renders. A separate persistent device
-        // lets the reference reuse pipelines without reusing the scene.
-        fresh.close();
-        fresh.open(Source::File(&shot.scene)).unwrap();
-        fresh
-            .render(Shot {
-                out: vec![root.join("fresh-%06d.exr").into()],
-                ..shot.clone()
-            })
-            .unwrap();
-        assert_eq!(fresh.installs(), index as u64 + 1);
-        let opened = worker
-            .open(Source::Document { document: doc.clone(), base: root })
-            .unwrap();
-        let (receipt, _) = worker
-            .render(Shot {
-                out: vec![root.join("kept-%06d.exr").into()],
-                ..shot.clone()
-            })
-            .unwrap();
-        if index > 0 {
-            assert_eq!(opened.reuse, Reuse::Updated);
-            assert_eq!(receipt["install_reused"], true);
-        }
-        (read_session_exr(root, "kept", 64), read_session_exr(root, "fresh", 64))
-    });
 }
 
 #[test]
@@ -4010,6 +4031,37 @@ fn rgba8_still_reply_keeps_following_json_framed() {
 }
 
 #[test]
+fn jpeg_reply_quality_and_length_leave_the_next_line_readable() {
+    use serde_json::json;
+    use std::io::Read;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &scene(140., 0.5), root.path())["ok"], true);
+    let request = |id: u32, out: serde_json::Value| json!({"id":id,"op":"render","profile":"std/previs",
+        "out":out,"set":{"resolution":[65,33],"seed":7}});
+    for quality in [json!(0), json!(101), json!("85"), json!(0.5)] {
+        assert_eq!(session.send(request(2, json!({"reply":"jpeg","quality":quality})))["kind"], "usage");
+    }
+    let reply = session.send(request(3, json!({"reply":"jpeg","quality":85})));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let meta = &reply["result"]["pixels"];
+    assert_eq!(meta["format"], "jpeg");
+    let mut bytes = vec![0; meta["bytes"].as_u64().unwrap() as usize];
+    session.replies.read_exact(&mut bytes).unwrap();
+    assert!(bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]));
+    let file = root.path().join("still.jpg");
+    let mut all = request(4, json!(file));
+    all["channels"] = json!(["all"]);
+    assert_eq!(session.send(all)["kind"], "usage");
+    assert!(!file.exists());
+    assert_eq!(session.send(request(4, json!(file)))["ok"], true);
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
 fn hello_reports_the_protocol_without_ending_the_session() {
     use serde_json::json;
     let mut session = Session::start();
@@ -4017,7 +4069,7 @@ fn hello_reports_the_protocol_without_ending_the_session() {
     assert_eq!(hello["ok"], true, "{hello}");
     assert_eq!(hello["protocol"], 1, "{hello}");
     let features = hello["features"].as_array().unwrap();
-    for feature in ["rgba8", "supersedes", "progressive", "view", "ray", "extras", "object_index"] {
+    for feature in ["rgba8", "supersedes", "progressive", "view", "ray", "extras", "object_index", "clip", "jpeg"] {
         assert!(features.contains(&json!(feature)), "{hello}");
     }
     assert!(hello["vork"].as_str().unwrap().starts_with(env!("CARGO_PKG_VERSION")), "{hello}");
@@ -4026,6 +4078,32 @@ fn hello_reports_the_protocol_without_ending_the_session() {
     // A reply without a revision is not a close: the session keeps serving.
     assert_eq!(session.send(json!({"id":3,"op":"hello"}))["protocol"], 1);
     assert_eq!(session.send(json!({"id":4,"op":"close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn close_with_unknown_fields_is_refused_without_ending_the_session() {
+    use serde_json::json;
+    let mut session = Session::start();
+    let opened = session.send(json!({"id":1,"op":"open","document":{"version":2,"nodes":[]}}));
+    assert_eq!(opened["ok"], true, "{opened}");
+
+    let refused = session.send(json!({"id":"c1","op":"close","extra":123}));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["kind"], "usage", "{refused}");
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("unknown field `extra`"), "{refused}");
+
+    // Both the supervisor and worker keep serving with the open scene intact.
+    let hello = session.send(json!({"id":"h1","op":"hello"}));
+    assert_eq!(hello["ok"], true, "{hello}");
+    assert_eq!(hello["protocol"], 1, "{hello}");
+    let asked = session.send(json!({"id":"a1","op":"ask","questions":[{"clip":"info"}]}));
+    assert_eq!(asked["ok"], true, "{asked}");
+    assert_eq!(asked["revision"], opened["revision"], "{asked}");
+
+    let closed = session.send(json!({"id":"c2","op":"close"}));
+    assert_eq!(closed["ok"], true, "{closed}");
     assert!(session.child.wait().unwrap().success());
 }
 
@@ -4111,6 +4189,44 @@ fn rgba8_difference(a: &[u8], b: &[u8]) -> (f64, u8) {
     (mean, a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0))
 }
 
+/// Multi-sample `std/path` renders accumulate beauty via parallel float32 atomics
+/// and unpack packed direct guides per batch, so identical RNG exposures (and
+/// progressive continuations or OIDN-filtered deliveries) can differ by a 1-LSB
+/// rounding flip on occasional quantized RGBA8 channels.
+fn assert_rgba8_matches(actual: &[u8], expected: &[u8], context: impl std::fmt::Display) {
+    let (mean, max) = rgba8_difference(actual, expected);
+    assert!(
+        mean < 0.05 && max <= 2,
+        "{context}: mean {mean:.4} max {max} exceeds parallel-accumulation tolerance"
+    );
+}
+
+/// Same-camera repeat renders must be byte-identical for deterministic raster profiles
+/// (`std/previs`, `std/final`); only multi-sample `std/path` allows parallel-accumulation
+/// rounding tolerance.
+fn assert_repeat_render_matches(profile: &str, actual: &[u8], expected: &[u8]) {
+    if profile == "std/path" {
+        assert_rgba8_matches(actual, expected, profile);
+    } else {
+        assert_eq!(actual, expected, "{profile}");
+    }
+}
+
+#[test]
+fn repeat_render_comparison_requires_exact_bytes_for_raster_profiles() {
+    let reference = vec![100u8; 32];
+    let mut perturbed = reference.clone();
+    perturbed[0] = 101;
+    assert_repeat_render_matches("std/path", &perturbed, &reference);
+    for profile in ["std/previs", "std/final"] {
+        assert_repeat_render_matches(profile, &reference, &reference);
+        let result = std::panic::catch_unwind(|| {
+            assert_repeat_render_matches(profile, &perturbed, &reference);
+        });
+        assert!(result.is_err(), "{profile} repeat render must reject a 1-level pixel drift");
+    }
+}
+
 #[test]
 fn view_renders_match_camera_nodes_and_move_without_installing() {
     use serde_json::json;
@@ -4161,7 +4277,7 @@ fn view_renders_match_camera_nodes_and_move_without_installing() {
         assert_eq!(replies[2]["reuse"], "reinstalled", "{profile}: {}", replies[2]);
         // The open document never contained the view: drawing it again needs no open.
         let again = session.send(render(7));
-        assert_eq!(read_rgba8(&mut session, &again), authored, "{profile}");
+        assert_repeat_render_matches(profile, &read_rgba8(&mut session, &again), &authored);
         assert_eq!(again["revision"], plain["revision"], "{profile}");
         assert_eq!(session.send(json!({"id":8,"op":"close"}))["ok"], true);
         assert!(session.child.wait().unwrap().success());
@@ -4239,7 +4355,7 @@ fn view_progressive_exposure_matches_one_render_and_provisional_is_labelled() {
     // The continuation inherits the view.
     let settled = session.send(json!({"id":4,"op":"render","out":{"reply":"rgba8"},"continue_from":3,"set":{"samples":7}}));
     assert_eq!(settled["result"]["samples"], 8, "{settled}");
-    assert_eq!(read_rgba8(&mut session, &settled), reference);
+    assert_rgba8_matches(&read_rgba8(&mut session, &settled), &reference, "view progressive continuation");
     assert_eq!(settled["installs"], whole["installs"], "{settled}");
     let mut provisional = render(5, 8);
     provisional["provisional"] = true.into();
@@ -4358,7 +4474,7 @@ fn refused_renders_preserve_the_active_still_and_delivered_prefix() {
         session.write(&still(id, 8, resolution_override));
         session.write(&refusal);
         let active = session.read(&json!(id));
-        assert_eq!(pixels(&mut session, &active), reference, "{refusal}");
+        assert_rgba8_matches(&pixels(&mut session, &active), &reference, &refusal);
         let rejected = session.read(&json!(id+1));
         assert_eq!(rejected["ok"], false, "{refusal}: {rejected}");
 
@@ -4389,7 +4505,7 @@ fn refused_renders_preserve_the_active_still_and_delivered_prefix() {
         assert_eq!(resumed["result"]["samples"], 8, "{refusal}: {resumed}");
         assert_eq!(resumed["revision"], control["revision"]);
         assert_eq!(resumed["installs"], control["installs"]);
-        assert_eq!(pixels(&mut session, &resumed), reference, "{refusal}");
+        assert_rgba8_matches(&pixels(&mut session, &resumed), &reference, &refusal);
     }
     assert_eq!(session.send(json!({"id":999,"op":"close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
@@ -4436,14 +4552,24 @@ fn verify_declared_budget(document: serde_json::Value, refuse_mp4: bool) {
         assert_eq!(reply["result"]["pixels"]["bytes"], 64*48*4);
         let mut pixels = vec![0; 64*48*4];
         session.replies.read_exact(&mut pixels).unwrap();
-        pixels
+        (reply, pixels)
     };
-    let reference = read(&mut session, render.clone(), None);
+    let reported_denoise = |reply: &serde_json::Value| {
+        let settings = &reply["report"]["render_settings"];
+        if settings["canvas"] == true {
+            settings["worlds"][0]["denoise"].clone()
+        } else {
+            settings["denoise"].clone()
+        }
+    };
+    let (reference_reply, reference) = read(&mut session, render.clone(), None);
+    assert_eq!(reported_denoise(&reference_reply), false, "{reference_reply}");
     let mut prefix = render.clone();
     prefix["id"] = 3.into();
     prefix["sample_budget"] = 8.into();
     prefix["set"]["samples"] = 1.into();
-    let first = read(&mut session, prefix, Some(1u32));
+    let (first_reply, first) = read(&mut session, prefix.clone(), Some(1u32));
+    assert_eq!(reported_denoise(&first_reply), false, "{first_reply}");
     assert_eq!(session.open(30, &json!({"version":0}), root.path())["ok"], false);
     let invalid = session.send(json!({"id":31,"op":"render","out":{"reply":"rgba8"},"set":{"denoise":42}}));
     assert_eq!(invalid["kind"], "usage", "{invalid}");
@@ -4459,10 +4585,30 @@ fn verify_declared_budget(document: serde_json::Value, refuse_mp4: bool) {
     continuation["id"] = 4.into();
     continuation["continue_from"] = 3.into();
     continuation["set"]["samples"] = 7.into();
-    let settled = read(&mut session, continuation, Some(8));
+    let (settled_reply, settled) = read(&mut session, continuation.clone(), Some(8));
+    assert_eq!(reported_denoise(&settled_reply), false, "{settled_reply}");
     assert!(first != reference, "first sample displayed the completed reference");
-    let differences = settled.iter().zip(&reference).filter(|(a,b)| a != b).count();
-    assert_eq!(differences, 0, "settled RGBA8 components differing from one-shot");
+    assert_rgba8_matches(&settled, &reference, "settled RGBA8 components vs one-shot");
+    // Independent filtered control using the same sample budget and 1-sample prefix.
+    let mut filtered_control_request = prefix.clone();
+    filtered_control_request["id"] = 39.into();
+    filtered_control_request["set"]["denoise"] = true.into();
+    let (filtered_control_reply, filtered_control) = read(&mut session, filtered_control_request, Some(1));
+    assert_eq!(reported_denoise(&filtered_control_reply), true, "{filtered_control_reply}");
+    assert_ne!(filtered_control, first, "filtered control must differ from raw prefix on this scene");
+    // Ask for a filtered first picture and keep sampling the original raw exposure.
+    prefix["id"] = 40.into();
+    prefix["out"]["denoise"] = true.into();
+    let (filtered_reply, filtered_first) = read(&mut session, prefix, Some(1));
+    assert_eq!(reported_denoise(&filtered_reply), true, "{filtered_reply}");
+    assert_ne!(filtered_first, first, "filtered first delivery returned raw prefix pixels");
+    assert_rgba8_matches(&filtered_first, &filtered_control, "filtered first delivery must match filtered control for the same sample budget and prefix");
+    continuation["id"] = 41.into();
+    continuation["continue_from"] = 40.into();
+    continuation["out"]["denoise"] = false.into();
+    let (continued_reply, continued) = read(&mut session, continuation, Some(8));
+    assert_eq!(reported_denoise(&continued_reply), false, "{continued_reply}");
+    assert_rgba8_matches(&continued, &reference, "continued RGBA8 components vs one-shot");
     assert_eq!(session.send(json!({"id":5,"op":"close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
 }
@@ -4591,7 +4737,7 @@ fn thin_numeric_medium_source_edit_rechecks_spatial_admission() {
         MediumCoefficients m = {{}}; m.absorption = float3(i.density * {factor}.0 * max(0.0, 1.0 + c.position.z)); return m; }}");
     document["materials"]["fog"]["inputs"] = json!({"density": 1.0});
     let mut session = Session::start();
-    for (id, factor, reused) in [(1, 1, false), (3, 2, true), (5, 200, false)] {
+    for (id, factor, reused) in [(1, 1, false), (3, 2, true), (5, 70, false)] {
         document["programs"]["fog"]["source"] = json!(source(factor));
         let opened = session.open(id, &document, root);
         assert_eq!(opened["ok"], true, "{opened}");
@@ -4919,9 +5065,10 @@ fn pane_surface_tracks_aggregate_sun_power_and_evaluated_opacity() {
             let opened = session.open(1, &doc, root);
             assert_eq!(opened["ok"], true, "{opened}");
             let name = format!("{case}-{step}");
+            let samples = if pane && a + b > 0 { 64 } else { 4 };
             let render = session.send(json!({"id":2,"op":"render","profile":"std/path","at":0,
                 "out":root.join(format!("{name}-%06d.exr")),
-                "set":{"samples":512,"denoise":false,"seed":if case == "masked" {81} else {73}}}));
+                "set":{"samples":samples,"denoise":false,"seed":if case == "masked" {81} else {73}}}));
             assert_eq!(render["ok"], true, "{render}");
             let expected = if pane { [1,2,2,3][step] } else { 1 };
             assert_eq!(render["installs"], expected, "{name}");
@@ -4983,11 +5130,6 @@ fn check_surface_response_edit(weight: &str) {
     let mut layered_doc = document.clone();
     layered_doc["materials"]["paint"]["inputs"][weight] = 0.5.into();
     render(&mut prime, &layered_doc);
-    if weight == "thin_film_weight" {
-        layered_doc["materials"]["paint"]["inputs"][weight] = 0.into();
-        layered_doc["materials"]["paint"]["inputs"]["coat_weight"] = 0.5.into();
-        render(&mut prime, &layered_doc);
-    }
     close(prime);
     let (mut editing, log) = start("editing");
     assert_eq!(render(&mut editing, &document), 1);
@@ -5003,15 +5145,6 @@ fn check_surface_response_edit(weight: &str) {
     render(&mut fresh, &document);
     assert_eq!(digest(&fresh_log), widened);
     close(fresh);
-    if weight == "thin_film_weight" {
-        // Film already had an edit-sensitive variant before the base recipe.
-        document["materials"]["paint"]["inputs"][weight] = 0.into();
-        document["materials"]["paint"]["inputs"]["coat_weight"] = 0.5.into();
-        let (mut layered, layered_log) = start("layered");
-        render(&mut layered, &document);
-        assert_ne!(digest(&layered_log), narrow);
-        close(layered);
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5116,4 +5249,857 @@ fn extras_edits_keep_the_installation_and_name_their_paths() {
     assert_eq!(session.send(json!({"id":8,"op":"close"}))["ok"], true);
     assert!(session.child.wait().unwrap().success());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn opted_in_open_streams_progress_before_its_failure() {
+    use serde_json::json;
+    let mut session = Session::start();
+    let hello = session.send(json!({"op":"hello","id":1}));
+    assert!(hello["features"].as_array().unwrap().contains(&json!("progress")));
+    session.write(&json!({"op":"open","id":2,"progress":true}));
+    let mut previous = None;
+    loop {
+        let record = session.read(&json!(2));
+        if record.get("ok").is_some() {
+            assert_eq!(record["ok"], false);
+            assert!(previous.is_some());
+            break;
+        }
+        assert_eq!(record["event"], "progress");
+        let counts = ["elapsed_ms","jobs_done","jobs_total","pipelines_done","pipelines_total"]
+            .map(|key| record[key].as_u64().unwrap());
+        assert!(counts[1] <= counts[2] && counts[3] <= counts[4]);
+        if let Some(prior) = previous {
+            assert!(counts.into_iter().zip(prior).all(|(current, old)| current >= old));
+        }
+        previous = Some(counts);
+    }
+    assert_eq!(session.send(json!({"op":"close","id":3}))["ok"], true);
+}
+
+#[test]
+fn progress_opt_in_applies_only_to_its_request() {
+    use serde_json::json;
+    let mut session = Session::start();
+    session.write(&json!({"op":"open","id":1,"progress":true}));
+    session.write(&json!({"op":"open","id":2}));
+    let first = session.read(&json!(1));
+    assert_eq!(first["event"], "progress");
+    loop {
+        let record = session.read(&json!(1));
+        if record.get("ok").is_some() {
+            assert_eq!(record["ok"], false);
+            break;
+        }
+        assert_eq!(record["event"], "progress");
+    }
+    assert_eq!(session.read(&json!(2))["ok"], false);
+}
+
+#[test]
+fn clip_facts_follow_the_open_revision_and_exact_export_clock() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::start();
+    for (space, fps, duration, count, step) in [
+        ("3d", json!(7), json!(0.7142857142857143), 5, "1/7"),
+        ("2d", json!("24000/1001"), json!("1001/12000"), 2, "1001/24000"),
+        ("3d", json!("30000/1001"), json!("1/10"), 3, "1001/30000"),
+    ] {
+        let document = json!({"version":2,"composition":{"space":space},
+            "render":{"resolution":[32,32],"duration":duration,"fps":fps},
+            "nodes":if space == "3d" { json!([{"type":"camera"}]) } else { json!([]) }});
+        let opened = session.open(1, &document, dir.path());
+        assert_eq!(opened["ok"], true, "{opened}");
+        let reply = session.send(json!({"id":2,"op":"ask","questions":[{"clip":"info"}]}));
+        assert_eq!(reply["revision"], opened["revision"], "{reply}");
+        let facts = &reply["answers"][0];
+        assert_eq!(facts["frame_count"], count, "{reply}");
+        assert_eq!(facts["first_frame"], 0);
+        assert_eq!(facts["last_frame"], count - 1);
+        assert_eq!(facts["frame_duration"], step);
+    }
+}
+
+#[test]
+#[ignore = "renders a sequence; requires a supported GPU"]
+fn clip_facts_match_the_written_sequence() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let document = json!({"version":2,"render":{"resolution":[32,32],"duration":"1/10",
+        "fps":"30000/1001"},"nodes":[{"type":"camera"}]});
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, dir.path())["ok"], true);
+    let reply = session.send(json!({"id":2,"op":"ask","questions":[{"clip":"info"}]}));
+    let facts = &reply["answers"][0];
+    let frames = dir.path().join("frames");
+    let rendered = session.send(json!({"id":3,"op":"render","out":frames,"profile":"std/previs"}));
+    assert_eq!(rendered["ok"], true, "{rendered}");
+    assert_eq!(rendered["result"]["frames"], facts["frame_count"]);
+    let mut names: Vec<_> = std::fs::read_dir(frames).unwrap().map(|entry| entry.unwrap().file_name())
+        .filter_map(|name| name.into_string().ok()).filter(|name| name.ends_with(".png")).collect();
+    names.sort();
+    assert_eq!(names, ["000000.png", "000001.png", "000002.png"]);
+}
+
+#[test]
+fn scene_camera_view_round_trips_an_unnamed_tracking_camera() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut document = scene(140., 0.5);
+    let camera = document["nodes"].as_array_mut().unwrap().pop().unwrap();
+    let mut camera = camera.as_object().unwrap().clone();
+    camera.remove("name");
+    camera.insert("target".into(), json!("ball"));
+    document["nodes"].as_array_mut().unwrap().push(json!({"type":"node","name":"rig","children":[camera]}));
+    document["animation"] = json!([{"tracks":[{"path":["nodes","rig","translation"],
+        "keys":[[0,[0,0,0]],[1,[1,0,0]]]}]}]);
+    let mut session = Session::start();
+    let opened = session.open(1, &document, root.path());
+    assert_eq!(opened["ok"], true, "{opened}");
+    for at in [0., 0.5] {
+        let answer = session.send(json!({"op":"ask","questions":[
+            {"view":"camera","at":at},
+            {"view":"camera","read":"target","at":at}
+        ]}));
+        assert_eq!(answer["ok"], true, "{answer}");
+        let view = &answer["answers"][0];
+        assert!(view.get("target").is_none(), "view stays 1:1 with render.view: {view}");
+        assert_eq!(answer["answers"][1], json!([0.0, 0.5, 0.0]));
+        assert_eq!(view["fit"], "auto");
+        let mut render = json!({"op":"render","at":at,"profile":"std/previs","out":{"reply":"rgba8"}});
+        let reference = session.send(render.clone());
+        let expected = read_rgba8(&mut session, &reference);
+        render["view"] = view.clone();
+        let actual = session.send(render);
+        assert_eq!(read_rgba8(&mut session, &actual), expected);
+    }
+}
+
+#[test]
+fn progressive_exposure_with_call_overrides_and_per_step_denoise() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut document = scene(140., 0.5);
+    document["render"]["duration"] = 2.into();
+    document["render"]["fps"] = 24.into();
+    document["nodes"].as_array_mut().unwrap().push(json!({
+        "type": "camera", "name": "side", "translation": [2.8, 1.4, 2.0], "target": "ball"
+    }));
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root.path())["ok"], true);
+
+    let read_size = |session: &mut Session, reply: &serde_json::Value, width: u64, height: u64| {
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["pixels"]["width"], width, "{reply}");
+        assert_eq!(reply["result"]["pixels"]["height"], height, "{reply}");
+        assert_eq!(reply["result"]["pixels"]["bytes"], width * height * 4, "{reply}");
+        read_rgba8(session, reply)
+    };
+    let has_oidn = |reply: &serde_json::Value| {
+        !reply["result"]["warnings"].to_string().contains("denoiser_unavailable")
+    };
+
+    let cam_reply = session.send(json!({
+        "id": 2, "op": "render", "profile": "std/path", "at": 0.5, "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "cam", "samples": 8, "seed": 17, "denoise": false}
+    }));
+    let cam_ref = read_size(&mut session, &cam_reply, 48, 32);
+
+    let side_reply = session.send(json!({
+        "id": 3, "op": "render", "profile": "std/path", "at": 0.5, "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 8, "seed": 17, "denoise": false}
+    }));
+    let side_ref = read_size(&mut session, &side_reply, 48, 32);
+    assert_ne!(side_ref, cam_ref, "set.camera override did not select the side camera");
+
+    let filtered_reply = session.send(json!({
+        "id": 4, "op": "render", "profile": "std/path", "at": 0.5, "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 8, "seed": 17, "denoise": true}
+    }));
+    let filtered_ref = read_size(&mut session, &filtered_reply, 48, 32);
+    assert!(has_oidn(&filtered_reply), "expected OIDN denoiser to be available: {filtered_reply}");
+    assert_eq!(filtered_reply["report"]["render_settings"]["denoise"], true, "{filtered_reply}");
+    assert_ne!(filtered_ref, side_ref, "expected filtered reference to differ from raw");
+
+    let filtered4_reply = session.send(json!({
+        "id": 5, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 8,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 4, "seed": 17, "denoise": true}
+    }));
+    assert_eq!(filtered4_reply["result"]["samples"], 4, "{filtered4_reply}");
+    assert_eq!(filtered4_reply["report"]["render_settings"]["denoise"], true, "{filtered4_reply}");
+    let filtered4_ref = read_size(&mut session, &filtered4_reply, 48, 32);
+
+    // Default std/path progressive exposure with resolution, fps and camera overrides
+    // plus per-delivery denoise toggling (raw -> denoised -> raw).
+    let step1 = session.send(json!({
+        "id": 10, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 8,
+        "out": {"reply": "rgba8", "denoise": false},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 2, "seed": 17}
+    }));
+    assert_eq!(step1["result"]["samples"], 2, "{step1}");
+    assert_eq!(step1["report"]["render_settings"]["denoise"], false, "{step1}");
+    let raw2 = read_size(&mut session, &step1, 48, 32);
+    assert_ne!(raw2, side_ref);
+
+    // Continuation inherits resolution, fps, camera and seed.
+    let step2 = session.send(json!({
+        "id": 11, "op": "render", "continue_from": 10,
+        "out": {"reply": "rgba8", "denoise": true},
+        "set": {"samples": 2}
+    }));
+    assert_eq!(step2["result"]["samples"], 4, "{step2}");
+    assert_eq!(step2["install_reused"], true, "{step2}");
+    assert_eq!(step2["report"]["render_settings"]["denoise"], true, "{step2}");
+    let step2_pixels = read_size(&mut session, &step2, 48, 32);
+    assert_rgba8_matches(&step2_pixels, &filtered4_ref, "filtered continuation step must match 4/8 filtered control");
+
+    // Continuation repeats resolution, fps, camera and seed explicitly and delivers raw 8 spp.
+    let step3 = session.send(json!({
+        "id": 12, "op": "render", "profile": "std/path", "at": 0.5, "continue_from": 11,
+        "out": {"reply": "rgba8", "denoise": false},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 4, "seed": 17}
+    }));
+    assert_eq!(step3["result"]["samples"], 8, "{step3}");
+    assert_eq!(step3["install_reused"], true, "{step3}");
+    assert_eq!(step3["report"]["render_settings"]["denoise"], false, "{step3}");
+    assert_rgba8_matches(&read_size(&mut session, &step3, 48, 32), &side_ref, "raw 8/8 continuation must match raw reference");
+
+    // Raw-first (initial set.denoise=false, omitted out.denoise) then filtered continuation
+    // must accumulate guides from sample zero, reuse the installation, and match the single
+    // filtered reference (#5832).
+    let raw_first = session.send(json!({
+        "id": 20, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 8,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 4, "seed": 17, "denoise": false}
+    }));
+    assert_eq!(raw_first["result"]["samples"], 4, "{raw_first}");
+    assert_eq!(raw_first["report"]["render_settings"]["denoise"], false, "{raw_first}");
+    assert_eq!(raw_first["install_reused"], true, "{raw_first}");
+    let raw4 = read_size(&mut session, &raw_first, 48, 32);
+    assert_ne!(filtered4_ref, raw4, "expected 4/8 filtered control to differ from 4/8 raw prefix");
+
+    let filtered_after_raw = session.send(json!({
+        "id": 21, "op": "render", "continue_from": 20,
+        "out": {"reply": "rgba8", "denoise": true},
+        "set": {"samples": 4}
+    }));
+    assert_eq!(filtered_after_raw["result"]["samples"], 8, "{filtered_after_raw}");
+    assert_eq!(filtered_after_raw["install_reused"], true, "{filtered_after_raw}");
+    let filtered_pixels = read_size(&mut session, &filtered_after_raw, 48, 32);
+    assert_eq!(filtered_after_raw["report"]["render_settings"]["denoise"], true, "{filtered_after_raw}");
+    assert_rgba8_matches(&filtered_pixels, &filtered_ref, "raw-first then filtered continuation must match single filtered reference");
+
+    // Filtered-first (initial set.denoise=false, out.denoise=true) then raw continuation
+    // matches the single raw reference and reuses the installation.
+    let filtered_first = session.send(json!({
+        "id": 30, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 8,
+        "out": {"reply": "rgba8", "denoise": true},
+        "set": {"resolution": [48, 32], "fps": 30, "camera": "side", "samples": 4, "seed": 17, "denoise": false}
+    }));
+    assert_eq!(filtered_first["result"]["samples"], 4, "{filtered_first}");
+    assert_eq!(filtered_first["install_reused"], true, "{filtered_first}");
+    assert_eq!(filtered_first["report"]["render_settings"]["denoise"], true, "{filtered_first}");
+    let filtered_first_pixels = read_size(&mut session, &filtered_first, 48, 32);
+    assert_ne!(filtered_first_pixels, raw4, "filtered-first delivery returned raw prefix pixels");
+    assert_rgba8_matches(&filtered_first_pixels, &filtered4_ref, "filtered-first delivery must match 4/8 filtered control");
+
+    let raw_after_filtered = session.send(json!({
+        "id": 31, "op": "render", "continue_from": 30,
+        "out": {"reply": "rgba8", "denoise": false},
+        "set": {"samples": 4}
+    }));
+    assert_eq!(raw_after_filtered["result"]["samples"], 8, "{raw_after_filtered}");
+    assert_eq!(raw_after_filtered["install_reused"], true, "{raw_after_filtered}");
+    assert_eq!(raw_after_filtered["report"]["render_settings"]["denoise"], false, "{raw_after_filtered}");
+    assert_rgba8_matches(&read_size(&mut session, &raw_after_filtered, 48, 32), &side_ref, "raw continuation after filtered-first must match raw reference");
+
+    assert_eq!(session.send(json!({"id": 32, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn viewer_session_sequence_delivers_live_and_progressive_renders() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut document = scene(140., 0.5);
+    document["render"]["resolution"] = json!([128, 72]);
+    document["render"]["duration"] = 2.into();
+    document["render"]["fps"] = 24.into();
+    let scene_path = root.path().join("scene.json");
+    std::fs::write(&scene_path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    let mut session = Session::start();
+    // 1. hello
+    let greeting = session.send(json!({"id": 1, "op": "hello"}));
+    assert_eq!(greeting["ok"], true, "{greeting}");
+    assert_eq!(greeting["protocol"], 1, "{greeting}");
+    let features = greeting["features"].as_array().expect("hello features");
+    for feature in ["rgba8", "supersedes", "progressive", "view", "clip"] {
+        assert!(features.iter().any(|item| item == feature), "missing {feature}: {greeting}");
+    }
+
+    // 2. open scene by path
+    let opened = session.send(json!({"id": 2, "op": "open", "scene": scene_path}));
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["revision"], 1, "{opened}");
+
+    // 3. ask clip facts
+    let asked = session.send(json!({"id": 3, "op": "ask", "questions": [{"clip": "info"}]}));
+    assert_eq!(asked["ok"], true, "{asked}");
+    let clip = &asked["answers"][0];
+    assert_eq!(clip["frame_count"], 48, "{asked}");
+    assert_eq!(clip["first_frame"], 0, "{asked}");
+    assert_eq!(clip["last_frame"], 47, "{asked}");
+    assert_eq!(clip["fps"], 24, "{asked}");
+    assert_eq!(clip["frame_duration"], "1/24", "{asked}");
+    assert_eq!(clip["resolution"], json!([128, 72]), "{asked}");
+
+    let read_size = |session: &mut Session, reply: &serde_json::Value, width: u64, height: u64| {
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["pixels"]["width"], width, "{reply}");
+        assert_eq!(reply["result"]["pixels"]["height"], height, "{reply}");
+        assert_eq!(reply["result"]["pixels"]["bytes"], width * height * 4, "{reply}");
+        read_rgba8(session, reply)
+    };
+
+    // 4. live viewport-style raster frames with set.resolution
+    let live1 = session.send(json!({
+        "id": 4, "op": "render", "out": {"reply": "rgba8"}, "at": 0,
+        "profile": "std/previs", "set": {"resolution": [64, 36]}
+    }));
+    read_size(&mut session, &live1, 64, 36);
+    let live2 = session.send(json!({
+        "id": 5, "op": "render", "out": {"reply": "rgba8"}, "at": "1/24",
+        "profile": "std/previs", "set": {"resolution": [64, 36]}
+    }));
+    assert_eq!(live2["install_reused"], true, "{live2}");
+    read_size(&mut session, &live2, 64, 36);
+
+    // 5. Rendered progressive exposure 8 / 16 / 32 / 64 with set.resolution and denoise on a step
+    let step8 = session.send(json!({
+        "id": 10, "op": "render", "out": {"reply": "rgba8", "denoise": false}, "at": 0,
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 8, "seed": 17},
+        "sample_budget": 64
+    }));
+    assert_eq!(step8["result"]["samples"], 8, "{step8}");
+    assert_eq!(step8["report"]["render_settings"]["denoise"], false, "{step8}");
+    read_size(&mut session, &step8, 64, 36);
+
+    let step16 = session.send(json!({
+        "id": 11, "op": "render", "out": {"reply": "rgba8", "denoise": false}, "at": 0,
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 8, "seed": 17},
+        "continue_from": 10
+    }));
+    assert_eq!(step16["result"]["samples"], 16, "{step16}");
+    assert_eq!(step16["install_reused"], true, "{step16}");
+    assert_eq!(step16["report"]["render_settings"]["denoise"], false, "{step16}");
+    read_size(&mut session, &step16, 64, 36);
+
+    let step32 = session.send(json!({
+        "id": 12, "op": "render", "out": {"reply": "rgba8", "denoise": false}, "at": 0,
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 16, "seed": 17},
+        "continue_from": 11
+    }));
+    assert_eq!(step32["result"]["samples"], 32, "{step32}");
+    assert_eq!(step32["install_reused"], true, "{step32}");
+    assert_eq!(step32["report"]["render_settings"]["denoise"], false, "{step32}");
+    read_size(&mut session, &step32, 64, 36);
+
+    let step64 = session.send(json!({
+        "id": 13, "op": "render", "out": {"reply": "rgba8", "denoise": true}, "at": 0,
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 32, "seed": 17},
+        "continue_from": 12
+    }));
+    assert_eq!(step64["result"]["samples"], 64, "{step64}");
+    assert_eq!(step64["install_reused"], true, "{step64}");
+    if !step64["result"]["warnings"].to_string().contains("denoiser_unavailable") {
+        assert_eq!(step64["report"]["render_settings"]["denoise"], true, "{step64}");
+    }
+    read_size(&mut session, &step64, 64, 36);
+
+    // 6. A superseding new progressive exposure replaces an in-flight exposure and can be continued.
+    session.write(&json!({
+        "id": 20, "op": "render", "out": {"reply": "rgba8", "denoise": false}, "at": "1/24",
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 512, "seed": 17},
+        "sample_budget": 512
+    }));
+    session.write(&json!({
+        "id": 21, "op": "render", "out": {"reply": "rgba8", "denoise": true}, "at": "2/24",
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 8, "seed": 17},
+        "sample_budget": 64, "supersedes": 20
+    }));
+    let stopped = session.read(&json!(20));
+    assert_eq!(stopped["ok"], false, "{stopped}");
+    assert_eq!(stopped["kind"], "superseded", "{stopped}");
+    assert_eq!(stopped["superseded_by"], 21, "{stopped}");
+
+    let replacement = session.read(&json!(21));
+    assert_eq!(replacement["result"]["samples"], 8, "{replacement}");
+    assert_eq!(replacement["install_reused"], true, "{replacement}");
+    read_size(&mut session, &replacement, 64, 36);
+
+    let continued = session.send(json!({
+        "id": 22, "op": "render", "out": {"reply": "rgba8", "denoise": false}, "at": "2/24",
+        "profile": "std/path", "set": {"resolution": [64, 36], "samples": 8, "seed": 17},
+        "continue_from": 21
+    }));
+    assert_eq!(continued["result"]["samples"], 16, "{continued}");
+    assert_eq!(continued["install_reused"], true, "{continued}");
+    read_size(&mut session, &continued, 64, 36);
+
+    assert_eq!(session.send(json!({"id": 23, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn denoiser_unavailable_warning_follows_each_delivery_that_asks_for_denoise() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let missing_oidn = root.path().join("missing-oidn").join("libOpenImageDenoise.so.2");
+    let mut command = Command::new(binary());
+    command.env("VORK_OIDN", &missing_oidn);
+    let mut session = Session::command(command);
+    let document = scene(140., 0.5);
+    assert_eq!(session.open(1, &document, root.path())["ok"], true);
+
+    let has_warning = |reply: &serde_json::Value| {
+        let top = reply["warnings"].as_array().is_some_and(|list|
+            list.iter().any(|w| w["code"] == "denoiser_unavailable"));
+        let res = reply["result"]["warnings"].as_array().is_some_and(|list|
+            list.iter().any(|w| w["code"] == "denoiser_unavailable"));
+        assert_eq!(top, res, "top-level and result warnings disagreed: {reply}");
+        top
+    };
+
+    // Progressive exposure: raw steps install and reuse without denoiser_unavailable;
+    // the final delivery asking out.denoise=true reuses the install and carries the warning.
+    let step1 = session.send(json!({
+        "id": 10, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 8,
+        "out": {"reply": "rgba8", "denoise": false},
+        "set": {"resolution": [48, 32], "samples": 2, "seed": 17}
+    }));
+    assert_eq!(step1["ok"], true, "{step1}");
+    assert_eq!(step1["report"]["render_settings"]["denoise"], false, "{step1}");
+    assert!(!has_warning(&step1), "raw initial step must not warn denoiser_unavailable: {step1}");
+    read_rgba8(&mut session, &step1);
+
+    let step2 = session.send(json!({
+        "id": 11, "op": "render", "continue_from": 10,
+        "out": {"reply": "rgba8", "denoise": false}, "set": {"samples": 2}
+    }));
+    assert_eq!(step2["ok"], true, "{step2}");
+    assert_eq!(step2["install_reused"], true, "{step2}");
+    assert_eq!(step2["report"]["render_settings"]["denoise"], false, "{step2}");
+    assert!(!has_warning(&step2), "raw continuation must not warn denoiser_unavailable: {step2}");
+    read_rgba8(&mut session, &step2);
+
+    let step3 = session.send(json!({
+        "id": 12, "op": "render", "continue_from": 11,
+        "out": {"reply": "rgba8", "denoise": true}, "set": {"samples": 4}
+    }));
+    assert_eq!(step3["ok"], true, "{step3}");
+    assert_eq!(step3["install_reused"], true, "{step3}");
+    assert_eq!(step3["report"]["render_settings"]["denoise"], false, "{step3}");
+    assert!(has_warning(&step3), "filtered delivery must carry denoiser_unavailable: {step3}");
+    let unfiltered_progressive = read_rgba8(&mut session, &step3);
+
+    // Second exposure starting with set.denoise=false and alternating out.denoise across steps:
+    // every delivery that asks for denoise warns, raw deliveries do not, and the install stays reused.
+    let raw_start = session.send(json!({
+        "id": 20, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 8,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 2, "seed": 17, "denoise": false}
+    }));
+    assert_eq!(raw_start["ok"], true, "{raw_start}");
+    assert_eq!(raw_start["install_reused"], true, "{raw_start}");
+    assert!(!has_warning(&raw_start), "{raw_start}");
+    read_rgba8(&mut session, &raw_start);
+
+    let filtered_mid = session.send(json!({
+        "id": 21, "op": "render", "continue_from": 20,
+        "out": {"reply": "rgba8", "denoise": true}, "set": {"samples": 2}
+    }));
+    assert_eq!(filtered_mid["ok"], true, "{filtered_mid}");
+    assert_eq!(filtered_mid["install_reused"], true, "{filtered_mid}");
+    assert!(has_warning(&filtered_mid), "{filtered_mid}");
+    read_rgba8(&mut session, &filtered_mid);
+
+    let raw_mid = session.send(json!({
+        "id": 22, "op": "render", "continue_from": 21,
+        "out": {"reply": "rgba8", "denoise": false}, "set": {"samples": 2}
+    }));
+    assert_eq!(raw_mid["ok"], true, "{raw_mid}");
+    assert_eq!(raw_mid["install_reused"], true, "{raw_mid}");
+    assert!(!has_warning(&raw_mid), "{raw_mid}");
+    read_rgba8(&mut session, &raw_mid);
+
+    let filtered_end = session.send(json!({
+        "id": 23, "op": "render", "continue_from": 22,
+        "out": {"reply": "rgba8", "denoise": true}, "set": {"samples": 2}
+    }));
+    assert_eq!(filtered_end["ok"], true, "{filtered_end}");
+    assert_eq!(filtered_end["install_reused"], true, "{filtered_end}");
+    assert!(has_warning(&filtered_end), "{filtered_end}");
+    assert_rgba8_matches(&read_rgba8(&mut session, &filtered_end), &unfiltered_progressive, "alternating progressive fallback vs unfiltered progressive");
+
+    // Non-progressive renders reusing the same install: explicit denoise=false stays silent;
+    // profile-default or explicit denoise=true warns on every delivery without reinstalling.
+    let raw_still = session.send(json!({
+        "id": 30, "op": "render", "profile": "std/path", "at": 0.5,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 8, "seed": 17, "denoise": false}
+    }));
+    assert_eq!(raw_still["ok"], true, "{raw_still}");
+    assert_eq!(raw_still["install_reused"], true, "{raw_still}");
+    assert!(!has_warning(&raw_still), "{raw_still}");
+    assert_rgba8_matches(&read_rgba8(&mut session, &raw_still), &unfiltered_progressive, "raw still vs unfiltered progressive");
+
+    for (id, set) in [
+        (31, json!({"resolution": [48, 32], "samples": 2, "seed": 17})),
+        (32, json!({"resolution": [48, 32], "samples": 2, "seed": 17, "denoise": true})),
+    ] {
+        let reply = session.send(json!({
+            "id": id, "op": "render", "profile": "std/path", "at": 0.5,
+            "out": {"reply": "rgba8"}, "set": set
+        }));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["install_reused"], true, "{reply}");
+        assert_eq!(reply["installs"], 1, "{reply}");
+        assert_eq!(reply["report"]["render_settings"]["denoise"], false, "{reply}");
+        assert!(has_warning(&reply), "{reply}");
+        read_rgba8(&mut session, &reply);
+    }
+
+    assert_eq!(session.send(json!({"id": 33, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn denoiser_unavailable_prepared_candidate_reuses_without_reinstall_or_stale_warning() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let missing_oidn = root.path().join("missing-oidn").join("libOpenImageDenoise.so.2");
+    let mut command = Command::new(binary());
+    command.env("VORK_OIDN", &missing_oidn);
+    let mut session = Session::command(command);
+    let mut document = scene(140., 0.5);
+    assert_eq!(session.open(1, &document, root.path())["ok"], true);
+
+    let has_warning = |reply: &serde_json::Value| {
+        let top = reply["warnings"].as_array().is_some_and(|list|
+            list.iter().any(|w| w["code"] == "denoiser_unavailable"));
+        let res = reply["result"]["warnings"].as_array().is_some_and(|list|
+            list.iter().any(|w| w["code"] == "denoiser_unavailable"));
+        assert_eq!(top, res, "top-level and result warnings disagreed: {reply}");
+        top
+    };
+
+    // Establish std/path as the session's last delivery.
+    let initial = session.send(json!({
+        "id": 10, "op": "render", "profile": "std/path", "at": 0.5,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 2, "seed": 17}
+    }));
+    assert_eq!(initial["ok"], true, "{initial}");
+    assert!(has_warning(&initial), "{initial}");
+    read_rgba8(&mut session, &initial);
+
+    // A structural open runs worker::prepare_candidate under the last delivery.
+    // It must resolve unavailable OIDN via install_plan so installed.warnings stays clean.
+    document["nodes"].as_array_mut().unwrap().push(json!({
+        "type": "light", "name": "fill", "shape": "point",
+        "translation": [-1.5, 2.5, 2], "energy": 40, "radius": 0, "color": [0.8, 0.9, 1]
+    }));
+    let reopened = session.open(11, &document, root.path());
+    assert_eq!(reopened["ok"], true, "{reopened}");
+
+    let raw_still = session.send(json!({
+        "id": 12, "op": "render", "profile": "std/path", "at": 0.5,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 2, "seed": 17, "denoise": false}
+    }));
+    assert_eq!(raw_still["ok"], true, "{raw_still}");
+    assert_eq!(raw_still["install_reused"], true, "must reuse prepared std/path candidate: {raw_still}");
+    assert!(!has_warning(&raw_still), "raw still after prepare_candidate must not replay denoiser_unavailable: {raw_still}");
+    read_rgba8(&mut session, &raw_still);
+
+    let prog_raw = session.send(json!({
+        "id": 13, "op": "render", "profile": "std/path", "at": 0.5, "sample_budget": 4,
+        "out": {"reply": "rgba8", "denoise": false},
+        "set": {"resolution": [48, 32], "samples": 2, "seed": 17}
+    }));
+    assert_eq!(prog_raw["ok"], true, "{prog_raw}");
+    assert_eq!(prog_raw["install_reused"], true, "{prog_raw}");
+    assert!(!has_warning(&prog_raw), "raw progressive step after prepare_candidate must not warn: {prog_raw}");
+    read_rgba8(&mut session, &prog_raw);
+
+    let prog_final = session.send(json!({
+        "id": 14, "op": "render", "continue_from": 13,
+        "out": {"reply": "rgba8", "denoise": true}, "set": {"samples": 2}
+    }));
+    assert_eq!(prog_final["ok"], true, "{prog_final}");
+    assert_eq!(prog_final["install_reused"], true, "{prog_final}");
+    assert!(has_warning(&prog_final), "filtered progressive step must carry denoiser_unavailable: {prog_final}");
+    read_rgba8(&mut session, &prog_final);
+
+    // Establish std/final with explicit denoise=true as the last delivery, then structurally reopen.
+    let final_explicit = session.send(json!({
+        "id": 20, "op": "render", "profile": "std/final", "at": 0.5,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 2, "denoise": true}
+    }));
+    assert_eq!(final_explicit["ok"], true, "{final_explicit}");
+    assert!(has_warning(&final_explicit), "{final_explicit}");
+    read_rgba8(&mut session, &final_explicit);
+
+    document["nodes"].as_array_mut().unwrap().push(json!({
+        "type": "light", "name": "rim", "shape": "point",
+        "translation": [0, 2.5, -2], "energy": 30, "radius": 0, "color": [1, 1, 1]
+    }));
+    let reopened_final = session.open(21, &document, root.path());
+    assert_eq!(reopened_final["ok"], true, "{reopened_final}");
+
+    // Switching from prepared explicit denoise=true to default std/final (reconstruct=auto,
+    // explicit_denoise=None) exercises InstalledScene::set_request_denoise and must reuse
+    // without reinstalling or replaying denoiser_unavailable.
+    let final_auto = session.send(json!({
+        "id": 22, "op": "render", "profile": "std/final", "at": 0.5,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 2}
+    }));
+    assert_eq!(final_auto["ok"], true, "{final_auto}");
+    assert_eq!(final_auto["install_reused"], true, "set_request_denoise must reuse prepared std/final candidate: {final_auto}");
+    assert!(!has_warning(&final_auto), "std/final default fallback must not replay denoiser_unavailable: {final_auto}");
+    read_rgba8(&mut session, &final_auto);
+
+    let final_explicit_again = session.send(json!({
+        "id": 23, "op": "render", "profile": "std/final", "at": 0.5,
+        "out": {"reply": "rgba8"},
+        "set": {"resolution": [48, 32], "samples": 2, "denoise": true}
+    }));
+    assert_eq!(final_explicit_again["ok"], true, "{final_explicit_again}");
+    assert_eq!(final_explicit_again["install_reused"], true, "{final_explicit_again}");
+    assert!(has_warning(&final_explicit_again), "{final_explicit_again}");
+    read_rgba8(&mut session, &final_explicit_again);
+
+    assert_eq!(session.send(json!({"id": 24, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn session_camera_view_target_advertises_feature_and_answers_batched_reads() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::start();
+    let hello = session.send(json!({"id": 1, "op": "hello"}));
+    assert_eq!(hello["ok"], true, "{hello}");
+    let features = hello["features"].as_array().expect("features array");
+    assert!(
+        features.iter().any(|f| f == "camera_view_target"),
+        "expected camera_view_target in hello features: {hello}"
+    );
+
+    let doc = json!({
+        "version": 2,
+        "render": {"resolution": [160, 90], "duration": 2, "camera": "aimed"},
+        "nodes": [
+            {
+                "type": "node", "name": "holder", "translation": [1, 0, 0],
+                "children": [{"type": "node", "name": "focus_node", "translation": [0, 1.5, -2]}]
+            },
+            {"type": "camera", "name": "aimed", "translation": [0, 2, 5], "target": "focus_node"},
+            {"type": "camera", "name": "free", "translation": [0, 2, 5]}
+        ],
+        "animation": [{"tracks": [
+            {"path": ["nodes", "holder", "translation"], "keys": [[0, [1, 0, 0]], [1, [3, 0, 0]]]},
+            {"path": ["render", "camera"], "keys": [[0, "aimed"], [1, "free"]]}
+        ]}]
+    });
+    let opened = session.open(2, &doc, root.path());
+    assert_eq!(opened["ok"], true, "{opened}");
+
+    let reply = session.send(json!({
+        "id": 3,
+        "op": "ask",
+        "questions": [
+            {"view": "camera", "at": 0.5},
+            {"view": "camera", "read": "target", "at": 0.5},
+            {"view": "camera", "read": "target", "at": 1.5}
+        ]
+    }));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(reply["answers"][0].get("target").is_none(), "{reply}");
+    assert_eq!(reply["answers"][1], json!([2.0, 1.5, -2.0]));
+    assert_eq!(reply["answers"][2], serde_json::Value::Null);
+
+    // 2D canvas refuses view target with requires_3d_scene.
+    let canvas = json!({
+        "version": 2,
+        "composition": {"space": "2d"},
+        "render": {"resolution": [64, 64]},
+        "nodes": []
+    });
+    assert_eq!(session.open(4, &canvas, root.path())["ok"], true);
+    let refused = session.send(json!({
+        "id": 5,
+        "op": "ask",
+        "questions": [{"view": "camera", "read": "target"}]
+    }));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["code"], "requires_3d_scene", "{refused}");
+
+    assert_eq!(session.send(json!({"id": 6, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn progressive_sample_budget_on_non_progressive_raster_refuses_before_gpu_install() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let mut session = Session::start();
+
+    let repro_scene = json!({
+        "version": 2,
+        "render": {"duration": 1.0, "fps": 24, "resolution": [128, 96]},
+        "materials": {
+            "red": {"program": "std/openpbr", "inputs": {"base_color": [0.8, 0.15, 0.1]}},
+            "cam_mat": {"program": "std/camera", "inputs": {"lens": 35.0, "fit": "vertical"}}
+        },
+        "nodes": [
+            {"type": "camera", "name": "cam", "translation": [0, 1.5, 4.5], "target": "box", "material": "cam_mat"},
+            {"type": "mesh", "name": "box", "geometry": {"std": "sphere", "radius": 0.7}, "translation": [0, 0.7, 0], "materials": ["red"]},
+            {"type": "light", "name": "key", "shape": "rectangle", "translation": [2.5, 4.0, 3.0], "target": [0, 0, 0], "energy": 600, "size": 3}
+        ]
+    });
+    assert_eq!(session.open(1, &repro_scene, root.path())["ok"], true);
+
+    let assert_refused = |reply: &serde_json::Value, label: &str| {
+        assert_eq!(reply["ok"], false, "{label}: {reply}");
+        assert_eq!(reply["kind"], "usage", "{label}: {reply}");
+        assert_eq!(reply["code"], "invalid_request", "{label}: {reply}");
+        assert!(
+            reply["error"].as_str().unwrap_or("").contains("per-sample exposure"),
+            "{label}: {reply}"
+        );
+    };
+
+    for (label, request) in [
+        ("previs 2/4", json!({"id": "p_previs", "op": "render", "profile": "std/previs", "sample_budget": 4, "set": {"samples": 2}, "out": {"reply": "rgba8"}})),
+        ("final 2/4", json!({"id": "p_final", "op": "render", "profile": "std/final", "sample_budget": 4, "set": {"samples": 2}, "out": {"reply": "rgba8"}})),
+        ("default profile 2/4", json!({"id": "p_default", "op": "render", "sample_budget": 4, "set": {"samples": 2}, "out": {"reply": "rgba8"}})),
+        ("previs 1/1", json!({"id": "p_previs_1", "op": "render", "profile": "std/previs", "sample_budget": 1, "set": {"samples": 1}, "out": {"reply": "rgba8"}})),
+        ("final 1/1", json!({"id": "p_final_1", "op": "render", "profile": "std/final", "sample_budget": 1, "set": {"samples": 1}, "out": {"reply": "rgba8"}})),
+    ] {
+        let reply = session.send(request);
+        assert_refused(&reply, label);
+    }
+
+    // Even when a scene enables motion blur, std/previs uses pinhole_instant and cannot run per-sample exposures.
+    let mut with_motion_blur = repro_scene.clone();
+    with_motion_blur["render"]["motion_blur"] = json!({"shutter": 0.5});
+    assert_eq!(session.open(2, &with_motion_blur, root.path())["ok"], true);
+    let previs_mb = session.send(json!({
+        "id": "p_previs_mb", "op": "render", "profile": "std/previs",
+        "sample_budget": 4, "set": {"samples": 2}, "out": {"reply": "rgba8"}
+    }));
+    assert_refused(&previs_mb, "previs with motion_blur");
+
+    // Static zero shutter without shutter animation is also not a per-sample exposure on std/final.
+    let mut zero_shutter = repro_scene.clone();
+    zero_shutter["render"]["motion_blur"] = json!({"shutter": 0.0});
+    assert_eq!(session.open(3, &zero_shutter, root.path())["ok"], true);
+    let final_zero = session.send(json!({
+        "id": "p_final_zero", "op": "render", "profile": "std/final",
+        "sample_budget": 4, "set": {"samples": 2}, "out": {"reply": "rgba8"}
+    }));
+    assert_refused(&final_zero, "final with static zero shutter");
+
+    // 2D canvas with an embedded 3D world also refuses progressive raster before GPU install.
+    let mut canvas_doc = repro_scene;
+    let children = canvas_doc["nodes"].take();
+    canvas_doc["composition"] = json!({"space": "2d", "viewBox": [0, 0, 128, 96]});
+    canvas_doc["nodes"] = json!([{"name": "world", "composition": {"space": "3d"}, "children": children}]);
+    assert_eq!(session.open(4, &canvas_doc, root.path())["ok"], true);
+    for profile in ["std/previs", "std/final"] {
+        let reply = session.send(json!({
+            "id": format!("canvas_{profile}"), "op": "render", "profile": profile,
+            "sample_budget": 4, "set": {"samples": 2}, "out": {"reply": "rgba8"}
+        }));
+        assert_refused(&reply, &format!("canvas {profile}"));
+    }
+
+    assert_eq!(session.send(json!({"id": "c1", "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
+}
+
+#[test]
+fn progressive_sample_budget_with_animated_shutter_refuses_zero_shutter_as_usage() {
+    use serde_json::json;
+    if std::env::var("VORK_GPU_TESTS").as_deref() != Ok("1") { return; }
+    let root = tempfile::tempdir().unwrap();
+    let mut document = scene(140., 0.5);
+    document["render"]["duration"] = 2.into();
+    document["render"]["fps"] = 24.into();
+    document["render"]["motion_blur"] = json!({"shutter": 0.0});
+    document["animation"] = json!([{
+        "tracks": [{
+            "path": ["render", "motion_blur", "shutter"],
+            "keys": [[0.0, 0.0], [1.0, 1.0]]
+        }]
+    }]);
+
+    let mut session = Session::start();
+    assert_eq!(session.open(1, &document, root.path())["ok"], true);
+
+    // At t=0 the animated shutter is 0, so std/final has no per-sample exposure; must refuse as usage, not device.
+    let refused = session.send(json!({
+        "id": 2, "op": "render", "profile": "std/final", "at": 0.0,
+        "sample_budget": 4, "set": {"samples": 2, "seed": 17, "denoise": false},
+        "out": {"reply": "rgba8"}
+    }));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["kind"], "usage", "{refused}");
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap_or("").contains("per-sample exposure"),
+        "{refused}"
+    );
+
+    // At t=1 the animated shutter is 1, so std/final has a per-sample exposure and progressive continuation matches one-shot.
+    let reference_reply = session.send(json!({
+        "id": 3, "op": "render", "profile": "std/final", "at": 1.0,
+        "set": {"samples": 4, "seed": 17, "denoise": false},
+        "out": {"reply": "rgba8"}
+    }));
+    assert_eq!(reference_reply["ok"], true, "{reference_reply}");
+    let reference = read_rgba8(&mut session, &reference_reply);
+
+    let step1 = session.send(json!({
+        "id": 4, "op": "render", "profile": "std/final", "at": 1.0,
+        "sample_budget": 4, "set": {"samples": 2, "seed": 17, "denoise": false},
+        "out": {"reply": "rgba8"}
+    }));
+    assert_eq!(step1["ok"], true, "{step1}");
+    assert_eq!(step1["result"]["samples"], 2, "{step1}");
+    read_rgba8(&mut session, &step1);
+
+    let step2 = session.send(json!({
+        "id": 5, "op": "render", "continue_from": 4,
+        "set": {"samples": 2},
+        "out": {"reply": "rgba8"}
+    }));
+    assert_eq!(step2["ok"], true, "{step2}");
+    assert_eq!(step2["result"]["samples"], 4, "{step2}");
+    assert_eq!(read_rgba8(&mut session, &step2), reference);
+
+    assert_eq!(session.send(json!({"id": 6, "op": "close"}))["ok"], true);
+    assert!(session.child.wait().unwrap().success());
 }

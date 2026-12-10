@@ -3,17 +3,14 @@
 //! and rendering; a slot is drained before its pixels are reused. Queue-family
 //! release/acquire barriers make ownership explicit across the two APIs.
 use super::*;
-use ash::{
-    khr::{external_memory_fd, external_semaphore_fd},
-    vk,
-};
+use ash::{khr::external_semaphore_fd, vk};
 use std::{
     ffi::{CStr, c_char, c_void},
     io::Write,
-    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::IntoRawFd,
     process::ChildStdin,
 };
-use wgpu::hal::{api::Vulkan, vulkan};
+use wgpu::hal::api::Vulkan;
 
 const VENDOR_ID: u32 = 0x10de;
 
@@ -141,20 +138,6 @@ impl Drop for Timeline {
         }
     }
 }
-// Keep raw Vulkan objects exception-safe until ownership transfers into wgpu.
-struct Allocation {
-    device: ash::Device,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-}
-impl Drop for Allocation {
-    fn drop(&mut self) {
-        unsafe {
-            self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
-        }
-    }
-}
 impl Session {
     pub(super) fn open(
         gpu: &DeviceInfo,
@@ -174,11 +157,6 @@ impl Session {
         let mut mux = crate::ffmpeg::mux_command(fps, frames, path)?;
         // SAFETY: guards retain wgpu's device throughout native allocation/import.
         let hal = unsafe { gpu.device.as_hal::<Vulkan>() }.context("NVENC requires Vulkan")?;
-        ensure!(
-            hal.enabled_device_extensions()
-                .contains(&external_memory_fd::NAME),
-            "VK_KHR_external_memory_fd unavailable"
-        );
         let device = hal.raw_device();
         let instance = hal.shared_instance().raw_instance();
         let physical = hal.raw_physical_device();
@@ -198,42 +176,15 @@ impl Session {
         validate_ring_limit(
             bytes, gpu.device.limits().max_buffer_size, width, height, capacity,
         )?;
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let info = vk::BufferCreateInfo::default()
-            .size(bytes)
-            .usage(vk::BufferUsageFlags::TRANSFER_DST)
-            .push_next(&mut external);
-        let raw_buffer = health.api(unsafe { device.create_buffer(&info, None) })?;
-        let mut allocation = Allocation {
-            device: device.clone(),
-            buffer: raw_buffer,
-            memory: vk::DeviceMemory::null(),
-        };
-        let requirements = unsafe { device.get_buffer_memory_requirements(raw_buffer) };
-        let memory_properties = unsafe { instance.get_physical_device_memory_properties(physical) };
-        let memory_type = memory_properties
-            .memory_types_as_slice()
-            .iter()
-            .enumerate()
-            .find(|(i, m)| {
-                requirements.memory_type_bits & (1 << i) != 0
-                    && m.property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .context("no device-local external memory type")?
-            .0 as u32;
-        let mut export = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(raw_buffer);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type)
-            .push_next(&mut export)
-            .push_next(&mut dedicated);
-        let charge = hal.reserve_external("NVENC external input", requirements.size)?;
-        allocation.memory = health.api(unsafe { device.allocate_memory(&allocate, None) })?;
-        health.api(unsafe { device.bind_buffer_memory(raw_buffer, allocation.memory, 0) })?;
+        // Declare before `native` so early-return teardown drops CUDA import before Vulkan memory.
+        let allocation = gpu_memory::ExternalVulkanBuffer::allocate_opaque_fd(
+            &hal,
+            &health,
+            "NVENC external input",
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let raw_buffer = allocation.raw_buffer();
         // Fully initialize before importing into wgpu (including row padding). Native
         // recording uses wgpu's queue submission, preserving its queue synchronization.
         let mut initialize = gpu.device.create_command_encoder(&Default::default());
@@ -246,15 +197,7 @@ impl Session {
         gpu.queue.submit([initialize.finish()]);
         health.api(gpu.device.poll(wgpu::PollType::wait_indefinitely()))?;
         health.check()?;
-        let export_api = external_memory_fd::Device::new(instance, device);
-        let fd = health.api(unsafe {
-            export_api.get_memory_fd(
-                &vk::MemoryGetFdInfoKHR::default()
-                    .memory(allocation.memory)
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
-            )
-        })?;
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let fd = allocation.export_opaque_fd(&hal, &health)?;
         let mut error = 0;
         // CUDA consumes fd, including on failure. Native initialization owns its cleanup.
         let native = health.session.native(|| {
@@ -262,7 +205,7 @@ impl Session {
                 vork_nv_open(
                     prepared.into_raw(),
                     fd.into_raw_fd(),
-                    requirements.size,
+                    allocation.allocation_size(),
                     ids.device_uuid.as_ptr(),
                     width,
                     height,
@@ -333,26 +276,7 @@ impl Session {
         let drain_thread = std::thread::Builder::new()
             .name("vork-nvenc-drain".into())
             .spawn(move || drain_bitstreams(worker_native, input, jobs, credits))?;
-        let buffer = unsafe {
-            gpu.device.create_buffer_from_hal::<Vulkan>(
-                vulkan::Buffer::from_raw_managed(
-                    raw_buffer,
-                    allocation.memory,
-                    0,
-                    requirements.size,
-                    charge,
-                ),
-                &wgpu::BufferDescriptor {
-                    label: Some("NVENC external input"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-            )
-        };
-        // wgpu now owns both handles.
-        allocation.buffer = vk::Buffer::null();
-        allocation.memory = vk::DeviceMemory::null();
+        let buffer = allocation.into_wgpu(&gpu.device, wgpu::BufferUsages::COPY_DST);
         Ok(Self {
             health,
             native,

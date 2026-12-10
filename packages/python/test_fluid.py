@@ -1,6 +1,9 @@
 """Physical-unit and scheduling invariants, without GPU dependencies."""
 import inspect
+import json
+import os
 import re
+import subprocess
 import unittest
 import sys
 from pathlib import Path
@@ -16,7 +19,7 @@ class BuilderTest(unittest.TestCase):
 
     def test_documented_output_keys_match_builder(self):
         help_text = (Path(__file__).resolve().parents[2] /
-                     'libraries/fluid/HELP.txt').read_text()
+                     'libraries/sim/fluid/HELP.txt').read_text()
         documents = {'help': help_text, 'module': fluid.__doc__,
                      'build': inspect.getdoc(build)}
         for label, document in documents.items():
@@ -145,5 +148,18 @@ class BuilderTest(unittest.TestCase):
         for change in [dict(scale=0),dict(dt=1),dict(spacing=-1),dict(gravity=float('nan')),
                        dict(grid=[96,30,96]),dict(whitewater_budget=-1),dict(particle_budget=0)]:
             with self.subTest(change=change),self.assertRaises(ValueError): self.make(**change)
+
+    def test_gpu_fixture_module_runs_standalone(self):
+        root = Path(__file__).resolve().parents[2]
+        env = {k: v for k, v in os.environ.items() if k != 'PYTHONPATH'}
+        result = subprocess.run(
+            [sys.executable, '-m', 'libraries.sim.fluid.gpu_fixture', 'drop', '120'],
+            cwd=root, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        scene = json.loads(result.stdout)
+        self.assertIn('water', scene['geometry'])
+        for name, program in scene['programs'].items():
+            self.assertNotIn('#include', program['source'], name)
 
 if __name__=='__main__': unittest.main()

@@ -1,29 +1,17 @@
-//! shape_sdf.rs — analytic SDF fast path for solid/gradient rect & ellipse
+//! shape_sdf.rs — analytic SDF fast path for solid/gradient rect & ellipse.
 //!
-//! Port of the WebGPU SDF fast path: SDF-eligible solid/gradient rect & ellipse
-//! bodies render through the `shape-solid` / `shape-gradient` WGSL modules
-//! (extracted byte-identical from the production assemblers) instead of being
-//! tessellated, so they stay crisp at any zoom. Anything failing the eligibility
-//! predicate falls through to the existing tessellation path unchanged.
+//! SDF-eligible solid/gradient rect & ellipse bodies render through the
+//! `shape-solid` / `shape-gradient` WGSL modules instead of being tessellated,
+//! so they stay crisp at any zoom. Anything failing the eligibility predicate
+//! falls through to the tessellation path unchanged.
 //!
-//! Ports (originally line for line, now extended for SDF strokes — see below):
-//! - `WebGPUShapeSystem.classifySolidShapeBody` (`:1924-1986`),
-//! - `WebGPUShapeSystem.buildSolidShapeInstance` (`:1988-2048`),
-//! - `WebGPUShapeSystem.tryEnqueueGradientRectangle/Ellipse` + `enqueueGradientShape`
-//!   eligibility/phase (`:2164-2313`),
-//! - `WebGPUShadowUtils.computeInnerShadowInstanceFields` (`WebGPUShadowUtils.ts:155-184`).
-//!
-//! This intentionally DIVERGES from the TS classifiers above for one case: a
-//! solid, non-dashed stroke on a curved body (corner-radius rect/container or
-//! ellipse) is accepted here and rendered as the analytic SDF stroke ring,
-//! whereas the TS `classifySolidShapeBody` / gradient enqueue keep stroked bodies
-//! on tessellation. The WASM engine is becoming the sole renderer, so this
-//! native-only routing is the documented contract, not a porting bug.
+//! A solid, non-dashed stroke on a curved body (corner-radius rect/container or
+//! ellipse) is also rendered as an analytic SDF stroke ring here.
 //!
 //! The `mask` (active clip-mask context) and `disableOpaqueFastPath`
 //! (blur-segmented multi-pass) disqualifiers live in the caller (`frame.rs`
 //! `build_body_item`), which owns that context; everything node-intrinsic is
-//! here so it is unit-testable against the WebGPU truth table.
+//! kept here for direct unit testing.
 
 use bytemuck::{Pod, Zeroable};
 use moda_scene::paint::{self as scene_paint, GradientStopRange, GradientStops, Paint, Stroke};
@@ -338,9 +326,9 @@ fn bakes_too_many_inner_shadows(node: &RawNode) -> bool {
     crate::effects::inner_shadow_quad_count(node) > 1
 }
 
-/// `classifySolidShapeBody` (`WebGPUShapeSystem.ts:1924-1986`). Returns `None`
-/// for an ineligible body (the caller falls back to tessellation). Node-intrinsic
-/// only: the active-mask and `disableOpaqueFastPath` checks are the caller's.
+/// Classify a solid shape body for the SDF fast path. Returns `None` for an
+/// ineligible body (the caller falls back to tessellation). Node-intrinsic
+/// only: active-mask and `disable_opaque_fast_path` checks are the caller's.
 pub fn classify_solid_shape_body(node: &RawNode, shape_type: ShapeType) -> Option<SolidShapeClass> {
     // Ellipses must be full-sweep with no inner radius.
     if shape_type == ShapeType::Ellipse && !ellipse_is_full_sweep(node) {
@@ -439,8 +427,8 @@ fn sdf_gradient_paint(node: &RawNode) -> Option<Paint> {
     gradient::fill_paint(node).filter(|p| matches!(p, Paint::Linear(_) | Paint::Radial(_)))
 }
 
-/// `tryEnqueueGradientRectangle/Ellipse` + `isTransparentGradientShape`
-/// (`WebGPUShapeSystem.ts:2164-2217`). Node-intrinsic eligibility only.
+/// Classify a gradient rectangle/ellipse for the SDF fast path (node-intrinsic
+/// eligibility only).
 pub fn classify_gradient_shape(
     node: &RawNode,
     shape_type: ShapeType,
@@ -504,8 +492,7 @@ pub fn classify_gradient_shape(
 // Instance builders
 // ---------------------------------------------------------------------------
 
-/// `clampCornerRadii` (`WebGPUShapeSystem.ts:1904-1915`): each radius clamped to
-/// `[0, min(width/2, height/2)]`.
+/// Clamp each corner radius to `[0, min(width/2, height/2)]`.
 fn corner_radii(node: &RawNode, shape_type: ShapeType, width: f64, height: f64) -> [f32; 4] {
     if shape_type == ShapeType::Ellipse {
         return [(width / 2.0) as f32, (height / 2.0) as f32, 0.0, 0.0];
@@ -528,9 +515,9 @@ fn corner_radii(node: &RawNode, shape_type: ShapeType, width: f64, height: f64) 
     ]
 }
 
-/// `computeInnerShadowInstanceFields` (`WebGPUShadowUtils.ts:155-184`): the
-/// per-instance inner-shadow rgb+alpha and shape-local [offsetX, offsetY, blur,
-/// spread]. Returns the disabled fields (alpha 0) when there is no inner shadow.
+/// Compute per-instance inner-shadow RGBA and shape-local
+/// `[offset_x, offset_y, blur, spread]`. Returns zeroed fields (alpha 0) when
+/// there is no inner shadow.
 fn inner_shadow_fields(node: &RawNode, model_matrix: &[f32; 16]) -> ([f32; 4], [f32; 4]) {
     // `extractInnerShadowParameters` gate (`hasInnerShadowEffect`): the
     // node's one `inner-shadow` entry that draws (`effect::inner_shadow`; a
@@ -543,8 +530,8 @@ fn inner_shadow_fields(node: &RawNode, model_matrix: &[f32; 16]) -> ([f32; 4], [
     let Some(shadow) = moda_scene::effect::inner_shadow(node) else {
         return ([0.0; 4], [0.0; 4]);
     };
-    // `blur` and `offset` are always stored; a missing `spread` is 0 and a
-    // missing `opacity` 1 (effect.ts).
+    // `blur` and `offset` are always stored; a missing `spread` defaults to 0
+    // and a missing `opacity` defaults to 1.
     let blur = shadow.blur;
     let spread = shadow.spread();
     let (ox, oy) = (shadow.offset.x, shadow.offset.y);
@@ -591,10 +578,10 @@ fn inner_shadow_fields(node: &RawNode, model_matrix: &[f32; 16]) -> ([f32; 4], [
     )
 }
 
-/// `buildSolidShapeInstance` (`WebGPUShapeSystem.ts:1988-2048`). `alpha` is the
-/// `opacity` (opaque phase) or `body_alpha` (transparent phase). `page_clip` is
-/// the effective (mask-intersected) clip; `model_matrix`/`depth` come from the
-/// caller's z + canvas affine.
+/// Pack a solid SDF shape instance. `alpha` is `opacity` (opaque phase) or
+/// `body_alpha` (transparent phase). `page_clip` is the effective
+/// (mask-intersected) clip; `model_matrix`/`depth` come from the caller's z +
+/// canvas affine.
 pub fn build_solid_shape_instance(
     node: &RawNode,
     shape_type: ShapeType,
@@ -622,7 +609,7 @@ pub fn build_solid_shape_instance(
     }
 }
 
-/// `enqueueGradientShape` instance packing (`WebGPUShapeSystem.ts:2256-2306`).
+/// Pack a gradient SDF shape instance.
 pub fn build_gradient_shape_instance(
     node: &RawNode,
     shape_type: ShapeType,

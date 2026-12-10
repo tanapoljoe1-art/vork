@@ -29,13 +29,11 @@ public bool light_tree_emission_cone(LightTreeNode node, out float3 axis, out fl
     half_angle = -node.upper_infinite.w;
     return true;
 }
-// Log scores keep the common power scale from underflowing during distance
-// division. Only the final sibling ratio is exponentiated, after subtracting
-// the larger score. The builder publishes normal positive power guides or zero.
-float light_tree_log_importance(LightTreeNode node, float3 point) {
-    if (!(node.lower_power.w > 0.)) return -REG_FP32_MAX;
-    float power = log2(node.lower_power.w);
-    if (light_tree_infinite(node)) return power;
+// Effective squared distance for a light-tree node: 0 when dark/out-of-cone,
+// 1 when infinite (scored by power alone), else clamped squared distance.
+float light_tree_distance(LightTreeNode node, float3 point) {
+    if (!(node.lower_power.w > 0.)) return 0.;
+    if (light_tree_infinite(node)) return 1.;
     float3 center = .5 * node.lower_power.xyz + .5 * node.upper_infinite.xyz;
     float3 radius = .5 * node.upper_infinite.xyz - .5 * node.lower_power.xyz;
     float3 delta = point - center;
@@ -44,20 +42,43 @@ float light_tree_log_importance(LightTreeNode node, float3 point) {
     if(light_tree_emission_cone(node,axis,half_angle)) {
         let height=dot(delta,axis);
         let side=length(cross(delta,axis))*cos(half_angle)-height*sin(half_angle);
-        if(max(side,-height)>length(radius)) return -REG_FP32_MAX;
+        if(max(side,-height)>length(radius)) return 0.;
     }
 #endif
     float distance = max(REG_LIGHT_TREE_MIN_DISTANCE_SQUARED, max(dot(delta, delta), dot(radius, radius)));
-    if (!isfinite(distance)) return -REG_FP32_MAX;
-    return power - log2(distance);
+    return isfinite(distance) ? distance : 0.;
+}
+// Exact endpoints for zero/dominant sibling weights: Vulkan/SPIR-V OpFDiv only
+// guarantees 2.5 ULP, so x / (x + 0) can evaluate to 1 - 2^-24 and let
+// choice < p enter a zero-power branch (or > 1 and make 1 - p negative).
+public float light_tree_branch_ratio(float x, float y, float fallback) {
+    float sum = x + y;
+    if (!(sum > 0.) || !isfinite(sum)) return fallback;
+    if (x <= 0.) return 0.;
+    if (y <= 0. || x == sum) return 1.;
+    return saturate(x / sum);
+}
+[noinline]
+float light_tree_branch_log(float pa, float da, float pb, float db) {
+    float lx = pa > 0. ? log2(pa) - log2(da) : -REG_FP32_MAX;
+    float ly = pb > 0. ? log2(pb) - log2(db) : -REG_FP32_MAX;
+    float scale = max(lx, ly);
+    float x = exp2(lx - scale), y = exp2(ly - scale);
+    return light_tree_branch_ratio(x, y, .5);
 }
 float light_tree_branch(LightTreeNode a, LightTreeNode b, float3 point) {
-    float x = light_tree_log_importance(a, point), y = light_tree_log_importance(b, point);
-    float scale = max(x,y);
-    float uniform = float(a.links.w) / (float(a.links.w) + float(b.links.w));
-    if (scale == -REG_FP32_MAX) return uniform;
-    x = exp2(x-scale); y = exp2(y-scale);
-    return x / (x+y);
+    float da = light_tree_distance(a, point);
+    float db = light_tree_distance(b, point);
+    float pa = da > 0. ? a.lower_power.w : 0.;
+    float pb = db > 0. ? b.lower_power.w : 0.;
+    if (pa == 0. && pb == 0.) return saturate(float(a.links.w) / (float(a.links.w) + float(b.links.w)));
+    if (pa == 0.) return 0.;
+    if (pb == 0.) return 1.;
+    float x = pa / da;
+    float y = pb / db;
+    float sum = x + y;
+    if (x > 0. && y > 0. && isfinite(sum)) return x == sum ? 1. : saturate(x / sum);
+    return light_tree_branch_log(pa, da, pb, db);
 }
 public interface ILightTreeImportance {
     float branch(LightTreeNode left, LightTreeNode right);

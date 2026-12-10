@@ -1,6 +1,7 @@
 // Resolve, lens/shutter filtering and exact output controls. Native slots follow resolve_native.rs.
 import orthonormal_basis;
 import radiance_terms;
+import receiver_hemisphere;
 import vork_constants;
 import output_diagnostics;
 import vork_prelude;
@@ -69,65 +70,11 @@ uint4 control_ids(int2 p) {if(fused_controls) return raster_controls.ids;return 
 float4 control_normals(int2 p) {if(fused_controls) return raster_controls.normals;return normals.Load(int3(p,0));}
 float4 control_ambient(int2 p) {if(fused_controls) return raster_controls.ambient;return ambient.Load(int3(p,0));}
 float4 control_motion(int2 p) {if(fused_controls) return raster_controls.motion;return motion.Load(int3(p,0));}
-float4 receiver_hemisphere(int2 p,float3 position,float3 n,bool match_object,uint receiver_key) {
-    let coord=(float2(p)+.5)/frame.ao.w-.5;let base=int2(floor(coord));
-    let view_depth=-(mul(float4(position,1.),frame.view)).z;
-    let thickness=max(REG_AO_FILTER_MIN_THICKNESS,view_depth*REG_AO_FILTER_DEPTH_SCALE);
-    let key_mask=ao_receiver_key(match_object ? ~0u : 0u,frame.flags.w>0.);
-    let required_key=receiver_key & key_mask;
-    var sum=0.;var weights=0.;var incident=float3(0.);
-    for(var y=1-REG_AO_UPSAMPLE_RADIUS;y<=REG_AO_UPSAMPLE_RADIUS;y++) {for(var x=1-REG_AO_UPSAMPLE_RADIUS;x<=REG_AO_UPSAMPLE_RADIUS;x++) {
-        let q=clamp(base+int2(x,y),int2(0),int2(dimensions(ao_texture))-1);
-        let tap=ao_texture.Load(int3(q,0));if (tap.y<=0.) {continue;}
-        let site=ao_cell_receivers.Load(int3(q,0));
-        if((asuint(site.w) & key_mask)!=required_key) {continue;}
-        let other=site.xyz;
-        let other_normal=decode_octahedron(tap.zw);
-        let dz=dot(other-position,n)/thickness;
-        let spatial=max(float2(0.),float2(1.)-abs(float2(base+int2(x,y))-coord)/float(REG_AO_UPSAMPLE_RADIUS));
-        let weight=spatial.x*spatial.y*exp(-dz*dz)*pow(max(dot(n,other_normal),0.),REG_AO_BLUR_NORMAL_POWER);
-        sum+=tap.x*weight;weights+=weight;
-        if (frame.flags.w>0.) {incident+=indirect.Load(int3(q,0)).rgb*weight;}
-    }}
-    if (weights<=REG_POSITIVE_EPSILON) {
-        let extent=int2(dimensions(ao_texture));
-        let center=int2(round(coord));
-        var best_distance=0.;
-        var donor=int2(-1);
-        let max_ring=4*REG_AO_UPSAMPLE_RADIUS;
-        for(var ring=0;ring<=max_ring;ring++) {
-            for(var row=0;row<=2*max_ring;row++) {
-                if(row>2*ring) {break;}
-                let dy=row-ring;
-                // Visit each perimeter cell once, in row order.
-                let full_row=abs(dy)==ring;
-                let cells=full_row ? 2*ring+1 : 2;
-                for(var cell=0;cell<=2*max_ring;cell++) {
-                    if(cell>=cells) {break;}
-                    let dx=full_row ? cell-ring : (cell==0 ? -ring : ring);
-                    let q=center+int2(dx,dy);
-                    if(any(q<0) || any(q>=extent)) {continue;}
-                    let site=ao_cell_receivers.Load(int3(q,0));
-                    if((asuint(site.w) & key_mask)!=required_key) {continue;}
-                    let tap=ao_texture.Load(int3(q,0));
-                    if(tap.y<=0.) {continue;}
-                    let delta=site.xyz-position;
-                    let donor_normal=decode_octahedron(tap.zw);
-                    if(dot(n,donor_normal)<0.9 || abs(dot(delta,n))>thickness ||
-                       abs(dot(delta,donor_normal))>thickness) {continue;}
-                    let distance=dot(delta,delta);
-                    if(donor.x<0 || distance<best_distance) {best_distance=distance;donor=q;}
-                }
-            }
-            if(donor.x>=0) {
-                var radiance=float3(0.);
-                if(frame.flags.w>0.) {radiance=indirect.Load(int3(donor,0)).rgb;}
-                return float4(radiance,ao_texture.Load(int3(donor,0)).x);
-            }
-        }
-        return float4(0.,0.,0.,1.);
-    }
-    return float4(incident/weights,sum/weights);
+struct ResolveHemisphereGrid : IReceiverHemisphereGrid {
+    static uint2 extent() { return dimensions(ao_texture); }
+    static float4 load_ao(int2 q) { return ao_texture.Load(int3(q,0)); }
+    static float4 load_cell_receiver(int2 q) { return ao_cell_receivers.Load(int3(q,0)); }
+    static float3 load_indirect(int2 q) { return indirect.Load(int3(q,0)).rgb; }
 }
 
 float4 hemisphere(int2 p) {
@@ -140,7 +87,7 @@ float4 hemisphere(int2 p) {
         return float4(incident,ao_texture.Load(int3(p,0)).x);
     }
     let normal=ao_normals.Load(int3(p,0));
-    return receiver_hemisphere(p,receiver.xyz,normalize(normal.xyz),false,asuint(normal.w));
+    return receiver_hemisphere<ResolveHemisphereGrid>(frame,p,receiver.xyz,normalize(normal.xyz),false,asuint(normal.w));
 }
 
 [[vk::binding(24,0)]] Texture2DArray<float4> reflections;
@@ -466,12 +413,9 @@ float3 linear_color(int2 p) {
             let world=float3(diffuse_response[dst],diffuse_response[dst+1u],diffuse_response[dst+2u]);
             let normal=decode_octahedron(unpackHalf2x16ToFloat(asuint(diffuse_response[dst+3u])));
             let receiver_key=asuint(diffuse_response[dst+4u]);
-            let r=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+5u]));
-            let g=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+6u]));
-            let b=unpackHalf2x16ToFloat(asuint(diffuse_response[dst+7u]));
-            let baseline=float3(r.x,g.x,b.x);
-            let response=float3(r.y,g.y,b.y);
-            let estimate=receiver_hemisphere(p,world,normal,true,receiver_key);
+            let baseline=float3(diffuse_response[dst+5u],diffuse_response[dst+6u],diffuse_response[dst+7u]);
+            let response=float3(diffuse_response[dst+8u],diffuse_response[dst+9u],diffuse_response[dst+10u]);
+            let estimate=receiver_hemisphere<ResolveHemisphereGrid>(frame,p,world,normal,true,receiver_key);
             resolved+=response*estimate.rgb-baseline*(1.-estimate.a);
         }
         return resolved;
@@ -497,7 +441,7 @@ float3 linear_color(int2 p) {
 // whose samples may lie outside [0,1]; it is clamped once, on the mean. An
 // opaque film is fully covered.
 float4 sample_associated(int2 p) {
-    return float4(linear_color(p),select(frame.flags.z>0.,color.Load(int3(p,0)).a,1.));
+    return float4(linear_color(p),select(frame.flags.z>0.,color.Load(int3(p,0)).a,max(frame.composite_optics.y,1.)));
 }
 // Display colour, derived once from the completed mean: straight colour under
 // coverage. Without coverage there is no straight colour and the display takes
@@ -532,7 +476,8 @@ void resolve_pixel(uint3 gid) {
     let size=uint2(frame.display.yz);if (gid.x>=size.x || gid.y>=size.y) {return;}
     let p=int2(gid.xy);let i=gid.y*size.x+gid.x;let count=size.x*size.y;
     let full_i=gid.y*size.x+gid.x;
-    let flags=uint(frame.projection.w);let final_sample=frame.integrator.x!=0u || frame.temporal.x+1.>=frame.temporal.z;
+    let batch_samples=max(frame.composite_optics.y,1.);
+    let flags=uint(frame.projection.w);let final_sample=frame.integrator.x!=0u || frame.temporal.x+batch_samples>=frame.temporal.z;
     let controls=REG_OUTPUT_DEPTH_IDS|REG_OUTPUT_NORMALS|REG_OUTPUT_MOTION|REG_OUTPUT_FLOAT_DEPTH|REG_OUTPUT_FLOAT_NORMALS|REG_OUTPUT_FLOAT_MOTION;
     // Studio colour uses the completed shadow hierarchy. Only the final
     // control exports consume the fused raster samples here.
@@ -540,26 +485,40 @@ void resolve_pixel(uint3 gid) {
         raster_controls=sample_controls(p,raster_depth,raster_ids,raster_normals,raster_ambient,raster_motion,raster_samples);
         resolve_emitter_controls(raster_controls,gid.xy,size,frame,control_lights,control_material_words);
     }
-    if ((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE|REG_OUTPUT_FLOAT_COLOR))!=0u) {
-        float3 linear;float alpha;float4 associated;
+    if ((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE|REG_OUTPUT_FLOAT_COLOR|REG_OUTPUT_FLOAT_NOISY))!=0u) {
+        float3 linear;float alpha;float4 associated;float4 noisy=float4(0.);
         if (!fused_controls && frame.post.x>0.) {
             if (!final_sample) {return;}
             associated=post_color[full_i];
             alpha=associated.a;
             linear=display_color(associated);
+            if ((flags&REG_OUTPUT_FLOAT_NOISY)!=0u) {
+                noisy=accumulation[full_i]/max(frame.temporal.y,1.);
+                noisy.a=clamp(noisy.a,0.,1.);
+            }
         } else {
-        associated=sample_associated(p);
-        if (frame.temporal.y>1.) {
-            var total=associated;
-            if (frame.temporal.x>0.) {total+=accumulation[full_i];}
-            accumulation[full_i]=total;
-            associated=total/(frame.temporal.x+1.);
-        }
-        associated.a=clamp(associated.a,0.,1.);
-        alpha=associated.a;linear=display_color(associated);
+            associated=sample_associated(p);
+            if (frame.temporal.y>1.) {
+                var total=associated;
+                if (frame.temporal.x>0.) {total+=accumulation[full_i];}
+                accumulation[full_i]=total;
+                associated=total/(frame.temporal.x+batch_samples);
+            }
+            associated.a=clamp(associated.a,0.,1.);
+            noisy=associated;
+            alpha=associated.a;linear=display_color(associated);
         }
         if (!final_sample) {return;}
-        store_color(associated,linear,alpha,gid.xy,i,count,flags);
+        if ((flags&REG_OUTPUT_FLOAT_NOISY)!=0u) {
+            if (!all(isfinite(noisy))) {InterlockedMax(loop_errors[0],REG_RADIANCE_NONFINITE);}
+            let noisy_base=uint(frame.flags.y);
+            for(var channel=0u;channel<4u;channel++) {
+                pixels[(noisy_base+channel)*count+i]=asuint(noisy[channel]);
+            }
+        }
+        if ((flags&(REG_OUTPUT_GPU_COLOR|REG_OUTPUT_COLOR_PLANE|REG_OUTPUT_FLOAT_COLOR))!=0u) {
+            store_color(associated,linear,alpha,gid.xy,i,count,flags);
+        }
     }
     if (!final_sample || (flags&controls)==0u) {return;}
     // Analytic camera emitters have a finite depth without a mesh object ID.
@@ -599,10 +558,11 @@ void resolve_post_source(uint3 gid) {
     if (any(gid.xy>=size)) {return;}
     let p=int2(gid.xy);let i=gid.y*size.x+gid.x;
     var associated=sample_associated(p);
+    let batch_samples=max(frame.composite_optics.y,1.);
     if (frame.temporal.x>0.) {associated+=accumulation[i];}
     // The completed sum is what the denoiser, the reconstruction and every
     // compositor read: its coverage is finalised here, once, on the mean.
-    if (frame.temporal.x+1.>=frame.temporal.y) {associated.a=clamp(associated.a,0.,frame.temporal.y);}
+    if (frame.temporal.x+batch_samples>=frame.temporal.y) {associated.a=clamp(associated.a,0.,frame.temporal.y);}
     if (!all(isfinite(associated))) {InterlockedMax(loop_errors[0],REG_RADIANCE_NONFINITE);}
     accumulation[i]=associated;
 }

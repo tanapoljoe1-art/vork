@@ -5,17 +5,20 @@ import vork_constants;
 #if defined(VORK_METAL) && defined(VORK_STAGED_CAMERA)
 [[vk::binding(34,VORK_FRAME_SET)]] StructuredBuffer<uint> vork_table_args : register(t30);
 T metal_path_call<T>(uint slot,T value,StructuredBuffer<uint> resources) { __intrinsic_asm "vork_metal_call($0,$1,$2)"; }
+void metal_path_call_inout<T>(uint slot,inout T value,StructuredBuffer<uint> resources) { __intrinsic_asm "vork_metal_call($0,$1,$2)"; }
 #endif
 __exported import vork_prelude;
 __exported import vork_visibility;
 __exported import vork_sampling;
 [[vk::binding(0,VORK_FRAME_SET)]] ConstantBuffer<Frame> frame : register(b0);
 [[vk::binding(1,VORK_FRAME_SET)]] StructuredBuffer<Object> objects : register(t1);
-// Candidates one inline ray query may hand its walk (loop_bound.slang): every
-// primitive the installed scene can deliver along a ray, with repeat headroom,
-// never below the floor (rt::Rays::candidate_allowance). Zero means a uniform
-// that does not carry it: the floor applies.
+// Candidates one inline ray query may hand its walk within a single submission
+// (loop_bound.slang): starts at the per-submission watchdog floor and grows
+// across submissions up to the explicit replay ceiling (Reservations::ray_query_candidates).
+// Zero means a uniform that does not carry it: the floor applies.
 uint ray_query_candidate_allowance() {return frame.integrator.y!=0u ? frame.integrator.y : REG_RAY_QUERY_CANDIDATE_ALLOWANCE;}
+// Each AS candidate may leave one deferred far crossing of a round cone.
+uint ray_query_crossing_allowance() {let c=ray_query_candidate_allowance(); return c+min(c,0xffffffffu-c);}
 // Triangles supply a draw-local ordinal. Curves supply a strand.
 uint authored_primitive_id(Object object, uint primitive, uint strand, StructuredBuffer<uint> words) {
     if (object.padding.x == REG_PRIMITIVE_ID_STRAND) return strand;

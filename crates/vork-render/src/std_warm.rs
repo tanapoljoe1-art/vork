@@ -438,14 +438,29 @@ pub(crate) fn warm_layered_table(r: &Renderer) -> Result<()> {
 }
 
 /// Exhaustive setup also installs explicit camera links for basic table scenes.
-pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier, include_startup_clay: bool) -> Result<()> {
+pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier) -> Result<()> {
+    warm_raster_tables_inner(r, tier, true)
+}
+
+pub(crate) fn warm_common_raster_opaque_tables(r: &Renderer) -> Result<()> {
+    warm_raster_tables_inner(r, SetupTier::Common, false)
+}
+
+pub(crate) fn warm_common_cutout_clay(r: &Renderer) -> Result<()> {
+    let [_, cutout] = clay_configurations()?;
+    run(r, std::iter::once(cutout), pipelines::VariantCompile::SetupPlain)
+}
+
+fn warm_raster_tables_inner(r: &Renderer, tier: SetupTier, include_cutout_clay: bool) -> Result<()> {
     let Some(opaque) = table_scenes(r).into_iter().next() else { return Ok(()) };
     if matches!(tier, SetupTier::Common) {
         let mut jobs = [v2::DEFAULT_PROFILE, "std/previs"].into_iter().map(|profile| {
             Ok((opaque.clone(), setup_profile(r, profile)?, Default::default()))
         }).collect::<Result<Vec<_>>>()?;
-        if include_startup_clay {
-            jobs.extend(clay_configurations()?);
+        let [clay_opaque, clay_cutout] = clay_configurations()?;
+        jobs.push(clay_opaque);
+        if include_cutout_clay {
+            jobs.push(clay_cutout);
         }
         return run(r, jobs.into_iter(), pipelines::VariantCompile::SetupPlain);
     }
@@ -472,7 +487,8 @@ pub(crate) fn warm_raster_tables(r: &Renderer, tier: SetupTier, include_startup_
         (scene,settings.clone())
     }).collect();
     jobs.extend(camera_jobs);
-    run(r, jobs.into_iter().map(|(scene, settings)| (scene, settings, Default::default())),
+    run(r, jobs.into_iter().map(|(scene, settings)| (scene, settings, Default::default()))
+        .chain(clay_configurations()?),
         pipelines::VariantCompile::SetupPlain)
 }
 
@@ -598,14 +614,20 @@ fn starter_scene(profile: &v2::Profile) -> Result<v2::Scene> {
     Ok(scene)
 }
 
-/// Exercise only the environment bake; lighting inputs and sampler modes are data.
+/// Exercise the environment bake and, when path tracing is available, warm the
+/// `std/path` callable unit for `std/environment_image` so HDRI path first
+/// pictures do not pay a cold Slang compile of `path_environment_unit`.
 pub(crate) fn warm_environment_map(r: &Renderer) -> Result<()> {
     let scene = v2::Scene::from_json(&serde_json::to_vec(&serde_json::json!({
         "version": 2, "nodes": [{"type": "camera", "name": "camera"}],
         "images": {"map": {"file": setup_image()?}},
         "materials": {"world": {"program": "std/environment_image", "inputs": {"image": {"image": "map"}}}}
     }))?)?;
-    environment_program::install_source_in(r, &scene, "world", Path::new("."), &Default::default())?;
+    let (installed, _) = environment_program::install_source_in(r, &scene, "world", Path::new("."), &Default::default())?;
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    if let Some(primary) = installed.primary {
+        passes::path::warm_environment_unit(r, primary)?;
+    }
     Ok(())
 }
 
@@ -634,15 +656,6 @@ pub(crate) fn warm_canvas_world(r: &Renderer) -> Result<()> {
     let mut scene = v2::Scene::from_json(&serde_json::to_vec(&value)?)?;
     scene.render.settings = setup_profile(r, "std/final")?;
     crate::canvas::warm(&scene, Path::new("."), r, Default::default())
-}
-
-pub(crate) fn warm_startup(r: &Renderer, variants: pipelines::VariantCompile) -> Result<()> {
-    let clay = scene_queries(r) && matches!(variants, pipelines::VariantCompile::Fallback);
-    warm_startup_views(r, variants)?;
-    if clay {
-        run(r, clay_configurations()?.into_iter(), pipelines::VariantCompile::SetupPlain)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn warm_startup_views(r: &Renderer, variants: pipelines::VariantCompile) -> Result<()> {
@@ -710,10 +723,10 @@ fn clay_configurations() -> Result<[Configuration; 2]> {
 }
 
 pub(crate) fn warm(r: &Renderer) -> Result<()> {
-    warm_raster_tables(r, SetupTier::All, false)?;
+    warm_raster_tables(r, SetupTier::All)?;
     // Retain exact starter keys even after the exhaustive catalogue recorded
     // generic alternatives. Portable preparation captures these artifacts too.
-    warm_startup(r, pipelines::VariantCompile::Inline)?;
+    warm_startup_views(r, pipelines::VariantCompile::Inline)?;
     if scene_queries(r) {
         let mut all = table_scenes(r);
         all.extend(scenes(r, vork_scene::libraries::prebuilt_programs())?);
@@ -819,7 +832,7 @@ mod tests {
             r.compiler = r.compiler.with_known(pipelines::Known::load(keys,false));
             // This regression covers the exhaustive catalogue's raster hit selection.
             passes::decoupled::warm_shaders(&r)?;
-            warm_raster_tables(&r, SetupTier::All, false)?;
+            warm_raster_tables(&r, SetupTier::All)?;
             r.finish_shader_warmup()?;
             let mut scene = crate::test_scene(serde_json::json!({"version":2,
                 "render":{"resolution":[64,48]},
@@ -974,12 +987,15 @@ mod tests {
         // Setup's shipped camera generics, then its built-in-material scenes.
         passes::decoupled::warm_shaders(&r)?;
         compile(&r, &table_scenes(&r))?;
+        r.compiler.settle()?;
         let variants = || -> Result<std::collections::BTreeSet<std::ffi::OsString>> {
             Ok(std::fs::read_dir(&root)?.flatten().map(|e| e.file_name())
                 .filter(|n| n.to_string_lossy().contains(".slang-variant-")).collect())
         };
         let before = variants()?;
-        let settings = v2::Profile::load(v2::DEFAULT_PROFILE)?.resolve(&serde_json::Map::new())?;
+        let before_recipes = r.compiler.recorded_recipes();
+        let mut settings = v2::Profile::load(v2::DEFAULT_PROFILE)?.resolve(&serde_json::Map::new())?;
+        resolve_for_setup(&r, &mut settings)?;
         let mut scene = crate::test_scene(serde_json::json!({"version": 2,
             "render": {"resolution": [48, 32]},
             "geometry": {"box": {"std":"rounded_box","radius":0,"size": [1, 1, 1]}, "floor": {"std":"rounded_box","radius":0,"size": [4, 0.1, 4]}},
@@ -991,21 +1007,135 @@ mod tests {
             "materials": {"glass": {"inputs": {"transmission_weight": 1.0, "coat_weight": 0.5}},
                 "metal": {"inputs": {"base_color": [0.9, 0.6, 0.3], "base_metalness": 1.0, "specular_roughness": 0.3}}}}), Path::new("."))?;
         scene.render.settings = settings;
-        let draw = |r: &Renderer, variants| -> Result<Vec<u8>> {
+        let draw = |r: &Renderer, variants| -> Result<(Vec<u8>, std::sync::Arc<pipelines::CachedPipelines>)> {
+            r.compiler.hit_selections.lock().unwrap().clear();
             let mut installed = r.install_with_options(scene.clone(), Path::new("."), InstallOptions { variants, ..Default::default() })?;
+            let pipelines = installed.pipelines.clone();
             let mut frame = installed.create_frame_slot(r, Default::default())?;
             // Setup warmth is independent of receiver-storage demand. Exercise
             // the same growth/retry path as a user's first rendered frame.
-            Ok(installed.render_frame(r, &mut frame, 0.)?.rgba)
+            Ok((installed.render_frame(r, &mut frame, 0.)?.rgba, pipelines))
         };
-        let superset = draw(&r, pipelines::VariantCompile::Fallback)?;
+        let (superset, fallback_pipelines) = draw(&r, pipelines::VariantCompile::Fallback)?;
+        r.compiler.settle()?;
         let added: Vec<_> = variants()?.difference(&before).cloned().collect();
         assert!(added.is_empty(), "a one-frame render after setup compiled kernels: {added:?}");
-        let specialized = draw(&r, pipelines::VariantCompile::Inline)?;
-        assert!(variants()?.len() > before.len(), "the scene's own specializations are not setup's");
+        let fallback_hits = r.compiler.hit_selections.lock().unwrap().clone();
+        for is_gi in [true, false] {
+            let hits: Vec<_> = fallback_hits.iter().copied().filter(|(requested, _)| if is_gi {
+                matches!(requested, pipelines::ProgramKernel::Gi { .. })
+            } else {
+                matches!(requested, pipelines::ProgramKernel::Reflections { .. })
+            }).collect();
+            assert_eq!(hits.len(), 1, "expected one ray-hit selection (gi={is_gi}): {fallback_hits:?}");
+            let (requested, selected) = hits[0];
+            let expected = requested.superset().expect("ray-hit superset");
+            assert_ne!(requested, expected, "scene must distinguish exact and superset ray-hit keys");
+            assert_eq!(selected, expected, "one-frame render must draw setup's ray-hit superset");
+            let key = fallback_pipelines.compute_pipeline(selected).key(true)?;
+            assert!(before_recipes.contains(key.as_bytes()),
+                "one-frame render compiled ray-hit superset {selected:?} instead of reusing setup");
+        }
+        let fallback_camera: Vec<_> = fallback_pipelines.built_kernels().into_iter()
+            .filter(|kernel| matches!(kernel, pipelines::ProgramKernel::Decoupled {
+                stage: pipelines::ShadeStage::Evaluate | pipelines::ShadeStage::EvaluateOpaque, ..
+            }))
+            .collect();
+        assert!(!fallback_camera.is_empty(), "expected transmissive camera evaluation stages");
+        for kernel in &fallback_camera {
+            assert_eq!(Some(*kernel), kernel.superset(),
+                "one-frame render must draw setup's camera superset, got {kernel:?}");
+            let key = fallback_pipelines.compute_pipeline(*kernel).key(true)?;
+            assert!(before_recipes.contains(key.as_bytes()),
+                "one-frame render compiled camera superset {kernel:?} instead of reusing setup");
+        }
+        let after_fallback_recipes = r.compiler.recorded_recipes();
+
+        let (specialized, inline_pipelines) = draw(&r, pipelines::VariantCompile::Inline)?;
+        r.compiler.settle()?;
+        let inline_hits = r.compiler.hit_selections.lock().unwrap().clone();
+        let after_inline_recipes = r.compiler.recorded_recipes();
+        for is_gi in [true, false] {
+            let hits: Vec<_> = inline_hits.iter().copied().filter(|(requested, _)| if is_gi {
+                matches!(requested, pipelines::ProgramKernel::Gi { .. })
+            } else {
+                matches!(requested, pipelines::ProgramKernel::Reflections { .. })
+            }).collect();
+            assert_eq!(hits.len(), 1, "expected one inline ray-hit selection (gi={is_gi}): {inline_hits:?}");
+            let (requested, selected) = hits[0];
+            assert_eq!(selected, requested, "inline render must draw exact ray-hit specialization");
+            let key = inline_pipelines.compute_pipeline(selected).key(true)?;
+            assert!(!before_recipes.contains(key.as_bytes()),
+                "the scene's own ray-hit specialization {selected:?} is not setup's");
+            assert!(after_inline_recipes.contains(key.as_bytes()),
+                "inline render must record its ray-hit specialization {selected:?}");
+        }
+        let exact_camera: Vec<_> = inline_pipelines.built_kernels().into_iter()
+            .filter(|kernel| matches!(kernel, pipelines::ProgramKernel::Decoupled {
+                stage: pipelines::ShadeStage::Evaluate | pipelines::ShadeStage::EvaluateOpaque, ..
+            }) && Some(*kernel) != kernel.superset())
+            .collect();
+        assert!(!exact_camera.is_empty(), "the scene's own camera specializations are not setup's");
+        for kernel in &exact_camera {
+            let key = inline_pipelines.compute_pipeline(*kernel).key(true)?;
+            assert!(!before_recipes.contains(key.as_bytes()),
+                "the scene's own camera specialization {kernel:?} is not setup's");
+            assert!(after_inline_recipes.contains(key.as_bytes()),
+                "inline render must record its camera specialization {kernel:?}");
+        }
+        // Vulkan specializes built-in surface kernels in memory from shipped SPIR-V
+        // (no .slang-variant- disk entries); Metal still compiles Slang variants on disk.
+        assert!(after_inline_recipes.difference(&after_fallback_recipes).next().is_some(),
+            "the scene's own specializations are not setup's");
+        if r.adapter_info.backend == wgpu::Backend::Metal {
+            assert!(variants()?.len() > before.len(), "the scene's own Slang variants are not setup's");
+        }
         let _ = std::fs::remove_dir_all(&root);
         let differs = superset.iter().zip(&specialized).filter(|(a, b)| a.abs_diff(**b) > 2).count();
         assert!(differs * 1000 < superset.len(), "superset and specialized kernels draw different pixels: {differs} channels");
+        Ok(())
+    }
+
+    #[test]
+    fn vulkan_built_in_surface_specializations_differ_from_setup_supersets_without_slang_variants() -> Result<()> {
+        let mut r = pollster::block_on(Renderer::create(
+            crate::DeviceNeeds::ALL,
+            crate::DeviceMode::Noop(crate::NoopWork::Compile),
+        ))?;
+        let root = tempfile::tempdir()?;
+        r.disk_cache = disk_cache::Store::for_test(root.path().to_path_buf());
+        let scene = crate::slang_forward::SlangScene {
+            probes: true,
+            ray_refraction: true,
+            connection_transmission: true,
+            no_shadow_containment: true,
+            ..Default::default()
+        };
+        let features = crate::forward_variant::FEATURE_SPECIALIZED
+            | crate::forward_variant::FEATURE_RECTANGLE
+            | crate::forward_variant::FEATURE_FINITE
+            | crate::forward_variant::FeatureMask::from(crate::materials::SHADING_LAYERS | crate::materials::SHADING_METAL);
+        let kernels = [
+            pipelines::ProgramKernel::Gi { features, emitter_profiles: false },
+            pipelines::ProgramKernel::Reflections { features, emitter_profiles: false },
+            pipelines::ProgramKernel::Decoupled {
+                stage: pipelines::ShadeStage::Evaluate, features, subsurface: false, emitter_profiles: false, boundaries: 1,
+            },
+            pipelines::ProgramKernel::Decoupled {
+                stage: pipelines::ShadeStage::EvaluateOpaque, features, subsurface: false, emitter_profiles: false, boundaries: 1,
+            },
+        ];
+        let (registry, _) = r.program_pipelines(1, true, scene, &Default::default(), &[])?;
+        for exact in kernels {
+            let superset = exact.superset().expect("surface kernel has a superset");
+            assert_ne!(exact, superset);
+            let exact_key = registry.compute_pipeline(exact).key(true)?;
+            let superset_key = registry.compute_pipeline(superset).key(true)?;
+            assert_ne!(exact_key, superset_key, "exact specialization and setup superset must have distinct pipeline keys for {exact:?}");
+        }
+        let slang_variants: Vec<_> = std::fs::read_dir(root.path())?.flatten().map(|e| e.file_name())
+            .filter(|n| n.to_string_lossy().contains(".slang-variant-")).collect();
+        assert!(slang_variants.is_empty(), "shipped SPIR-V surface specialization writes no .slang-variant- files: {slang_variants:?}");
         Ok(())
     }
 

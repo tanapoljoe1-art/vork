@@ -1,11 +1,8 @@
-//! Greedy first-fit wrap — line-for-line port of `layoutParagraph`
-//! (`utils/richtext/layout.ts:17-192`) and `breakTextByGrapheme`
-//! (`utils/richtext/measurement.ts:172-195`), in f64 (DECISION §1.4: the TS
-//! engine is f64; f32 can flip fit decisions near threshold).
+//! Greedy first-fit line wrapping and emergency grapheme breaking in `f64`
+//! (`f32` can flip fit decisions near threshold).
 //!
-//! Grapheme clusters come from `unicode-segmentation` (UAX#29 extended
-//! clusters — the same algorithm class as the production `Intl.Segmenter`
-//! with granularity 'grapheme', measurement.ts:3-6).
+//! Grapheme clusters come from `unicode-segmentation` (UAX #29 extended
+//! grapheme clusters).
 
 use crate::hyphenate::{word_breaks, WordBreak, SOFT_HYPHEN};
 use crate::measure::TextMeasurer;
@@ -15,9 +12,7 @@ use crate::types::{InlineStyle, Line, LineSegment, Paragraph};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Per-layout-pass measurement cache (`layout.ts:31-42`). The key format is
-/// the TS template string; Rust f64 `Display` is shortest-round-trip like JS
-/// `Number#toString`, and the key only needs to be injective per (style,text).
+/// Per-layout-pass measurement cache key (injective per `(style, text)`).
 fn key_of(text: &str, style: &InlineStyle) -> String {
     // Vertical text: an upright, sideways or combined piece measures differently from the same text horizontal.
     let vertical = style.vertical.cache_key();
@@ -133,10 +128,10 @@ fn whitespace_pieces(text: &str, tabs: bool) -> Vec<String> {
     out
 }
 
-/// `fitGraphemePrefix` (measurement.ts): how many of `clusters` from `start`
-/// make the longest prefix within `max_width` (at least one). Doubling, then
-/// bisecting, measures O(k log k) text for a k-cluster fragment however long
-/// the rest is; a bisection over the whole rest measured it all for every
+/// Return how many of `clusters` from `start` make the longest prefix within
+/// `max_width` (at least one). Doubling, then bisecting, measures O(k log k)
+/// text for a k-cluster fragment however long the rest is; a bisection over
+/// the whole rest measured it all for every
 /// line, and a ~1M-character word hung layout (#2138).
 pub fn fit_grapheme_prefix<F: FnMut(&str) -> f64>(
     clusters: &[&str],
@@ -245,8 +240,8 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         self.format.inset(self.lines.len() == self.skipped.len())
     }
 
-    /// `pushLine` (layout.ts:44-53). `soft`: the wrap ended the line (see
-    /// `Line::soft_wrap`).
+    /// Finalize the current line and start a fresh one. `soft`: the wrap ended
+    /// the line (see `Line::soft_wrap`).
     fn push_line(&mut self, soft: bool) {
         let hyphenated = std::mem::take(&mut self.line_hyphenated);
         if self.current.segments.is_empty() {
@@ -279,7 +274,7 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         self.current_width = 0.0;
     }
 
-    /// `addSegment` (layout.ts:55-61).
+    /// Append a segment to the current line, updating line height and width.
     fn add_segment(&mut self, text: &str, style: &InlineStyle) {
         let lh = self.cache.line_box_px(style);
         if self.current.line_height_px < lh {
@@ -334,7 +329,7 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         }
     }
 
-    /// `measureWordGroup` (layout.ts:63-69).
+    /// Sum measured widths of the buffered word-group segments.
     fn measure_word_group(&mut self) -> f64 {
         let segs = self.current_word_segments.clone();
         let mut w = 0.0;
@@ -344,7 +339,7 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         w
     }
 
-    /// `addWordGroup` (layout.ts:71-73).
+    /// Commit all buffered word-group segments onto the current line.
     fn add_word_group(&mut self) {
         let segs = std::mem::take(&mut self.current_word_segments);
         for seg in &segs {
@@ -353,7 +348,7 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         self.current_word_segments = segs;
     }
 
-    /// `breakWordGroupOnEmptyLine` (layout.ts).
+    /// Break an overflowing word group across lines starting from an empty line.
     fn break_word_group_on_empty_line(&mut self) {
         // Normal wrapping has no emergency break: an unbreakable group overflows intact.
         use crate::paragraph_format::{LineBreak, WordBreak};
@@ -395,7 +390,8 @@ impl<'a, M: TextMeasurer> WrapState<'a, '_, M> {
         self.current_word_segments = segs;
     }
 
-    /// `flushWordGroup` (layout.ts:93-127).
+    /// Flush the buffered word group onto the current line, wrapping or
+    /// hyphenating if it overflows.
     fn flush_word_group(&mut self) {
         if self.current_word_segments.is_empty() {
             return;
@@ -745,10 +741,9 @@ fn break_between_pieces(
     seg(&format!("{a}{b}"), rules).len() > 1
 }
 
-/// `WordSegmenter` (`layout.ts:6-14`) — optional sub-segmenter for
-/// whitespace-free word runs (the vector engine's CJK/kinsoku tokenizer,
-/// `cjkLineBreaking.segmentTextForWrap`), under the paragraph's `word-break` /
-/// `line-break` (`ParagraphFormat::breaking`). Tokens must be non-empty and
+/// Optional sub-segmenter for whitespace-free word runs (such as the CJK /
+/// kinsoku / SEA tokenizer), under the paragraph's `word-break` / `line-break`
+/// (`ParagraphFormat::breaking`). Tokens must be non-empty and
 /// concatenate back to the input word. `None` ⇒ words wrap whole,
 /// byte-for-byte the historical (MSDF) behavior.
 pub type WordSegmenter<'a> =
@@ -775,8 +770,7 @@ fn breaks_between(
     seg(&pair, rules).len() > 1
 }
 
-/// `layoutParagraph` (layout.ts:17-192) without a word segmenter — the MSDF
-/// path (the optional `wordSegmenter` is vector-engine-only, layout.ts:6-14).
+/// Lay out a paragraph into wrapped lines without a word segmenter.
 pub fn layout_paragraph<M: TextMeasurer>(
     para: &Paragraph,
     max_width: f64,
@@ -785,11 +779,10 @@ pub fn layout_paragraph<M: TextMeasurer>(
     layout_paragraph_with_segmenter(para, max_width, measurer, None)
 }
 
-/// `layoutParagraph` (layout.ts:17-192) with the optional `wordSegmenter`
-/// (layout.ts:172-179): each whitespace-delimited word is sub-segmented and a
-/// break opportunity (`flushWordGroup`) is inserted between tokens. The
-/// paragraph's `text-wrap` (E6.3) picks greedy, balanced or pretty lines
-/// (`crate::text_wrap`).
+/// Lay out a paragraph into wrapped lines with an optional [`WordSegmenter`]:
+/// each whitespace-delimited word is sub-segmented and a break opportunity is
+/// inserted between tokens. The paragraph's `text-wrap` picks greedy, balanced,
+/// or pretty lines (`crate::text_wrap`).
 pub fn layout_paragraph_with_segmenter<M: TextMeasurer>(
     para: &Paragraph,
     max_width: f64,
@@ -902,8 +895,7 @@ enum Source {
 }
 
 /// The every-line composer (`crate::composer`) over a paragraph whose line `k` is `widths(k)` wide (less its
-/// indents): `None` when the paragraph uses the single-line composer, has tab stops, or no breaks fit. Mirrors
-/// `composeParagraph` (`utils/richtext/layout.ts`).
+/// indents): `None` when the paragraph uses the single-line composer, has tab stops, or no breaks fit.
 pub(crate) fn compose_paragraph<M: TextMeasurer>(
     para: &Paragraph,
     widths: &dyn Fn(usize) -> f64,
@@ -1317,8 +1309,8 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
             let chunk_base = chunk_offset;
             chunk_offset += chunk.chars().count() + 1;
             if ci > 0 {
-                // Hard break (layout.ts): every '\n' ends a line — an empty one too, so two breaks in a row
-                // leave a blank line as the browser does (a lone trailing break adds none: nothing follows it).
+                // Hard break: every '\n' ends a line — an empty one too, so two breaks in a row
+                // leave a blank line (a lone trailing break adds none: nothing follows it).
                 st.flush_word_group();
                 if st.current.segments.is_empty() {
                     st.current.line_height_px = st.cache.line_box_px(&run.style);
@@ -1335,9 +1327,7 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
             if chunk.is_empty() {
                 continue;
             }
-            // Manual tokenizer (layout.ts:141-184). Boundary chars are all
-            // BMP singletons, so char-wise iteration matches the TS
-            // UTF-16-unit scan.
+            // Manual tokenizer over NBSP runs, ASCII space/tab runs, and word runs.
             let chars: Vec<char> = chunk.chars().collect();
             let mut i = 0usize;
             while i < chars.len() {
@@ -1348,7 +1338,7 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
                     continue;
                 }
                 if ch == '\u{00A0}' {
-                    // NBSP run — non-breaking (layout.ts:145-151)
+                    // NBSP run — non-breaking.
                     let mut j = i + 1;
                     while j < chars.len() && chars[j] == '\u{00A0}' {
                         j += 1;
@@ -1361,7 +1351,7 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
                     continue;
                 }
                 if ch == ' ' || ch == '\t' {
-                    // ASCII space/tab run — break opportunity (layout.ts:153-167)
+                    // ASCII space/tab run — break opportunity.
                     let mut j = i + 1;
                     while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
                         j += 1;
@@ -1379,7 +1369,7 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
                     i = j;
                     continue;
                 }
-                // Word run (layout.ts:168-183)
+                // Word run.
                 let mut j = i + 1;
                 while j < chars.len()
                     && chars[j] != ' '
@@ -1399,8 +1389,8 @@ fn greedy_wrap_skipping<M: TextMeasurer>(
                 // A combined vertical piece (tate-chu-yoko) stays whole: it is one em of its column.
                 match word_segmenter.filter(|_| !run.style.unbreakable()) {
                     Some(seg) => {
-                        // layout.ts:172-179 — flushing between tokens creates a
-                        // break opportunity with no inter-token space.
+                        // Flushing between tokens creates a break opportunity
+                        // with no inter-token space.
                         let mut token_offset = chunk_base + i;
                         for (k, token) in seg(&word, para.format.breaking).into_iter().enumerate() {
                             let token_end = token_offset + token.chars().count();

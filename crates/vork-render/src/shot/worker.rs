@@ -93,6 +93,7 @@ pub struct Worker {
     /// source admission at open reports in the one-shot loader's words, which
     /// name that render's profile.
     template: Option<Shot>,
+    realtime: crate::realtime::Controller,
 }
 struct Open {
     reader: std::cell::OnceCell<crate::ask::Reader>,
@@ -275,7 +276,7 @@ impl Default for Worker {
     fn default() -> Self { Self::new() }
 }
 impl Worker {
-    pub fn new() -> Self { Self { exposure_generation: 0, has_prefix: false, progressive_slot: None, loss: Default::default(), renderer: None, open: None, installs: 0, template: None } }
+    pub fn new() -> Self { Self { exposure_generation: 0, has_prefix: false, progressive_slot: None, loss: Default::default(), renderer: None, open: None, installs: 0, template: None, realtime: Default::default() } }
     #[doc(hidden)]
     pub fn native_catalogue_cache(&self) -> Option<&Path> {
         self.renderer.as_ref()?.native_catalogue_cache()
@@ -296,7 +297,7 @@ impl Worker {
     /// Read values from the last successful open without rendering or changing its revision.
     /// A simulated buffer reads back on this session's device when it has one.
     pub fn ask(&self, questions: &serde_json::Value) -> Result<serde_json::Value> {
-        let open = self.open.as_ref().context("ask requires an open scene; open a scene first").context(crate::failure::FailureKind::Usage)?;
+        let open = self.open.as_ref().context("ask requires an open scene; open a scene first").context(crate::failure::FailureKind::NoOpenScene)?;
         let _fonts = open.sources.fonts.enter();
         let _host = open.sources.host.enter();
         let programs = open.sources.compiler.as_ref().filter(|_| !open.decoded.scene.programs.is_empty())
@@ -616,7 +617,7 @@ impl Worker {
         // Preparation uses the revised clip's first frame. Only a render
         // request selects a range or a still time for delivery.
         let delivery = super::plan_delivery(&super::DeliveryScene::from_scene(&scene), &paths, &template.outputs,
-            None, Some(0), Some(0), template.replies(), template.png_depth)?;
+            None, Some(0), Some(0), template.replies(), template.png_depth, template.exr_codec)?;
         let picture = delivery.picture(&paths, &outputs, template.replies(), template.gpu_only,
             target.png_depth(template.png_depth));
         let video = !picture.video_paths.is_empty();
@@ -669,8 +670,17 @@ impl Worker {
             }
             let suppress_camera_cuts = (overrides.camera.is_some() || template.view.is_some()) && super::has_camera_cuts(&scene);
             let pages = self.open.as_ref().and_then(|open| open.installed.as_ref()).and_then(Installed::static_resources).unwrap_or_default();
-            let plan = super::install_plan(renderer, &scene, picture.install_readback,
+            let mut plan = super::install_plan(renderer, &scene, picture.install_readback, outputs.light_groups(), outputs.cryptomatte(),
                 picture.frames, video || template.gpu_only, initial_time, target, Some(pages), media, suppress_camera_cuts)?;
+            #[cfg(test)]
+            {
+                plan.options.test_blas_triangle_limit = template.test_blas_triangle_limit;
+            }
+            if template.frame_budget.is_some() {
+                plan.options.provisional_shaders = true;
+                plan.options.variants = crate::pipelines::VariantCompile::Background;
+                plan.requires_pinned = false;
+            }
             let world_look = (files.is_some() && template.edit.is_none()
                 && template.resolution.is_none_or(|size| size.iter().all(|&n| n > 0)))
                 .then(|| super::AdmittedLook::new(scene.clone(), files.map(|files| files.iter().map(|(path, _)| path.clone()).collect()),
@@ -765,7 +775,7 @@ impl Worker {
 
     fn render_export(&mut self, mut shot: Shot) -> Result<(serde_json::Value, Reuse, bool)> {
         let open = self.open.as_ref().context("no scene is open; send open first")
-            .context(crate::failure::FailureKind::Usage)?;
+            .context(crate::failure::FailureKind::NoOpenScene)?;
         if open.rejected_inputs.is_some_and(|stamp| open.sources.live_stamp() == stamp) {
             return Err(crate::failure::scene(anyhow::anyhow!(
                 "cannot export the held revision after a refused input edit; fix or restore the inputs and open the scene again")));
@@ -799,7 +809,7 @@ impl Worker {
     fn render_inner(&mut self, mut shot: Shot) -> Result<(serde_json::Value, Reuse, bool)> {
         #[cfg(feature = "frame-profile")]
         let _profile_event = crate::frame_profile::event("request", shot.frame_start.unwrap_or(0) as u32, shot.at.as_ref().map_or(0., |t| t.as_f32()));
-        let open = self.open.as_mut().context("no scene is open; send open first").context(crate::failure::FailureKind::Usage)?;
+        let open = self.open.as_mut().context("no scene is open; send open first").context(crate::failure::FailureKind::NoOpenScene)?;
         shot.scene = open.path.clone();
         shot.document = None;
         // Ordinary source admission can refuse before touching the device. Cache
@@ -808,7 +818,10 @@ impl Worker {
         // a display the open scene cannot encode for: a refusal leaves the device and the installation kept.
         // A caller's rewrite runs later and may change the scene, as it may change its sources below: the
         // shot then admits the rewritten scene itself, where its errors are every rewritten scene's.
-        let call = shot.resolve_call()?;
+        // An unbudgeted render breaks any stationary refinement sequence.
+        let requested_budget = shot.frame_budget;
+        let original_shot_for_template = requested_budget.map(|_| shot.clone());
+        let mut call = shot.resolve_call()?;
         let target = crate::output_device::target(&shot.out)?;
         // Replay the publication while the live inputs still match the
         // refused edit. A subsequent edit can be admitted by the next render.
@@ -825,8 +838,10 @@ impl Worker {
         let same_fonts = open.sources.fonts.same(&fonts);
         let decoded_current = rollback || (same_fonts && open.decoded.current());
         let can_reuse = host_current && !edited && decoded_current && open.sources.reusable.is_some();
-        let current_canvas = can_reuse && open.decoded.scene.is_canvas()
-            && (rollback || (open.sources.assets.valid() && open.sources.compiler_current(&open.decoded.scene)));
+        let current_sources = can_reuse
+            && (rollback || (open.sources.assets.valid()
+                && open.sources.published.media.handles_current()
+                && open.sources.compiler_current(&open.decoded.scene)));
         let erosion = crate::terrain_erosion::ErosionDevice::new(
             self.renderer.as_deref().filter(|_| host_current), crate::DeviceNeeds::ALL, self.loss.clone());
         let decoded = if decoded_current {
@@ -847,10 +862,70 @@ impl Worker {
         let _compiler_scope = compiler_scope(scene);
         if !edited { crate::output_device::admit(scene, &shot.out, target).map_err(crate::failure::scene)?; }
         let delivery = (!edited).then(|| shot.validate_scene_options(super::DeliveryScene::from_scene(scene), Some(&decoded), &call)).transpose()?;
+        // Apply per-request realtime frame budget after validation (leaving template untouched).
+        let budgeted_plan = if let Some(budget) = requested_budget {
+            let defaults = call.profile.delivery_defaults();
+            let effective = defaults.resolve(&call.overrides, scene.omitted_delivery());
+            let target_resolution = shot.resolution.or(effective.resolution).unwrap_or(scene.render.resolution);
+            let target_samples = call.settings.samples.max(1);
+            let raster = call.settings.integrator.raster();
+            let path = call.settings.integrator.path();
+            let has_secondary = raster.is_some_and(|r| {
+                r.fast_gi.is_some()
+                    || matches!(r.reflections, vork_scene::Reflections::Auto | vork_scene::Reflections::Ray)
+                    || r.probes.is_some()
+            }) || (path.is_some() && target_samples > 1);
+            let has_denoise = raster.is_some_and(|r| r.denoiser.is_some())
+                || path.is_some_and(|p| p.denoiser.is_some());
+            let still_key = crate::realtime::StillKey {
+                revision: open.revision,
+                at: shot.at.as_ref().map(|t| format!("{t:?}")).unwrap_or_default(),
+                view: shot.view.as_ref().and_then(|v| serde_json::to_string(v).ok()),
+                profile: call.profile.name.clone(),
+                target_resolution,
+            };
+            let pending_before = match &open.installed {
+                Some(Installed { kept: Kept::World(world, _), .. }) => world.pending_shaders(),
+                _ => 0,
+            };
+            let plan = self.realtime.plan(&still_key, budget, target_samples, has_secondary, has_denoise, pending_before);
+            shot.realtime_overrides = plan.overrides;
+            shot.dynamic_resize = true;
+            let override_resolution = plan.scale < 0.999;
+            let override_samples = plan.samples != target_samples
+                || plan.tier != crate::realtime::RealtimeTier::Final;
+            if override_resolution {
+                shot.resolution = Some(plan.resolution);
+                shot.settings.insert(
+                    "resolution".into(),
+                    serde_json::json!([plan.resolution[0], plan.resolution[1]]),
+                );
+            }
+            if override_samples {
+                shot.settings.insert("samples".into(), plan.samples.into());
+            }
+            if override_resolution || override_samples {
+                call = shot.resolve_call()?;
+            }
+            Some((budget, still_key, plan, target_samples, override_samples, pending_before))
+        } else {
+            let defaults = call.profile.delivery_defaults();
+            let effective = defaults.resolve(&call.overrides, scene.omitted_delivery());
+            let target_resolution = shot.resolution.or(effective.resolution).unwrap_or(scene.render.resolution);
+            let still_key = crate::realtime::StillKey {
+                revision: open.revision,
+                at: shot.at.as_ref().map(|t| format!("{t:?}")).unwrap_or_default(),
+                view: shot.view.as_ref().and_then(|v| serde_json::to_string(v).ok()),
+                profile: call.profile.name.clone(),
+                target_resolution,
+            };
+            self.realtime.forget_still(&still_key);
+            None
+        };
         // Discover the live closure, then bind its versions (including the media
         // handles just opened). Only the shot admits or replays this snapshot.
         let mut discovery_failed = false;
-        let sources = if rollback || current_canvas {
+        let sources = if rollback || current_sources {
             open.sources.clone()
         } else {
             let media = open.sources.published.media.next();
@@ -874,9 +949,15 @@ impl Worker {
         // missing mesh) cannot replace the last complete query publication.
         let publish = !edited && !rollback && !discovery_failed;
         let files = sources.reusable.as_ref().filter(|_| !edited);
-        let same_files = can_reuse && (current_canvas || sources.same_files(&open.sources));
-        let comparable = same_files && (current_canvas || open.sources.compiler_current(&open.decoded.scene));
-        let current = current_canvas || (!scene.is_canvas() && comparable && sources.published.same_paths(&open.sources.published));
+        let same_files = can_reuse && (current_sources || sources.same_files(&open.sources));
+        let comparable = same_files && (current_sources || open.sources.compiler_current(&open.decoded.scene));
+        // When fast-path handle signals are not yet witnessed (e.g. freshly
+        // written media within the timestamp tick or platforms without Unix
+        // file signals), capture still proves unchanged assets and reused paths.
+        let current = current_sources
+            || (comparable
+                && (!scene.is_canvas() || sources.same_assets(&open.sources))
+                && sources.published.same_paths(&open.sources.published));
         let same_content = decoded_current && open.decoded.digest == decoded.digest
             && open.decoded.scene.omitted_delivery() == decoded.scene.omitted_delivery();
         let same_install = open.installed.is_some() && comparable && same_content;
@@ -968,19 +1049,32 @@ impl Worker {
         } else {
             None
         };
+        let keep_renderer = (!staging
+            && (installed.is_some()
+                || renderer.as_ref().is_some_and(|r| r.provides(crate::DeviceNeeds::ALL))))
+            .then(|| renderer.clone())
+            .flatten();
         let retained = renderer.or_else(|| expansion_renderer.map(Arc::new))
             .map(|renderer| RetainedState { renderer, installed, canvas, progressive_slot });
         // Only options that rendered become the identity the next open prepares
         // under: refused options would make every later open fail on them.
-        let mut template = shot.clone();
+        let mut template = original_shot_for_template.unwrap_or_else(|| shot.clone());
         template.sample_window = None;
         template.stop = None;
+        template.frame_budget = None;
+        #[cfg(test)]
+        {
+            template.test_provisional_variants = None;
+        }
+        template.realtime_overrides = Default::default();
+        template.dynamic_resize = false;
         template.reply_pixels = shot.reply_pixels.as_ref().map(|_| Default::default());
         template.reply_ids = shot.reply_ids.as_ref().map(|_| Default::default());
         // An outgoing installation competes as an ordinary evictable owner during
         // allocation. Only a cache miss under pressure sacrifices profile reuse.
         let inactive = inactive.zip(device.as_ref()).and_then(|((name, installation), device)| {
-            let Kept::World(world, delivery) = installation.kept else { return None };
+            let Kept::World(mut world, delivery) = installation.kept else { return None };
+            world.release_reusable_slot();
             let held = InactiveInstallation::new(world, &crate::gpu_memory::ledger(device));
             Some(move || Some((name, Installed { kept: Kept::World(held.take()?, delivery), ..installation })))
         });
@@ -993,10 +1087,54 @@ impl Worker {
             && let Some(images) = images {
             crate::canvas_draw::restore_images(images);
         }
-        let mut rendered = result?;
-        let report = rendered.report.clone();
+        let mut rendered = match result {
+            Ok(rendered) => rendered,
+            Err(error) => {
+                if let Some(renderer) = keep_renderer
+                    && error.chain().any(|cause| cause.is::<crate::pipelines::DeferredShaderError>())
+                    && renderer.errors.check().is_ok()
+                {
+                    self.renderer = Some(renderer);
+                }
+                return Err(error);
+            }
+        };
+        let mut report = rendered.report.clone();
         if staging && report["interrupted"] == true {
             return Ok((report, Reuse::Reinstalled, rendered.installation == Installation::New));
+        }
+        let shaders_pending_after = rendered._scene.as_ref().map_or(0, |scene| scene.pending_shaders());
+        if report["interrupted"] != true
+            && let Some((budget, still_key, plan, target_samples, override_samples, pending_before)) = budgeted_plan
+        {
+            let frame_ms = report["loop_wall_ms"]
+                .as_f64()
+                .or_else(|| report["first_frame_ms"].as_f64())
+                .or_else(|| report["wall_ms"].as_f64())
+                .unwrap_or(0.0);
+            let executed_samples = report["render_settings"]["samples"]
+                .as_u64()
+                .and_then(|s| u32::try_from(s).ok())
+                .unwrap_or(plan.samples);
+            let actual_target_samples = if !override_samples && plan.tier == crate::realtime::RealtimeTier::Final {
+                executed_samples
+            } else {
+                target_samples
+            };
+            let mut effective_plan = plan;
+            effective_plan.samples = executed_samples;
+            let calibrate = report["install_reused"] == true;
+            let budget_report = self.realtime.observe(
+                still_key,
+                budget,
+                &effective_plan,
+                frame_ms,
+                shaders_pending_after,
+                pending_before,
+                actual_target_samples,
+                calibrate,
+            );
+            report["frame_budget"] = serde_json::to_value(budget_report)?;
         }
         if !continuing { self.exposure_generation += 1; }
         self.has_prefix = report["interrupted"] != true && window.is_some_and(|w| w.end < w.budget);
@@ -1071,7 +1209,7 @@ impl Worker {
     }
 
     /// Release the document and its installation; the device stays for a later open.
-    pub fn close(&mut self) { self.exposure_generation += 1; self.has_prefix = false; self.progressive_slot = None; self.open = None; }
+    pub fn close(&mut self) { self.exposure_generation += 1; self.has_prefix = false; self.progressive_slot = None; self.open = None; self.realtime.reset(); }
 
     /// Leave on disk whatever pipelines the worker's renderer has finished, before a process that skips
     /// teardown exits (`Renderer::finish_pipeline_save`).
@@ -1645,8 +1783,9 @@ impl Installed {
         let abi = crate::programs::abi();
         let compiler = vork_slang::Compiler::discover();
         let (source, origin) = crate::programs::material_source(next, base, name)?;
-        let identity = crate::programs::program_identity(&renderer.disk_cache, &compiler, &abi, &source, &origin)?;
-        let stages = crate::programs::mesh_stage_proof(&renderer.disk_cache, &compiler, &abi, &source, &origin, &identity, name, Some(&renderer.device))?;
+        let unit = crate::programs::MaterialProgram::resolve(&renderer.disk_cache, &compiler, &abi, &source, &origin)?;
+        let (stages, reflection) = unit.mesh_declarations(&renderer.disk_cache, &compiler, Some((&renderer.device, name)))?;
+        anyhow::ensure!(stages.surface || stages.medium, "program {name}: mesh program must export surface or medium; lit() and displace() supplement surface(), they do not replace it; see vork help programs --all");
         if let Some(layout) = &world.medium_edit
             && users.iter().all(|(material, _)| layout.contains(material)) {
             if !stages.medium || stages.surface { return fallback("medium stages changed"); }
@@ -1670,7 +1809,7 @@ impl Installed {
             return fallback("mesh stages changed");
         }
         phase("resolve changed module and find its stages");
-        let program = Arc::new(crate::programs::compile(renderer, &compiler, &abi, &source, &origin)?);
+        let program = Arc::new(unit.compile_with_reflection(renderer, &compiler, reflection?)?);
         phase("compile changed surface and its effect proof");
         if old.constant_boundary(&abi) != program.constant_boundary(&abi)
             || serde_json::to_value(&old.inputs)? != serde_json::to_value(&program.inputs)?
@@ -1690,6 +1829,12 @@ impl Installed {
             if !Arc::ptr_eq(previous, old) { return fallback("multiple installed identities"); }
             let Some(instance) = crate::programs::instance(next, material)? else { return fallback("missing instance") };
             let words = program.inputs.effect_words(&instance.inputs, &Default::default())?;
+            if program.capabilities.transmission {
+                let installed_words = world.material_table.words(*offset, old.inputs.words);
+                if old.constant_boundary_for(&abi, &installed_words) != program.constant_boundary_for(&abi, &installed_words) {
+                    return fallback("bound boundary optical proof changed");
+                }
+            }
             let probe = program.effect_probe()?;
             if probe.spectral_requirement(&words) != old.effect_probe()?.spectral_requirement(&words) {
                 return fallback("camera spectral requirements changed");
@@ -1839,9 +1984,19 @@ impl InstalledScene {
                 }) {
                     return Ok(ValueEdit::Reinstall("resource or token binding changed"));
                 }
-                let Some(edit) = signature.edit(old, next, name, |length| installed.material_table.words(*offset, length))? else {
+                let Some(edit) = signature.edit(old, next, &installed.render.settings, name, |length| installed.material_table.words(*offset, length))? else {
                     return Ok(ValueEdit::Reinstall("material installation dependencies changed"));
                 };
+                if let crate::materials::BindingSignature::Program(program, ..) = signature
+                    && program.capabilities.transmission
+                    && !crate::proofs::Group::Constant.disabled()
+                {
+                    let abi = crate::programs::abi();
+                    let old_words = installed.material_table.words(*offset, edit.words.len());
+                    if program.constant_boundary_for(&abi, &old_words) != program.constant_boundary_for(&abi, &edit.words) {
+                        return Ok(ValueEdit::Reinstall("material boundary optical proof changed"));
+                    }
+                }
                 let surface = cached.then(|| {
                     let crate::materials::BindingSignature::Program(program, ..) = signature else {
                         unreachable!("only authored surfaces have packed answers")
@@ -1912,12 +2067,12 @@ impl InstalledScene {
     }
 
     /// Refresh diagnostics from the same resolved scene as the proposed writes.
-    pub(crate) fn edit_notices(updates: &Updates, next: &Scene, notices: &mut crate::warnings::Notices) {
+    pub(crate) fn edit_notices(updates: &Updates, next: &Scene, is_path: bool, notices: &mut crate::warnings::Notices) {
         use crate::warnings::WarningSource;
-        if let Some(rebind) = &updates.rebind { rebind.rename_warning(notices, next); }
+        if let Some(rebind) = &updates.rebind { rebind.rename_warning(notices, next, is_path); }
         for binding in &updates.bindings {
             notices.replace_warnings(&WarningSource::OpenPbr(binding.name.clone()),
-                || crate::materials::openpbr_warnings(next, &binding.name, &Default::default()));
+                || crate::materials::openpbr_warnings(next, &binding.name, &Default::default(), is_path));
         }
         // The decoded triangles used for the install proof are released, so
         // an edit that can change it discards it until the next installation.
@@ -1936,7 +2091,8 @@ impl InstalledScene {
 
     /// Write planned value changes into the installation (`plan` proved them).
     pub(crate) fn write_values(&mut self, updates: Updates, next: &Scene, uploads: &crate::upload::Uploads) {
-        Self::edit_notices(&updates, next, &mut self.warnings);
+        self.release_reusable_slot();
+        Self::edit_notices(&updates, next, self.render.settings.integrator.is_path(), &mut self.warnings);
         if Self::geometry_changed(&updates) || updates.enclosure {
             self.sealed_glass.clear();
         }
@@ -2465,6 +2621,400 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn mid_frame_supersedes_aborts_static_raster_and_recovers() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct MidFrameStop {
+            checks: AtomicUsize,
+            trigger_at: usize,
+        }
+        impl super::super::StopSignal for MidFrameStop {
+            fn requested(&self) -> bool {
+                self.checks.fetch_add(1, Ordering::AcqRel) + 1 >= self.trigger_at
+            }
+            fn superseding(&self) -> bool { true }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2, "render": {"resolution": [32, 32]}, "nodes": [
+                {"type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "sun", "energy": 3.0},
+                {"type": "mesh", "geometry": {"std": "sphere", "radius": 1}}
+            ]
+        }) })?;
+        // Warm installation with one normal render first.
+        let pixels = std::sync::Arc::new(std::sync::OnceLock::new());
+        let (warm, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(pixels.clone()),
+            no_write: true,
+            profile: Some(vork_scene::Profile::load("std/final")?),
+            ..Default::default()
+        })?;
+        assert_ne!(warm["interrupted"], true);
+        assert_eq!(pixels.get().unwrap().len(), 32 * 32 * 4);
+
+        // Trigger stop mid-frame during encode_sample (after frame loop check and sample loop check).
+        let stop = Arc::new(MidFrameStop { checks: AtomicUsize::new(0), trigger_at: 4 });
+        let aborted_pixels = std::sync::Arc::new(std::sync::OnceLock::new());
+        let (aborted, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(aborted_pixels.clone()),
+            no_write: true,
+            profile: Some(vork_scene::Profile::load("std/final")?),
+            stop: Some(stop.clone()),
+            ..Default::default()
+        })?;
+        assert_eq!(aborted["interrupted"], true, "mid-frame stop must mark shot interrupted");
+        assert!(aborted_pixels.get().is_none(), "aborted frame must not deliver pixels");
+        assert!(stop.checks.load(Ordering::Acquire) >= 4, "stop must be polled mid-frame");
+
+        // Follow-up render must immediately succeed reusing the same installation.
+        let next_pixels = std::sync::Arc::new(std::sync::OnceLock::new());
+        let (recovered, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(next_pixels.clone()),
+            no_write: true,
+            profile: Some(vork_scene::Profile::load("std/final")?),
+            ..Default::default()
+        })?;
+        assert_ne!(recovered["interrupted"], true);
+        assert_eq!(recovered["install_reused"], true);
+        assert_eq!(next_pixels.get().unwrap().len(), 32 * 32 * 4);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn mid_frame_abort_rebuilds_cold_tlas_and_reuploads_moved_objects() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct StopAtCheck {
+            checks: AtomicUsize,
+            trigger_at: usize,
+        }
+        impl super::super::StopSignal for StopAtCheck {
+            fn requested(&self) -> bool {
+                self.checks.fetch_add(1, Ordering::AcqRel) + 1 >= self.trigger_at
+            }
+            fn superseding(&self) -> bool { true }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let document = json!({
+            "version": 2,
+            "render": {"resolution": [32, 32], "fps": 24, "duration": 2.0},
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 5]},
+                {"type": "light", "shape": "sun", "energy": 3.0},
+                {"type": "mesh", "name": "ball", "translation": [-1.5, 0, 0],
+                 "geometry": {"std": "sphere", "radius": 0.9}}
+            ],
+            "animation": [{"tracks": [{
+                "path": ["nodes", "ball", "translation"],
+                "interpolation": "STEP",
+                "keys": [[0, [-1.5, 0, 0]], [1, [1.5, 0, 0]]]
+            }]}]
+        });
+        let path_shot = |at: f32, stop: Option<Arc<dyn super::super::StopSignal>>| {
+            let pixels = Arc::new(std::sync::OnceLock::new());
+            let shot = Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(pixels.clone()),
+                no_write: true,
+                at: Some(vork_time::Clock::binary(at)),
+                profile: Some(vork_scene::Profile::load("std/path").unwrap()),
+                settings: [("samples".into(), 1.into()), ("denoise".into(), false.into())].into_iter().collect(),
+                stop,
+                ..Default::default()
+            };
+            (shot, pixels)
+        };
+
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: document.clone() })?;
+
+        // Cold first exposure aborted right after Pass::Rays encodes into the
+        // unsubmitted encoder must invalidate RayStructures so the follow-up
+        // shot rebuilds the scene TLAS instead of tripping validation.
+        let cold_stop = Arc::new(StopAtCheck { checks: AtomicUsize::new(0), trigger_at: 4 });
+        let (shot, cold_aborted_pixels) = path_shot(0.0, Some(cold_stop.clone()));
+        let (cold_aborted, _) = worker.render(shot)?;
+        assert_eq!(cold_aborted["interrupted"], true);
+        assert!(cold_aborted_pixels.get().is_none());
+
+        let (shot, t0_pixels) = path_shot(0.0, None);
+        let (t0_report, _) = worker.render(shot)?;
+        assert_ne!(t0_report["interrupted"], true);
+        assert_eq!(t0_report["install_reused"], true);
+        let t0_bytes = t0_pixels.get().unwrap().clone();
+        assert_eq!(t0_bytes.len(), 32 * 32 * 4);
+
+        // Warm exposure at t=1 aborted after prepare_values updates CPU
+        // object_values and Pass::Rays encodes must invalidate dirty_objects
+        // and TLAS state so the follow-up render at t=1 publishes the moved
+        // sphere rather than rendering stale t=0 geometry.
+        let warm_stop = Arc::new(StopAtCheck { checks: AtomicUsize::new(0), trigger_at: 4 });
+        let (shot, warm_aborted_pixels) = path_shot(1.0, Some(warm_stop));
+        let (warm_aborted, _) = worker.render(shot)?;
+        assert_eq!(warm_aborted["interrupted"], true);
+        assert!(warm_aborted_pixels.get().is_none());
+
+        let (shot, t1_pixels) = path_shot(1.0, None);
+        let (t1_report, _) = worker.render(shot)?;
+        assert_ne!(t1_report["interrupted"], true);
+        assert_eq!(t1_report["install_reused"], true);
+        let t1_bytes = t1_pixels.get().unwrap().clone();
+
+        let mut reference_worker = Worker::new();
+        reference_worker.open(Source::Document { base: dir.path(), document })?;
+        let (shot, ref_t1_pixels) = path_shot(1.0, None);
+        let (ref_report, _) = reference_worker.render(shot)?;
+        assert_ne!(ref_report["interrupted"], true);
+        let ref_t1_bytes = ref_t1_pixels.get().unwrap().clone();
+
+        let mean_diff = |a: &[u8], b: &[u8]| -> f64 {
+            a.iter().zip(b).map(|(&x, &y)| f64::from(x.abs_diff(y))).sum::<f64>() / a.len() as f64
+        };
+        let max_diff = |a: &[u8], b: &[u8]| -> u8 {
+            a.iter().zip(b).map(|(&x, &y)| x.abs_diff(y)).max().unwrap_or(0)
+        };
+        assert!(mean_diff(&t1_bytes, &t0_bytes) > 5.0,
+            "t=1 must reflect the moved sphere rather than stale t=0 buffers (mean diff {:.2})",
+            mean_diff(&t1_bytes, &t0_bytes));
+        assert!(max_diff(&t1_bytes, &ref_t1_bytes) <= 2,
+            "reused install after mid-frame abort must match fresh render at t=1 (max channel diff {})",
+            max_diff(&t1_bytes, &ref_t1_bytes));
+        Ok(())
+    }
+
+    #[test]
+    fn frame_budget_refuses_2d_canvas() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut canvas_worker = Worker::new();
+        canvas_worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2,
+            "composition": {"space": "2d"},
+            "render": {"resolution": [64, 64]},
+            "nodes": []
+        }) })?;
+        let canvas_err = canvas_worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
+            no_write: true,
+            frame_budget: Some(crate::realtime::FrameBudget { target_ms: 33.3, min_scale: None }),
+            ..Default::default()
+        }).err().context("2D canvas must refuse frame_budget")?;
+        assert_eq!(crate::failure::kind(&canvas_err), Some(crate::failure::FailureKind::Requires3dScene));
+        assert_eq!(crate::failure::exit_code(&canvas_err), 2);
+        canvas_worker.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_adapts_while_moving_and_refines_to_unbudgeted_quality() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2,
+            "render": {"resolution": [64, 64], "fps": 24, "duration": 2.0},
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "sun", "energy": 3.0},
+                {"type": "mesh", "geometry": {"std": "sphere", "radius": 1}}
+            ]
+        }) })?;
+
+        // Reference unbudgeted std/final picture at t=0.2.
+        let ref_pixels = Arc::new(std::sync::OnceLock::new());
+        let (ref_report, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(ref_pixels.clone()),
+            no_write: true,
+            at: Some(vork_time::Clock::binary(0.2)),
+            profile: Some(vork_scene::Profile::load("std/final")?),
+            ..Default::default()
+        })?;
+        assert!(ref_report["frame_budget"].is_null(), "unbudgeted render must not emit frame_budget");
+        let ref_bytes = ref_pixels.get().unwrap().clone();
+        assert_eq!(ref_bytes.len(), 64 * 64 * 4);
+
+        // Moving frames with an impossible tight budget -> degrades to Direct and locks at the floor while reusing install.
+        let budget = crate::realtime::FrameBudget { target_ms: 0.01, min_scale: Some(0.25) };
+        let render_budgeted = |worker: &mut Worker, t: f64| -> Result<(serde_json::Value, Vec<u8>)> {
+            let pixels = Arc::new(std::sync::OnceLock::new());
+            let (report, _) = worker.render(Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(pixels.clone()),
+                no_write: true,
+                at: Some(vork_time::Clock::binary(t as f32)),
+                profile: Some(vork_scene::Profile::load("std/final")?),
+                frame_budget: Some(budget),
+                ..Default::default()
+            })?;
+            Ok((report, pixels.get().unwrap().clone()))
+        };
+
+        let (m0, _) = render_budgeted(&mut worker, 0.0)?;
+        assert_eq!(m0["install_reused"], true);
+        assert_eq!(m0["frame_budget"]["tier"], "direct");
+        assert_eq!(m0["frame_budget"]["refined"], false);
+
+        let (m1, p1) = render_budgeted(&mut worker, 0.1)?;
+        assert_eq!(m1["install_reused"], true);
+        assert_eq!(m1["frame_budget"]["tier"], "direct");
+        let locked_scale = m1["frame_budget"]["scale"].as_f64().unwrap();
+        assert!(locked_scale < 1.0 && locked_scale >= 0.25, "expected downscaled moving frame, got {locked_scale}");
+        let locked_len = p1.len();
+        assert!(locked_len < ref_bytes.len());
+
+        let (m2, p2) = render_budgeted(&mut worker, 0.2)?;
+        assert_eq!(m2["install_reused"], true);
+        assert_eq!(p2.len(), locked_len, "moving frames must hold one size through a movement");
+
+        // Stop on t=0.2 and repeat budgeted render until refined == true.
+        let final_bytes;
+        let mut steps = 0;
+        loop {
+            steps += 1;
+            assert!(steps <= 6, "refinement must converge within a few steps");
+            let (step_report, step_bytes) = render_budgeted(&mut worker, 0.2)?;
+            assert_eq!(step_report["install_reused"], true, "refinement must never reinstall scene");
+            if step_report["frame_budget"]["refined"] == true {
+                assert_eq!(step_report["frame_budget"]["tier"], "final");
+                assert_eq!(step_report["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
+                final_bytes = step_bytes;
+                break;
+            }
+        }
+        assert_eq!(final_bytes.len(), ref_bytes.len());
+        assert_eq!(final_bytes, ref_bytes, "refined final still must match unbudgeted std/final picture");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_applies_planned_samples_without_secondary_passes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2,
+            "render": {"resolution": [64, 64], "fps": 24, "duration": 2.0},
+            "nodes": [
+                {"type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "sun", "energy": 3.0},
+                {"type": "mesh", "geometry": {"std": "sphere", "radius": 1}}
+            ]
+        }) })?;
+
+        let direct_profile = vork_scene::Profile::parse(
+            "direct-8spp.json",
+            br#"{"version":5,"primary":"raster","shading":"material","secondary":{"bounces":0},"sampling":{"samples":8},"reconstruct":"none"}"#,
+        )?;
+        let pose = |x: f32| -> Result<super::super::View> {
+            Ok(serde_json::from_value(json!({"translation": [x, 0.0, 4.0]}))?)
+        };
+
+        // Unbudgeted 8-sample reference at pose B.
+        let ref_pixels = Arc::new(std::sync::OnceLock::new());
+        let (ref_report, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(ref_pixels.clone()),
+            no_write: true,
+            view: Some(pose(0.25)?),
+            profile: Some(direct_profile.clone()),
+            ..Default::default()
+        })?;
+        assert!(ref_report["frame_budget"].is_null());
+        assert_eq!(ref_report["render_settings"]["samples"], 8);
+        let ref_bytes = ref_pixels.get().unwrap().clone();
+        assert_eq!(ref_bytes.len(), 64 * 64 * 4);
+
+        let render_budgeted = |worker: &mut Worker, x: f32, budget: crate::realtime::FrameBudget| -> Result<(serde_json::Value, Vec<u8>)> {
+            let pixels = Arc::new(std::sync::OnceLock::new());
+            let (report, _) = worker.render(Shot {
+                outputs: vec![super::super::Output::Color],
+                reply_pixels: Some(pixels.clone()),
+                no_write: true,
+                view: Some(pose(x)?),
+                profile: Some(direct_profile.clone()),
+                frame_budget: Some(budget),
+                ..Default::default()
+            })?;
+            Ok((report, pixels.get().unwrap().clone()))
+        };
+
+        // Phase 1: tight budget -> first move is Final tier, 1.0x scale, 1 sample;
+        // second move downscales while keeping target_samples == 8; stationary refines to 8.
+        let tight = crate::realtime::FrameBudget { target_ms: 0.01, min_scale: Some(0.25) };
+        let (m0, p0) = render_budgeted(&mut worker, 0.0, tight)?;
+        assert_eq!(m0["install_reused"], true);
+        assert_eq!(m0["render_settings"]["samples"], 1, "first moving frame must execute 1 planned sample, not all 8");
+        assert_eq!(m0["frame_budget"]["tier"], "final");
+        assert_eq!(m0["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
+        assert_eq!(m0["frame_budget"]["samples"], 1);
+        assert_eq!(m0["frame_budget"]["target_samples"], 8);
+        assert_eq!(m0["frame_budget"]["refined"], false);
+        assert_eq!(p0.len(), ref_bytes.len());
+
+        let (m1, p1) = render_budgeted(&mut worker, 0.25, tight)?;
+        assert_eq!(m1["install_reused"], true);
+        assert_eq!(m1["render_settings"]["samples"], 1);
+        assert_eq!(m1["frame_budget"]["tier"], "final");
+        let scaled = m1["frame_budget"]["scale"].as_f64().unwrap();
+        assert!(scaled < 1.0 && scaled >= 0.25, "expected downscaled moving frame, got {scaled}");
+        assert_eq!(m1["frame_budget"]["samples"], 1);
+        assert_eq!(m1["frame_budget"]["target_samples"], 8, "downscaled Final-tier move must preserve target_samples");
+        assert_eq!(m1["frame_budget"]["refined"], false);
+        assert!(p1.len() < ref_bytes.len());
+
+        // Stop on pose B: refines directly to 1.0x, 8 samples, matching the unbudgeted reference.
+        let (s1, s1_bytes) = render_budgeted(&mut worker, 0.25, tight)?;
+        assert_eq!(s1["install_reused"], true);
+        assert_eq!(s1["render_settings"]["samples"], 8);
+        assert_eq!(s1["frame_budget"]["tier"], "final");
+        assert_eq!(s1["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
+        assert_eq!(s1["frame_budget"]["samples"], 8);
+        assert_eq!(s1["frame_budget"]["target_samples"], 8);
+        assert_eq!(s1["frame_budget"]["refined"], true);
+        assert_eq!(s1_bytes, ref_bytes, "refined final still must match unbudgeted 8-sample direct picture");
+
+        // Phase 2: generous budget -> stays at 1.0x and enables samples_fast (2 samples while moving),
+        // still preserving target_samples == 8 and refining to 8 when stationary.
+        let generous = crate::realtime::FrameBudget { target_ms: 60_000.0, min_scale: Some(0.25) };
+        let (g0, _) = render_budgeted(&mut worker, -0.25, generous)?;
+        assert_eq!(g0["install_reused"], true);
+        assert_eq!(g0["render_settings"]["samples"], 1);
+        assert_eq!(g0["frame_budget"]["tier"], "final");
+        assert_eq!(g0["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
+        assert_eq!(g0["frame_budget"]["samples"], 1);
+        assert_eq!(g0["frame_budget"]["target_samples"], 8);
+        assert_eq!(g0["frame_budget"]["refined"], false);
+
+        let (g1, _) = render_budgeted(&mut worker, 0.25, generous)?;
+        assert_eq!(g1["install_reused"], true);
+        assert_eq!(g1["render_settings"]["samples"], 2, "fast full-res moving frame should execute 2 planned samples");
+        assert_eq!(g1["frame_budget"]["tier"], "final");
+        assert_eq!(g1["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
+        assert_eq!(g1["frame_budget"]["samples"], 2);
+        assert_eq!(g1["frame_budget"]["target_samples"], 8);
+        assert_eq!(g1["frame_budget"]["refined"], false);
+
+        let (g_still, g_bytes) = render_budgeted(&mut worker, 0.25, generous)?;
+        assert_eq!(g_still["install_reused"], true);
+        assert_eq!(g_still["render_settings"]["samples"], 8);
+        assert_eq!(g_still["frame_budget"]["tier"], "final");
+        assert_eq!(g_still["frame_budget"]["scale"].as_f64().unwrap(), 1.0);
+        assert_eq!(g_still["frame_budget"]["samples"], 8);
+        assert_eq!(g_still["frame_budget"]["target_samples"], 8);
+        assert_eq!(g_still["frame_budget"]["refined"], true);
+        assert_eq!(g_bytes, ref_bytes, "refined final still after 2-sample move must match unbudgeted reference");
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires a render-capable GPU"]
     fn inline_wet_terrain_keeps_the_device_it_uses_for_expansion() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2714,6 +3264,53 @@ mod tests {
         shot.out = vec![base.join("fresh.png").into()];
         drop(shot.render()?);
         assert_eq!(std::fs::read(base.join("resized.png"))?, std::fs::read(base.join("fresh.png"))?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU, pinned Slang and ffmpeg"]
+    fn canvas_resize_reuses_install_with_fresh_movie_and_static_image() -> Result<()> {
+        drop(crate::test_renderer()?);
+        let dir = tempfile::tempdir()?;
+        let base = dir.path();
+        std::fs::write(base.join("plate.mp4"), include_bytes!("../../tests/fixtures/small-movie.mp4"))?;
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 210, 80, 255])).save(base.join("badge.png"))?;
+        let source = base.join("scene.json");
+        std::fs::write(&source, json!({
+            "version":2, "composition":{"space":"2d"}, "render":{"resolution":[64,48]},
+            "images":{"plate":{"file":"plate.mp4"}, "badge":{"file":"badge.png"}},
+            "nodes":[
+                {"type":"path","d":"M0 0H64V48H0Z","fill":{"image":"plate","fit":"fill"}},
+                {"type":"path","d":"M0 0H16V16H0Z","fill":{"image":"badge","fit":"fill"}}
+            ]
+        }).to_string())?;
+        let mut worker = Worker::new();
+        worker.open(Source::File(&source))?;
+        let mut shot = Shot { scene: source, out: vec![base.join("large.png").into()],
+            at: Some("0".parse()?), ..Default::default() };
+        let assert_prepared = |worker: &Worker| -> Result<()> {
+            let installed = worker.open.as_ref().unwrap().installed.as_ref().context("canvas was not retained")?;
+            let Kept::Canvas(canvas) = &installed.kept else { anyhow::bail!("expected a retained canvas") };
+            canvas.assert_movie_prepared(worker.renderer.as_ref().unwrap())
+        };
+        worker.render(shot.clone())?;
+        assert_prepared(&worker)?;
+
+        shot.resolution = Some([32, 24]);
+        shot.out = vec![base.join("resized.png").into()];
+        let (report, _) = worker.render(shot.clone())?;
+        assert_eq!(report["install_reused"], true, "{report}");
+        assert_prepared(&worker)?;
+
+        shot.out = vec![base.join("fresh.png").into()];
+        drop(shot.clone().render()?);
+        assert_eq!(std::fs::read(base.join("resized.png"))?, std::fs::read(base.join("fresh.png"))?);
+
+        // Replacing the static asset invalidates reuse on the next delivery.
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 30, 255])).save(base.join("badge.png"))?;
+        shot.out = vec![base.join("replaced.png").into()];
+        let (replaced, _) = worker.render(shot.clone())?;
+        assert_eq!(replaced["install_reused"], false, "{replaced}");
         Ok(())
     }
 
@@ -4348,7 +4945,7 @@ mod tests {
         let opened = worker.open(Source::Document { document: scene.clone(), base })?;
         assert_eq!(opened.reuse, Reuse::Updated);
         let (receipt, reuse) = worker.render(shot.clone())?;
-        assert_eq!(reuse, Reuse::Updated);
+        assert_eq!(reuse, Reuse::Reused);
         assert_eq!(receipt["install_reused"], true);
         let retained = proposal(&mut worker)?;
         // The six planes end with flux. Procedural emitters keep area in the
@@ -4414,7 +5011,7 @@ mod tests {
         });
         let path = base.join("picture.png");
         let shot = Shot { out: vec![path.clone().into()], at: Some("1".parse()?),
-            profile: Some(vork_scene::Profile::parse("scene-light-relight", br#"{"version":2,"base":"std/previs"}"#)?), ..Default::default() };
+            profile: Some(vork_scene::Profile::parse("scene-light-relight", br#"{"version":2,"base":"std/previs","fragment":null}"#)?), ..Default::default() };
         let render = |worker: &mut Worker| -> Result<_> {
             worker.render(shot.clone())?;
             Ok(image::open(&path)?.to_rgb8())
@@ -4455,6 +5052,31 @@ mod tests {
             previous = edited;
         }
         Ok(())
+    }
+
+    fn normalize_edit_picture_metadata(mut meta: serde_json::Value, prefix: &str) -> serde_json::Value {
+        // Completion receipts record destination-specific names (`output`, `files[].name`)
+        // and the per-run timings sidecar digest. Verify those fields and normalize only
+        // the destination prefix and timings digest so every stable metadata field and the
+        // published EXR payload digest stay strictly compared across kept vs fresh renders.
+        assert_eq!(meta["output"], json!([format!("{prefix}-%06d.exr")]), "{prefix} receipt output");
+        meta["output"] = json!(["<output>-%06d.exr"]);
+        let timings_name = format!("{prefix}.exr.timings.json");
+        let files = meta["files"].as_array_mut().expect("receipt files array");
+        assert!(!files.is_empty(), "{prefix} receipt files");
+        for entry in files {
+            let name = entry["name"].as_str().expect("receipt file name").to_owned();
+            let suffix = name.strip_prefix(prefix)
+                .unwrap_or_else(|| panic!("expected {prefix} prefix on receipt file {name:?}"));
+            let digest = entry["sha256"].as_str().expect("receipt file sha256");
+            assert_eq!(digest.len(), 64, "{name} sha256 length");
+            assert!(digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{name} sha256 hex");
+            entry["name"] = json!(format!("<output>{suffix}"));
+            if name == timings_name {
+                entry["sha256"] = json!("<timings>");
+            }
+        }
+        meta
     }
 
     #[test]
@@ -4507,7 +5129,8 @@ mod tests {
             worker.render(shot.clone())?;
             let before = linear_pixels(&base.join("kept-000000.exr"))?;
             let metadata = |prefix| -> Result<serde_json::Value> {
-                Ok(serde_json::from_slice(&std::fs::read(base.join(format!("{prefix}.exr.meta.json")))?)?)
+                let raw = serde_json::from_slice(&std::fs::read(base.join(format!("{prefix}.exr.meta.json")))?)?;
+                Ok(normalize_edit_picture_metadata(raw, prefix))
             };
 
             let previous_meta = metadata("kept")?;
@@ -4739,6 +5362,719 @@ mod tests {
         assert_eq!(image::open(base.join("canvas.png"))?.to_rgba8(), image::open(base.join("canvas-again.png"))?.to_rgba8());
         worker.close();
         std::fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_renders_provisional_fallback_while_authored_shader_compiles() -> Result<()> {
+        crate::test_renderer()?;
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        // Unique salt guarantees this custom Slang material is cold in the disk
+        // shader cache so install must use the provisional fallback rather than
+        // blocking on a foreground Slang compile.
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let shader = format!(
+            "// cold-provisional-test-{}-{salt}\nimport vork;\nstruct Inputs {{}};\n\
+             Closure surface(ShadingContext ctx, Inputs inputs) {{\n\
+                 Closure c = {{}};\n\
+                 c.base_color = float3(0.05, 0.92, 0.12);\n\
+                 c.emission_color = float3(0.05, 0.92, 0.12);\n\
+                 c.emission_luminance = 2.5;\n\
+                 return c;\n\
+             }}\n",
+            std::process::id(),
+        );
+        let document = json!({
+            "version": 2,
+            "render": {"resolution": [96, 64]},
+            "materials": {
+                "neon": {"program": {"source": shader}}
+            },
+            "nodes": [
+                {"name": "cam", "type": "camera", "translation": [0, 0, 3.2]},
+                {"name": "sun", "type": "light", "shape": "sun", "energy": 2.0, "rotation": {"euler": [-0.5, 0.3, 0.0]}},
+                {"name": "ball", "type": "mesh", "geometry": {"std": "sphere", "radius": 0.9}, "materials": ["neon"]}
+            ]
+        });
+        let final_profile = vork_scene::Profile::load("std/final")?;
+        let budget = Some(crate::realtime::FrameBudget { target_ms: 33.3, min_scale: None });
+        let mut worker = Worker::new();
+        worker.open(Source::Document { document, base })?;
+
+        let first_png = base.join("frame0.png");
+        let (first_report, _) = worker.render(Shot {
+            out: vec![first_png.clone().into()],
+            profile: Some(final_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            frame_budget: budget,
+            ..Default::default()
+        })?;
+        assert!(first_png.is_file());
+        // The cold authored evaluator (and any cold secondary pass) must have been
+        // deferred to background compilation rather than compiled synchronously.
+        let deferred = match worker.open.as_ref().and_then(|o| o.installed.as_ref()) {
+            Some(Installed { kept: Kept::World(world, _), .. }) => world.deferred_variants(),
+            _ => 0,
+        };
+        assert!(deferred >= 1, "expected provisional background compile, got deferred={deferred}, report={first_report}");
+
+        // Poll stationary renders until background shaders finish and refinement converges.
+        let refined_png = base.join("refined.png");
+        let mut refined = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while std::time::Instant::now() < deadline {
+            let (report, _) = worker.render(Shot {
+                out: vec![refined_png.clone().into()],
+                profile: Some(final_profile.clone()),
+                settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+                frame_budget: budget,
+                ..Default::default()
+            })?;
+            assert_eq!(report["install_reused"], true, "refinement must reuse install: {report}");
+            if report["frame_budget"]["refined"] == true {
+                assert_eq!(report["frame_budget"]["shaders_pending"], 0);
+                refined = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(refined, "stationary refinement did not converge after background shader compile");
+
+        // Compare refined frame against an unbudgeted std/final render of the exact same scene.
+        let reference_png = base.join("reference.png");
+        let (ref_report, _) = worker.render(Shot {
+            out: vec![reference_png.clone().into()],
+            profile: Some(final_profile),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            ..Default::default()
+        })?;
+        assert!(ref_report.get("frame_budget").is_none());
+
+        let refined_img = image::open(&refined_png)?.to_rgba8();
+        let ref_img = image::open(&reference_png)?.to_rgba8();
+        assert_eq!(refined_img.dimensions(), ref_img.dimensions());
+        assert_eq!(refined_img, ref_img, "refined picture must match unbudgeted render after shader swap");
+
+        // Verify the green emissive custom shader actually replaced the neutral grey fallback.
+        let center = refined_img.get_pixel(48, 32);
+        assert!(center[1] > 180 && center[1] > center[0].saturating_add(30) && center[1] > center[2].saturating_add(30),
+            "center pixel should show green custom shader, got {:?}", center.0);
+        worker.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_surfaces_failed_provisional_shader_without_waiting_for_unrelated_workers() -> Result<()> {
+        struct ReleaseGate(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseGate {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+
+        crate::test_renderer()?;
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        // Cold custom Slang shader: foreground install defers the cold evaluator
+        // via provisional_key() and draws the fallback while the gated background
+        // worker waits, then fails with the injected error after frame 0.
+        let injected_cause = "injected provisional shader compile failure";
+        let shader = format!(
+            "// cold-provisional-fail-{}-{salt}\nimport vork;\nstruct Inputs {{}};\n\
+             Closure surface(ShadingContext ctx, Inputs inputs) {{\n\
+                 Closure c = {{}};\n\
+                 c.base_color = float3(0.1, 0.8, 0.2);\n\
+                 return c;\n\
+             }}\n",
+            std::process::id(),
+        );
+        let document = json!({
+            "version": 2,
+            "render": {"resolution": [96, 64]},
+            "materials": {
+                "custom": {"program": {"source": shader}}
+            },
+            "nodes": [
+                {"name": "cam", "type": "camera", "translation": [0, 0, 3.2]},
+                {"name": "sun", "type": "light", "shape": "sun", "energy": 2.0, "rotation": {"euler": [-0.5, 0.3, 0.0]}},
+                {"name": "ball", "type": "mesh", "geometry": {"std": "sphere", "radius": 0.9}, "materials": ["custom"]}
+            ]
+        });
+        let final_profile = vork_scene::Profile::load("std/final")?;
+        let budget = Some(crate::realtime::FrameBudget { target_ms: 33.3, min_scale: None });
+        let gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Default::default();
+        let _release_gate = ReleaseGate(gate.clone());
+        let unrelated_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Default::default();
+        let _release_unrelated = ReleaseGate(unrelated_gate.clone());
+
+        let mut worker = Worker::new();
+        worker.open(Source::Document { document, base })?;
+
+        let first_png = base.join("frame0.png");
+        let (first_report, _) = worker.render(Shot {
+            out: vec![first_png.clone().into()],
+            profile: Some(final_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            frame_budget: budget,
+            test_provisional_variants: Some(crate::pipelines::VariantCompile::GatedFail(
+                gate.clone(),
+                injected_cause.into(),
+            )),
+            ..Default::default()
+        })?;
+        assert!(first_png.is_file());
+        assert!(
+            first_report["frame_budget"]["shaders_pending"].as_u64().unwrap_or(0) >= 1,
+            "first provisional frame must report pending shaders: {first_report}"
+        );
+        assert_eq!(first_report["frame_budget"]["refined"], false);
+
+        // Start an unrelated background worker that stays blocked while we poll.
+        let compiler = worker.renderer.as_ref().expect("retained renderer").compiler.clone();
+        compiler.spawn_variant(
+            crate::pipelines::VariantCompile::Gated(unrelated_gate.clone()),
+            || Ok(()),
+        );
+
+        // Release the provisional shader gate so the background build fails,
+        // then wait only for this installed scene's pending count to clear
+        // without waiting on the unrelated worker.
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut saw_error = false;
+        while std::time::Instant::now() < deadline {
+            let pending = match worker.open.as_ref().and_then(|o| o.installed.as_ref()) {
+                Some(Installed { kept: Kept::World(world, _), .. }) => {
+                    if world.check_deferred_shaders().is_err() {
+                        saw_error = true;
+                    }
+                    world.pending_shaders()
+                }
+                _ => 0,
+            };
+            if saw_error && pending == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(saw_error, "failed provisional shader should record its terminal error");
+
+        // The next budgeted poll must terminate immediately with the failure cause
+        // without blocking on the unrelated gated worker.
+        let poll_png = base.join("frame1.png");
+        let poll_start = std::time::Instant::now();
+        let poll_error = worker.render(Shot {
+            out: vec![poll_png.into()],
+            profile: Some(final_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            frame_budget: budget,
+            ..Default::default()
+        }).expect_err("next budgeted poll must surface failed provisional shader instead of looping");
+        assert!(
+            poll_start.elapsed() < std::time::Duration::from_secs(10),
+            "poll waited unexpectedly long: {:?}", poll_start.elapsed()
+        );
+        let message = format!("{poll_error:#}");
+        assert!(
+            message.contains(injected_cause),
+            "poll error should carry the failed shader cause ({injected_cause}), got: {message}"
+        );
+        assert!(
+            worker.renderer.is_some(),
+            "failed provisional shader must keep the healthy renderer instead of dropping and blocking on unrelated workers"
+        );
+        assert!(!compiler.is_idle(), "unrelated worker should still be blocked on its gate");
+
+        // Release the unrelated worker so teardown settles cleanly.
+        *unrelated_gate.0.lock().unwrap() = true;
+        unrelated_gate.1.notify_all();
+
+        // Re-rendering the same scene (budgeted then unbudgeted) on the same worker
+        // must succeed cleanly: neither the registry pipeline slot nor the unbudgeted
+        // reuse wait may remain poisoned by the earlier provisional failure.
+        let retry_budget_png = base.join("retry_budget.png");
+        let (retry_report, _) = worker.render(Shot {
+            out: vec![retry_budget_png.clone().into()],
+            profile: Some(final_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            frame_budget: budget,
+            ..Default::default()
+        })?;
+        assert!(retry_budget_png.is_file(), "retry budgeted render should succeed: {retry_report}");
+        let unbudgeted_png = base.join("retry_unbudgeted.png");
+        let (unbudgeted_report, _) = worker.render(Shot {
+            out: vec![unbudgeted_png.clone().into()],
+            profile: Some(final_profile),
+            settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+            ..Default::default()
+        })?;
+        assert!(unbudgeted_png.is_file(), "unbudgeted reuse after prior failure should succeed: {unbudgeted_report}");
+        worker.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_provisional_fallback_preserves_blended_surfaces_and_tinted_shadows() -> Result<()> {
+        crate::test_renderer()?;
+        let final_profile = vork_scene::Profile::load("std/final")?;
+        let budget = Some(crate::realtime::FrameBudget { target_ms: 33.3, min_scale: None });
+
+        let render_and_refine = |document: serde_json::Value, base: &std::path::Path| -> Result<(image::RgbaImage, image::RgbaImage, image::RgbaImage, usize)> {
+            let mut worker = Worker::new();
+            worker.open(Source::Document { document, base })?;
+            let first_png = base.join("frame0.png");
+            let (_first_report, _) = worker.render(Shot {
+                out: vec![first_png.clone().into()],
+                profile: Some(final_profile.clone()),
+                settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+                frame_budget: budget,
+                ..Default::default()
+            })?;
+            let deferred = match worker.open.as_ref().and_then(|o| o.installed.as_ref()) {
+                Some(Installed { kept: Kept::World(world, _), .. }) => world.deferred_variants(),
+                _ => 0,
+            };
+            let refined_png = base.join("refined.png");
+            let mut refined = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            while std::time::Instant::now() < deadline {
+                let (report, _) = worker.render(Shot {
+                    out: vec![refined_png.clone().into()],
+                    profile: Some(final_profile.clone()),
+                    settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+                    frame_budget: budget,
+                    ..Default::default()
+                })?;
+                if report["frame_budget"]["refined"] == true {
+                    assert_eq!(report["frame_budget"]["shaders_pending"], 0);
+                    refined = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(refined, "stationary refinement did not converge");
+            let reference_png = base.join("reference.png");
+            let _ = worker.render(Shot {
+                out: vec![reference_png.clone().into()],
+                profile: Some(final_profile.clone()),
+                settings: serde_json::from_value(json!({"samples": 2, "denoise": false}))?,
+                ..Default::default()
+            })?;
+            worker.close();
+            Ok((
+                image::open(&first_png)?.to_rgba8(),
+                image::open(&refined_png)?.to_rgba8(),
+                image::open(&reference_png)?.to_rgba8(),
+                deferred,
+            ))
+        };
+
+        // 1. Blended built-in table surface against a contrasting bright red background:
+        //    provisional fallback must preserve blended color & alpha on frame 0.
+        {
+            let directory = tempfile::tempdir()?;
+            let document = json!({
+                "version": 2,
+                "render": {"resolution": [96, 64]},
+                "materials": {
+                    "bg": {"inputs": {"base_color": [0.95, 0.04, 0.04], "emission_color": [0.95, 0.04, 0.04], "emission_luminance": 2.0}},
+                    "pane": {"opacity": "transmittance", "inputs": {"base_color": [0.04, 0.85, 0.95], "emission_color": [0.04, 0.85, 0.95], "emission_luminance": 2.0, "geometry_opacity": 0.6, "transmission_weight": 0.0}}
+                },
+                "nodes": [
+                    {"name": "cam", "type": "camera", "translation": [0, 0, 4]},
+                    {"name": "sun", "type": "light", "shape": "sun", "energy": 1.0, "rotation": {"euler": [-0.3, 0.2, 0.0]}},
+                    {"name": "bg_quad", "type": "mesh", "geometry": {"std": "grid", "size": [12, 12]}, "rotation": {"euler": [1.5707963, 0, 0]}, "translation": [0, 0, -2], "materials": ["bg"]},
+                    {"name": "front_pane", "type": "mesh", "geometry": {"std": "grid", "size": [3, 3]}, "rotation": {"euler": [1.5707963, 0, 0]}, "translation": [0, 0, 0], "materials": ["pane"]}
+                ]
+            });
+            let (first, refined, reference, _) = render_and_refine(document, directory.path())?;
+            assert_eq!(refined, reference, "blended refined picture must match unbudgeted render");
+            let c0 = first.get_pixel(first.width() / 2, first.height() / 2);
+            let cr = refined.get_pixel(refined.width() / 2, refined.height() / 2);
+            assert!(cr[2] > cr[0], "refined center should show cyan blended over red, got {:?}", cr.0);
+            assert!(c0[2] > c0[0] && c0[2].abs_diff(cr[2]) <= 30,
+                "frame 0 dropped blended table surface: first={:?}, refined={:?}", c0.0, cr.0);
+        }
+
+        // 2. Cold authored receiver behind a tinted thin-walled transmissive blocker:
+        //    provisional fallback must keep colored shadow transmission on frame 0.
+        {
+            let directory = tempfile::tempdir()?;
+            let salt = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let receiver_shader = format!(
+                "// cold-tinted-shadow-{}-{salt}\nimport vork;\nstruct Inputs {{}};\n\
+                 Closure surface(ShadingContext ctx, Inputs inputs) {{\n\
+                     Closure c = {{}};\n\
+                     c.base_weight = 1.0;\n\
+                     c.base_color = clamp(float3(0.9, 0.9, 0.9) + float3(ctx.POSITION.x * 1e-4, 0.0, 0.0), 0.0, 1.0);\n\
+                     c.specular_weight = 0.0;\n\
+                     return c;\n\
+                 }}\n",
+                std::process::id(),
+            );
+            let document = json!({
+                "version": 2,
+                "render": {"resolution": [96, 64]},
+                "materials": {
+                    "receiver": {"program": {"source": receiver_shader}, "double_sided": true},
+                    "green_glass": {
+                        "double_sided": true,
+                        "inputs": {
+                            "base_weight": 0.0,
+                            "transmission_weight": 1.0,
+                            "transmission_color": [0.02, 0.98, 0.02],
+                            "specular_roughness": 0.0,
+                            "specular_ior": 1.0,
+                            "geometry_thin_walled": true,
+                            "geometry_opacity": 1.0
+                        }
+                    }
+                },
+                "nodes": [
+                    {"name": "cam", "type": "camera", "translation": [0, 0, 4]},
+                    {"name": "sun", "type": "light", "shape": "sun", "energy": 4.0, "angle": 0.0},
+                    {"name": "env", "type": "light", "shape": "environment", "color": [0, 0, 0], "energy": 0.0},
+                    {"name": "wall", "type": "mesh", "geometry": {"std": "grid", "size": [10, 10]}, "rotation": {"euler": [1.5707963, 0, 0]}, "translation": [0, 0, -2], "materials": ["receiver"]},
+                    {"name": "blocker", "type": "mesh", "geometry": {"std": "grid", "size": [10, 10]}, "rotation": {"euler": [1.5707963, 0, 0]}, "translation": [0, 0, 0], "visible_camera": false, "materials": ["green_glass"]}
+                ]
+            });
+            let (first, refined, reference, deferred) = render_and_refine(document, directory.path())?;
+            assert!(deferred >= 1, "expected provisional background compile for cold receiver, got deferred={deferred}");
+            assert_eq!(refined, reference, "tinted shadow refined picture must match unbudgeted render");
+            let c0 = first.get_pixel(first.width() / 2, first.height() / 2);
+            let cr = refined.get_pixel(refined.width() / 2, refined.height() / 2);
+            assert!(cr[1] > 80 && cr[1] > cr[0].saturating_add(40) && cr[1] > cr[2].saturating_add(40),
+                "refined receiver should show green tinted shadow, got {:?}", cr.0);
+            assert!(c0[1] > 60 && c0[1] > c0[0].saturating_add(30) && c0[1] > c0[2].saturating_add(30),
+                "frame 0 dropped colored shadow transmission: first={:?}, refined={:?}", c0.0, cr.0);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn first_orbit_view_reuses_installation_without_reinstalling() -> Result<()> {
+        crate::test_renderer()?;
+        let dir = tempfile::tempdir()?;
+        let mut worker = Worker::new();
+        worker.open(Source::Document { base: dir.path(), document: json!({
+            "version": 2,
+            "render": {"resolution": [64, 64]},
+            "nodes": [
+                {"name": "cam", "type": "camera", "translation": [0, 0, 4]},
+                {"type": "light", "shape": "sun", "energy": 3.0},
+                {"type": "mesh", "geometry": {"std": "sphere", "radius": 1}}
+            ]
+        }) })?;
+        let final_profile = vork_scene::Profile::load("std/final")?;
+
+        // Frame 0: scene camera (view: None).
+        let (r0, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
+            no_write: true,
+            profile: Some(final_profile.clone()),
+            ..Default::default()
+        })?;
+        assert_eq!(r0["frames"][0]["camera"], "cam");
+
+        // Frame 1: first switch to free view (view: Some) must reuse the installation!
+        let view1: super::super::View = serde_json::from_value(json!({
+            "translation": [1.0, 0.5, 3.8],
+            "rotation": {"euler": [-0.1, 0.25, 0.0]}
+        }))?;
+        let (r1, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
+            no_write: true,
+            profile: Some(final_profile.clone()),
+            view: Some(view1),
+            ..Default::default()
+        })?;
+        assert_eq!(r1["install_reused"], true, "first orbit from scene camera must reuse install: {r1}");
+        assert_eq!(r1["frames"][0]["camera"], "~view");
+
+        // Frame 2: switching back to scene camera (view: None) must also reuse the installation!
+        let (r2, _) = worker.render(Shot {
+            outputs: vec![super::super::Output::Color],
+            reply_pixels: Some(Arc::new(std::sync::OnceLock::new())),
+            no_write: true,
+            profile: Some(final_profile),
+            view: None,
+            ..Default::default()
+        })?;
+        assert_eq!(r2["install_reused"], true, "returning to scene camera must reuse install: {r2}");
+        assert_eq!(r2["frames"][0]["camera"], "cam");
+        worker.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn frame_budget_std_path_renders_provisional_fallback_and_refines() -> Result<()> {
+        crate::test_renderer()?;
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let salt = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let shader = format!(
+            "// cold-provisional-path-{}-{salt}\nimport vork;\nstruct Inputs {{}};\n\
+             Closure surface(ShadingContext ctx, Inputs inputs) {{\n\
+                 Closure c = {{}};\n\
+                 c.base_color = float3(0.05, 0.92, 0.12);\n\
+                 c.emission_color = float3(0.05, 0.92, 0.12);\n\
+                 c.emission_luminance = 2.5;\n\
+                 return c;\n\
+             }}\n",
+            std::process::id(),
+        );
+        let document = json!({
+            "version": 2,
+            "render": {"resolution": [96, 64]},
+            "materials": {
+                "neon": {"program": {"source": shader}}
+            },
+            "nodes": [
+                {"name": "cam", "type": "camera", "translation": [0, 0, 3.2]},
+                {"name": "sun", "type": "light", "shape": "sun", "energy": 2.0, "rotation": {"euler": [-0.5, 0.3, 0.0]}},
+                {"name": "ball", "type": "mesh", "geometry": {"std": "sphere", "radius": 0.9}, "materials": ["neon"]}
+            ]
+        });
+        let path_profile = vork_scene::Profile::load("std/path")?;
+        let budget = Some(crate::realtime::FrameBudget { target_ms: 33.3, min_scale: None });
+        let mut worker = Worker::new();
+        worker.open(Source::Document { document, base })?;
+
+        let first_png = base.join("path_frame0.png");
+        let (first_report, _) = worker.render(Shot {
+            out: vec![first_png.clone().into()],
+            profile: Some(path_profile.clone()),
+            settings: serde_json::from_value(json!({"samples": 4, "denoise": false}))?,
+            frame_budget: budget,
+            ..Default::default()
+        })?;
+        assert!(first_png.is_file());
+        let deferred = match worker.open.as_ref().and_then(|o| o.installed.as_ref()) {
+            Some(Installed { kept: Kept::World(world, _), .. }) => world.deferred_variants(),
+            _ => 0,
+        };
+        assert!(deferred >= 1, "expected provisional std/path background compile, got deferred={deferred}, report={first_report}");
+
+        // Poll stationary renders until background path compile finishes and refines.
+        let refined_png = base.join("path_refined.png");
+        let mut refined = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while std::time::Instant::now() < deadline {
+            let (report, _) = worker.render(Shot {
+                out: vec![refined_png.clone().into()],
+                profile: Some(path_profile.clone()),
+                settings: serde_json::from_value(json!({"samples": 4, "denoise": false}))?,
+                frame_budget: budget,
+                ..Default::default()
+            })?;
+            assert_eq!(report["install_reused"], true, "path refinement must reuse install: {report}");
+            if report["frame_budget"]["refined"] == true {
+                assert_eq!(report["frame_budget"]["shaders_pending"], 0);
+                refined = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(refined, "std/path stationary refinement did not converge after background compile");
+
+        let reference_png = base.join("path_reference.png");
+        let (ref_report, _) = worker.render(Shot {
+            out: vec![reference_png.clone().into()],
+            profile: Some(path_profile),
+            settings: serde_json::from_value(json!({"samples": 4, "denoise": false}))?,
+            ..Default::default()
+        })?;
+        assert!(ref_report.get("frame_budget").is_none());
+
+        let refined_img = image::open(&refined_png)?.to_rgba8();
+        let ref_img = image::open(&reference_png)?.to_rgba8();
+        assert_eq!(refined_img.dimensions(), ref_img.dimensions());
+        assert_eq!(refined_img, ref_img, "refined std/path picture must match unbudgeted render after shader swap");
+
+        let center = refined_img.get_pixel(48, 32);
+        assert!(center[1] > 180 && center[1] > center[0].saturating_add(30) && center[1] > center[2].saturating_add(30),
+            "center pixel should show green custom shader in std/path, got {:?}", center.0);
+        worker.close();
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires supported GPU and pinned Slang; set VORK_GPU_TESTS=1"]
+    fn split_blas_parts_preserve_primitive_ids_across_index_edits() -> Result<()> {
+        crate::test_renderer()?;
+        let mut positions = Vec::new();
+        let mut faces = Vec::new();
+        for face in 0..6_u32 {
+            let x = (face % 3) as f64 - 1.0;
+            let y = 0.5 - (face / 3) as f64;
+            positions.push([x - 0.47, y - 0.42, 0.0]);
+            positions.push([x + 0.47, y - 0.42, 0.0]);
+            positions.push([x, y + 0.42, 0.0]);
+            faces.extend([face as f64; 3]);
+        }
+        let source = r#"
+import vork;
+struct Inputs { Attribute<float> face; Aov ordinal; Aov attribute_value; };
+Closure surface(ShadingContext ctx, Inputs i) {
+    return unlit(float3(read_attribute(i.face,ctx).value));
+}
+void aov(ShadingContext ctx, Inputs i, inout AovOutputs output) {
+    write_aov(output,i.ordinal,float(ctx.primitive_id));
+    write_aov(output,i.attribute_value,read_attribute(i.face,ctx).value);
+}"#;
+        let indices: Vec<u32> = (0..positions.len() as u32).collect();
+        let mut document = json!({
+            "version": 2,
+            "render": {
+                "resolution": [96, 96],
+                "aovs": [
+                    {"name": "ordinal", "type": "value"},
+                    {"name": "face", "type": "value"},
+                ],
+            },
+            "programs": {"probe": {"source": source}},
+            "materials": {"first": {"program": "probe", "inputs": {
+                "face": {"attribute": "face"},
+                "ordinal": {"aov": "ordinal"},
+                "attribute_value": {"aov": "face"},
+            }}},
+            "geometry": {"mesh": {"attributes": {"POSITION": "positions", "face": "faces"}, "indices": "indices"}},
+            "buffers": {
+                "positions": {"type": "vec3", "data": positions},
+                "faces": {"type": "f32", "data": faces},
+                "indices": {"type": "u32", "data": indices},
+            },
+            "nodes": [
+                {"type": "mesh", "geometry": "mesh", "materials": ["first"]},
+                {"type": "camera", "name": "camera", "translation": [0, 0, 4],
+                 "material": {"program": "std/camera", "inputs": {"projection": "ortho", "ortho_scale": 3}}},
+            ],
+        });
+        let directory = tempfile::tempdir()?;
+        let base = directory.path();
+        let path_profile = vork_scene::Profile::load("std/path")?;
+        let blas_limit = std::num::NonZeroU32::new(2);
+        let outputs = vec![
+            crate::shot::Output::Color,
+            "aov:ordinal".parse().map_err(anyhow::Error::msg)?,
+            "aov:face".parse().map_err(anyhow::Error::msg)?,
+        ];
+        let blas_parts = |worker: &Worker| -> Vec<(u32, u32)> {
+            match worker.open.as_ref().and_then(|open| open.installed.as_ref()) {
+                Some(Installed { kept: Kept::World(world, _), .. }) => {
+                    world.draws.iter().map(|draw| (draw.primitive_start, draw.count / 3)).collect()
+                }
+                _ => Vec::new(),
+            }
+        };
+        let capture = |worker: &mut Worker, doc: &serde_json::Value, label: &str| -> Result<Vec<(f32, f32)>> {
+            worker.open(Source::Document { document: doc.clone(), base })?;
+            let pattern = base.join(format!("{label}-%06d.exr"));
+            worker.render(Shot {
+                out: vec![pattern.into()],
+                outputs: outputs.clone(),
+                profile: Some(path_profile.clone()),
+                at: Some("0".parse()?),
+                settings: serde_json::from_value(json!({"samples": 1, "denoise": false}))?,
+                exr_codec: crate::ExrCodec::None,
+                test_blas_triangle_limit: blas_limit,
+                ..Default::default()
+            })?;
+            let path = base.join(format!("{label}-000000.exr"));
+            let image = {
+                use exr::prelude::*;
+                read()
+                    .no_deep_data()
+                    .largest_resolution_level()
+                    .all_channels()
+                    .all_layers()
+                    .all_attributes()
+                    .from_file(&path)?
+            };
+            let layer = &image.layer_data[0];
+            assert_eq!((layer.size.width(), layer.size.height()), (96, 96));
+            let channel = |name: &str| -> Vec<f32> {
+                layer.channel_data.list.iter()
+                    .find(|c| c.name == exr::prelude::Text::from(name))
+                    .unwrap_or_else(|| panic!("missing EXR channel {name}"))
+                    .sample_data
+                    .values_as_f32()
+                    .collect()
+            };
+            let ordinal = channel("ordinal.X");
+            let face = channel("face.X");
+            let mut samples = Vec::with_capacity(6);
+            for y in [32_usize, 64] {
+                for x in [16_usize, 48, 80] {
+                    samples.push((ordinal[y * 96 + x], face[y * 96 + x]));
+                }
+            }
+            Ok(samples)
+        };
+        let check_samples = |actual: &[(f32, f32)], expected: &[(f32, f32)]| {
+            assert_eq!(actual.len(), expected.len(), "actual={actual:?} expected={expected:?}");
+            for (&(ord_a, face_a), &(ord_e, face_e)) in actual.iter().zip(expected) {
+                assert_eq!(ord_a, ord_e, "actual={actual:?} expected={expected:?}");
+                assert!((face_a - face_e).abs() < 1e-4, "actual={actual:?} expected={expected:?}");
+            }
+        };
+
+        let expected_parts = vec![(0, 2), (2, 2), (4, 2)];
+        let mut expected: Vec<(f32, f32)> = (0..6).map(|i| (i as f32, i as f32)).collect();
+
+        let mut worker = Worker::new();
+        let initial = capture(&mut worker, &document, "initial")?;
+        assert_eq!(worker.installs(), 1);
+        assert_eq!(blas_parts(&worker), expected_parts);
+        check_samples(&initial, &expected);
+
+        // Exchange the first and last face in the authored index stream.
+        {
+            let data = document["buffers"]["indices"]["data"].as_array_mut().unwrap();
+            let last = data.len() - 3;
+            for offset in 0..3 {
+                data.swap(offset, last + offset);
+            }
+        }
+        let edited = capture(&mut worker, &document, "edited")?;
+        assert_eq!(worker.installs(), 2);
+        assert_eq!(blas_parts(&worker), expected_parts);
+        worker.close();
+
+        let mut fresh_worker = Worker::new();
+        let fresh = capture(&mut fresh_worker, &document, "fresh")?;
+        assert_eq!(fresh_worker.installs(), 1);
+        assert_eq!(blas_parts(&fresh_worker), expected_parts);
+        fresh_worker.close();
+
+        expected[0] = (5.0, 0.0);
+        expected[5] = (0.0, 5.0);
+        check_samples(&edited, &expected);
+        check_samples(&fresh, &expected);
         Ok(())
     }
 }

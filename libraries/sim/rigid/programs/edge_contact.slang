@@ -26,15 +26,17 @@ void closestEdges(float3 a, float3 u, float3 b, float3 v, out float3 pa, out flo
 }
 
 void processPair(float tickDuration, uint pair, Inputs inputs) {
-    PairPose pose = samplePairPose(pair_a_load(pair), pair_b_load(pair), tickDuration);
+    uint bodyA = pair_a_load(pair), bodyB = pair_b_load(pair);
+    uint shapeA = pairShapeA(pair), shapeB = pairShapeB(pair);
+    PairPose pose = samplePairPose(bodyA, bodyB, tickDuration);
     if (witness_kind_load(pair) != 2) return;
-    uint ea = edge_start_load(pair_a_load(pair)) + feature_a_load(pair);
-    uint eb = edge_start_load(pair_b_load(pair)) + feature_b_load(pair);
-    float3 a = pairVertex(pose, edge_begin_load(ea));
-    float3 b = pairVertex(pose, edge_begin_load(eb));
+    uint ea = edge_start_load(shapeA) + feature_a_load(pair);
+    uint eb = edge_start_load(shapeB) + feature_b_load(pair);
+    float3 a = shapeVertex(pose, bodyA, shapeA, edge_begin_load(ea));
+    float3 b = shapeVertex(pose, bodyB, shapeB, edge_begin_load(eb));
     float3 pa, pb;
-    closestEdges(a, pairVertex(pose, edge_end_load(ea)) - a,
-                 b, pairVertex(pose, edge_end_load(eb)) - b, pa, pb);
+    closestEdges(a, shapeVertex(pose, bodyA, shapeA, edge_end_load(ea)) - a,
+                 b, shapeVertex(pose, bodyB, shapeB, edge_end_load(eb)) - b, pa, pb);
     // Four reserved manifold slots per canonical pair. Edge anchors use slot zero.
     anchor_a_store(4 * pair, pa);
     anchor_b_store(4 * pair, pb);

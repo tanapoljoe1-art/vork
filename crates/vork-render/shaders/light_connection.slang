@@ -27,10 +27,6 @@ public struct ConnectionPolicy {
     public uint ray_mask;
     public bool proven_opaque;
 };
-public struct ConnectionVisibility {
-    public float3 transmittance;
-    public uint transparent_crossings;
-};
 
 // Rough sheets scatter transmitted light into a range of directions. Raster
 // can approximate the diffuse illumination with a straight connection, but

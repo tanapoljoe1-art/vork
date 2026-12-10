@@ -6,6 +6,14 @@ bool face_candidate(uint m,float3 q,float3 cell,uint axis) {
     uint root=ranges_load(m).x;
     return moving_load(m)==0u && all(bounds_load(2u*root)<=q+radius) && all(bounds_load(2u*root+1u)>=q-radius);
 }
+#ifdef SMOKE_HAS_FIXED_CACHE
+bool dynamic_face_candidate(float3 q,float3 cell,uint axis) {
+    for(uint m=0;m<ranges_count;++m) {
+        if(dynamic_load(m)!=0u && face_candidate(m,q,cell,axis)) return true;
+    }
+    return false;
+}
+#endif
 struct Inputs { float3 origin; float3 cell; };
 struct Slice { float2 a; float2 b; };
 bool slice_edge(uint triangle,float3 q,float3 cell,uint axis,out Slice edge) {
@@ -162,21 +170,31 @@ void compute(ComputeContext tick,Inputs i) {
     uint id=tick.id.x;
     uint3 p=sparse_cell_coord(keys_load(id>>9),id&511u,page_dims);
     float3 centre=i.origin+(float3(p)+.5)*i.cell;
-    float3 area=0.;
+    float3 area=covered_load(id);
     uint flags=solid_load(id);
 #ifdef SMOKE_OPEN
-    float3 high=0.;
+    float3 high=covered_high_load(id);
     uint3 shape=shape_load(0);
 #endif
     for(uint axis=0;axis<3;++axis) {
         float3 q=centre;q[axis]-=.5*i.cell[axis];
-        area[axis]=joint_area(q,i.cell,axis);
-        if(area[axis]>=1.-1e-6) flags|=1u<<axis;
+#ifdef SMOKE_HAS_FIXED_CACHE
+        if(dynamic_face_candidate(q,i.cell,axis))
+#endif
+        {
+            area[axis]=joint_area(q,i.cell,axis);
+            if(area[axis]>=1.-1e-6) flags|=1u<<axis;
+        }
 #ifdef SMOKE_OPEN
         if(p[axis]+1u==shape[axis]) {
             q[axis]+=i.cell[axis];
-            high[axis]=joint_area(q,i.cell,axis);
-            if(high[axis]>=1.-1e-6) flags|=16u<<axis;
+#ifdef SMOKE_HAS_FIXED_CACHE
+            if(dynamic_face_candidate(q,i.cell,axis))
+#endif
+            {
+                high[axis]=joint_area(q,i.cell,axis);
+                if(high[axis]>=1.-1e-6) flags|=16u<<axis;
+            }
             wall_high_store(sparse_exterior_slot(p,shape,axis),0.);
         }
 #endif

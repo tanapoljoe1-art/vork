@@ -1,23 +1,20 @@
-//! pattern.rs — pattern (image) fill instance packing (M3b).
+//! pattern.rs — pattern (image) fill instance packing.
 //!
-//! Ports the pattern branch of `WebGPUPathRenderer` instance packing
-//! (`renderers/webgpu/rendering/systems/shapes/WebGPUPathRenderer.ts:1232-1505`),
-//! `encodePatternRepeatMode` (`:194-209`), `selectPatternTexture` (`:220-231`),
-//! and the perspective metadata builder
-//! (`renderers/webgpu/utils/shapeToPathNodeUtils.ts:227-247`). The WGSL
-//! consumer is the extracted `wgsl/path-pattern.wgsl` `PathPatternData`
-//! struct (108 floats / 432 bytes) — the image adjustment / colorChange / overlay /
-//! inverse-homography math lives in that shader; this module only packs data.
+//! Packs pattern fill parameters, repeat modes, texture selection, and
+//! perspective/distort metadata into the `PathPatternData` WGSL struct
+//! (`wgsl/path-pattern.wgsl`, 108 floats / 432 bytes). All image adjustment,
+//! `colorChange`, overlay, and inverse-homography math lives in that shader;
+//! this module only packs data.
 //!
-//! COPY THE BUGS:
-//! - `fillPatternScale?.x || 1` — JS falsy coercion: scale 0 renders as 1,
-//! - overlay color parse failure → default RED [1,0,0,1],
-//! - colorChange source/target colors are packed from the node arrays even
+//! Packing rules:
+//! - zero scale renders as `1.0`,
+//! - overlay color parse failure defaults to opaque red `[1, 0, 0, 1]`,
+//! - `colorChange` source/target colors are packed from the node arrays even
 //!   when the feature is disabled (only the count is gated),
-//! - placeholder fills force repeat 0 and disable the adjustments/overlay/
-//!   colorChange/perspective (Q-22),
-//! - perspective rows pack the flag in row0.w (1 = enabled); disabled rows
-//!   are the IDENTITY rows [1,0,0,0]/[0,1,0,0]/[0,0,1,0].
+//! - placeholder fills force repeat `0` and disable adjustments, overlay,
+//!   `colorChange`, and perspective,
+//! - perspective rows pack the enabled flag in `row0.w` (`1.0` = enabled);
+//!   disabled rows are the identity rows `[1,0,0,0]`, `[0,1,0,0]`, `[0,0,1,0]`.
 
 use bytemuck::Zeroable;
 use moda_scene::paint::{ImageAdjust, ImagePlacement, ImageSampler, ImageWrap, Paint};
@@ -28,11 +25,11 @@ use super::homography::{default_quad, Point2D, ProjectiveTransform, Quad};
 use super::image_source::PatternTextureState;
 use crate::color::{parse_color, Rgba};
 
-/// `BLEND_MODE_DISABLED` (`renderers/webgpu/constants/blendModes.ts:73`).
+/// Sentinel shader value indicating no overlay blend mode is active.
 pub const BLEND_MODE_DISABLED: f32 = -1.0;
-/// `SHAPE_DEFAULTS.pattern.defaultOverlayOpacity` (`core/config/shapeDefaults.ts:168`).
+/// Default opacity for pattern color overlays when omitted.
 pub const DEFAULT_OVERLAY_OPACITY: f64 = 1.0;
-/// `PATH_RENDERER_DEFAULTS.DEFAULT_PATTERN_BOUNDS` (`WebGPUConstants.ts:165`).
+/// Fallback pattern UV bounds `(width, height)` when no geometry bounds exist.
 pub const DEFAULT_PATTERN_BOUNDS: (f32, f32) = (200.0, 200.0);
 
 // ---------------------------------------------------------------------------
@@ -111,7 +108,8 @@ impl std::fmt::Debug for PatternInstance {
 // Field helpers
 // ---------------------------------------------------------------------------
 
-/// `encodePatternRepeatMode` (`WebGPUPathRenderer.ts:194-209`).
+/// Encode a pattern repeat mode into the shader's float enum (`0.0` repeat,
+/// `0.25` repeat-x, `0.5` repeat-y, `0.75` no-repeat).
 pub fn encode_pattern_repeat_mode(repeat: Option<&str>, force_repeat: bool) -> f32 {
     if force_repeat {
         return 0.0;
@@ -124,7 +122,7 @@ pub fn encode_pattern_repeat_mode(repeat: Option<&str>, force_repeat: bool) -> f
     }
 }
 
-/// `getBlendModeValue` (`renderers/webgpu/constants/blendModes.ts:49-62`).
+/// Map an overlay blend mode name to its shader enum index.
 fn blend_mode_value(mode: Option<&str>) -> f32 {
     match mode {
         Some("multiply") => 1.0,
@@ -148,25 +146,11 @@ fn blend_mode_value(mode: Option<&str>) -> f32 {
 ///
 /// Every step clamps to 0..1.
 pub fn image_adjust(rgb: [f64; 3], a: &ImageAdjustAmounts) -> [f64; 3] {
-    fn to_lin(c: f64) -> f64 {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    fn to_srgb(l: f64) -> f64 {
-        if l <= 0.0031308 {
-            l * 12.92
-        } else {
-            1.055 * l.powf(1.0 / 2.4) - 0.055
-        }
-    }
+    use vork_scene::v2::{linear_to_srgb_f64 as to_srgb, luminance_rec709_f64 as luma, srgb_to_linear_f64 as to_lin};
     fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
         let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
-    let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
     let gain = 2f64.powf(2.0 * a.exposure);
     let wb = [
         1.0 + 0.2 * a.temperature,
@@ -234,12 +218,10 @@ pub struct PerspectivePattern {
 }
 
 // ---------------------------------------------------------------------------
-// Distort metadata (the canonical `distort` field — `getNodeDistort`
-// + `getNodeDistortLocalTransform`, `core/scene/distortGeometry.ts`).
+// Distort metadata (canonical `distort` field)
 // ---------------------------------------------------------------------------
 
-/// Node types that can carry a `distort` warp
-/// (`DISTORT_CAPABLE_NODE_TYPES`, `core/scene/distortGeometry.ts`).
+/// Node types that can carry a `distort` warp.
 pub const DISTORT_CAPABLE_TYPES: [&str; 5] =
     ["rectangle", "ellipse", "star", "polygon", "richtext"];
 
@@ -271,12 +253,11 @@ impl NodeDistort {
     }
 }
 
-/// Port of `getNodeDistort` + `getNodeDistortLocalTransform`
-/// (`core/scene/distortGeometry.ts`): the stored form is
-/// `{ type: 'matrix', matrix: [9 numbers], source? }` — a normalized
-/// unit-square homography (`source` is advisory authoring state; the matrix is
-/// render truth and the only thing read here). Applies to ANY fill: geometry
-/// warps on the CPU, pattern fills additionally inverse-map UVs.
+/// Parse and validate a node's `distort` field into local-px projective
+/// transforms. The stored form is `{ type: 'matrix', matrix: [9 numbers], source? }`
+/// — a normalized unit-square homography (`source` is advisory authoring state;
+/// `matrix` is the sole render truth). Applies to any fill: geometry warps on
+/// the CPU, and pattern fills additionally inverse-map UVs.
 pub fn node_distort(node: &RawNode) -> Option<NodeDistort> {
     if !DISTORT_CAPABLE_TYPES.contains(&node.node_type()) {
         return None;
@@ -300,14 +281,13 @@ pub fn node_distort(node: &RawNode) -> Option<NodeDistort> {
     if !super::homography::is_valid_distort_matrix(&matrix) {
         return None;
     }
-    // Post-validation h33 normalization (renderer-side hardening, not a TS
-    // acceptance change): homographies are scale-invariant, but the GPU lanes
-    // are not — the pattern shader gates on an ABSOLUTE denominator epsilon
-    // and the vector-text rows are f32 — so a positively-scaled valid
-    // representative could discard fragments or overflow while the f64
-    // geometry warp sails through. Validation guarantees `matrix[8] > EPSILON`
-    // (the (0,0) corner denominator). Stored matrices already have h33 == 1,
-    // so the common path skips the division entirely (bit-exact).
+    // Post-validation h33 normalization (renderer-side hardening):
+    // homographies are scale-invariant, but the GPU lanes are not — the pattern
+    // shader gates on an absolute denominator epsilon and vector-text rows are
+    // f32 — so a positively-scaled valid representative could discard fragments
+    // or overflow while the f64 geometry warp succeeds. Validation guarantees
+    // `matrix[8] > EPSILON` (the (0,0) corner denominator). Stored matrices
+    // already have h33 == 1, so the common path skips the division (bit-exact).
     let h33 = matrix[8];
     if h33 != 1.0 {
         for entry in &mut matrix {
@@ -316,14 +296,11 @@ pub fn node_distort(node: &RawNode) -> Option<NodeDistort> {
     }
     // An (approximately) IDENTITY matrix is "no distortion", not a warp to
     // render: without this gate a visually no-op persisted `distort` — a
-    // reset-to-zero gesture, an animation at its rest pose, an agent writing
-    // identity instead of removing the field — would still flatten curves to
-    // polylines and disable the SDF fast paths, drop shadows, and background
-    // blur. Declining here (the single reader every consumer gates on) keeps
-    // identity-distort nodes byte-identical to distort-free ones. Epsilon
-    // mirrors `areDistortMatricesApproximatelyEqual`'s default (1e-9): a
-    // sub-1e-9 lean is far below any renderable difference. The TS
-    // bounds/hit-test wiring (node-distort plan PR 3) must mirror this gate.
+    // reset-to-zero gesture, an animation at its rest pose, or an explicit
+    // identity matrix — would still flatten curves to polylines and disable the
+    // SDF fast paths, drop shadows, and background blur. Declining here keeps
+    // identity-distort nodes identical to distort-free ones. Uses tolerance
+    // 1e-9: a sub-1e-9 lean is far below any renderable difference.
     if super::homography::are_distort_matrices_approximately_equal(
         &matrix,
         &super::homography::IDENTITY_DISTORT_MATRIX,
@@ -333,24 +310,17 @@ pub fn node_distort(node: &RawNode) -> Option<NodeDistort> {
     }
     let width = node.f64("width").unwrap_or(0.0);
     let height = node.f64("height").unwrap_or(0.0);
-    // `getNodeDistortLocalTransform` re-guards dims; NaN is rejected by the
-    // `!(w > 0)` shape of the check on both sides.
+    // Reject non-positive or non-finite dimensions (`!(w > 0)` catches NaN).
     let local = super::homography::unit_distort_local_transform(&matrix, width, height)?;
     let source = default_quad(width, height);
     let mut corners = [Point2D { x: 0.0, y: 0.0 }; 4];
     for (i, c) in source.iter().enumerate() {
         corners[i] = super::homography::apply_projective_to_point(*c, &local)?;
     }
-    // No local-px convexity re-check: the TS render path gates only on the
-    // unit-space validation above. Affine scaling preserves convexity, so the
-    // check would be redundant — and its cross-product epsilon is
-    // scale-dependent (a sub-pixel node could fail here while TS warps it).
-    // (Conversely, this reader ALSO requires the inversion + corner
-    // projections below to succeed before any warp applies, which the TS
-    // reader does not. The gap is constructible only by a hand-authored
-    // stored matrix with a huge positive h33 scale — every writer in the
-    // codebase h33-normalizes before validating, so no produced document
-    // can reach it.)
+    // No local-px convexity re-check: affine scaling preserves convexity from
+    // the unit-space validation above, and a local-px cross-product epsilon
+    // would be scale-dependent (rejecting valid sub-pixel nodes). Inversion and
+    // corner projections must still succeed before any warp applies.
     let inverse = super::homography::invert_projective(&local)?;
     Some(NodeDistort {
         local,
@@ -374,9 +344,9 @@ pub struct PatternInstanceContext<'a> {
     pub model_matrix: [f32; 16],
     pub depth: f32,
     pub page_clip_bounds: [f32; 4],
-    /// Tessellated bounds size (maxX−minX, maxY−minY) — pattern UV `bounds`
-    /// uses [0, 0, w, h] (`WebGPUPathRenderer.ts:1437` comment "Shape bounds
-    /// for UV calculation"); perspective patterns use source dims instead.
+    /// Tessellated bounds size `(max_x - min_x, max_y - min_y)` — pattern UV
+    /// `bounds` uses `[0, 0, w, h]` for UV calculation; perspective patterns
+    /// use source dims instead.
     pub tess_bounds_size: Option<(f32, f32)>,
     pub texture_state: PatternTextureState,
     pub texture_dims: (u32, u32),
@@ -387,16 +357,14 @@ pub struct PatternInstanceContext<'a> {
     /// The box the image fill sizes to, node-local `[x, y, w, h]`: the node's
     /// `width` × `height`, or a path's geometric bounds.
     pub image_box: [f64; 4],
-    /// M3c (interface-change note): the texture's uploaded/natural ratio —
-    /// `fillPatternScale` divides by this so SVG/small-raster upscaled
-    /// textures keep their canvas-unit size
-    /// (`WebGPUPathRenderer.ts:1338-1345`). (1, 1) for unscaled textures.
+    /// The texture's uploaded/natural ratio — `fillPatternScale` divides by
+    /// this so upscaled SVG/small-raster textures keep their canvas-unit size.
+    /// `(1.0, 1.0)` for unscaled textures.
     pub texture_scale_factor: (f64, f64),
 }
 
-/// Pack one `PathPatternData` instance
-/// (`WebGPUPathRenderer.ts:1326-1474` pattern branch).
-/// `path_info[0..2]` (vertexOffset/vertexCount) are fixed up at upload.
+/// Pack one `PathPatternData` instance.
+/// `path_info[0..2]` (`vertexOffset`/`vertexCount`) are fixed up at upload.
 pub fn build_pattern_instance(ctx: PatternInstanceContext) -> PatternInstance {
     let node = ctx.node;
     let opacity = node.f64("opacity").unwrap_or(1.0) as f32;
@@ -446,9 +414,8 @@ pub fn build_pattern_instance(ctx: PatternInstanceContext) -> PatternInstance {
         encode_pattern_repeat_mode(Some(resolved.repeat), is_placeholder)
     };
 
-    // Pattern scale ÷ texture scale factor (M3c: SVG/small-raster textures
-    // upload upscaled; compensate exactly like the production renderer —
-    // `WebGPUPathRenderer.ts:1328-1345`).
+    // Divide pattern scale by texture scale factor so upscaled SVG/small-raster
+    // textures retain their canvas-unit size.
     let scale_x = one_if_falsy(resolved.scale.0) / ctx.texture_scale_factor.0;
     let scale_y = one_if_falsy(resolved.scale.1) / ctx.texture_scale_factor.1;
 
@@ -838,7 +805,7 @@ mod tests {
             "distort": fixture_distort()}));
         assert!(node_distort(&line).is_none());
 
-        // Malformed / invalid matrices are rejected (TS parity: coerce + validate).
+        // Malformed / invalid matrices are rejected.
         for bad in [
             json!({"type": "matrix", "matrix": [1, 0, 0, 0, 1, 0, 0, 0]}), // 8 entries
             json!({"type": "matrix", "matrix": [1, 0, 0, 0, true, 0, 0, 0, 1]}), // bool entry

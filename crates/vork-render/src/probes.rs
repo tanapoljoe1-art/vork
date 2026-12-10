@@ -712,5 +712,54 @@ pub(crate) fn program_key(key: &mut Vec<u8>, uniform: &Uniform, dependencies: vo
     if dependencies.images { key.extend_from_slice(&image_revision.to_le_bytes()); }
 }
 
+/// Exposure strata count matching `probe_strata()` in `probe_update.slang` for
+/// dynamic (`visibility_policy[0] == 0`) probe volumes. Nominal control passes
+/// set `temporal[1]` to 1 for single-sample camera work and carry the exposure
+/// sequence budget in `temporal[2]`.
+pub(crate) fn dynamic_exposure_strata(uniform: &Uniform) -> u32 {
+    let exposure = if uniform.integrator[0] != 0 {
+        uniform.temporal[2]
+    } else {
+        uniform.temporal[1]
+    };
+    (exposure as u32).max(1)
+}
+
+#[cfg(test)]
+mod strata_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_exposure_strata_preserves_budget_across_nominal_and_windowed_passes() {
+        let mut colour = Uniform::zeroed();
+        colour.integrator[0] = 0;
+        colour.temporal = [1., 4., 4., 0.];
+        assert_eq!(dynamic_exposure_strata(&colour), 4);
+
+        // Sample-windowed colour pass: budget is 8 (temporal.y), window end is 2 (temporal.z).
+        let mut windowed = Uniform::zeroed();
+        windowed.integrator[0] = 0;
+        windowed.temporal = [1., 8., 2., 0.];
+        assert_eq!(dynamic_exposure_strata(&windowed), 8);
+
+        // Nominal controls pass: single-sample camera work sets temporal.y = 1,
+        // while temporal.z carries the exposure's sequence budget.
+        let mut nominal = Uniform::zeroed();
+        nominal.integrator[0] = 1;
+        nominal.temporal = [0., 1., 4., 0.];
+        assert_eq!(dynamic_exposure_strata(&nominal), 4);
+
+        let mut nominal_windowed = Uniform::zeroed();
+        nominal_windowed.integrator[0] = 1;
+        nominal_windowed.temporal = [0., 1., 8., 0.];
+        assert_eq!(dynamic_exposure_strata(&nominal_windowed), 8);
+
+        let mut closed = Uniform::zeroed();
+        closed.integrator[0] = 0;
+        closed.temporal = [0., 1., 1., 0.];
+        assert_eq!(dynamic_exposure_strata(&closed), 1);
+    }
+}
+
 #[cfg(all(test, vork_private_tests))]
 include!("probes_tests_private.rs");
